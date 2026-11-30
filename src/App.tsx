@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { windowTitle } from "./features/tabs/windowTitle";
 import { ColorMenu } from "./features/toolbar/ColorMenu";
 import { ContextMenu } from "./features/menu/ContextMenu";
 import { loadToolbarColor, saveToolbarColor } from "./features/toolbar/toolbarColor";
@@ -676,6 +678,35 @@ function AppContent() {
   useEffect(() => () => forgetChatsExcept(new Set()), []);
 
   const activeTab = state.tabs.find((t) => t.key === state.activeKey) ?? null;
+  // The title bar names the focused tab, as the tab bar shows it, and the repository it works in:
+  // DEV mode's project root, else the git repository holding a local terminal's folder.
+  const activeTitle = activeTab ? tabTitle(activeTab) : null;
+  const activeRoot = activeTab ? (dev.state[activeTab.key]?.root ?? null) : null;
+  const activeLocalCwd =
+    activeTab?.target.type === "local" ? (paneMeta[terminalPaneOf(activeTab)]?.cwd ?? null) : null;
+  const [activeRepo, setActiveRepo] = useState<string | null>(null);
+  useEffect(() => {
+    if (activeRoot) return setActiveRepo(basename(activeRoot) || null);
+    if (!activeLocalCwd) return setActiveRepo(null);
+    let live = true;
+    void local
+      .repoInfo(activeLocalCwd)
+      .then((repo) => live && setActiveRepo(repo ? basename(repo.root) || null : null))
+      .catch(() => live && setActiveRepo(null));
+    return () => {
+      live = false;
+    };
+  }, [activeRoot, activeLocalCwd]);
+  useEffect(() => {
+    // Outside Tauri (tests) there is no window to name.
+    try {
+      void getCurrentWindow()
+        .setTitle(windowTitle(activeTitle, activeRepo))
+        .catch(() => {});
+    } catch {
+      /* no window */
+    }
+  }, [activeTitle, activeRepo]);
   /** A tab opened from a DEV tab (+, Duplicate, Open in terminal): it turns DEV mode on once its shell has started. */
   const devOnStart = useRef<string | null>(null);
   useEffect(() => {
