@@ -365,6 +365,13 @@ Multi-execution is off when the app starts and is never saved.
 
 The SFTP browser and **Follow terminal folder** use the focused pane of the active tab.
 
+## Window title
+
+The window's title bar names what you are working on: `<repository> · <tab title> — PlexusTerm`.
+
+- **Tab title:** the focused tab's title, as the tab bar shows it. It follows the focus from tab to tab and changes when a tab is renamed or its terminal retitles it.
+- **Repository:** the name of the git repository the tab works in: the project of a DEV tab, or the repository holding a local terminal's folder, updated as you `cd`. It goes first, so a long title cut off at the end still shows it. Outside a repository, and in SSH, Telnet, serial and Mosh tabs, the title shows the tab's title alone.
+
 ## Restoring tabs at startup
 
 With **Settings → General → Restore tabs at startup** on (the default), PlexusTerm reopens the tabs you had open when it last closed: their order, the active tab, each tab's split panes and their sizes, and the colour you gave a tab.
