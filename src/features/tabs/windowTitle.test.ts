@@ -11,12 +11,12 @@ describe("windowTitle", () => {
     expect(windowTitle("   ")).toBe("PlexusTerm");
   });
 
-  it("puts the tab's repository first, where a long title cannot cut it off", () => {
-    expect(windowTitle("✳ Arranque del ordenador", "PlexusTerm")).toBe("PlexusTerm · ✳ Arranque del ordenador — PlexusTerm");
+  it("puts the tab's repository next to the app name, after the title", () => {
+    expect(windowTitle("✳ Arranque del ordenador", "daily-work")).toBe("✳ Arranque del ordenador — daily-work · PlexusTerm");
   });
 
   it("ignores a blank repository, and shows the repository alone when the title is blank", () => {
     expect(windowTitle("bash", " ")).toBe("bash — PlexusTerm");
-    expect(windowTitle(null, "daily-work")).toBe("daily-work — PlexusTerm");
+    expect(windowTitle(null, "daily-work")).toBe("daily-work · PlexusTerm");
   });
 });
