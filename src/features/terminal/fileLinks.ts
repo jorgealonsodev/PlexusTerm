@@ -136,6 +136,22 @@ export function cellsOf(line: IBufferLine | undefined): LineCells | null {
   return { cells };
 }
 
+/** A line's text, and the 1-based column where each of its characters starts (wide ones take two). */
+export function lineText(line: LineCells): { text: string; columns: number[] } {
+  let text = "";
+  const columns: number[] = [];
+  let column = 1;
+  for (const cell of line.cells) {
+    if (cell.width === 0) continue;
+    for (const char of cell.chars) {
+      text += char;
+      columns.push(column);
+    }
+    column += cell.width;
+  }
+  return { text, columns };
+}
+
 /**
  * Links over the paths of a line that name existing files (S: Ctrl+click opens them). Only
  * Ctrl+click (Cmd+click on macOS) opens one, as in editors: a plain click stays a selection.
@@ -145,18 +161,7 @@ export function createFileLinkProvider(lineAt: (y: number) => LineCells | null, 
     provideLinks(y, callback) {
       const line = lineAt(y);
       if (!line) return callback(undefined);
-      // The line's text, and the 1-based column where each of its characters starts.
-      let text = "";
-      const columns: number[] = [];
-      let column = 1;
-      for (const cell of line.cells) {
-        if (cell.width === 0) continue;
-        for (const char of cell.chars) {
-          text += char;
-          columns.push(column);
-        }
-        column += cell.width;
-      }
+      const { text, columns } = lineText(line);
       const candidates = findPathCandidates(text);
       if (candidates.length === 0) return callback(undefined);
       void Promise.all(

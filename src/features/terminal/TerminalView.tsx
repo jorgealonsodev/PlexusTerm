@@ -44,6 +44,9 @@ import { attachTerminal, backendFor, detachTerminal, setTerminalFlow, type Start
 import { createOutputFlow } from "./flowControl";
 import { attemptAfterDrop, MAX_RECONNECT_ATTEMPTS, reconnectDelay, retriesAfter } from "./reconnect";
 import { runningShellOf } from "./localShell";
+import { createImageLinkProvider } from "./imageLinks";
+import { ImagePreview, type ImagePreviewAt } from "./ImagePreview";
+import { local } from "../local/localClient";
 import { useShells } from "../platform/useShells";
 import { clearLineKeys } from "./clearLine";
 import { usePlatform } from "../platform/usePlatform";
@@ -381,6 +384,9 @@ const cancelFrame = (id: number) =>
 /** Title changes reach the tab at most this often. */
 export const TITLE_MS = 250;
 
+/** A pasted image's file, once looked up, is reused this long. */
+const IMAGE_LOOKUP_MS = 3000;
+
 /** Seconds a connection waits before the tab counts them and offers Ctrl+C to cancel. */
 export const CONNECT_WAIT_SHOWN_S = 3;
 
@@ -486,6 +492,8 @@ export function TerminalView({
   const [, setScrolled] = useState(0);
   /** A short note after a mode ends ("Copied"), and its timer. */
   const [modeNote, setModeNote] = useState<string | null>(null);
+  /** The pasted image whose `[Image #N]` placeholder the pointer is over, previewed next to it. */
+  const [imagePreview, setImagePreview] = useState<ImagePreviewAt | null>(null);
   const modeNoteTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** `output` is the output of the command under the click, when the shell marks its commands. */
   const [menu, setMenu] = useState<{ x: number; y: number; selection: string; output: string | null } | null>(null);
@@ -574,6 +582,26 @@ export function TerminalView({
         open: (path) => fileLinksRef.current?.open(path),
       }),
     );
+    // Claude Code's `[Image #N]` placeholders of a local terminal: hovered, the pasted image shows.
+    if (target.type === "local") {
+      const found = new Map<number, { path: string; at: number }>();
+      term.registerLinkProvider(
+        createImageLinkProvider((y) => cellsOf(term.buffer.active.getLine(y - 1)), {
+          resolve: async (n) => {
+            if (sessionId === null) return null;
+            // The links are asked for on every move of the pointer: one lookup serves a moment.
+            const known = found.get(n);
+            if (known && Date.now() - known.at < IMAGE_LOOKUP_MS) return known.path;
+            const path = await local.pastedImage(sessionId, n, cwd).catch(() => null);
+            if (path !== null) found.set(n, { path, at: Date.now() });
+            return path;
+          },
+          hover: (path, event) => setImagePreview({ path, x: event.clientX, y: event.clientY }),
+          leave: () => setImagePreview(null),
+          open: (path) => void local.open(path, { kind: "default" }).catch(() => {}),
+        }),
+      );
+    }
     const search = new SearchAddon();
     term.loadAddon(search);
     // Snapshots of a shared pane for the viewers who join.
@@ -2300,6 +2328,7 @@ export function TerminalView({
         }}
         onContextMenu={onContextMenu}
       />
+      {imagePreview && active && <ImagePreview at={imagePreview} read={local.readImage} />}
       {ghost && (
         <div className="terminal-ghost" aria-hidden="true" style={ghost.style}>
           {ghost.text}

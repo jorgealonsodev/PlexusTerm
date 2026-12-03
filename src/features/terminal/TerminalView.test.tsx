@@ -1586,7 +1586,8 @@ describe("TerminalView", () => {
       expect(latest.resolve).toHaveBeenCalledWith("docs/PRD.md");
       link.activate(new MouseEvent("click", { ctrlKey: true }), link.text);
       expect(latest.open).toHaveBeenCalledWith("/work/docs/PRD.md");
-      expect(t.linkProviders).toHaveLength(1);
+      // A local terminal's two providers (file paths and pasted images), none added by the rerender.
+      expect(t.linkProviders).toHaveLength(2);
     });
 
     /** Logs one bold line with `logTimestamps` and returns what was appended to the file. */

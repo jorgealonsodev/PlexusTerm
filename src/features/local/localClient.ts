@@ -33,6 +33,12 @@ export const local = {
   shellCwd: (ptyId: number) => invoke<string | null>("pty_cwd", { id: ptyId }),
   /** The folder of the program in the terminal's foreground (its shell when none runs). */
   programCwd: (ptyId: number) => invoke<string | null>("pty_program_cwd", { id: ptyId }),
+  /**
+   * The file of image `n` pasted into the AI CLI in the terminal's foreground (`[Image #n]`), or null;
+   * `cwd`, the folder its shell last reported, stands in where the CLI's cannot be read (Windows).
+   */
+  pastedImage: (ptyId: number, n: number, cwd: string | null) =>
+    invoke<string | null>("pty_pasted_image", { id: ptyId, n, cwd }),
   /** The program in the terminal's foreground when it is not the shell (an AI CLI), by name. */
   foregroundProgram: (ptyId: number) => invoke<string | null>("pty_foreground_program", { id: ptyId }),
   /** Git status of the files under a folder (paths relative to it); empty outside a repository. */

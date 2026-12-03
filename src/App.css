@@ -505,6 +505,23 @@ textarea::placeholder {
   position: absolute;
 }
 
+/* A pasted image's thumbnail next to the pointer, over its [Image #N] placeholder. */
+.image-preview {
+  position: fixed;
+  z-index: 15;
+  padding: 4px;
+  border: 1px solid var(--border, rgb(255 255 255 / 0.15));
+  border-radius: 6px;
+  background: var(--surface, #1b1f24);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.45);
+  pointer-events: none;
+}
+
+.image-preview img {
+  display: block;
+  border-radius: 3px;
+}
+
 /* Confirmations and prompts (DialogProvider) sit above every other dialog. */
 .overlay--dialogs {
   z-index: 20;

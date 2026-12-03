@@ -713,6 +713,18 @@ async fn pty_program_cwd(id: u32, ptys: State<'_, PtyManager>) -> Result<Option<
     ptys.program_cwd(id)
 }
 
+/// The file of an image pasted into the AI CLI in a local terminal's foreground (`[Image #n]`);
+/// `cwd`, the folder its shell last reported, is used where the CLI's cannot be read (Windows).
+#[tauri::command]
+async fn pty_pasted_image(
+    id: u32,
+    n: u32,
+    cwd: Option<String>,
+    ptys: State<'_, PtyManager>,
+) -> Result<Option<String>, PtyError> {
+    ptys.pasted_image(id, n, cwd)
+}
+
 /// The program in a local terminal's foreground (not its shell), by name; None at the prompt.
 #[tauri::command]
 async fn pty_foreground_program(id: u32, ptys: State<'_, PtyManager>) -> Result<Option<String>, PtyError> {
@@ -1528,6 +1540,7 @@ pub fn run() {
             pty_close,
             pty_cwd,
             pty_program_cwd,
+            pty_pasted_image,
             pty_foreground_program,
             serial_list_ports,
             platform,

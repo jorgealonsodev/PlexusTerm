@@ -10,6 +10,7 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 
 use crate::platform;
 
+pub mod pasted_image;
 mod shell_integration;
 use crate::terminal::{FlowGate, TerminalSink};
 
@@ -326,6 +327,32 @@ impl PtyManager {
         }
     }
 
+    /// The file of image `n` an AI CLI in the terminal's foreground stored when it was pasted
+    /// (Claude Code's `[Image #N]`), from the CLI's folder and temp folder; None when there is none.
+    /// `shell_cwd`, the folder the shell last reported, stands in where the CLI's cannot be read
+    /// (Windows).
+    pub fn pasted_image(
+        &self,
+        id: u32,
+        n: u32,
+        shell_cwd: Option<String>,
+    ) -> Result<Option<String>, PtyError> {
+        #[cfg(unix)]
+        let leader = self
+            .with_session(id, |s| Ok(s.master.process_group_leader()))?
+            .and_then(|pid| u32::try_from(pid).ok());
+        #[cfg(not(unix))]
+        let leader: Option<u32> = None;
+        let Some(cwd) = self.program_cwd(id)?.or(shell_cwd) else {
+            return Ok(None);
+        };
+        let roots = pasted_image::temp_roots(&[
+            leader.and_then(|pid| process_env(pid, "CLAUDE_CODE_TMPDIR")),
+            std::env::var("CLAUDE_CODE_TMPDIR").ok(),
+        ]);
+        Ok(pasted_image::find(&roots, &cwd, n).map(|path| path.to_string_lossy().into_owned()))
+    }
+
     pub fn close(&self, id: u32) -> Result<(), PtyError> {
         let mut session = self
             .sessions
@@ -347,6 +374,22 @@ fn process_cwd(pid: u32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/cwd"))
         .ok()
         .map(|dir| dir.to_string_lossy().into_owned())
+}
+
+/// One variable of a process's environment (Linux only: elsewhere it cannot be read).
+#[cfg(target_os = "linux")]
+fn process_env(pid: u32, name: &str) -> Option<String> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let prefix = format!("{name}=");
+    environ
+        .split(|b| *b == 0)
+        .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+        .map(|value| String::from_utf8_lossy(value).into_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_env(_pid: u32, _name: &str) -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "macos")]
