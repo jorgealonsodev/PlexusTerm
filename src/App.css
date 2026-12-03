@@ -3986,6 +3986,21 @@ body.is-dragging-path {
   padding: 3px 8px;
 }
 
+/* The selected tab of a group is outlined in its colour above and at the sides, open at the bottom. */
+.tabbar:not(.tabbar--column) .tab--grouped.tab--active {
+  border-radius: 8px 8px 0 0;
+  box-shadow: none;
+}
+
+.tabbar:not(.tabbar--column) .tab--grouped.tab--active::after {
+  inset: 0;
+  height: auto;
+  background: none;
+  border: 2px solid var(--group-color);
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+}
+
 .tabbar--column .tab--grouped {
   margin-inline-start: 8px;
   border-inline-start: 3px solid var(--group-color);
