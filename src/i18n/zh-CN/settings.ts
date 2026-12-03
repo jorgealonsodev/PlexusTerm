@@ -205,6 +205,9 @@ export const settings: Messages<typeof en> = {
     devFolderInFooter: "在 DEV 模式下于终端下方栏中显示其文件夹",
     devFolderInFooterHelp:
       "在 DEV 模式下，每个终端下方栏的右端显示其所在文件夹的名称（仅最后一部分），以便区分同一标签页中的终端。",
+    devResumeAgents: "恢复标签页时继续 DEV 标签页的 AI 对话",
+    devResumeAgentsHelp:
+      "关闭 PlexusTerm 时正在运行 AI 命令行工具(Claude Code、Codex、OpenCode、Pi、Antigravity)的 DEV 标签页,会在其文件夹中重新启动该工具并回到原来的对话:Claude Code 为每个标签页各自的对话,其他工具为该文件夹最近的对话。不会更改这些工具的任何设置。仅限本地终端。",
     aiUsageInFooter: "在每个终端下方的栏中显示 AI 套餐用量",
     aiUsageInFooterHelp: "Claude Code、Codex 或 OpenCode Go 的 5 小时和每周限额已用了多少。Claude Code 和 Codex 使用它们已保存在本机上的登录信息读取（只读取，从不更改或显示）；OpenCode Go 使用 设置 > AI 中保存的密钥。 Antigravity 在其应用（IDE 或 agy）运行时从中读取。",
     aiUsageProvider: "显示的用量",

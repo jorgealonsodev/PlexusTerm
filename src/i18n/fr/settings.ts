@@ -205,6 +205,9 @@ export const settings: Messages<typeof en> = {
     devFolderInFooter: "Afficher le dossier du terminal dans la barre en dessous en mode DEV",
     devFolderInFooterHelp:
       "En mode DEV, l’extrémité droite de la barre sous chaque terminal affiche le nom du dossier où il se trouve (sa dernière partie seulement), pour distinguer les terminaux d’un onglet.",
+    devResumeAgents: "Reprendre la conversation IA des onglets DEV à la restauration des onglets",
+    devResumeAgentsHelp:
+      "Un onglet DEV qui exécutait un outil d'IA en ligne de commande (Claude Code, Codex, OpenCode, Pi, Antigravity) à la fermeture de PlexusTerm le relance dans son dossier, dans la conversation qu'il avait : pour Claude Code, celle de chaque onglet ; pour les autres, la dernière du dossier. Rien n'est modifié dans la configuration des outils. Terminaux locaux uniquement.",
     aiUsageInFooter: "Afficher l'utilisation du forfait IA dans la barre sous chaque terminal",
     aiUsageInFooterHelp: "La part consommée des limites de 5 heures et hebdomadaire de Claude Code, Codex ou OpenCode Go. Claude Code et Codex sont lus avec la connexion qu'ils gardent déjà sur cet ordinateur (seulement lue, jamais modifiée ni affichée) ; OpenCode Go avec la clé enregistrée dans Paramètres > IA. Antigravity est lu depuis sa propre application (l'IDE ou agy) tant qu'elle tourne.",
     aiUsageProvider: "Utilisation affichée",

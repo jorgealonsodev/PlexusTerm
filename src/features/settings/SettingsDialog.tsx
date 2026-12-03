@@ -644,6 +644,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [devCommands, setDevCommands] = useState(() => devCommandsText(settings.devCommands));
   const [recentFolderLimit, setRecentFolderLimit] = useState(String(settings.recentFolderLimit));
   const [devFolderInFooter, setDevFolderInFooter] = useState(settings.devFolderInFooter);
+  const [devResumeAgents, setDevResumeAgents] = useState(settings.devResumeAgents);
   const [aiUsageInFooter, setAiUsageInFooter] = useState(settings.aiUsageInFooter);
   const [aiUsageProvider, setAiUsageProvider] = useState(settings.aiUsageProvider);
   const [sharing, setSharing] = useState<SharingValues>({
@@ -859,6 +860,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       devCommands: parseDevCommands(devCommands),
       recentFolderLimit: Number.isFinite(recentLimit) ? clampRecentFolderLimit(recentLimit) : settings.recentFolderLimit,
       devFolderInFooter,
+      devResumeAgents,
       aiUsageInFooter,
       aiUsageProvider,
       ...sharing,
@@ -1440,6 +1442,12 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
                 value={recentFolderLimit}
                 onChange={(e) => setRecentFolderLimit(e.target.value)}
               />
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={devResumeAgents} onChange={(e) => setDevResumeAgents(e.target.checked)} />
+              <span className="setting-title">
+                {t("settings.terminal.devResumeAgents")} <HelpTip text={t("settings.terminal.devResumeAgentsHelp")} />
+              </span>
             </label>
             <h3 className="settings__group">{t("settings.groups.devColumn")}</h3>
             <label className="field">

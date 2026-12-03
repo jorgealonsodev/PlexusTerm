@@ -188,6 +188,8 @@ export interface TerminalSettings {
   recentFolderLimit: number;
   /** In DEV mode the bar under each terminal names its folder (the last part of the path). */
   devFolderInFooter: boolean;
+  /** A restored DEV tab whose AI CLI was running resumes its conversation (see agentResume.ts). */
+  devResumeAgents: boolean;
   /** The bar under each terminal shows the plan usage of an AI CLI (Claude Code, Codex, Antigravity, OpenCode Go). */
   aiUsageInFooter: boolean;
   /** Whose usage that bar shows: the CLI running in the terminal (`auto`), always one provider, or
@@ -366,6 +368,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   devColumnAtStartup: "last",
   recentFolderLimit: DEFAULT_RECENT_FOLDERS,
   devFolderInFooter: true,
+  devResumeAgents: true,
   aiUsageInFooter: true,
   aiUsageProvider: "off",
   dropDownShortcut: "",
@@ -591,6 +594,7 @@ export function parseSettings(json: string | null): TerminalSettings {
     devColumnAtStartup: sidebarAtStartupOf(value.devColumnAtStartup),
     recentFolderLimit: size(value.recentFolderLimit, clampRecentFolderLimit, d.recentFolderLimit),
     devFolderInFooter: bool(value.devFolderInFooter, d.devFolderInFooter),
+    devResumeAgents: bool(value.devResumeAgents, d.devResumeAgents),
     aiUsageInFooter: bool(value.aiUsageInFooter, d.aiUsageInFooter),
     aiUsageProvider: (AI_USAGE_CHOICES as readonly unknown[]).includes(value.aiUsageProvider)
       ? (value.aiUsageProvider as AiUsageChoice)

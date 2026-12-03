@@ -205,6 +205,9 @@ export const settings: Messages<typeof en> = {
     devFolderInFooter: "Ordner des Terminals im DEV-Modus in der Leiste darunter anzeigen",
     devFolderInFooterHelp:
       "Im DEV-Modus zeigt das rechte Ende der Leiste unter jedem Terminal den Namen seines Ordners (nur den letzten Teil), um die Terminals eines Tabs zu unterscheiden.",
+    devResumeAgents: "KI-Unterhaltung von DEV-Tabs beim Wiederherstellen der Tabs fortsetzen",
+    devResumeAgentsHelp:
+      "Ein DEV-Tab, in dem beim Schließen von PlexusTerm ein KI-Kommandozeilenwerkzeug lief (Claude Code, Codex, OpenCode, Pi, Antigravity), startet es in seinem Ordner erneut und setzt die Unterhaltung fort: bei Claude Code die des jeweiligen Tabs, bei den anderen die letzte des Ordners. An den Einstellungen der Werkzeuge wird nichts geändert. Nur lokale Terminals.",
     aiUsageInFooter: "KI-Plannutzung in der Leiste unter jedem Terminal anzeigen",
     aiUsageInFooterHelp: "Wie viel der 5-Stunden- und Wochenlimits von Claude Code, Codex oder OpenCode Go verbraucht ist. Claude Code und Codex werden mit der Anmeldung gelesen, die sie schon auf diesem Computer speichern (nur gelesen, nie geändert oder angezeigt); OpenCode Go mit dem unter Einstellungen > KI gespeicherten Schlüssel. Antigravity wird aus der eigenen App (der IDE oder agy) gelesen, solange sie läuft.",
     aiUsageProvider: "Angezeigte Nutzung",

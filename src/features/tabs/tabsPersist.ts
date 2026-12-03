@@ -27,8 +27,11 @@ export interface SavedTab {
   color?: string;
   /** The group the tab is in: its name and colour. */
   group?: TabGroup;
-  /** The tab was in DEV mode, turned on from `pane`, with these folders added to its workspace. */
-  dev?: { pane: string; folders?: string[] };
+  /**
+   * The tab was in DEV mode, turned on from `pane`, with these folders added to its workspace;
+   * `cli`: the AI CLI it was running, resumed when the tab is restored.
+   */
+  dev?: { pane: string; folders?: string[]; cli?: string };
 }
 
 export interface TabsDocument {
@@ -43,8 +46,8 @@ export interface PersistInput {
   activeKey: string | null;
   /** The last folder a pane's shell reported, or null. */
   cwdOf: (paneId: string) => string | null;
-  /** DEV mode of a tab: the pane it runs in (null when unknown) and its folder. */
-  devOf: (tabKey: string) => { pane: string | null; folder: string | null } | undefined;
+  /** DEV mode of a tab: the pane it runs in (null when unknown), its folder and the AI CLI it runs. */
+  devOf: (tabKey: string) => { pane: string | null; folder: string | null; cli?: string | null } | undefined;
   /** Folders added to a DEV tab's workspace. */
   workspaceOf: (tabKey: string) => readonly string[] | undefined;
 }
@@ -56,6 +59,8 @@ const isFilled = (value: unknown): value is string => typeof value === "string" 
 const isPort = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value > 0 && value < 65536;
 const COLOR = /^#[0-9a-f]{6}$/i;
+/** A CLI's name as DEV mode knows it: a plain command name. */
+const CLI = /^[A-Za-z0-9_.-]{1,64}$/;
 
 function sanitizeAuth(value: unknown): SshAuth | null {
   if (!isObject(value)) return null;
@@ -190,7 +195,9 @@ export function snapshotTabs(input: PersistInput): TabsDocument {
       panes,
       ...(tab.color && COLOR.test(tab.color) ? { color: tab.color } : {}),
       ...(group ? { group } : {}),
-      ...(devPane ? { dev: { pane: devPane, ...(folders.length ? { folders } : {}) } } : {}),
+      ...(devPane
+        ? { dev: { pane: devPane, ...(folders.length ? { folders } : {}), ...(dev?.cli && CLI.test(dev.cli) ? { cli: dev.cli } : {}) } }
+        : {}),
     });
   }
   return { version: TABS_DOCUMENT_VERSION, active, tabs };
@@ -244,7 +251,8 @@ function parseTab(value: unknown): SavedTab | null {
   if (group) saved.group = group;
   if (isObject(value.dev) && ids.includes(value.dev.pane as string)) {
     const folders = Array.isArray(value.dev.folders) ? value.dev.folders.filter(isFilled) : [];
-    saved.dev = { pane: value.dev.pane as string, ...(folders.length ? { folders } : {}) };
+    const cli = isText(value.dev.cli) && CLI.test(value.dev.cli) ? value.dev.cli : null;
+    saved.dev = { pane: value.dev.pane as string, ...(folders.length ? { folders } : {}), ...(cli ? { cli } : {}) };
   }
   return saved;
 }
@@ -282,7 +290,7 @@ export interface RestorePlan {
   /** Local panes whose shell must change to another folder than the tab's, by new pane id. */
   cwds: Record<string, string>;
   /** Tabs to turn DEV mode on in, from `pane`, with the folders of their workspace. */
-  dev: { key: string; pane: string; folders: string[] }[];
+  dev: { key: string; pane: string; folders: string[]; cli?: string }[];
 }
 
 /**
@@ -331,7 +339,14 @@ export function planRestore(
       ...(saved.group ? { group: saved.group } : {}),
       ...("sessionId" in saved.source ? { savedId: saved.source.sessionId } : {}),
     };
-    if (saved.dev) plan.dev.push({ key, pane: renamed.get(saved.dev.pane)!, folders: saved.dev.folders ?? [] });
+    if (saved.dev) {
+      plan.dev.push({
+        key,
+        pane: renamed.get(saved.dev.pane)!,
+        folders: saved.dev.folders ?? [],
+        ...(saved.dev.cli ? { cli: saved.dev.cli } : {}),
+      });
+    }
     if (index === doc.active) plan.activeKey = key;
     plan.tabs.push(tab);
   });

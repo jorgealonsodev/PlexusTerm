@@ -205,6 +205,9 @@ export const settings: Messages<typeof en> = {
     devFolderInFooter: "DEV モードでターミナルのフォルダーを下のバーに表示する",
     devFolderInFooterHelp:
       "DEV モードでは、各ターミナルの下のバーの右端にそのフォルダー名 (最後の部分のみ) を表示し、タブ内のターミナルを見分けられるようにします。",
+    devResumeAgents: "タブの復元時に DEV タブの AI 会話を再開する",
+    devResumeAgentsHelp:
+      "PlexusTerm を閉じたときに AI コマンドラインツール(Claude Code、Codex、OpenCode、Pi、Antigravity)を実行していた DEV タブは、そのフォルダーでツールを再起動し、元の会話に戻ります。Claude Code は各タブの会話、その他はフォルダーの最新の会話です。ツールの設定は一切変更しません。ローカルターミナルのみ。",
     aiUsageInFooter: "各ターミナル下のバーに AI プランの使用量を表示",
     aiUsageInFooterHelp: "Claude Code、Codex、OpenCode Go の 5 時間枠と週の上限をどれだけ使ったか。Claude Code と Codex は、このコンピューターに既に保存されているサインインで読み取ります（読み取るだけで、変更も表示もしません）。OpenCode Go は 設定 > AI に保存したキーを使います。 Antigravity は実行中のアプリ（IDE または agy）から読み取ります。",
     aiUsageProvider: "表示する使用量",

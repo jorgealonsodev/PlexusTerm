@@ -202,6 +202,9 @@ export const settings = {
     devFolderInFooter: "Show the terminal's folder in the bar under it in DEV mode",
     devFolderInFooterHelp:
       "In DEV mode the right end of the bar under each terminal shows the name of the folder it is in (only its last part), to tell the terminals of a tab apart.",
+    devResumeAgents: "Resume the AI conversation of DEV tabs when tabs are restored",
+    devResumeAgentsHelp:
+      "A DEV tab that was running an AI command-line tool (Claude Code, Codex, OpenCode, Pi, Antigravity) when PlexusTerm closed starts it again in its folder, back in the conversation it had: Claude Code each tab's own one, the others the folder's latest one. Nothing is changed in the tools' settings. Local terminals only.",
     aiUsageInFooter: "Show AI plan usage in the bar under each terminal",
     aiUsageInFooterHelp: "How much of the 5-hour and weekly limits of Claude Code, Codex or OpenCode Go is spent. Claude Code and Codex are read with the sign-in they already keep on this computer (only read, never changed or shown); OpenCode Go with the key saved in Settings > AI. Antigravity is read from its own app (the IDE or agy) while it runs.",
     aiUsageProvider: "Usage shown",

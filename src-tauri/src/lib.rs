@@ -1,3 +1,4 @@
+mod agent_sessions;
 mod ai;
 mod diag;
 mod diaglog;
@@ -1469,6 +1470,7 @@ pub fn run() {
             localfs::local_chmod,
             localfs::local_open,
             localfs::local_read_text,
+            agent_sessions::agent_sessions,
             localfs::local_view_text,
             localfs::local_read_image,
             diag::diag_latency_log,

@@ -205,6 +205,9 @@ export const settings: Messages<typeof en> = {
     devFolderInFooter: "Mostrar la carpeta del terminal en la barra de debajo en el modo DEV",
     devFolderInFooterHelp:
       "En el modo DEV, el extremo derecho de la barra bajo cada terminal muestra el nombre de la carpeta en la que está (solo su última parte), para distinguir los terminales de una pestaña.",
+    devResumeAgents: "Reanudar la conversación de IA de las pestañas DEV al restaurar las pestañas",
+    devResumeAgentsHelp:
+      "Una pestaña DEV que ejecutaba una herramienta de IA de línea de comandos (Claude Code, Codex, OpenCode, Pi, Antigravity) al cerrar PlexusTerm la vuelve a iniciar en su carpeta, en la conversación que tenía: Claude Code, la de cada pestaña; las demás, la última de la carpeta. No se cambia nada en la configuración de las herramientas. Solo terminales locales.",
     aiUsageInFooter: "Mostrar el uso del plan de IA en la barra bajo cada terminal",
     aiUsageInFooterHelp: "Cuánto se ha gastado de los límites de 5 horas y semanal de Claude Code, Codex u OpenCode Go. Claude Code y Codex se leen con la sesión que ya guardan en este equipo (solo se lee, nunca se cambia ni se muestra); OpenCode Go con la clave guardada en Ajustes > IA. Antigravity se lee de su propia aplicación (el IDE o agy) mientras está abierta.",
     aiUsageProvider: "Uso mostrado",

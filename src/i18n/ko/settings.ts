@@ -205,6 +205,9 @@ export const settings: Messages<typeof en> = {
     devFolderInFooter: "DEV 모드에서 터미널 아래 막대에 폴더 표시",
     devFolderInFooterHelp:
       "DEV 모드에서 각 터미널 아래 막대의 오른쪽 끝에 터미널이 있는 폴더 이름(마지막 부분만)을 표시해 탭의 터미널을 구분할 수 있게 합니다.",
+    devResumeAgents: "탭을 복원할 때 DEV 탭의 AI 대화 이어가기",
+    devResumeAgentsHelp:
+      "PlexusTerm을 닫을 때 AI 명령줄 도구(Claude Code, Codex, OpenCode, Pi, Antigravity)를 실행 중이던 DEV 탭은 해당 폴더에서 도구를 다시 시작하고 이전 대화로 돌아갑니다. Claude Code는 탭마다 자신의 대화, 나머지는 폴더의 최근 대화입니다. 도구 설정은 바꾸지 않습니다. 로컬 터미널만 해당됩니다.",
     aiUsageInFooter: "각 터미널 아래 막대에 AI 요금제 사용량 표시",
     aiUsageInFooterHelp: "Claude Code, Codex 또는 OpenCode Go의 5시간 및 주간 한도 중 사용한 양입니다. Claude Code와 Codex는 이 컴퓨터에 이미 저장된 로그인으로 읽고(읽기만 하며 변경하거나 표시하지 않음), OpenCode Go는 설정 > AI에 저장된 키를 사용합니다. Antigravity는 실행 중인 자체 앱(IDE 또는 agy)에서 읽습니다.",
     aiUsageProvider: "표시할 사용량",

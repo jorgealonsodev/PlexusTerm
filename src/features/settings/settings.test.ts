@@ -114,6 +114,7 @@ describe("parseSettings", () => {
       devColumnAtStartup: "last",
       recentFolderLimit: 10,
       devFolderInFooter: true,
+      devResumeAgents: true,
       aiUsageInFooter: true,
       aiUsageProvider: "off" as const,
       shareRelayUrl: "",
@@ -170,6 +171,8 @@ describe("parseSettings", () => {
     expect(of(7.6)).toBe(8);
     expect(of("many")).toBe(10);
     expect(parseSettings(JSON.stringify({ devFolderInFooter: false })).devFolderInFooter).toBe(false);
+    expect(parseSettings("{}").devResumeAgents).toBe(true);
+    expect(parseSettings(JSON.stringify({ devResumeAgents: false })).devResumeAgents).toBe(false);
     expect(parseSettings(JSON.stringify({ aiUsageInFooter: false })).aiUsageInFooter).toBe(false);
     expect(parseSettings(JSON.stringify({ aiUsageProvider: "opencodeGo" })).aiUsageProvider).toBe("opencodeGo");
     expect(parseSettings(JSON.stringify({ aiUsageProvider: "agy" })).aiUsageProvider).toBe("agy");
@@ -269,6 +272,7 @@ describe("parseSettings", () => {
       devColumnAtStartup: "last",
       recentFolderLimit: 10,
       devFolderInFooter: true,
+      devResumeAgents: true,
       aiUsageInFooter: true,
       aiUsageProvider: "off" as const,
       shareRelayUrl: "",
@@ -494,6 +498,7 @@ describe("serializeSettings", () => {
       devColumnAtStartup: "last" as const,
       recentFolderLimit: 25,
       devFolderInFooter: false,
+      devResumeAgents: false,
       aiUsageInFooter: false,
       aiUsageProvider: "codex" as const,
       shareRelayUrl: "wss://relay.example.com",

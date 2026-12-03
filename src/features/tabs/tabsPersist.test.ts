@@ -118,6 +118,20 @@ describe("tabs.json", () => {
     expect(parseTabsDocument(JSON.stringify(bad))!.tabs.map((t) => t.group ?? null)).toEqual([null, { name: "x" }]);
   });
 
+  it("keeps the AI CLI a DEV tab was running, and drops one that is not a plain name", () => {
+    let state = tabsReducer(initialTabs, { type: "open", target: local });
+    state = tabsReducer(state, { type: "open", target: local });
+    const clis: Record<string, string | null> = { [state.tabs[0].key]: "claude", [state.tabs[1].key]: null };
+    const devOf = (key: string) => ({ pane: null, folder: "/src/app", cli: clis[key] });
+    const doc = parseTabsDocument(serializeTabs(snapshotTabs(inputOf(state, { devOf }))))!;
+    expect(doc.tabs.map((t) => t.dev?.cli ?? null)).toEqual(["claude", null]);
+    const plan = planRestore(doc, [local, local], { nextSeq: 1, nextPaneSeq: 1 });
+    expect(plan.dev.map((d) => d.cli ?? null)).toEqual(["claude", null]);
+    const bad = JSON.parse(serializeTabs(snapshotTabs(inputOf(state, { devOf }))));
+    bad.tabs[0].dev.cli = "claude; rm -rf ~";
+    expect(parseTabsDocument(JSON.stringify(bad))!.tabs[0].dev).toEqual({ pane: "pane-1" });
+  });
+
   it("never writes a typed password, a key passphrase or a saved-password action", () => {
     const keyed: SessionTarget = {
       type: "mosh",

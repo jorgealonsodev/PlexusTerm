@@ -176,6 +176,7 @@ import { CastPlayer } from "./features/recording/CastPlayer";
 import { themeById } from "./features/terminal/themes";
 import { useDevMode, type LocateProject } from "./features/devmode/useDevMode";
 import { basename } from "./features/local/localPath";
+import { assignResumes, canResume, LISTED_CLIS } from "./features/devmode/agentResume";
 import { cleanGroupName, findGroup, MAX_GROUP_NAME, nextGroupColor, sameGroup } from "./features/tabs/tabGroups";
 import { parseWorkspaceFile } from "./features/files/workspaceFile";
 import { addRecentFolder, loadRecentFolders, loadRecentWorkspaces, saveRecentFolders, saveRecentWorkspaces } from "./features/devmode/recentFolders";
@@ -1110,6 +1111,25 @@ function AppContent() {
     }
     for (const [pane, folder] of Object.entries(plan.cwds)) pendingCd.current.set(pane, folder);
     for (const { key, pane } of plan.dev) devOnRestore.current.set(key, pane);
+    // The AI CLI each restored local DEV tab was running resumes its conversation once the shell is ready.
+    if (terminalSettings.settings.devResumeAgents && !moved) {
+      const entries = plan.dev.flatMap(({ key, pane, cli }) => {
+        const tab = plan.tabs.find((t) => t.key === key);
+        const folder = restoredCwds.current.get(pane);
+        return cli && tab?.target.type === "local" && folder && canResume(cli) ? [{ key: pane, cli, folder }] : [];
+      });
+      const listed = new Map<string, number>();
+      for (const { cli, folder } of entries) if (LISTED_CLIS.includes(cli)) listed.set(folder, (listed.get(folder) ?? 0) + 1);
+      const ids = new Map(
+        await Promise.all(
+          [...listed].map(async ([cwd, limit]) => {
+            const found = await invoke<string[]>("agent_sessions", { cli: "claude", cwd, limit }).catch(() => null);
+            return [cwd, Array.isArray(found) ? found : []] as const;
+          }),
+        ),
+      );
+      for (const [pane, command] of assignResumes(entries, ids)) pendingResume.current.set(pane, command);
+    }
     const added = plan.dev.filter((d) => d.folders.length > 0);
     if (added.length) setWorkspaceFolders((prev) => ({ ...prev, ...Object.fromEntries(added.map((d) => [d.key, d.folders])) }));
     dispatch({ type: "restore", tabs: plan.tabs, activeKey: activateFirst ? plan.tabs[0].key : plan.activeKey });
@@ -1151,7 +1171,7 @@ function AppContent() {
       cwdOf: (pane) => paneMeta[pane]?.cwd ?? restoredCwds.current.get(pane) ?? null,
       devOf: (key) => {
         const tabDev = dev.state[key];
-        return tabDev && { pane: tabDev.pane, folder: tabDev.folder ?? tabDev.root };
+        return tabDev && { pane: tabDev.pane, folder: tabDev.folder ?? tabDev.root, cli: tabDev.cli };
       },
       workspaceOf: (key) => workspaceFolders[key],
     });
@@ -1660,26 +1680,35 @@ function AppContent() {
   };
   /** SSH panes opened by "Open in terminal" and the folder each changes to once ready. */
   const pendingCd = useRef(new Map<string, string>());
+  /** Restored DEV panes and the command that resumes their AI CLI's conversation once ready. */
+  const pendingResume = useRef(new Map<string, string>());
   /**
-   * Runs a pending `cd` in a pane whose session just started, once its shell is ready: when what
-   * it prints at login (banner, prompt) has gone quiet, or soon if it printed before we listened.
+   * Runs a pending `cd`, then a pending resume command, in a pane whose session just started, once
+   * its shell is ready: when what it prints at login (banner, prompt) has gone quiet, or soon if it
+   * printed before we listened.
    */
   const cdWhenReady = (paneId: string, target: SessionTarget) => {
     const path = pendingCd.current.get(paneId);
-    if (path === undefined) return;
+    const resume = pendingResume.current.get(paneId);
+    if (path === undefined && resume === undefined) return;
     pendingCd.current.delete(paneId);
+    pendingResume.current.delete(paneId);
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stop: () => void = () => {};
     const run = () => {
       stop();
       const pane = assistTargets.get(paneId);
-      const action = dropAction([{ path, isDir: true }], {
-        lineEmpty: true,
-        sameMachine: true,
-        flavor: shellFlavor(platform, target.type, runningShellOf(target, shells)),
-      });
-      if (action.kind === "unsafe") setNotice(t("sftp.error.unsafePath"));
-      else if (action.kind === "run") pane?.run(action.command);
+      if (path !== undefined) {
+        const action = dropAction([{ path, isDir: true }], {
+          lineEmpty: true,
+          sameMachine: true,
+          flavor: shellFlavor(platform, target.type, runningShellOf(target, shells)),
+        });
+        if (action.kind === "unsafe") setNotice(t("sftp.error.unsafePath"));
+        else if (action.kind === "run") pane?.run(action.command);
+      }
+      // Typed like a command of the user's: DEV mode learns the CLI from it.
+      if (resume !== undefined) pane?.run(resume);
     };
     const wait = (ms: number) => {
       clearTimeout(timer);
