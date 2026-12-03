@@ -2,7 +2,7 @@
 import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import App from "../../App";
@@ -905,5 +905,62 @@ describe("DEV mode (S10, S13)", () => {
       .mock.calls.filter(([cmd]) => cmd === "settings_save")
       .map(([, args]) => JSON.parse((args as { contents: string }).contents));
     expect(saves.slice(-1)[0]).toMatchObject({ tabColumnWidth: 400 });
+  });
+});
+
+describe("remembering a DEV tab's AI tool when its command is not listed", () => {
+  const noClaude = { devCommands: ["codex", "agy", "opencode", "pi", "gentle-shell"] };
+  const savedCli = () => {
+    const saves = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "tabs_state_save");
+    const last = saves[saves.length - 1]?.[1] as { contents: string } | undefined;
+    return last ? (JSON.parse(last.contents).tabs[0].dev?.cli ?? null) : "nothing saved";
+  };
+  const waitSave = () => act(() => new Promise((resolve) => setTimeout(resolve, 1200)));
+
+  it("keeps the tool started after DEV mode was turned on by hand", async () => {
+    await renderApp(noClaude);
+    fireEvent.click(devButton());
+    await settle();
+    await run("claude");
+    act(() => stub.props.onTitle("✳ Claude Code"));
+    await waitSave();
+    expect(savedCli()).toBe("claude");
+  });
+
+  it("keeps the tool already running when DEV mode is turned on by hand", async () => {
+    await renderApp(noClaude);
+    await run("claude");
+    act(() => stub.props.onTitle("✳ Claude Code"));
+    fireEvent.click(devButton());
+    await waitSave();
+    expect(savedCli()).toBe("claude");
+  });
+
+  it("keeps the tool a DEV tab learns from the system when neither its command nor its title name it", async () => {
+    await renderApp(noClaude);
+    const backend = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: InvokeArgs) =>
+      cmd === "pty_foreground_program" ? ((args as { id: number }).id === 5 ? "claude" : null) : backend(cmd, args),
+    );
+    fireEvent.click(devButton());
+    await settle();
+    act(() => stub.props.onTitle("✳ Fix the build"));
+    // The system's answer arrives after the title.
+    await settle();
+    await waitSave();
+    expect(savedCli()).toBe("claude");
+  });
+
+  it("keeps no tool when the system names a program that is not an AI CLI", async () => {
+    await renderApp(noClaude);
+    const backend = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: InvokeArgs) => (cmd === "pty_foreground_program" ? "vim" : backend(cmd, args)));
+    fireEvent.click(devButton());
+    await settle();
+    act(() => stub.props.onTitle("✳ Fix the build"));
+    // The system's answer arrives after the title.
+    await settle();
+    await waitSave();
+    expect(savedCli()).toBeNull();
   });
 });

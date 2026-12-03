@@ -68,6 +68,7 @@ export function useDevMode(locate: LocateProject) {
         runningCli.current.delete(pane);
         apply({ type: "promptMark", tab, pane });
       },
+      program: (tab: string, pane: string, cli: string) => apply({ type: "program", tab, pane, cli }),
       quiet: (tab: string, pane: string, row: string) => apply({ type: "quiet", tab, pane, row }),
       show: (tab: string, pane: string, hidden: readonly string[]) => apply({ type: "show", tab, pane, hidden }),
       toggle: (tab: string, pane: string, hidden?: readonly string[]) => {

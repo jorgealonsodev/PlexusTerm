@@ -33,6 +33,8 @@ export const local = {
   shellCwd: (ptyId: number) => invoke<string | null>("pty_cwd", { id: ptyId }),
   /** The folder of the program in the terminal's foreground (its shell when none runs). */
   programCwd: (ptyId: number) => invoke<string | null>("pty_program_cwd", { id: ptyId }),
+  /** The program in the terminal's foreground when it is not the shell (an AI CLI), by name. */
+  foregroundProgram: (ptyId: number) => invoke<string | null>("pty_foreground_program", { id: ptyId }),
   /** Git status of the files under a folder (paths relative to it); empty outside a repository. */
   gitStatus: (path: string) => invoke<GitStatusEntry[]>("git_status", { path }),
   /** A text file's content (the first part of a long file). */

@@ -303,6 +303,29 @@ impl PtyManager {
         self.cwd(id)
     }
 
+    /// The name of the program in the terminal's foreground when it is not the shell itself (an AI
+    /// CLI such as `claude`), for a DEV tab that cannot tell it from its title; None at the shell's
+    /// prompt and on Windows, which cannot tell.
+    pub fn foreground_program(&self, id: u32) -> Result<Option<String>, PtyError> {
+        #[cfg(unix)]
+        {
+            let (leader, shell) =
+                self.with_session(id, |s| Ok((s.master.process_group_leader(), s.pid)))?;
+            let leader = leader.and_then(|pid| u32::try_from(pid).ok());
+            if leader.is_none() || leader == shell {
+                return Ok(None);
+            }
+            Ok(leader
+                .and_then(process_args)
+                .and_then(|args| program_name(&args)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = id;
+            Ok(None)
+        }
+    }
+
     pub fn close(&self, id: u32) -> Result<(), PtyError> {
         let mut session = self
             .sessions
@@ -340,6 +363,57 @@ fn process_cwd(pid: u32) -> Option<String> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn process_cwd(_pid: u32) -> Option<String> {
+    None
+}
+
+/// The program a command line runs, by name: the script an interpreter runs (`node …/codex.js`
+/// is `codex`), else the program itself, without its folder or extension.
+pub(crate) fn program_name(args: &[String]) -> Option<String> {
+    const INTERPRETERS: [&str; 6] = ["node", "nodejs", "bun", "deno", "python", "python3"];
+    let base = |arg: &str| -> String {
+        let name = arg.rsplit(['/', '\\']).next().unwrap_or(arg);
+        let name = name.strip_suffix(".exe").unwrap_or(name);
+        ["js", "mjs", "cjs", "py"]
+            .iter()
+            .find_map(|ext| name.strip_suffix(&format!(".{ext}")))
+            .unwrap_or(name)
+            .to_string()
+    };
+    let program = base(args.first()?);
+    if INTERPRETERS.contains(&program.as_str()) {
+        // `node --flag script.js`: the first argument that is not an option.
+        let script = args[1..].iter().find(|arg| !arg.starts_with('-'))?;
+        return Some(base(script)).filter(|name| !name.is_empty());
+    }
+    Some(program).filter(|name| !name.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn process_args(pid: u32) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+#[cfg(target_os = "macos")]
+fn process_args(pid: u32) -> Option<Vec<String>> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "args=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let args: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn process_args(_pid: u32) -> Option<Vec<String>> {
     None
 }
 
@@ -465,6 +539,68 @@ mod tests {
         .unwrap();
         assert_eq!(program_of(&request), platform::default_shell());
         assert_eq!(cwd_of(&request), platform::home_dir());
+    }
+
+    fn args(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn names_the_program_or_the_script_an_interpreter_runs() {
+        assert_eq!(
+            program_name(&args("claude --resume 1234")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            program_name(&args("/home/me/.local/bin/claude")).as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            program_name(&args(
+                "node --no-warnings /usr/lib/node_modules/@openai/codex/bin/codex.js resume"
+            ))
+            .as_deref(),
+            Some("codex")
+        );
+        assert_eq!(program_name(&args("python3 -m")).as_deref(), None);
+        assert_eq!(
+            program_name(&args("C:\\tools\\opencode.exe")).as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(program_name(&[]), None);
+    }
+
+    #[test]
+    fn names_no_program_at_the_shell_prompt() {
+        let mgr = PtyManager::default();
+        let (s, _rx) = sink();
+        let id = mgr.spawn(req("/bin/sleep", &["3"]), s).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // The terminal's own process is the shell: nothing runs in front of it.
+        assert_eq!(mgr.foreground_program(id).unwrap(), None);
+        mgr.close(id).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_the_program_a_shell_runs_in_its_foreground() {
+        let mgr = PtyManager::default();
+        let (s, rx) = sink();
+        let id = mgr.spawn(req("/bin/bash", &["--norc", "-i"]), s).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        mgr.write(id, b"exec 2>/dev/null; sleep 5\r").unwrap();
+        let started = Instant::now();
+        let mut seen = None;
+        while started.elapsed() < Duration::from_secs(4) {
+            seen = mgr.foreground_program(id).unwrap();
+            if seen.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(seen.as_deref(), Some("sleep"));
+        mgr.close(id).unwrap();
+        drop(rx);
     }
 
     #[test]

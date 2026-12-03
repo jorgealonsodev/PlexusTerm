@@ -199,6 +199,7 @@ import { useDevMode, type LocateProject } from "./features/devmode/useDevMode";
 import { byUrgency, detectAgentScreen, nextAgentToVisit, observedAgent, type AgentState, type ScreenVerdict } from "./features/devmode/agentState";
 import { useAgentStates } from "./features/devmode/useAgentStates";
 import { cliName } from "./features/devmode/CliIcon";
+import { withDefaultCommands } from "./features/devmode/devMode";
 import { playAgentSound, type AgentSound } from "./features/notifications/agentSounds";
 import { basename } from "./features/local/localPath";
 import { assignResumes, canResume, LISTED_CLIS } from "./features/devmode/agentResume";
@@ -2911,6 +2912,17 @@ function AppContent() {
                                   : {}),
                               });
                               dev.title(tab.key, paneId, title, settings.devCommands);
+                              // A DEV tab that does not know its CLI (one not in the DEV commands, or started
+                              // unseen) asks the system which program runs, so it can resume it at the next start.
+                              const titleSession = paneMeta[paneId]?.sessionId ?? null;
+                              if (tabDev && tabDev.cli === null && tab.target.type === "local" && titleSession !== null) {
+                                void local
+                                  .foregroundProgram(titleSession)
+                                  .then((name) => {
+                                    if (name && withDefaultCommands(settings.devCommands).includes(name)) dev.program(tab.key, paneId, name);
+                                  })
+                                  .catch(() => {});
+                              }
                             }}
                             onExit={() => void dispatchKeepingEdits({ type: "closePane", key: tab.key, paneId }, true)}
                             onCwd={(cwd) => updatePane(paneId, { cwd })}

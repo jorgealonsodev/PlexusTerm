@@ -692,6 +692,12 @@ async fn pty_program_cwd(id: u32, ptys: State<'_, PtyManager>) -> Result<Option<
     ptys.program_cwd(id)
 }
 
+/// The program in a local terminal's foreground (not its shell), by name; None at the prompt.
+#[tauri::command]
+async fn pty_foreground_program(id: u32, ptys: State<'_, PtyManager>) -> Result<Option<String>, PtyError> {
+    ptys.foreground_program(id)
+}
+
 #[tauri::command]
 fn pty_close(id: u32, ptys: State<'_, PtyManager>) -> Result<(), PtyError> {
     diaglog::info(&format!("local terminal {id} closed"));
@@ -1477,6 +1483,7 @@ pub fn run() {
             pty_close,
             pty_cwd,
             pty_program_cwd,
+            pty_foreground_program,
             serial_list_ports,
             platform,
             shells,

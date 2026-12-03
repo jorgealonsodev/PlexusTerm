@@ -155,6 +155,8 @@ export type DevState = Readonly<Record<string, DevTab>>;
 export type DevAction =
   | { type: "command"; tab: string; pane: string; command: string; prompt: string; commands: readonly string[]; id: number }
   | { type: "title"; tab: string; pane: string; title: string; commands: readonly string[]; id: number }
+  /** `cli` runs in the foreground of `pane`, as the system tells (not from a command or a title). */
+  | { type: "program"; tab: string; pane: string; cli: string }
   /** The shell marked its prompt (OSC 7 or OSC 133). */
   | { type: "promptMark"; tab: string; pane: string }
   /** A pane's output went quiet with `row` before the cursor. */
@@ -211,6 +213,12 @@ export function devReducer(state: DevState, action: DevAction): DevState {
         ...state,
         [action.tab]: { id: action.id, manual: false, cli, pane: action.pane, prompt: null, folder: null, root: null, hidden: [] },
       };
+    }
+    case "program": {
+      // Only a DEV tab that does not know its CLI yet learns it, listed or not.
+      const dev = state[action.tab];
+      if (!dev || dev.cli !== null) return state;
+      return { ...state, [action.tab]: { ...dev, cli: action.cli, pane: action.pane } };
     }
     case "promptMark":
       return promptBack(state, action.tab, action.pane);
