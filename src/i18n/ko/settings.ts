@@ -399,6 +399,7 @@ export const settings: Messages<typeof en> = {
       openSettings: "설정 열기",
       commandPalette: "명령 팔레트",
       searchHistory: "명령 기록 검색",
+      popupShell: "팝업 셸 (팝업 터미널 표시 또는 숨기기)",
       assistant: "AI 도우미",
     },
     fixed: {

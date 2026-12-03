@@ -400,6 +400,7 @@ export const settings: Messages<typeof en> = {
       openSettings: "सेटिंग्स खोलें",
       commandPalette: "कमांड पैलेट",
       searchHistory: "कमांड इतिहास खोजें",
+      popupShell: "पॉपअप शेल (पॉपअप टर्मिनल दिखाएँ या छिपाएँ)",
       assistant: "AI सहायक",
     },
     fixed: {

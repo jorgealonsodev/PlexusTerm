@@ -12,6 +12,7 @@ How each feature works, its limits and where its data is stored. For installing,
 | [File explorer](#file-explorer) | Local files of the active local tab, VS Code-style lists and workspaces in DEV mode, viewing files, dropping files on terminals and on the AI chat |
 | [SSH tunnels](#ssh-tunnels) | Local, remote and dynamic (SOCKS5) forwards |
 | [Split panes and multi-execution](#split-panes-and-multi-execution) | Panes, typing into several terminals |
+| [Popup terminal](#popup-terminal) | A shell, lazygit or htop over the current tab without changing its panes, from a key |
 | [Moving a tab to a new window](#moving-a-tab-to-a-new-window) | Taking a tab, its terminals still running, to a window of its own |
 | [Drop-down window](#drop-down-window) | A global shortcut that brings the window down from the top of the screen and hides it |
 | [Sharing a tab](#sharing-a-tab) | A link to watch and type into a tab from another computer or a phone, through your own relay |
@@ -364,6 +365,14 @@ While it is on, each pane shows an **exclude** toggle in its top-right corner to
 Multi-execution is off when the app starts and is never saved.
 
 The SFTP browser and **Follow terminal folder** use the focused pane of the active tab.
+
+## Popup terminal
+
+**Ctrl+Shift+O** (**Popup shell**) opens a shell in a large panel over the current tab, without changing its panes or splits, like herdr's popups. It starts on this computer, in the folder of the active local terminal (the folder of the program running there, else its shell's); in an SSH, Telnet, serial or Mosh tab it starts in the starting folder from Settings → Terminal. Press the key again to hide the popup and once more to show it: hidden, it keeps running. The popup closes when its shell exits, or with the **×** in its header. Only one popup is open at a time, and it stays over whichever tab is active.
+
+**Popup commands** run a command line in the popup instead of a shell, such as `lazygit`, `htop` or `npm test -- --watch`. Add them in Settings → Shortcuts → **Popup commands**: a name (1 to 80 characters), the command (one line, up to 1000 characters) and, optionally, a shortcut. Each one is in the command palette as **Popup: name** and runs from its shortcut; a shortcut that an action, a fixed key, the AI assistant or another popup command already uses is refused, and one an action takes later is cleared. The command runs through the shell from Settings → Terminal (or the system's): `sh -c` (or that shell's `-c`), `pwsh -Command`, or `cmd /C` on Windows, without the shell's own arguments. The popup closes when the command ends successfully; when it fails (for example `lazygit` is not installed), it stays open showing the error and its exit code until you close it. A command's shortcut hides and shows its own popup like Ctrl+Shift+O, and replaces a popup running something else (that one's process is stopped).
+
+Unlike macros, which type into the current terminal, a popup command never writes to your terminals.
 
 ## Window title
 
@@ -822,6 +831,7 @@ Menus show each action's shortcut beside it, discreetly at the right: the termin
 | Ctrl+Shift+S | New SSH session (quick connect) |
 | Ctrl+Shift+P | Command palette: every action, session, macro, tab and setting in one box |
 | Ctrl+Shift+H | Search the command history of the focused terminal's computer and type the chosen command |
+| Ctrl+Shift+O | Show or hide the popup terminal; opens a shell in it when there is none |
 | Ctrl+Shift+D | Split the focused pane right |
 | Ctrl+Shift+E | Split the focused pane down |
 | Ctrl+Shift+W | Close the focused pane (the tab closes with its last pane) |

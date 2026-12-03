@@ -68,7 +68,9 @@ export type Shortcut =
   /** Folds DEV mode's tab column to its icons (or hides it) and opens it again. */
   | { type: "toggleDevColumn" }
   /** Lists the folders DEV mode was last used in, to open one in a new DEV tab. */
-  | { type: "recentFolders" };
+  | { type: "recentFolders" }
+  /** Shows or hides the popup terminal over the tab; opens a shell in it when there is none. */
+  | { type: "popupShell" };
 
 export type ShortcutGroup = "tabs" | "connections" | "terminal" | "font" | "sidebar" | "tools" | "ai";
 
@@ -143,6 +145,7 @@ export const SHORTCUT_ACTIONS = {
   openSettings: { shortcut: { type: "openSettings" }, group: "tools", defaults: [] },
   commandPalette: { shortcut: { type: "commandPalette" }, group: "tools", defaults: ["Ctrl+Shift+P"] },
   searchHistory: { shortcut: { type: "searchHistory" }, group: "terminal", defaults: ["Ctrl+Shift+H"] },
+  popupShell: { shortcut: { type: "popupShell" }, group: "terminal", defaults: ["Ctrl+Shift+O"] },
 } satisfies Record<string, ShortcutAction>;
 
 export type ShortcutActionId = keyof typeof SHORTCUT_ACTIONS;

@@ -1,0 +1,23 @@
+export const popup = {
+  title: "Popup terminal: {name}",
+  shell: "Shell",
+  close: "Close the popup terminal",
+  hideHint: "{shortcut} hides it",
+  exited: "Exited with code {code}",
+  paletteItem: "Popup: {name}",
+  settings: {
+    group: "Popup commands",
+    help: "Commands that open in a terminal over the current tab without changing its panes, such as lazygit or htop. Each one runs on this computer, in the folder of the active local terminal (else the starting folder), from the command palette (Popup: name) and from its shortcut. The popup closes when the command ends; a command that fails stays open to show why.",
+    name: "Name of popup command {n}",
+    namePlaceholder: "lazygit",
+    command: "Command line of popup command {n}",
+    commandPlaceholder: "lazygit",
+    shortcut: "Shortcut of popup command {n}",
+    clearShortcut: "Remove the shortcut of popup command {n}",
+    remove: "Remove popup command {n}",
+    add: "Add popup command",
+    invalidName: "Give it a name of 1 to {max} characters.",
+    invalidCommand: "Write the command on one line, up to {max} characters.",
+    shortcutHelp: "The Popup shell shortcut hides the popup and shows it again, whatever it runs: hidden, it keeps running. A command's own shortcut does the same for its popup and replaces another one. Only one popup is open at a time.",
+  },
+};

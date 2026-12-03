@@ -21,6 +21,13 @@ describe("shortcutFor", () => {
     expect(shortcutFor(ctrlShift("M"))).toEqual({ type: "toggleMultiExec" });
   });
 
+  it("maps Ctrl+Shift+O to the popup shell, a terminal action like the history search (S7)", () => {
+    expect(shortcutFor(ctrlShift("O"))).toEqual({ type: "popupShell" });
+    expect(SHORTCUT_ACTIONS.popupShell.group).toBe("terminal");
+    expect(shortcutFor(ctrlShift("H"))).toEqual({ type: "searchHistory" });
+    expect(shortcutFor(key("o", { ctrlKey: true }))).toBeNull();
+  });
+
   it("maps Alt+Arrow to focus moves", () => {
     expect(shortcutFor(key("ArrowLeft", { altKey: true }))).toEqual({ type: "focus", direction: "left" });
     expect(shortcutFor(key("ArrowRight", { altKey: true }))).toEqual({ type: "focus", direction: "right" });

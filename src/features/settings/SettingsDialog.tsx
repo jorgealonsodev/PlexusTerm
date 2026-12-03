@@ -97,6 +97,8 @@ import type { ToolbarLayout } from "../toolbar/toolbarLayout";
 import { ICON_PACKS, isIconPack } from "../files/iconPacks";
 import { diagnosticLogDefaultDir } from "../diagnostics/useDiagnosticLog";
 import { HighlightRulesEditor } from "./HighlightRulesEditor";
+import { PopupCommandsEditor } from "../popup/PopupCommandsEditor";
+import { cleanPopupCommands } from "../popup/popupCommands";
 import type { Macro } from "../macros/macros";
 import { parseHighlightRules } from "../terminal/highlightRules";
 import type { SyncStatus } from "../sessions/useSessionSync";
@@ -722,6 +724,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [aiHistoryContext, setAiHistoryContext] = useState(String(settings.aiHistoryContext));
   const [assistantShortcut, setAssistantShortcut] = useState(settings.assistantShortcut);
   const [shortcuts, setShortcuts] = useState(settings.shortcuts);
+  const [popupCommands, setPopupCommands] = useState(settings.popupCommands);
   const [dropDownShortcut, setDropDownShortcut] = useState(settings.dropDownShortcut);
   const [dropDownHeight, setDropDownHeight] = useState(String(settings.dropDownHeight));
   const [section, setSection] = useState<Section>(initialSection ?? "general");
@@ -867,6 +870,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       shareRelayUrl: cleanShareUrl(sharing.shareRelayUrl, ["wss", "ws"]),
       shareViewerOrigin: cleanShareUrl(sharing.shareViewerOrigin, ["https", "http"]),
       dropDownShortcut,
+      // Rows left incomplete are dropped; a shortcut an action took since is cleared.
+      popupCommands: cleanPopupCommands(popupCommands, shortcuts, assistantShortcut),
       dropDownHeight: Number.isFinite(Number.parseFloat(dropDownHeight))
         ? clampDropDownHeight(Number.parseFloat(dropDownHeight))
         : settings.dropDownHeight,
@@ -1825,6 +1830,13 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
               onChange={setShortcuts}
               onAssistantChange={setAssistantShortcut}
               dropDownShortcut={dropDownShortcut}
+            />
+            <h3 className="settings__group">{t("popup.settings.group")}</h3>
+            <PopupCommandsEditor
+              commands={popupCommands}
+              onChange={setPopupCommands}
+              overrides={shortcuts}
+              assistantShortcut={assistantShortcut}
             />
           </div>
 

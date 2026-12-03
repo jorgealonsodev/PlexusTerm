@@ -9,6 +9,7 @@ import {
   type ShortcutOverrides,
 } from "../panes/shortcuts";
 import { isValidShortcut } from "./shortcutCapture";
+import { cleanPopupCommands, type PopupCommand } from "../popup/popupCommands";
 import { cleanToolbarLayout, type ToolbarLayout } from "../toolbar/toolbarLayout";
 import { cleanDevCommands, DEFAULT_DEV_COMMANDS } from "../devmode/devMode";
 import { DEFAULT_RECENT_FOLDERS, MAX_RECENT_FOLDERS } from "../devmode/recentFolders";
@@ -225,6 +226,8 @@ export interface TerminalSettings {
   dropDownShortcut: string;
   /** Height of the drop-down window, in percent of the screen's (DROP_DOWN_HEIGHT bounds). */
   dropDownHeight: number;
+  /** Commands the popup terminal runs (S7), each from the palette and, when bound, its shortcut. */
+  popupCommands: PopupCommand[];
 }
 
 export const MIN_FOCUS_BORDER_STRENGTH = 10;
@@ -373,6 +376,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   aiUsageProvider: "off",
   dropDownShortcut: "",
   dropDownHeight: 50,
+  popupCommands: [],
 };
 
 export const clampFontSize = (size: number) => Math.min(MAX_FONT_SIZE, Math.max(MIN_FONT_SIZE, Math.round(size)));
@@ -666,6 +670,8 @@ export function parseSettings(json: string | null): TerminalSettings {
     paneFooterHeight: size(value.paneFooterHeight, clampPaneFooterHeight, d.paneFooterHeight),
     dropDownShortcut: cleanDropDownShortcut(value.dropDownShortcut),
     dropDownHeight: size(value.dropDownHeight, clampDropDownHeight, d.dropDownHeight),
+    // After the shortcuts: an action or the assistant keeps a combination a command also asked for.
+    popupCommands: cleanPopupCommands(value.popupCommands, shortcuts, assistantShortcut),
   };
 }
 

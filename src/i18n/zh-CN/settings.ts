@@ -396,6 +396,7 @@ export const settings: Messages<typeof en> = {
       openSettings: "打开设置",
       commandPalette: "命令面板",
       searchHistory: "搜索命令历史",
+      popupShell: "弹出 Shell（显示或隐藏弹出终端）",
       assistant: "AI 助手",
     },
     fixed: {

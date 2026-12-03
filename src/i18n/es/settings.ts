@@ -400,6 +400,7 @@ export const settings: Messages<typeof en> = {
       openSettings: "Abrir Ajustes",
       commandPalette: "Paleta de comandos",
       searchHistory: "Buscar en el historial de comandos",
+      popupShell: "Shell emergente (mostrar u ocultar el terminal emergente)",
       assistant: "Asistente de IA",
     },
     fixed: {

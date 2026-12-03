@@ -404,6 +404,7 @@ export const settings: Messages<typeof en> = {
       openSettings: "فتح الإعدادات",
       commandPalette: "لوحة الأوامر",
       searchHistory: "البحث في سجل الأوامر",
+      popupShell: "صدفة منبثقة (إظهار الطرفية المنبثقة أو إخفاؤها)",
       assistant: "مساعد الذكاء الاصطناعي",
     },
     fixed: {

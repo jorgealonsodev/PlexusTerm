@@ -400,6 +400,7 @@ export const settings: Messages<typeof en> = {
       openSettings: "Einstellungen öffnen",
       commandPalette: "Befehlspalette",
       searchHistory: "Befehlsverlauf durchsuchen",
+      popupShell: "Popup-Shell (Popup-Terminal ein- oder ausblenden)",
       assistant: "KI-Assistent",
     },
     fixed: {
