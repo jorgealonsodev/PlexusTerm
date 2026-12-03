@@ -8,6 +8,7 @@ import { titleWithoutCliMark } from "../devmode/devMode";
 import { clampTabColumnWidth, TAB_COLUMN_MAX_WIDTH, TAB_COLUMN_MIN_WIDTH } from "../settings/settings";
 import { DRAG_THRESHOLD } from "../drop/pathDrag";
 import { tabTitle, type Tab } from "./tabs";
+import { groupRuns, sameGroup, type TabGroup } from "./tabGroups";
 
 /** A terminal of a DEV tab that hides some, as the column lists it; `shown`: the one on screen. */
 interface PaneRow {
@@ -63,8 +64,19 @@ interface TabBarProps {
   onCopyHost?: (host: string) => void;
   /** Gives a tab a colour (null: none); without it the menu has no colour item. */
   onColor?: (key: string, color: string | null) => void;
-  /** A tab dragged to another place: `to` is its index in the new order. Without it tabs do not drag. */
-  onMove?: (key: string, to: number) => void;
+  /**
+   * A tab dragged to another place: `to` is its index in the new order; `group` when it was dropped
+   * on a group's name, to join it. Without it tabs do not drag.
+   */
+  onMove?: (key: string, to: number, group?: string) => void;
+  /** Puts a tab in a group (asks for its name); without it the menu has no group items. */
+  onGroup?: (key: string) => void;
+  /** Takes a tab out of its group. */
+  onLeaveGroup?: (key: string) => void;
+  /** A group's own menu (right-click on its name): rename it, colour it, ungroup its tabs. */
+  onRenameGroup?: (name: string) => void;
+  onGroupColor?: (name: string, color: string | null) => void;
+  onUngroup?: (name: string) => void;
   /** Shared tabs and how many people are connected to each: the sharing mark shows it. */
   shared?: ReadonlyMap<string, number>;
   /** Opens the Share dialog of a tab (the menu's Share item and the sharing mark). */
@@ -97,12 +109,18 @@ export function TabBar(props: TabBarProps) {
   const t = useT();
   const [menu, setMenu] = useState<{ key: string; x: number; y: number } | null>(null);
   const [colorMenu, setColorMenu] = useState<{ key: string; x: number; y: number } | null>(null);
+  /** The menu of a group's name, and the colour menu it opens. */
+  const [groupMenu, setGroupMenu] = useState<{ name: string; x: number; y: number } | null>(null);
+  const [groupColorMenu, setGroupColorMenu] = useState<{ name: string; x: number; y: number } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [dragged, setDragged] = useState<number | null>(null);
   const stopDrag = useRef<(() => void) | null>(null);
   const shownWidth = dragged ?? props.columnWidth ?? null;
-  /** The tab being dragged to another place, and where it would land (before or after `at`). */
-  const [moving, setMoving] = useState<{ key: string; at: string; after: boolean } | null>(null);
+  /**
+   * The tab being dragged to another place, and where it would land (before or after `at`), or the
+   * group whose name it is over (it joins that group as its first tab).
+   */
+  const [moving, setMoving] = useState<{ key: string; at: string; after: boolean; group?: string } | null>(null);
   const stopMove = useRef<(() => void) | null>(null);
   // An unmount in the middle of a drag must not leave listeners or the no-selection class behind.
   useEffect(
@@ -125,9 +143,22 @@ export function TabBar(props: TabBarProps) {
     const startY = e.clientY;
     let started = false;
     let to: number | null = null;
-    /** Where the pointer drops the tab: its index among the other tabs, by their middles. */
+    let group: string | undefined;
+    /** Where the pointer drops the tab: on a group's name, else its index among the other tabs, by their middles. */
     const place = (ev: PointerEvent) => {
       const others = tabs.filter((tab) => tab.key !== key);
+      const header = [...(listRef.current?.querySelectorAll<HTMLElement>("[data-group-name]") ?? [])].find((el) => {
+        const box = el.getBoundingClientRect();
+        return ev.clientX >= box.left && ev.clientX <= box.right && ev.clientY >= box.top && ev.clientY <= box.bottom;
+      });
+      const name = header?.dataset.groupName;
+      const first = name === undefined ? -1 : others.findIndex((tab) => tab.group && sameGroup(tab.group.name, name));
+      if (name !== undefined && first !== -1) {
+        to = first;
+        group = name;
+        return setMoving({ key, at: others[first].key, after: false, group: name });
+      }
+      group = undefined;
       const middles = others.map((tab) => {
         const rows = [...(listRef.current?.querySelectorAll<HTMLElement>(`[data-tab-key="${CSS.escape(tab.key)}"]`) ?? [])];
         const boxes = rows.map((row) => row.getBoundingClientRect());
@@ -162,7 +193,9 @@ export function TabBar(props: TabBarProps) {
     };
     const finish = () => {
       end();
-      if (started && to !== null && to !== from) props.onMove?.(key, to);
+      if (!started || to === null) return;
+      if (group !== undefined) props.onMove?.(key, to, group);
+      else if (to !== from) props.onMove?.(key, to);
     };
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", finish);
@@ -173,7 +206,7 @@ export function TabBar(props: TabBarProps) {
   const moveClass = (key: string, first: boolean, last: boolean) => {
     if (!moving) return "";
     if (moving.key === key) return " tab--dragging";
-    if (moving.at !== key) return "";
+    if (moving.at !== key || moving.group !== undefined) return "";
     if (moving.after) return last ? " tab--drop-after" : "";
     return first ? " tab--drop-before" : "";
   };
@@ -246,6 +279,8 @@ export function TabBar(props: TabBarProps) {
         },
       props.onDuplicate && { label: t("app.tabs.duplicate"), onSelect: () => props.onDuplicate!(key) },
       props.onColor && menu && { label: t("app.tabs.colour"), onSelect: () => setColorMenu({ key, x: menu.x, y: menu.y }) },
+      props.onGroup && { label: t("app.tabs.group"), onSelect: () => props.onGroup!(key) },
+      props.onLeaveGroup && tab.group && { label: t("app.tabs.leaveGroup"), onSelect: () => props.onLeaveGroup!(key) },
       { label: t("app.tabs.close"), onSelect: () => onClose(key) },
       props.onCloseOthers && {
         label: t("app.tabs.closeOthers"),
@@ -261,6 +296,177 @@ export function TabBar(props: TabBarProps) {
       props.onCloseAll && { label: t("app.tabs.closeAll"), onSelect: props.onCloseAll },
     ].filter((item) => !!item);
   };
+  const groupMenuItems = ({ name, x, y }: { name: string; x: number; y: number }) =>
+    [
+      props.onRenameGroup && { label: t("app.tabs.renameGroup"), onSelect: () => props.onRenameGroup!(name) },
+      props.onGroupColor && { label: t("app.tabs.groupColour"), onSelect: () => setGroupColorMenu({ name, x, y }) },
+      props.onUngroup && { label: t("app.tabs.ungroup"), onSelect: () => props.onUngroup!(name) },
+    ].filter((item) => !!item);
+  /** A group's name before its tabs: a label in the bar, a heading row in the column; right-click for its menu. */
+  const groupHeader = (group: TabGroup) => (
+    <div
+      key={`group:${group.name}`}
+      className={`tab-group${column ? " tab-group--row" : ""}${group.color ? " tab-group--coloured" : ""}${moving?.group !== undefined && sameGroup(moving.group, group.name) ? " tab-group--drop" : ""}`}
+      style={group.color ? ({ "--group-color": group.color } as CSSProperties) : undefined}
+      data-group-name={group.name}
+      role="presentation"
+      title={t("app.tabs.groupNamed", { name: group.name })}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setGroupMenu({ name: group.name, x: e.clientX, y: e.clientY });
+      }}
+    >
+      {!folded && (
+        <span className="tab-group__name" dir="auto">
+          {group.name}
+        </span>
+      )}
+    </div>
+  );
+  /** The rows of one tab: its row, or one per terminal when it lists them (DEV column). */
+  const tabRows = (tab: Tab) => {
+    const paneRows = column ? props.hiddenPanes?.get(tab.key) : undefined;
+    // A grouped tab shows its group's colour; the last one closes the group's outline in the bar.
+    const groupClass = tab.group ? ` tab--grouped${tab.group.color ? " tab--group-coloured" : ""}` : "";
+    const groupStyle = tab.group?.color ? { "--group-color": tab.group.color } : {};
+      /**
+       * The tab's row. When the tab lists its terminals, it stands for the one on screen (its
+       * title, folder and close button), so each terminal has one row and no extra row repeats it.
+       */
+      const rowCount = paneRows?.length ? paneRows.length : 1;
+      const tabRow = (pane?: PaneRow, n = 0) => {
+        const close = () => (pane ? props.onClosePane?.(tab.key, pane.id) : onClose(tab.key));
+        const label = pane?.title ?? tabTitle(tab);
+        const folder = column ? (pane ? pane.folder : details?.get(tab.key)?.folder) : null;
+        const shown = pane
+          ? (rowTitle(pane.title, details?.get(tab.key)?.cli ?? null, !!pane.folder) ?? pane.title)
+          : column
+            ? rowTitle(tabTitle(tab), details?.get(tab.key)?.cli ?? null, !!details?.get(tab.key)?.folder)
+            : tabTitle(tab);
+        return (
+          <div
+            key={pane?.id ?? tab.key}
+            role="tab"
+            aria-selected={tab.key === activeKey}
+            className={`tab ${tab.key === activeKey ? "tab--active" : ""}${attention?.has(tab.key) ? " tab--attention" : ""}${column ? " tab--row" : ""}${tab.color ? " tab--coloured" : ""}${groupClass}${moveClass(tab.key, n === 0, n === rowCount - 1)}`}
+            style={{ ...(tab.color ? { "--tab-color": tab.color } : {}), ...groupStyle } as CSSProperties}
+            data-tab-key={tab.key}
+            onPointerDown={(e) => startMove(e, tab.key)}
+            onMouseDown={(e) => {
+              if (e.button === 1) close();
+              else if (e.button === 0) onActivate(tab.key);
+            }}
+            title={label}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setMenu({ key: tab.key, x: e.clientX, y: e.clientY });
+            }}
+          >
+            {column && <CliIcon cli={details?.get(tab.key)?.cli ?? null} />}
+            {busy?.has(tab.key) && (
+              <span className="tab__busy" role="img" aria-label={t("app.tabs.working")} title={t("app.tabs.working")} />
+            )}
+            {logging?.has(tab.key) && (
+              <span className="tab__log" role="img" aria-label={t("app.tabs.logging")} title={t("app.tabs.logging")}>
+                ●
+              </span>
+            )}
+            {attention?.has(tab.key) && (
+              <span className="tab__attention" role="img" aria-label={t("app.tabs.attention")} title={t("app.tabs.attention")} />
+            )}
+            {props.shared?.has(tab.key) && n === 0 && (
+              <button
+                type="button"
+                className="tab__share"
+                aria-label={t("share.mark", { count: props.shared.get(tab.key) ?? 0 })}
+                title={t("share.mark", { count: props.shared.get(tab.key) ?? 0 })}
+                onPointerDown={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={() => props.onShare?.(tab.key)}
+              >
+                <Share2 size={12} aria-hidden="true" />
+                {props.shared.get(tab.key) ?? 0}
+              </button>
+            )}
+            {!folded && shown !== null && (
+              <span className="tab__title" dir="auto">
+                {shown}
+              </span>
+            )}
+            {!folded && folder && (
+              <span className="tab__folder" dir="auto">
+                {folder}
+              </span>
+            )}
+            {!folded && dev?.has(tab.key) && (
+              <span className="tab__dev" role="img" aria-label={t("app.tabs.dev")} title={t("app.tabs.dev")}>
+                <Code size={12} aria-hidden="true" />
+              </span>
+            )}
+            {!folded && (
+              <button
+                className="tab__close"
+                aria-label={t("app.tabs.closeNamed", { title: label })}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={close}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        );
+      };
+      /** A terminal of the tab out of sight: the same row as a tab's; a click shows it. */
+      const paneRow = (pane: PaneRow, n: number) => {
+        const show = () => {
+          onActivate(tab.key);
+          props.onShowPane?.(tab.key, pane.id);
+        };
+        return (
+          <div
+            key={pane.id}
+            className={`tab tab--row${groupClass}${moveClass(tab.key, n === 0, n === rowCount - 1)}`}
+            style={groupStyle as CSSProperties}
+            data-tab-key={tab.key}
+            onPointerDown={(e) => startMove(e, tab.key)}
+            role="button"
+            tabIndex={0}
+            title={pane.title}
+            onMouseDown={(e) => {
+              if (e.button === 1) props.onClosePane?.(tab.key, pane.id);
+              else if (e.button === 0) show();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") show();
+            }}
+          >
+            <CliIcon cli={null} />
+            {!folded && (
+              <>
+                <span className="tab__title" dir="auto">
+                  {pane.title}
+                </span>
+                {pane.folder && (
+                  <span className="tab__folder" dir="auto">
+                    {pane.folder}
+                  </span>
+                )}
+                <button
+                  className="tab__close"
+                  aria-label={t("app.tabs.closeNamed", { title: pane.title })}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => props.onClosePane?.(tab.key, pane.id)}
+                >
+                  ×
+                </button>
+              </>
+            )}
+          </div>
+        );
+      };
+      if (!paneRows?.length) return tabRow();
+      return <Fragment key={tab.key}>{paneRows.map((pane, n) => (pane.shown ? tabRow(pane, n) : paneRow(pane, n)))}</Fragment>;
+  };
   return (
     <>
       <div
@@ -270,144 +476,16 @@ export function TabBar(props: TabBarProps) {
         aria-orientation={column ? "vertical" : undefined}
         style={column && !folded && shownWidth !== null ? { width: shownWidth } : undefined}
       >
-        {tabs.map((tab) => {
-          const paneRows = column ? props.hiddenPanes?.get(tab.key) : undefined;
-          /**
-           * The tab's row. When the tab lists its terminals, it stands for the one on screen (its
-           * title, folder and close button), so each terminal has one row and no extra row repeats it.
-           */
-          const rowCount = paneRows?.length ? paneRows.length : 1;
-          const tabRow = (pane?: PaneRow, n = 0) => {
-            const close = () => (pane ? props.onClosePane?.(tab.key, pane.id) : onClose(tab.key));
-            const label = pane?.title ?? tabTitle(tab);
-            const folder = column ? (pane ? pane.folder : details?.get(tab.key)?.folder) : null;
-            const shown = pane
-              ? (rowTitle(pane.title, details?.get(tab.key)?.cli ?? null, !!pane.folder) ?? pane.title)
-              : column
-                ? rowTitle(tabTitle(tab), details?.get(tab.key)?.cli ?? null, !!details?.get(tab.key)?.folder)
-                : tabTitle(tab);
-            return (
-              <div
-                key={pane?.id ?? tab.key}
-                role="tab"
-                aria-selected={tab.key === activeKey}
-                className={`tab ${tab.key === activeKey ? "tab--active" : ""}${attention?.has(tab.key) ? " tab--attention" : ""}${column ? " tab--row" : ""}${tab.color ? " tab--coloured" : ""}${moveClass(tab.key, n === 0, n === rowCount - 1)}`}
-                style={tab.color ? ({ "--tab-color": tab.color } as CSSProperties) : undefined}
-                data-tab-key={tab.key}
-                onPointerDown={(e) => startMove(e, tab.key)}
-                onMouseDown={(e) => {
-                  if (e.button === 1) close();
-                  else if (e.button === 0) onActivate(tab.key);
-                }}
-                title={label}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setMenu({ key: tab.key, x: e.clientX, y: e.clientY });
-                }}
-              >
-                {column && <CliIcon cli={details?.get(tab.key)?.cli ?? null} />}
-                {busy?.has(tab.key) && (
-                  <span className="tab__busy" role="img" aria-label={t("app.tabs.working")} title={t("app.tabs.working")} />
-                )}
-                {logging?.has(tab.key) && (
-                  <span className="tab__log" role="img" aria-label={t("app.tabs.logging")} title={t("app.tabs.logging")}>
-                    ●
-                  </span>
-                )}
-                {attention?.has(tab.key) && (
-                  <span className="tab__attention" role="img" aria-label={t("app.tabs.attention")} title={t("app.tabs.attention")} />
-                )}
-                {props.shared?.has(tab.key) && n === 0 && (
-                  <button
-                    type="button"
-                    className="tab__share"
-                    aria-label={t("share.mark", { count: props.shared.get(tab.key) ?? 0 })}
-                    title={t("share.mark", { count: props.shared.get(tab.key) ?? 0 })}
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={() => props.onShare?.(tab.key)}
-                  >
-                    <Share2 size={12} aria-hidden="true" />
-                    {props.shared.get(tab.key) ?? 0}
-                  </button>
-                )}
-                {!folded && shown !== null && (
-                  <span className="tab__title" dir="auto">
-                    {shown}
-                  </span>
-                )}
-                {!folded && folder && (
-                  <span className="tab__folder" dir="auto">
-                    {folder}
-                  </span>
-                )}
-                {!folded && dev?.has(tab.key) && (
-                  <span className="tab__dev" role="img" aria-label={t("app.tabs.dev")} title={t("app.tabs.dev")}>
-                    <Code size={12} aria-hidden="true" />
-                  </span>
-                )}
-                {!folded && (
-                  <button
-                    className="tab__close"
-                    aria-label={t("app.tabs.closeNamed", { title: label })}
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={close}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-            );
-          };
-          /** A terminal of the tab out of sight: the same row as a tab's; a click shows it. */
-          const paneRow = (pane: PaneRow, n: number) => {
-            const show = () => {
-              onActivate(tab.key);
-              props.onShowPane?.(tab.key, pane.id);
-            };
-            return (
-              <div
-                key={pane.id}
-                className={`tab tab--row${moveClass(tab.key, n === 0, n === rowCount - 1)}`}
-                data-tab-key={tab.key}
-                onPointerDown={(e) => startMove(e, tab.key)}
-                role="button"
-                tabIndex={0}
-                title={pane.title}
-                onMouseDown={(e) => {
-                  if (e.button === 1) props.onClosePane?.(tab.key, pane.id);
-                  else if (e.button === 0) show();
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") show();
-                }}
-              >
-                <CliIcon cli={null} />
-                {!folded && (
-                  <>
-                    <span className="tab__title" dir="auto">
-                      {pane.title}
-                    </span>
-                    {pane.folder && (
-                      <span className="tab__folder" dir="auto">
-                        {pane.folder}
-                      </span>
-                    )}
-                    <button
-                      className="tab__close"
-                      aria-label={t("app.tabs.closeNamed", { title: pane.title })}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onClick={() => props.onClosePane?.(tab.key, pane.id)}
-                    >
-                      ×
-                    </button>
-                  </>
-                )}
-              </div>
-            );
-          };
-          if (!paneRows?.length) return tabRow();
-          return <Fragment key={tab.key}>{paneRows.map((pane, n) => (pane.shown ? tabRow(pane, n) : paneRow(pane, n)))}</Fragment>;
+        {groupRuns(tabs).map((run) => {
+          const rows = run.tabs.map((tab) => tabRows(tab));
+          if (!run.group) return rows;
+          const group = run.group;
+          return (
+            <Fragment key={`group:${group.name}`}>
+              {groupHeader(group)}
+              {rows}
+            </Fragment>
+          );
         })}
         <button className="tabbar__new" aria-label={t("app.tabs.newLocal")} onClick={onNew}>
           +
@@ -423,6 +501,18 @@ export function TabBar(props: TabBarProps) {
         )}
         {menu && menuIndex !== -1 && (
           <ContextMenu x={menu.x} y={menu.y} items={menuItems(menu.key)} onClose={() => setMenu(null)} />
+        )}
+        {groupMenu && (
+          <ContextMenu x={groupMenu.x} y={groupMenu.y} items={groupMenuItems(groupMenu)} onClose={() => setGroupMenu(null)} />
+        )}
+        {groupColorMenu && props.onGroupColor && (
+          <ColorMenu
+            x={groupColorMenu.x}
+            y={groupColorMenu.y}
+            current={tabs.find((tab) => tab.group && sameGroup(tab.group.name, groupColorMenu.name))?.group?.color ?? null}
+            onPick={(color) => props.onGroupColor!(groupColorMenu.name, color)}
+            onClose={() => setGroupColorMenu(null)}
+          />
         )}
       </div>
       {column && !folded && (

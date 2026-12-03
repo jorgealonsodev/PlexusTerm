@@ -3775,6 +3775,68 @@ body.is-dragging-path {
   box-shadow: inset 3px 0 0 var(--tab-color);
 }
 
+/*
+ * Tab groups: the group's name in a label of its colour before its tabs, and a line of that colour
+ * under them (in the column: a heading row and the tabs indented under it, with a bar at the start).
+ */
+.tab-group {
+  --group-color: var(--muted);
+  display: flex;
+  flex: none;
+  align-items: center;
+  align-self: center;
+  max-width: 160px;
+  margin-inline: 6px 2px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  color: var(--bg);
+  background: var(--group-color);
+  font-size: calc(12px * var(--ui-scale, 1));
+  font-weight: 600;
+  cursor: default;
+  user-select: none;
+}
+
+.tab-group__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tab-group.tab-group--drop {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tab--grouped {
+  --group-color: var(--muted);
+  border-bottom: 2px solid var(--group-color);
+}
+
+.tab-group--row {
+  align-self: stretch;
+  max-width: none;
+  margin: 6px 6px 2px;
+  padding: 3px 8px;
+}
+
+.tabbar--column .tab--grouped {
+  margin-inline-start: 8px;
+  border-bottom: none;
+  border-inline-start: 3px solid var(--group-color);
+}
+
+/* Folded column: the group is a thin bar of its colour, its name in the tooltip. */
+.tabbar--collapsed .tab-group--row {
+  min-height: 6px;
+  margin: 4px 6px 2px;
+  padding: 0;
+}
+
+.tabbar--collapsed .tab--grouped {
+  margin-inline-start: 0;
+}
+
 /* Terminal sharing: the Share dialog, its links and QR codes, the in-tab toasts and the tab mark. */
 .share-dialog {
   width: min(560px, 100%);

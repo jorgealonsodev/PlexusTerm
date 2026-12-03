@@ -13,6 +13,7 @@ import {
   type PaneLayout,
   type SplitDirection,
 } from "../panes/paneLayout";
+import { findGroup, gatherGroups, groupAfterMove, lastOfGroup, sameGroup, type TabGroup } from "./tabGroups";
 
 /** An AI chat pane (S9) and the terminal pane its commands are inserted into. */
 export interface ChatLink {
@@ -56,6 +57,8 @@ export interface Tab {
   color?: string;
   /** The saved session the tab was opened from: tabs.json refers to it instead of saving its login. */
   savedId?: string;
+  /** The group the tab is in (see tabGroups.ts); the tabs of a group always sit together. */
+  group?: TabGroup;
 }
 
 /** A pane that runs a terminal (not an AI chat or a file viewer). */
@@ -105,12 +108,25 @@ export type TabsAction =
   | { type: "closeRight"; key: string }
   | { type: "closeAll" }
   | { type: "activate"; key: string }
-  /** Puts a tab at index `to` of the tab list (dragged in the tab bar or DEV mode's column). */
-  | { type: "move"; key: string; to: number }
+  /**
+   * Puts a tab at index `to` of the tab list (dragged in the tab bar or DEV mode's column). It
+   * joins `group` when given (dropped on the group's name), else see `groupAfterMove`.
+   */
+  | { type: "move"; key: string; to: number; group?: string }
   | { type: "rename"; key: string; title: string }
   /** A new tab for the same target, with the same colour. */
   | { type: "duplicate"; key: string }
   | { type: "setColor"; key: string; color: string | null }
+  /**
+   * Puts a tab in the group called `name` (null: takes it out of its group). An existing group, by
+   * name in any case, gets the tab at its end; a new one is made with `color`.
+   */
+  | { type: "setGroup"; key: string; name: string | null; color?: string }
+  /** Renames a group; nothing changes when another group already has the name. */
+  | { type: "renameGroup"; name: string; to: string }
+  | { type: "setGroupColor"; name: string; color: string | null }
+  /** Takes every tab of a group out of it; the tabs keep their places. */
+  | { type: "ungroup"; name: string }
   | { type: "split"; key: string; direction: SplitDirection }
   /** The AI chat key (S9): see `chatAction`. */
   | { type: "openChat"; key: string; selection: string; question?: string }
@@ -181,6 +197,28 @@ function openLinked(
   };
 }
 
+/** `tab` without its group. */
+function withoutGroup(tab: Tab): Tab {
+  const { group: _old, ...rest } = tab;
+  return rest;
+}
+
+/** `tabs` with the tab at `index` moved to `to` (an index of the result). */
+function moved(tabs: readonly Tab[], from: number, to: number): Tab[] {
+  const next = tabs.filter((_, i) => i !== from);
+  next.splice(to, 0, tabs[from]);
+  return next;
+}
+
+/** The state with `tabs`, each group's tabs gathered together. */
+const withTabs = (state: TabsState, tabs: Tab[]): TabsState => ({ ...state, tabs: gatherGroups(tabs) });
+
+/** Applies `fn` to the tabs of the group called `name`. */
+function updateGroup(state: TabsState, name: string, fn: (tab: Tab) => Tab): TabsState {
+  if (!findGroup(state.tabs, name)) return state;
+  return { ...state, tabs: state.tabs.map((t) => (t.group && sameGroup(t.group.name, name) ? fn(t) : t)) };
+}
+
 /** What the tab bar shows: the given title, or the target's title in the current language. */
 export const tabTitle = (tab: Tab) => (tab.renamed === false ? targetTitle(tab.target) : tab.title);
 
@@ -215,7 +253,7 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       if (action.tabs.some((t) => keys.has(t.key)) || added.some((id) => panes.has(id))) return state;
       const activeKey = action.tabs.some((t) => t.key === action.activeKey) ? action.activeKey : action.tabs[0].key;
       return {
-        tabs: [...state.tabs, ...action.tabs],
+        tabs: gatherGroups([...state.tabs, ...action.tabs]),
         activeKey,
         nextSeq: state.nextSeq + action.tabs.length,
         nextPaneSeq: state.nextPaneSeq + added.length,
@@ -239,10 +277,13 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
     case "move": {
       const from = state.tabs.findIndex((t) => t.key === action.key);
       const to = Math.max(0, Math.min(action.to, state.tabs.length - 1));
-      if (from === -1 || from === to) return state;
-      const tabs = state.tabs.filter((t) => t.key !== action.key);
-      tabs.splice(to, 0, state.tabs[from]);
-      return { ...state, tabs };
+      const joined = action.group === undefined ? undefined : findGroup(state.tabs, action.group);
+      if (from === -1 || (from === to && !joined)) return state;
+      const tabs = moved(state.tabs, from, to);
+      const group = joined ?? groupAfterMove(tabs, to);
+      const tab = tabs[to];
+      if (group !== tab.group) tabs[to] = group ? { ...tab, group } : withoutGroup(tab);
+      return withTabs(state, tabs);
     }
     case "activate":
       return state.tabs.some((t) => t.key === action.key)
@@ -252,10 +293,50 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       const tab = state.tabs.find((t) => t.key === action.key);
       if (!tab) return state;
       const next = tabsReducer(state, { type: "open", target: tab.target, savedId: tab.savedId });
-      if (!tab.color) return next;
+      if (!tab.color && !tab.group) return next;
       const key = next.activeKey!;
-      return updateTab(next, key, (t) => ({ ...t, color: tab.color }));
+      return withTabs(next, updateTab(next, key, (t) => ({ ...t, ...(tab.color ? { color: tab.color } : {}), ...(tab.group ? { group: tab.group } : {}) })).tabs);
     }
+    case "setGroup": {
+      const from = state.tabs.findIndex((t) => t.key === action.key);
+      if (from === -1) return state;
+      const tab = state.tabs[from];
+      const own = tab.group;
+      if (action.name === null) {
+        if (!own) return state;
+        // It leaves after the group's other tabs.
+        const last = lastOfGroup(state.tabs, own.name);
+        const tabs = moved(state.tabs, from, last);
+        tabs[last] = withoutGroup(tab);
+        return withTabs(state, tabs);
+      }
+      if (own && sameGroup(own.name, action.name)) return state;
+      const existing = findGroup(state.tabs, action.name);
+      if (!existing) {
+        const group: TabGroup = { name: action.name, ...(action.color ? { color: action.color } : {}) };
+        return withTabs(state, state.tabs.map((t) => (t === tab ? { ...t, group } : t)));
+      }
+      // It joins at the end of the group.
+      const last = lastOfGroup(state.tabs, existing.name);
+      const tabs = moved(state.tabs, from, from < last ? last : last + 1);
+      return withTabs(state, tabs.map((t) => (t === tab ? { ...t, group: existing } : t)));
+    }
+    case "renameGroup": {
+      const own = findGroup(state.tabs, action.name);
+      const taken = findGroup(state.tabs, action.to);
+      if (!own || (taken && !sameGroup(taken.name, own.name)) || own.name === action.to) return state;
+      const group = { ...own, name: action.to };
+      return updateGroup(state, action.name, (t) => ({ ...t, group }));
+    }
+    case "setGroupColor": {
+      const own = findGroup(state.tabs, action.name);
+      if (!own || (own.color ?? null) === action.color) return state;
+      const { color: _old, ...rest } = own;
+      const group = action.color ? { ...rest, color: action.color } : rest;
+      return updateGroup(state, action.name, (t) => ({ ...t, group }));
+    }
+    case "ungroup":
+      return updateGroup(state, action.name, withoutGroup);
     case "setColor":
       return updateTab(state, action.key, (tab) => {
         if ((tab.color ?? null) === action.color) return tab;

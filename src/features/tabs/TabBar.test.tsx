@@ -586,3 +586,84 @@ describe("tab colours", () => {
   });
 });
 
+
+describe("tab groups", () => {
+  const blue = { name: "proyecto1", color: "#2e86de" };
+  const grouped = [tab("t1", "one"), { ...tab("t2", "two"), group: blue }, { ...tab("t3", "three"), group: blue }];
+  const noop = () => {};
+
+  it("shows the group's name, in its colour, before its tabs, in the bar and in the column", () => {
+    const { container, unmount } = render(<TabBar tabs={grouped} activeKey="t1" onActivate={noop} onClose={noop} onNew={noop} />);
+    const label = screen.getByTitle("Group: proyecto1");
+    expect(label.textContent).toBe("proyecto1");
+    expect(label.style.getPropertyValue("--group-color")).toBe("#2e86de");
+    const order = [...container.querySelector(".tabbar")!.children].map((el) => el.textContent?.replace("×", ""));
+    expect(order.slice(0, 4)).toEqual(["one", "proyecto1", "two", "three"]);
+    const [one, two] = screen.getAllByRole("tab");
+    expect(one.classList.contains("tab--grouped")).toBe(false);
+    expect(two.classList.contains("tab--grouped")).toBe(true);
+    expect(two.style.getPropertyValue("--group-color")).toBe("#2e86de");
+    unmount();
+    render(<TabBar tabs={grouped} activeKey="t1" column onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(screen.getByTitle("Group: proyecto1").classList.contains("tab-group--row")).toBe(true);
+  });
+
+  it("puts a tab in a group, or takes it out, from the tab's menu", () => {
+    const onGroup = vi.fn();
+    const onLeaveGroup = vi.fn();
+    render(<TabBar tabs={grouped} activeKey="t1" onActivate={noop} onClose={noop} onNew={noop} onGroup={onGroup} onLeaveGroup={onLeaveGroup} />);
+    fireEvent.contextMenu(screen.getAllByRole("tab")[0], { clientX: 1, clientY: 1 });
+    expect(screen.queryByRole("menuitem", { name: "Remove from group" })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Add to group…" }));
+    expect(onGroup).toHaveBeenCalledWith("t1");
+    fireEvent.contextMenu(screen.getAllByRole("tab")[1], { clientX: 1, clientY: 1 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from group" }));
+    expect(onLeaveGroup).toHaveBeenCalledWith("t2");
+  });
+
+  it("renames, colours and ungroups a group from the menu of its name", () => {
+    const onRenameGroup = vi.fn();
+    const onGroupColor = vi.fn();
+    const onUngroup = vi.fn();
+    render(
+      <TabBar
+        tabs={grouped}
+        activeKey="t1"
+        onActivate={noop}
+        onClose={noop}
+        onNew={noop}
+        onRenameGroup={onRenameGroup}
+        onGroupColor={onGroupColor}
+        onUngroup={onUngroup}
+      />,
+    );
+    const open = () => fireEvent.contextMenu(screen.getByTitle("Group: proyecto1"), { clientX: 1, clientY: 1 });
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename group…" }));
+    expect(onRenameGroup).toHaveBeenCalledWith("proyecto1");
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Group colour…" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Green" }));
+    expect(onGroupColor).toHaveBeenCalledWith("proyecto1", "#27ae60");
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Ungroup" }));
+    expect(onUngroup).toHaveBeenCalledWith("proyecto1");
+  });
+
+  it("a tab dropped on a group's name joins the group", () => {
+    const onMove = vi.fn();
+    render(<TabBar tabs={grouped} activeKey="t1" onActivate={noop} onClose={noop} onNew={noop} onMove={onMove} />);
+    screen.getAllByRole("tab").forEach((el, i) => {
+      const start = i === 0 ? 0 : 100 + i * 100;
+      el.getBoundingClientRect = () => ({ left: start, right: start + 100, top: 0, bottom: 30, width: 100, height: 30, x: start, y: 0 }) as DOMRect;
+    });
+    const label = screen.getByTitle("Group: proyecto1");
+    label.getBoundingClientRect = () => ({ left: 100, right: 200, top: 0, bottom: 30, width: 100, height: 30, x: 100, y: 0 }) as DOMRect;
+    const one = screen.getAllByRole("tab")[0];
+    fireEvent.pointerDown(one, { button: 0, clientX: 10, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientX: 150, clientY: 10, pointerId: 1 });
+    expect(label.classList.contains("tab-group--drop")).toBe(true);
+    fireEvent.pointerUp(window, { clientX: 150, clientY: 10, pointerId: 1 });
+    expect(onMove).toHaveBeenCalledWith("t1", 0, "proyecto1");
+  });
+});

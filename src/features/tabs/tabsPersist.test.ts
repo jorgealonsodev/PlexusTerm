@@ -104,6 +104,20 @@ describe("tabs.json", () => {
     expect(paneIds(more.tabs[2].layout)).toEqual(["pane-5"]);
   });
 
+  it("keeps each tab's group, its name and colour, and drops a bad one", () => {
+    let state = tabsReducer(initialTabs, { type: "open", target: local });
+    state = tabsReducer(state, { type: "open", target: local });
+    state = tabsReducer(state, { type: "setGroup", key: state.tabs[0].key, name: "proyecto1", color: "#27ae60" });
+    const doc = parseTabsDocument(serializeTabs(snapshotTabs(inputOf(state))))!;
+    expect(doc.tabs.map((t) => t.group ?? null)).toEqual([{ name: "proyecto1", color: "#27ae60" }, null]);
+    const plan = planRestore(doc, [local, local], { nextSeq: 1, nextPaneSeq: 1 });
+    expect(plan.tabs.map((t) => t.group ?? null)).toEqual([{ name: "proyecto1", color: "#27ae60" }, null]);
+    const bad = JSON.parse(serializeTabs(snapshotTabs(inputOf(state))));
+    bad.tabs[0].group = { name: "  ", color: "#27ae60" };
+    bad.tabs[1].group = { name: "x", color: "red" };
+    expect(parseTabsDocument(JSON.stringify(bad))!.tabs.map((t) => t.group ?? null)).toEqual([null, { name: "x" }]);
+  });
+
   it("never writes a typed password, a key passphrase or a saved-password action", () => {
     const keyed: SessionTarget = {
       type: "mosh",

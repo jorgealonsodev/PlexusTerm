@@ -372,6 +372,17 @@ The window's title bar names what you are working on: `<tab title> — <reposito
 - **Tab title:** the focused tab's title, as the tab bar shows it. It follows the focus from tab to tab and changes when a tab is renamed or its terminal retitles it.
 - **Repository:** the name of the git repository the tab works in: the project of a DEV tab, or the repository holding a local terminal's folder, updated as you `cd`. It sits next to the app name. Outside a repository, and in SSH, Telnet, serial and Mosh tabs, the title shows the tab's title alone.
 
+## Tab groups
+
+Put tabs under a name and a colour, as a browser's tab groups do, to see which project each tab belongs to.
+
+- **Group a tab:** right-click it and choose **Add to group…**. The name offered is the tab's git repository (the project of a DEV tab, or the repository holding a local terminal's folder); delete it and type another if you need. Typing the name of a group that already exists adds the tab at its end; a new group gets the next free colour.
+- **What it looks like:** on the tab bar, a label of the group's colour with its name comes before its tabs, and a line of that colour runs under them. In DEV mode's column, the name is a heading row and the group's tabs hang indented under it.
+- **Drag tabs in and out:** drop a tab on the group's name, or between two of its tabs, to add it; drag it out of the group to take it out. **Remove from group**, in the tab's menu, does the same. A group's tabs always stay together.
+- **The group's menu:** right-click its name to **Rename group…**, choose its **Group colour…** (a preset, a custom colour or none), or **Ungroup** its tabs, which keep their places.
+
+A group ends when its last tab closes or leaves it. Groups are kept with the tabs when PlexusTerm reopens them at startup and in tab sets; a tab moved to a new window leaves its group.
+
 ## Restoring tabs at startup
 
 With **Settings → General → Restore tabs at startup** on (the default), PlexusTerm reopens the tabs you had open when it last closed: their order, the active tab, each tab's split panes and their sizes, and the colour you gave a tab.

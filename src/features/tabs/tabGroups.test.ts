@@ -1,0 +1,108 @@
+import { describe, expect, it } from "vitest";
+import { TOOLBAR_COLORS } from "../toolbar/toolbarColor";
+import { initialTabs, tabsReducer, type Tab, type TabsState } from "./tabs";
+import { cleanGroupName, groupRuns, nextGroupColor } from "./tabGroups";
+
+const local = { type: "local" } as const;
+
+/** Tabs tab-1.. opened in order, the first ones put in groups as `groups` says (null: none). */
+function withTabs(groups: (string | null)[]): TabsState {
+  let state = initialTabs;
+  for (const _ of groups) state = tabsReducer(state, { type: "open", target: local });
+  groups.forEach((name, i) => {
+    if (name) state = { ...state, tabs: state.tabs.map((t, j) => (j === i ? { ...t, group: { name, color: "#2e86de" } } : t)) };
+  });
+  return state;
+}
+const order = (s: TabsState) => s.tabs.map((t) => `${t.key}${t.group ? `:${t.group.name}` : ""}`);
+
+describe("cleanGroupName", () => {
+  it("trims the name and refuses an empty or too long one", () => {
+    expect(cleanGroupName("  proyecto1 ")).toBe("proyecto1");
+    expect(cleanGroupName("   ")).toBeNull();
+    expect(cleanGroupName("x".repeat(81))).toBeNull();
+  });
+});
+
+describe("nextGroupColor", () => {
+  it("gives the first colour no group uses, and starts over when all are used", () => {
+    const tab = (color: string) => ({ group: { name: color, color } }) as Tab;
+    expect(nextGroupColor([])).toBe(TOOLBAR_COLORS[0][1]);
+    expect(nextGroupColor([tab(TOOLBAR_COLORS[0][1])])).toBe(TOOLBAR_COLORS[1][1]);
+    expect(nextGroupColor(TOOLBAR_COLORS.map(([, c]) => tab(c)))).toBe(TOOLBAR_COLORS[0][1]);
+  });
+});
+
+describe("groupRuns", () => {
+  it("splits the tabs into groups and ungrouped tabs, in order", () => {
+    const { tabs } = withTabs(["a", "a", null, "b"]);
+    expect(groupRuns(tabs).map((run) => [run.group?.name ?? null, run.tabs.map((t) => t.key)])).toEqual([
+      ["a", ["tab-1", "tab-2"]],
+      [null, ["tab-3"]],
+      ["b", ["tab-4"]],
+    ]);
+  });
+});
+
+describe("tab groups in the reducer", () => {
+  it("puts a tab in a new group with the given name and colour, where it is", () => {
+    const state = tabsReducer(withTabs([null, null]), { type: "setGroup", key: "tab-2", name: "proyecto1", color: "#c0392b" });
+    expect(state.tabs[1].group).toEqual({ name: "proyecto1", color: "#c0392b" });
+    expect(order(state)).toEqual(["tab-1", "tab-2:proyecto1"]);
+  });
+
+  it("adds a tab to an existing group (whatever the case) at its end, with the group's name and colour", () => {
+    const state = tabsReducer(withTabs(["Web", null, "Web", null]), { type: "setGroup", key: "tab-4", name: "web", color: "#000000" });
+    expect(order(state)).toEqual(["tab-1:Web", "tab-3:Web", "tab-4:Web", "tab-2"]);
+    expect(state.tabs[2].group).toEqual({ name: "Web", color: "#2e86de" });
+  });
+
+  it("takes a tab out of its group, after the group's other tabs", () => {
+    const state = tabsReducer(withTabs(["a", "a", "a"]), { type: "setGroup", key: "tab-1", name: null });
+    expect(order(state)).toEqual(["tab-2:a", "tab-3:a", "tab-1"]);
+  });
+
+  it("renames a group, refusing the name of another group", () => {
+    const renamed = tabsReducer(withTabs(["a", "a", "b"]), { type: "renameGroup", name: "a", to: "proyecto1" });
+    expect(order(renamed)).toEqual(["tab-1:proyecto1", "tab-2:proyecto1", "tab-3:b"]);
+    const taken = withTabs(["a", "b"]);
+    expect(tabsReducer(taken, { type: "renameGroup", name: "a", to: "B" })).toBe(taken);
+  });
+
+  it("changes the colour of every tab of a group", () => {
+    const state = tabsReducer(withTabs(["a", "a", null]), { type: "setGroupColor", name: "a", color: "#27ae60" });
+    expect(state.tabs.map((t) => t.group?.color ?? null)).toEqual(["#27ae60", "#27ae60", null]);
+  });
+
+  it("ungroups every tab of a group, keeping their places", () => {
+    const state = tabsReducer(withTabs([null, "a", "a"]), { type: "ungroup", name: "a" });
+    expect(order(state)).toEqual(["tab-1", "tab-2", "tab-3"]);
+  });
+
+  it("a tab dragged between two tabs of a group joins it; dragged out of it, it leaves", () => {
+    const joined = tabsReducer(withTabs(["a", "a", null]), { type: "move", key: "tab-3", to: 1 });
+    expect(order(joined)).toEqual(["tab-1:a", "tab-3:a", "tab-2:a"]);
+    const left = tabsReducer(withTabs(["a", "a", null, null]), { type: "move", key: "tab-1", to: 3 });
+    expect(order(left)).toEqual(["tab-2:a", "tab-3", "tab-4", "tab-1"]);
+  });
+
+  it("a tab moved within its group, to its edge, stays in it", () => {
+    const state = tabsReducer(withTabs(["a", "a", "a", null]), { type: "move", key: "tab-1", to: 2 });
+    expect(order(state)).toEqual(["tab-2:a", "tab-3:a", "tab-1:a", "tab-4"]);
+  });
+
+  it("a tab dropped on a group's name joins it as its first tab", () => {
+    const state = tabsReducer(withTabs([null, "a", "a"]), { type: "move", key: "tab-1", to: 0, group: "a" });
+    expect(order(state)).toEqual(["tab-1:a", "tab-2:a", "tab-3:a"]);
+  });
+
+  it("a grouped tab dragged between two tabs of another group joins that group", () => {
+    const state = tabsReducer(withTabs(["a", "b", "b"]), { type: "move", key: "tab-1", to: 1 });
+    expect(order(state)).toEqual(["tab-2:b", "tab-1:b", "tab-3:b"]);
+  });
+
+  it("the copy of a grouped tab goes at the end of the same group", () => {
+    const state = tabsReducer(withTabs(["a", null]), { type: "duplicate", key: "tab-1" });
+    expect(order(state)).toEqual(["tab-1:a", "tab-3:a", "tab-2"]);
+  });
+});

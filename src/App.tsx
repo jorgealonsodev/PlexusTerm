@@ -176,6 +176,7 @@ import { CastPlayer } from "./features/recording/CastPlayer";
 import { themeById } from "./features/terminal/themes";
 import { useDevMode, type LocateProject } from "./features/devmode/useDevMode";
 import { basename } from "./features/local/localPath";
+import { cleanGroupName, findGroup, MAX_GROUP_NAME, nextGroupColor, sameGroup } from "./features/tabs/tabGroups";
 import { parseWorkspaceFile } from "./features/files/workspaceFile";
 import { addRecentFolder, loadRecentFolders, loadRecentWorkspaces, saveRecentFolders, saveRecentWorkspaces } from "./features/devmode/recentFolders";
 import "./App.css";
@@ -1526,6 +1527,42 @@ function AppContent() {
     if (!project) return;
     invoke("project_color_set", { folder: project, kind: "tab", color }).catch((err) => setNotice(String(err)));
   };
+  /** The name of the git repository tab `key` works in (DEV project root, else a local terminal's folder), or null. */
+  const repoNameOf = async (key: string): Promise<string | null> => {
+    const tab = state.tabs.find((t) => t.key === key);
+    if (!tab) return null;
+    const root = dev.state[key]?.root;
+    if (root) return basename(root) || null;
+    // The folder the shell last reported, else the one it started in.
+    const cwd = tab.target.type === "local" ? (paneMeta[terminalPaneOf(tab)]?.cwd ?? tab.target.cwd) : null;
+    if (!cwd) return null;
+    const repo = await local.repoInfo(cwd).catch(() => null);
+    return repo ? basename(repo.root) || null : null;
+  };
+  /** A group name typed in a prompt, trimmed; null when cancelled or refused (a notice says why). */
+  const askGroupName = async (defaultValue: string) => {
+    const typed = await dialogs.prompt({ message: t("app.tabs.groupName"), defaultValue, confirmLabel: t("common.ok") });
+    if (typed === null) return null;
+    const name = cleanGroupName(typed);
+    if (!name) setNotice(t("app.tabs.groupNameInvalid", { max: MAX_GROUP_NAME }));
+    return name;
+  };
+  /**
+   * Puts a tab in a group, asking for its name: the tab's repository by default. A name of an
+   * existing group adds the tab to it; a new one gets the next free colour.
+   */
+  const groupTab = async (key: string) => {
+    const name = await askGroupName((await repoNameOf(key)) ?? "");
+    if (!name) return;
+    dispatch({ type: "setGroup", key, name, color: nextGroupColor(stateRef.current.tabs) });
+  };
+  const renameGroup = async (name: string) => {
+    const to = await askGroupName(name);
+    if (!to) return;
+    const taken = findGroup(stateRef.current.tabs, to);
+    if (taken && !sameGroup(taken.name, name)) return setNotice(t("app.tabs.groupNameTaken", { name: taken.name }));
+    dispatch({ type: "renameGroup", name, to });
+  };
   /** The toolbar colour saved by each project (DEV mode), shown while one of its tabs is active. */
   const [projectToolbar, setProjectToolbar] = useState<Record<string, string | null>>({});
   const activeProject = activeTab ? projectOf(activeTab.key) : null;
@@ -2416,7 +2453,12 @@ function AppContent() {
             columnWidth={settings.tabColumnWidth}
             onColumnWidthChange={(tabColumnWidth) => terminalSettings.update({ tabColumnWidth })}
             onActivate={(key) => dispatch({ type: "activate", key })}
-            onMove={(key, to) => dispatch({ type: "move", key, to })}
+            onMove={(key, to, group) => dispatch({ type: "move", key, to, ...(group !== undefined ? { group } : {}) })}
+            onGroup={(key) => void groupTab(key)}
+            onLeaveGroup={(key) => dispatch({ type: "setGroup", key, name: null })}
+            onRenameGroup={(name) => void renameGroup(name)}
+            onGroupColor={(name, color) => dispatch({ type: "setGroupColor", name, color })}
+            onUngroup={(name) => dispatch({ type: "ungroup", name })}
             onClose={(key) => void dispatchKeepingEdits({ type: "close", key })}
             onNew={() => {
               // From the DEV column the new terminal stays in DEV mode, as the column does.

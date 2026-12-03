@@ -10,6 +10,7 @@ import { targetTitle, type JumpTarget, type SessionTarget, type SshAuth, type Ss
 import { isProxyCommand, isTmuxSessionName } from "../ssh/quickConnect";
 import { clampRatio, closePane, leaf, MAX_PANES, paneIds, type PaneLayout } from "../panes/paneLayout";
 import type { Tab } from "./tabs";
+import { cleanGroupName, type TabGroup } from "./tabGroups";
 
 export const TABS_DOCUMENT_VERSION = 1;
 
@@ -24,6 +25,8 @@ export interface SavedTab {
   /** The last folder of each local pane (OSC 7), by pane id of `layout`. */
   panes: Record<string, { cwd?: string }>;
   color?: string;
+  /** The group the tab is in: its name and colour. */
+  group?: TabGroup;
   /** The tab was in DEV mode, turned on from `pane`, with these folders added to its workspace. */
   dev?: { pane: string; folders?: string[] };
 }
@@ -179,12 +182,14 @@ export function snapshotTabs(input: PersistInput): TabsDocument {
     }
     const folders = dev ? (input.workspaceOf(tab.key) ?? []).filter(isFilled) : [];
     if (tab.key === input.activeKey) active = tabs.length;
+    const group = readGroup(tab.group);
     tabs.push({
       source: tab.savedId ? { sessionId: tab.savedId } : { target: target! },
       layout,
       focused: ids.includes(focused) ? focused : ids[0],
       panes,
       ...(tab.color && COLOR.test(tab.color) ? { color: tab.color } : {}),
+      ...(group ? { group } : {}),
       ...(devPane ? { dev: { pane: devPane, ...(folders.length ? { folders } : {}) } } : {}),
     });
   }
@@ -203,6 +208,14 @@ function parseLayout(value: unknown, depth = 0): PaneLayout | null {
   const b = parseLayout(value.b, depth + 1);
   if (!a || !b) return null;
   return { kind: "split", id: isFilled(value.id) ? value.id : "split", direction: value.direction, ratio: clampRatio(value.ratio), a, b };
+}
+
+/** A group as it is saved: a usable name, and a colour only when it is #rrggbb; null without a name. */
+function readGroup(value: unknown): TabGroup | null {
+  if (!isObject(value) || !isText(value.name)) return null;
+  const name = cleanGroupName(value.name);
+  if (!name) return null;
+  return isText(value.color) && COLOR.test(value.color) ? { name, color: value.color } : { name };
 }
 
 function parseTab(value: unknown): SavedTab | null {
@@ -227,6 +240,8 @@ function parseTab(value: unknown): SavedTab | null {
   }
   const saved: SavedTab = { source, layout, focused: ids.includes(value.focused as string) ? (value.focused as string) : ids[0], panes };
   if (isText(value.color) && COLOR.test(value.color)) saved.color = value.color;
+  const group = readGroup(value.group);
+  if (group) saved.group = group;
   if (isObject(value.dev) && ids.includes(value.dev.pane as string)) {
     const folders = Array.isArray(value.dev.folders) ? value.dev.folders.filter(isFilled) : [];
     saved.dev = { pane: value.dev.pane as string, ...(folders.length ? { folders } : {}) };
@@ -313,6 +328,7 @@ export function planRestore(
       chats: {},
       viewers: {},
       ...(saved.color ? { color: saved.color } : {}),
+      ...(saved.group ? { group: saved.group } : {}),
       ...("sessionId" in saved.source ? { savedId: saved.source.sessionId } : {}),
     };
     if (saved.dev) plan.dev.push({ key, pane: renamed.get(saved.dev.pane)!, folders: saved.dev.folders ?? [] });
