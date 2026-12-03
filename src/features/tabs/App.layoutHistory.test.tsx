@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { useEffect } from "react";
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import App from "../../App";
@@ -59,6 +59,8 @@ function renderApp(history: string | null | Error) {
 const start = async (history: string | null | Error = null) => {
   renderApp(history);
   await settle();
+  // Under load the history may be read after the first renders: wait for it before going on.
+  await waitFor(() => expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "layout_history_load")).toBe(true));
   await settle();
 };
 
