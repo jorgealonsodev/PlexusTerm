@@ -592,6 +592,28 @@ describe("tab groups", () => {
   const grouped = [tab("t1", "one"), { ...tab("t2", "two"), group: blue }, { ...tab("t3", "three"), group: blue }];
   const noop = () => {};
 
+  it("shows each agent's state on its tab and the most urgent one on its group's name (S2, S3)", () => {
+    const agents = new Map([
+      ["t1", "blocked" as const],
+      ["t2", "working" as const],
+      ["t3", "done" as const],
+    ]);
+    render(<TabBar tabs={grouped} activeKey="t1" agents={agents} onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(within(screen.getByTitle("one")).getByRole("img", { name: "Waiting for you" })).toBeTruthy();
+    expect(within(screen.getByTitle("two")).getByRole("img", { name: "Working" })).toBeTruthy();
+    expect(within(screen.getByTitle("three")).getByRole("img", { name: "Finished, not seen yet" })).toBeTruthy();
+    // The group holds a working agent and a finished one: the finished one is more urgent.
+    const group = screen.getByTitle("Group: proyecto1");
+    expect(within(group).getByRole("img", { name: "Finished, not seen yet" })).toBeTruthy();
+    expect(within(group).queryByRole("img", { name: "Working" })).toBeNull();
+  });
+
+  it("keeps the busy spinner of a tab whose agent state is not known", () => {
+    render(<TabBar tabs={grouped} activeKey="t1" busy={new Set(["t1"])} onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(within(screen.getByTitle("one")).getByRole("img", { name: "Working" })).toBeTruthy();
+    expect(within(screen.getByTitle("Group: proyecto1")).queryByRole("img")).toBeNull();
+  });
+
   it("shows the group's name, in its colour, before its tabs, in the bar and in the column", () => {
     const { container, unmount } = render(<TabBar tabs={grouped} activeKey="t1" onActivate={noop} onClose={noop} onNew={noop} />);
     const label = screen.getByTitle("Group: proyecto1");

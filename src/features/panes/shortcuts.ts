@@ -68,7 +68,11 @@ export type Shortcut =
   /** Folds DEV mode's tab column to its icons (or hides it) and opens it again. */
   | { type: "toggleDevColumn" }
   /** Lists the folders DEV mode was last used in, to open one in a new DEV tab. */
-  | { type: "recentFolders" };
+  | { type: "recentFolders" }
+  /** Activates the next AI agent that needs the user: blocked first, then done-unseen (S3). */
+  | { type: "nextAgent" }
+  /** Lists every AI agent of every tab with its state, to go to one (S3, S12). */
+  | { type: "listAgents" };
 
 export type ShortcutGroup = "tabs" | "connections" | "terminal" | "font" | "sidebar" | "tools" | "ai";
 
@@ -97,6 +101,8 @@ export const SHORTCUT_ACTIONS = {
   focusUp: { shortcut: { type: "focus", direction: "up" }, group: "tabs", defaults: ["Alt+ArrowUp"] },
   focusDown: { shortcut: { type: "focus", direction: "down" }, group: "tabs", defaults: ["Alt+ArrowDown"] },
   toggleMultiExec: { shortcut: { type: "toggleMultiExec" }, group: "tabs", defaults: ["Ctrl+Shift+M"] },
+  nextAgent: { shortcut: { type: "nextAgent" }, group: "tabs", defaults: ["Ctrl+Shift+J"] },
+  listAgents: { shortcut: { type: "listAgents" }, group: "tabs", defaults: [] },
   quickConnect: { shortcut: { type: "quickConnect" }, group: "connections", defaults: ["Ctrl+Shift+S"] },
   newSerial: { shortcut: { type: "newSerial" }, group: "connections", defaults: [] },
   newTelnet: { shortcut: { type: "newTelnet" }, group: "connections", defaults: [] },

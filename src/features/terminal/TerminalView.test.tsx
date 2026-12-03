@@ -314,7 +314,7 @@ vi.mock("@xterm/addon-search", () => ({
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { forgetWebglProbe } from "./webglProbe";
-import { ACTIVITY_QUIET_MS, CONNECT_WAIT_SHOWN_S, FONT_WAIT_MS, TITLE_MS, TerminalView } from "./TerminalView";
+import { ACTIVITY_QUIET_MS, CONNECT_WAIT_SHOWN_S, FONT_WAIT_MS, SCREEN_READ_MS, TITLE_MS, TerminalView } from "./TerminalView";
 import { DEFAULT_SETTINGS } from "../settings/settings";
 import { createHistoryStore } from "../history/historyStore";
 import { PlatformContext } from "../platform/usePlatform";
@@ -1130,6 +1130,32 @@ describe("TerminalView", () => {
         expect(onActivity.mock.calls).toEqual([[true]]);
         await act(() => vi.advanceTimersByTimeAsync(200));
         expect(onActivity.mock.calls).toEqual([[true], [false]]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("reads its screen for agent states a while after output arrives, once per burst (S2)", async () => {
+      vi.useFakeTimers();
+      try {
+        const onScreen = vi.fn();
+        let emit: (msg: { event: "output"; data: string }) => void = () => {};
+        backend.start.mockImplementationOnce((_options, onEvent) => {
+          emit = onEvent as typeof emit;
+          return Promise.resolve(7);
+        });
+        render(<TerminalView target={{ type: "local" }} active onTitle={() => {}} onExit={() => {}} onScreen={onScreen} />);
+        await act(() => vi.advanceTimersByTimeAsync(10));
+        act(() => {
+          term().line = "Do you want to proceed?";
+          emit({ event: "output", data: "Do you" });
+          emit({ event: "output", data: " want to proceed?" });
+        });
+        expect(onScreen).not.toHaveBeenCalled();
+        await act(() => vi.advanceTimersByTimeAsync(SCREEN_READ_MS));
+        expect(onScreen.mock.calls).toEqual([["Do you want to proceed?"]]);
+        await act(() => vi.advanceTimersByTimeAsync(SCREEN_READ_MS * 4));
+        expect(onScreen).toHaveBeenCalledTimes(1);
       } finally {
         vi.useRealTimers();
       }

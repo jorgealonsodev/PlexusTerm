@@ -9,6 +9,8 @@ export const app: Messages<typeof en> = {
     hint: "↑↓ choisir · Entrée exécuter · Échap fermer",
     historyTitle: "Historique des commandes",
     historyPlaceholder: "Tapez une partie d'une commande déjà lancée sur cet ordinateur…",
+    agentsTitle: "Agents",
+    agentsPlaceholder: "Tapez un onglet, un agent ou un état (en attente, terminé, en cours, inactif)…",
     groups: {
       actions: "Action",
       sessions: "Session",
@@ -16,6 +18,7 @@ export const app: Messages<typeof en> = {
       tabs: "Onglet",
       settings: "Paramètres",
       history: "Historique",
+      agents: "Agent",
     },
   },
   findAll: {
@@ -67,6 +70,7 @@ export const app: Messages<typeof en> = {
   },
   notice: {
     dismiss: "Ignorer",
+    noAgentWaiting: "Aucun agent n’a besoin de vous pour l’instant.",
     macrosUnreadable: "Impossible d'enregistrer les macros : le fichier des macros n'a pas pu être lu.",
     nothingRecorded: "Rien n'a été enregistré.",
     macroRunning: "Une macro est déjà en cours d'exécution.",
@@ -159,6 +163,9 @@ export const app: Messages<typeof en> = {
     newLocal: "Nouveau terminal local",
     attention: "Demande votre attention",
     working: "En cours",
+    agentBlocked: "En attente de vous",
+    agentDone: "Terminé, pas encore vu",
+    agentIdle: "Inactif",
     attentionNotice: "Demande votre attention",
     branch: "Branche git : {branch}",
     switchBranch: "Branche git : {branch}. Cliquez pour passer à une autre branche",

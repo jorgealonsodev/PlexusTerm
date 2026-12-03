@@ -9,6 +9,8 @@ export const app: Messages<typeof en> = {
     hint: "↑↓ elegir · Enter ejecutar · Esc cerrar",
     historyTitle: "Historial de comandos",
     historyPlaceholder: "Escribe parte de un comando que ejecutaste antes en este equipo…",
+    agentsTitle: "Agentes",
+    agentsPlaceholder: "Escribe una pestaña, un agente o un estado (esperándote, terminado, trabajando, en reposo)…",
     groups: {
       actions: "Acción",
       sessions: "Sesión",
@@ -16,6 +18,7 @@ export const app: Messages<typeof en> = {
       tabs: "Pestaña",
       settings: "Ajustes",
       history: "Historial",
+      agents: "Agente",
     },
   },
   findAll: {
@@ -67,6 +70,7 @@ export const app: Messages<typeof en> = {
   },
   notice: {
     dismiss: "Descartar",
+    noAgentWaiting: "Ningún agente te necesita ahora.",
     macrosUnreadable: "No se pueden guardar las macros: no se pudo leer el archivo de macros.",
     nothingRecorded: "No se grabó nada.",
     macroRunning: "Ya hay una macro en ejecución.",
@@ -159,6 +163,9 @@ export const app: Messages<typeof en> = {
     newLocal: "Nuevo terminal local",
     attention: "Requiere atención",
     working: "Trabajando",
+    agentBlocked: "Esperándote",
+    agentDone: "Terminado, sin ver",
+    agentIdle: "En reposo",
     attentionNotice: "Requiere tu atención",
     branch: "Rama de git: {branch}",
     switchBranch: "Rama de git: {branch}. Haz clic para cambiar a otra rama",

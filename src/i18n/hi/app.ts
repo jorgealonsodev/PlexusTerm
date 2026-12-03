@@ -9,6 +9,8 @@ export const app: Messages<typeof en> = {
     hint: "↑↓ चुनें · Enter चलाएँ · Esc बंद करें",
     historyTitle: "कमांड इतिहास",
     historyPlaceholder: "इस कंप्यूटर पर पहले चलाई गई किसी कमांड का हिस्सा लिखें…",
+    agentsTitle: "एजेंट",
+    agentsPlaceholder: "कोई टैब, एजेंट या स्थिति लिखें (प्रतीक्षा में, पूरा, काम चल रहा है, निष्क्रिय)…",
     groups: {
       actions: "कार्य",
       sessions: "सत्र",
@@ -16,6 +18,7 @@ export const app: Messages<typeof en> = {
       tabs: "टैब",
       settings: "सेटिंग्स",
       history: "इतिहास",
+      agents: "एजेंट",
     },
   },
   findAll: {
@@ -66,6 +69,7 @@ export const app: Messages<typeof en> = {
   },
   notice: {
     dismiss: "खारिज करें",
+    noAgentWaiting: "अभी किसी एजेंट को आपकी ज़रूरत नहीं है।",
     macrosUnreadable: "मैक्रो सहेजे नहीं जा सकते: मैक्रो फ़ाइल पढ़ी नहीं जा सकी।",
     nothingRecorded: "कुछ भी रिकॉर्ड नहीं हुआ।",
     macroRunning: "एक मैक्रो पहले से चल रहा है।",
@@ -155,6 +159,9 @@ export const app: Messages<typeof en> = {
     newLocal: "नया लोकल टर्मिनल",
     attention: "ध्यान चाहिए",
     working: "काम चल रहा है",
+    agentBlocked: "आपकी प्रतीक्षा में",
+    agentDone: "पूरा, अभी देखा नहीं",
+    agentIdle: "निष्क्रिय",
     attentionNotice: "आपका ध्यान चाहिए",
     branch: "git ब्रांच: {branch}",
     switchBranch: "git ब्रांच: {branch}. दूसरी ब्रांच पर जाने के लिए क्लिक करें",

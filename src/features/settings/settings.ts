@@ -140,6 +140,11 @@ export interface TerminalSettings {
    */
   attentionNotifications: boolean;
   /**
+   * A sound when an AI agent of a DEV tab out of sight finishes, and another when it waits for an
+   * answer (S11). Off by default: a terminal app that makes noise unasked is a surprise.
+   */
+  agentSounds: boolean;
+  /**
    * A command the shell marks (shell integration) that runs at least this many seconds says when it
    * finishes, like a program asking for attention; 0 turns it off.
    */
@@ -331,6 +336,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   shortcuts: {},
   shiftEnterNewline: true,
   attentionNotifications: true,
+  agentSounds: false,
   commandNotifySeconds: 10,
   logTimestamps: true,
   // One rule to show how they work; removing it keeps the list empty.
@@ -619,6 +625,7 @@ export function parseSettings(json: string | null): TerminalSettings {
     shortcuts,
     shiftEnterNewline: bool(value.shiftEnterNewline, d.shiftEnterNewline),
     attentionNotifications: bool(value.attentionNotifications, d.attentionNotifications),
+    agentSounds: bool(value.agentSounds, d.agentSounds),
     commandNotifySeconds: size(value.commandNotifySeconds, clampCommandNotifySeconds, d.commandNotifySeconds),
     logTimestamps: bool(value.logTimestamps, d.logTimestamps),
     highlightRules: Array.isArray(value.highlightRules) ? parseHighlightRules(value.highlightRules) : d.highlightRules,

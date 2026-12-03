@@ -86,6 +86,7 @@ describe("parseSettings", () => {
       shortcuts: {},
       shiftEnterNewline: true,
       attentionNotifications: true,
+      agentSounds: false,
       commandNotifySeconds: 10,
       logTimestamps: true,
       syncFolder: "",
@@ -244,6 +245,7 @@ describe("parseSettings", () => {
       // So do the settings added for AI command-line tools.
       shiftEnterNewline: true,
       attentionNotifications: true,
+      agentSounds: false,
       commandNotifySeconds: 10,
       logTimestamps: true,
       syncFolder: "",
@@ -470,6 +472,7 @@ describe("serializeSettings", () => {
       shortcuts: { newTerminal: "Ctrl+Alt+N", toggleSidebar: "", nextTab: "Ctrl+PageDown" },
       shiftEnterNewline: false,
       attentionNotifications: false,
+      agentSounds: true,
       commandNotifySeconds: 0,
       logTimestamps: false,
       syncFolder: "/home/me/Sync",

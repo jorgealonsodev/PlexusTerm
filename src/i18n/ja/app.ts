@@ -9,6 +9,8 @@ export const app: Messages<typeof en> = {
     hint: "↑↓ 選択 · Enter 実行 · Esc 閉じる",
     historyTitle: "コマンド履歴",
     historyPlaceholder: "このコンピューターで以前実行したコマンドの一部を入力…",
+    agentsTitle: "エージェント",
+    agentsPlaceholder: "タブ、エージェント、または状態（待っています、完了、作業中、アイドル）を入力…",
     groups: {
       actions: "操作",
       sessions: "セッション",
@@ -16,6 +18,7 @@ export const app: Messages<typeof en> = {
       tabs: "タブ",
       settings: "設定",
       history: "履歴",
+      agents: "エージェント",
     },
   },
   findAll: {
@@ -65,6 +68,7 @@ export const app: Messages<typeof en> = {
   },
   notice: {
     dismiss: "閉じる",
+    noAgentWaiting: "今あなたを必要としているエージェントはありません。",
     macrosUnreadable: "マクロを保存できません。マクロファイルを読み込めませんでした。",
     nothingRecorded: "何も記録されませんでした。",
     macroRunning: "マクロはすでに実行中です。",
@@ -153,6 +157,9 @@ export const app: Messages<typeof en> = {
     newLocal: "新しいローカルターミナル",
     attention: "要確認",
     working: "作業中",
+    agentBlocked: "あなたを待っています",
+    agentDone: "完了（未確認）",
+    agentIdle: "アイドル",
     attentionNotice: "確認が必要です",
     branch: "git ブランチ: {branch}",
     switchBranch: "git ブランチ: {branch}。クリックして別のブランチに切り替え",

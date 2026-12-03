@@ -9,6 +9,8 @@ export const app: Messages<typeof en> = {
     hint: "↑↓ 선택 · Enter 실행 · Esc 닫기",
     historyTitle: "명령 기록",
     historyPlaceholder: "이 컴퓨터에서 전에 실행한 명령의 일부를 입력하세요…",
+    agentsTitle: "에이전트",
+    agentsPlaceholder: "탭, 에이전트 또는 상태(기다리는 중, 완료됨, 작업 중, 유휴)를 입력하세요…",
     groups: {
       actions: "작업",
       sessions: "세션",
@@ -16,6 +18,7 @@ export const app: Messages<typeof en> = {
       tabs: "탭",
       settings: "설정",
       history: "기록",
+      agents: "에이전트",
     },
   },
   findAll: {
@@ -65,6 +68,7 @@ export const app: Messages<typeof en> = {
   },
   notice: {
     dismiss: "닫기",
+    noAgentWaiting: "지금 사용자를 기다리는 에이전트가 없습니다.",
     macrosUnreadable: "매크로를 저장할 수 없습니다. 매크로 파일을 읽을 수 없습니다.",
     nothingRecorded: "기록된 내용이 없습니다.",
     macroRunning: "매크로가 이미 실행 중입니다.",
@@ -152,6 +156,9 @@ export const app: Messages<typeof en> = {
     newLocal: "새 로컬 터미널",
     attention: "확인 필요",
     working: "작업 중",
+    agentBlocked: "사용자를 기다리는 중",
+    agentDone: "완료됨, 아직 확인 안 함",
+    agentIdle: "유휴",
     attentionNotice: "확인이 필요합니다",
     branch: "git 브랜치: {branch}",
     switchBranch: "git 브랜치: {branch}. 클릭하면 다른 브랜치로 전환합니다",

@@ -140,6 +140,16 @@ describe("Toggle DEV mode (S10)", () => {
   });
 });
 
+describe("agents that need you (S3)", () => {
+  it("goes to the next one on Ctrl+Shift+J and lists them all from an unbound action", () => {
+    expect(SHORTCUT_ACTIONS.nextAgent).toMatchObject({ group: "tabs", defaults: ["Ctrl+Shift+J"] });
+    expect(SHORTCUT_ACTIONS.listAgents).toMatchObject({ group: "tabs", defaults: [] });
+    const key = { key: "J", ctrlKey: true, shiftKey: true, altKey: false, metaKey: false };
+    expect(shortcutFor(key)).toEqual({ type: "nextAgent" });
+    expect(shortcutFor({ ...key, key: "L" }, { listAgents: "Ctrl+Shift+L" })).toEqual({ type: "listAgents" });
+  });
+});
+
 describe("copy mode and quick select (S7)", () => {
   it("are terminal actions on Ctrl+Shift+X and Ctrl+Shift+Q", () => {
     expect(SHORTCUT_ACTIONS.copyMode).toMatchObject({ group: "terminal", defaults: ["Ctrl+Shift+X"] });

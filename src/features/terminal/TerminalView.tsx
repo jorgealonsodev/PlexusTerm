@@ -148,6 +148,11 @@ interface TerminalViewProps {
    * typed) and with false once it has printed nothing for `ACTIVITY_QUIET_MS`: an AI CLI working.
    */
   onActivity?: (busy: boolean) => void;
+  /**
+   * Given, it is called with the text on screen (its rows, trailing spaces trimmed) `SCREEN_READ_MS`
+   * after output arrives, at most once in that time, so DEV mode can tell what its AI CLI is doing (S2).
+   */
+  onScreen?: (screen: string) => void;
   /** Turns the paths printed in the pane into files that Ctrl+click opens; none without it. */
   fileLinks?: FileLinks;
   /** Hands out what terminal sharing needs from this pane; returns its unregister function. */
@@ -228,6 +233,8 @@ export const AI_SUGGEST_DELAY_MS = 400;
 export const PROMPT_QUIET_MS = 500;
 /** A pane stops counting as working after printing nothing this long (an AI CLI's spinner ticks faster). */
 export const ACTIVITY_QUIET_MS = 1500;
+/** The screen is read for agent states this long after output arrives (S2). */
+export const SCREEN_READ_MS = 250;
 /** Output this soon after a key is taken as its echo. */
 const ECHO_MS = 150;
 
@@ -397,6 +404,7 @@ export function TerminalView({
   onCommand,
   onOutputQuiet,
   onActivity,
+  onScreen,
   fileLinks,
   registerSharePane,
   adopt,
@@ -496,8 +504,8 @@ export function TerminalView({
         ? savedLoginOf(sshLogin)
         : null;
   // Keep callbacks current without re-creating the terminal.
-  const callbacks = useRef({ onTitle, onExit, onCwd, onSession, onInput, registerWriter, onLogging, registerMacroTarget, aiSuggest, registerAssistTarget, onAttention, onPrompt, onCommand, onOutputQuiet, onActivity, registerSharePane, onExplainFailure, registerDetach });
-  callbacks.current = { onTitle, onExit, onCwd, onSession, onInput, registerWriter, onLogging, registerMacroTarget, aiSuggest, registerAssistTarget, onAttention, onPrompt, onCommand, onOutputQuiet, onActivity, registerSharePane, onExplainFailure, registerDetach };
+  const callbacks = useRef({ onTitle, onExit, onCwd, onSession, onInput, registerWriter, onLogging, registerMacroTarget, aiSuggest, registerAssistTarget, onAttention, onPrompt, onCommand, onOutputQuiet, onActivity, onScreen, registerSharePane, onExplainFailure, registerDetach });
+  callbacks.current = { onTitle, onExit, onCwd, onSession, onInput, registerWriter, onLogging, registerMacroTarget, aiSuggest, registerAssistTarget, onAttention, onPrompt, onCommand, onOutputQuiet, onActivity, onScreen, registerSharePane, onExplainFailure, registerDetach };
   /** Read once, by the first start. */
   const adoptRef = useRef(adopt);
   // The platform arrives from the backend after the first render.
@@ -705,6 +713,24 @@ export function TerminalView({
     let quietTimer: ReturnType<typeof setTimeout> | null = null;
     let activityTimer: ReturnType<typeof setTimeout> | null = null;
     let lastTyped = -Infinity;
+    /** A read of the screen for agent states is due (S2). */
+    let screenTimer: ReturnType<typeof setTimeout> | null = null;
+    const visibleText = () => {
+      const buffer = term.buffer.active;
+      const rows: string[] = [];
+      for (let y = buffer.viewportY; y < buffer.viewportY + term.rows; y++) {
+        const row = buffer.getLine(y);
+        if (row) rows.push(row.translateToString(true));
+      }
+      return rows.join("\n");
+    };
+    const screenChanged = () => {
+      if (screenTimer || !callbacks.current.onScreen) return;
+      screenTimer = setTimeout(() => {
+        screenTimer = null;
+        callbacks.current.onScreen?.(visibleText());
+      }, SCREEN_READ_MS);
+    };
     /** Output arrived: working, unless it is the echo of a key and the pane was idle. */
     const active = () => {
       if (!activityTimer && performance.now() - lastTyped < ECHO_MS) return;
@@ -866,6 +892,7 @@ export function TerminalView({
         const echo = !activityTimer && performance.now() - lastTyped < ECHO_MS;
         outputListeners.forEach((listener) => listener(msg.data, echo));
         active();
+        screenChanged();
         if (awaitingPrompt) {
           if (promptTimer) clearTimeout(promptTimer);
           promptTimer = setTimeout(() => promptCame(false), PROMPT_QUIET_MS);
@@ -1621,6 +1648,7 @@ export function TerminalView({
       if (promptTimer) clearTimeout(promptTimer);
       if (quietTimer) clearTimeout(quietTimer);
       if (activityTimer) clearTimeout(activityTimer);
+      if (screenTimer) clearTimeout(screenTimer);
       errors.dispose();
       errorsRef.current = null;
       rules.dispose();

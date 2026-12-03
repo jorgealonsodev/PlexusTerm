@@ -9,6 +9,8 @@ export const app: Messages<typeof en> = {
     hint: "↑↓ wählen · Enter ausführen · Esc schließen",
     historyTitle: "Befehlsverlauf",
     historyPlaceholder: "Teil eines Befehls eingeben, der auf diesem Computer lief …",
+    agentsTitle: "Agenten",
+    agentsPlaceholder: "Tab, Agent oder Zustand eingeben (wartet, fertig, arbeitet, untätig)…",
     groups: {
       actions: "Aktion",
       sessions: "Sitzung",
@@ -16,6 +18,7 @@ export const app: Messages<typeof en> = {
       tabs: "Tab",
       settings: "Einstellungen",
       history: "Verlauf",
+      agents: "Agent",
     },
   },
   findAll: {
@@ -66,6 +69,7 @@ export const app: Messages<typeof en> = {
   },
   notice: {
     dismiss: "Schließen",
+    noAgentWaiting: "Gerade braucht dich kein Agent.",
     macrosUnreadable: "Makros können nicht gespeichert werden: Die Makrodatei konnte nicht gelesen werden.",
     nothingRecorded: "Es wurde nichts aufgezeichnet.",
     macroRunning: "Es läuft bereits ein Makro.",
@@ -156,6 +160,9 @@ export const app: Messages<typeof en> = {
     newLocal: "Neues lokales Terminal",
     attention: "Braucht Aufmerksamkeit",
     working: "Arbeitet",
+    agentBlocked: "Wartet auf dich",
+    agentDone: "Fertig, noch nicht gesehen",
+    agentIdle: "Untätig",
     attentionNotice: "Braucht deine Aufmerksamkeit",
     branch: "Git-Branch: {branch}",
     switchBranch: "Git-Branch: {branch}. Klicken, um zu einem anderen Branch zu wechseln",

@@ -7,6 +7,8 @@ export const app = {
     hint: "↑↓ choose · Enter run · Esc close",
     historyTitle: "Command history",
     historyPlaceholder: "Type part of a command run before on this computer…",
+    agentsTitle: "Agents",
+    agentsPlaceholder: "Type a tab, an agent or a state (waiting, finished, working, idle)…",
     groups: {
       actions: "Action",
       sessions: "Session",
@@ -14,6 +16,7 @@ export const app = {
       tabs: "Tab",
       settings: "Settings",
       history: "History",
+      agents: "Agent",
     },
   },
   findAll: {
@@ -64,6 +67,7 @@ export const app = {
   },
   notice: {
     dismiss: "Dismiss",
+    noAgentWaiting: "No agent needs you now.",
     macrosUnreadable: "Macros cannot be saved: the macros file could not be read.",
     nothingRecorded: "Nothing was recorded.",
     macroRunning: "A macro is already running.",
@@ -153,6 +157,9 @@ export const app = {
     newLocal: "New local terminal",
     attention: "Needs attention",
     working: "Working",
+    agentBlocked: "Waiting for you",
+    agentDone: "Finished, not seen yet",
+    agentIdle: "Idle",
     attentionNotice: "Needs your attention",
     branch: "Git branch: {branch}",
     switchBranch: "Git branch: {branch}. Click to switch to another branch",
