@@ -418,17 +418,37 @@ enum CloseAction {
     CloseTabsFirst,
     /// The main window with a live share: the user confirms quitting.
     ConfirmQuit,
+    /// The main window: the tabs and what the terminals show are written first, then PlexusTerm
+    /// quits ([`app_quit_saved`]), or after [`QUIT_SAVE_TIMEOUT`] when the page does not answer.
+    SaveThenQuit,
 }
+
+/// Asks the main window to write tabs.json and screens.json before PlexusTerm quits.
+const MAIN_WINDOW_CLOSE_EVENT: &str = "main-window-close-requested";
+/// How long closing waits for those writes at most.
+const QUIT_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What closing window `label` does; `must_confirm_quit` is asked only for the main window.
 fn close_action(label: &str, must_confirm_quit: impl FnOnce() -> bool) -> CloseAction {
     if label.starts_with(TAB_WINDOW_PREFIX) {
         CloseAction::CloseTabsFirst
+    } else if label != "main" {
+        CloseAction::Close
     } else if must_confirm_quit() {
         CloseAction::ConfirmQuit
     } else {
-        CloseAction::Close
+        CloseAction::SaveThenQuit
     }
+}
+
+/// Quits once the main window has written what closing saves.
+#[tauri::command]
+fn app_quit_saved(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window quits PlexusTerm".into());
+    }
+    window.app_handle().exit(0);
+    Ok(())
 }
 
 /// Closes the calling window once its tabs are closed (a moved tab's window).
@@ -1464,6 +1484,16 @@ pub fn run() {
                     api.prevent_close();
                     let _ = window.emit_to(label, share::commands::QUIT_REQUESTED_EVENT, ());
                 }
+                CloseAction::SaveThenQuit => {
+                    api.prevent_close();
+                    let _ = window.emit_to(label, MAIN_WINDOW_CLOSE_EVENT, ());
+                    // A page that never answers (hung, or still loading) does not keep PlexusTerm open.
+                    let app = window.app_handle().clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(QUIT_SAVE_TIMEOUT);
+                        app.exit(0);
+                    });
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1473,6 +1503,7 @@ pub fn run() {
             window_open_tab,
             window_handoff_take,
             window_close_self,
+            app_quit_saved,
             zmodem_enabled,
             zmodem_receive,
             zmodem_send,
@@ -1917,7 +1948,9 @@ mod tests {
             CloseAction::CloseTabsFirst
         );
         assert_eq!(close_action("main", || true), CloseAction::ConfirmQuit);
-        assert_eq!(close_action("main", || false), CloseAction::Close);
+        // The main window writes the tabs and screens before quitting.
+        assert_eq!(close_action("main", || false), CloseAction::SaveThenQuit);
+        assert_eq!(close_action("other", || panic!("never asked")), CloseAction::Close);
     }
 
     #[test]

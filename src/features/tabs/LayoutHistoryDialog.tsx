@@ -7,6 +7,8 @@ interface LayoutHistoryDialogProps {
   snapshots: readonly LayoutSnapshot[];
   summarize: (snapshot: LayoutSnapshot) => LayoutSummary;
   onOpen: (snapshot: LayoutSnapshot) => void;
+  /** Opens only the snapshot's tab at `index`. */
+  onOpenTab: (snapshot: LayoutSnapshot, index: number) => void;
   onDelete: (snapshot: LayoutSnapshot) => void;
   onClear: () => void;
   onClose: () => void;
@@ -19,7 +21,7 @@ const SHOWN_TITLES = 3;
 export const snapshotTime = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
 
 /** The layout history (S14): open a past layout of the tabs, delete one, or clear them all. */
-export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onDelete, onClear, onClose }: LayoutHistoryDialogProps) {
+export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onOpenTab, onDelete, onClear, onClose }: LayoutHistoryDialogProps) {
   const t = useT();
   /** The snapshot whose tabs are shown, by its time. */
   const [viewed, setViewed] = useState<number | null>(null);
@@ -83,12 +85,18 @@ export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onDelete, on
                           ...(tab.cli ? [tab.cli] : []),
                         ].join(" · ");
                         return (
-                          <li key={i}>
-                            <span className="layout-history__tab-title" title={title}>
+                          <li
+                            key={i}
+                            tabIndex={0}
+                            title={t("app.layoutHistory.openTabHint")}
+                            onDoubleClick={() => onOpenTab(snapshot, i)}
+                            onKeyDown={(e) => e.key === "Enter" && onOpenTab(snapshot, i)}
+                          >
+                            <span className="layout-history__tab-title">
                               {title}
                             </span>
                             {more && (
-                              <span className="muted layout-history__tab-more" title={more}>
+                              <span className="muted layout-history__tab-more">
                                 {more}
                               </span>
                             )}

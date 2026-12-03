@@ -140,6 +140,7 @@ export const app: Messages<typeof en> = {
     unreadable: "टैब सेट सहेजे नहीं जा सकते: टैब सेट की फ़ाइल पढ़ी नहीं जा सकी।",
   },
   layoutHistory: {
+    openTabHint: "केवल यह टैब खोलने के लिए डबल-क्लिक करें",
     view: "देखें",
     viewSnapshot: "{time} के लेआउट के टैब देखें",
     tabsOf: "{time} के लेआउट के टैब",

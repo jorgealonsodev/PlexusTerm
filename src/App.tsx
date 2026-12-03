@@ -557,6 +557,8 @@ function AppContent() {
     }
     if (shareNotice.kind === "password") void showSystemNotification("PlexusTerm", text);
   });
+  /** Writes tabs.json and screens.json before quitting; set once they are known (below). */
+  const saveBeforeQuit = useRef<() => Promise<unknown>>(() => Promise.resolve());
   const sharesRef = useRef(shares);
   sharesRef.current = shares;
   // Quitting with shares asks first; the backend holds the window until the answer.
@@ -566,7 +568,12 @@ function AppContent() {
       const count = sharesRef.current.viewersOf(all);
       void dialogs
         .confirm({ message: t("share.close.quitQuestion", { count }), confirmLabel: t("share.close.quit"), danger: true })
-        .then((yes) => yes && invoke("share_quit"));
+        .then(async (yes) => {
+          if (!yes) return;
+          // What the tabs and terminals show is written before quitting.
+          await saveBeforeQuit.current();
+          await invoke("share_quit");
+        });
     });
     return () => void stop.then((unlisten) => unlisten()).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1407,21 +1414,21 @@ function AppContent() {
    * Saves what each pane of the last saved tabs.json shows into screens.json, when Settings keep it
    * (S9); written after tabs.json, so both describe the same panes.
    */
-  const saveScreens = useRef(() => {});
+  const saveScreens = useRef<() => Promise<unknown>>(() => Promise.resolve());
   /** What tabs.json holds with each tab's title, for the layout history; set at every render. */
   const titledTabs = useRef<() => TabsDocument>(() => ({ version: 1, active: 0, tabs: [] }));
   titledTabs.current = () => openTabsSnapshot(true);
   /** The screens.json contents last written, so an unchanged screen is not written again. */
   const lastSavedScreens = useRef<string | null>(null);
   saveScreens.current = () => {
-    if (!startupDone || explicitLaunch.current || !restoreTabs || !restoreScreens) return;
+    if (!startupDone || explicitLaunch.current || !restoreTabs || !restoreScreens) return Promise.resolve();
     const screens = snapshotScreens(lastSavedTabs.current, (pane) => assistTargets.get(pane)?.screen?.(SCREEN_MAX_LINES) ?? null);
-    if (!screens) return;
+    if (!screens) return Promise.resolve();
     const contents = serializeScreens(screens);
     // What the terminals show has not changed since the last save: nothing to write.
-    if (contents === lastSavedScreens.current) return;
+    if (contents === lastSavedScreens.current) return Promise.resolve();
     lastSavedScreens.current = contents;
-    void invoke("screens_state_save", { contents }).catch(() => {});
+    return invoke("screens_state_save", { contents }).catch(() => {});
   };
   // Saved while the terminals run too, not only with tabs.json and on closing: the save when the
   // window closes may not finish before PlexusTerm quits.
@@ -1459,14 +1466,14 @@ function AppContent() {
     setLayoutHistory(history);
     void invoke("layout_history_save", { contents: serializeLayoutHistory(history) }).catch(onError);
   }, []);
-  /** Writes tabs.json now when a write is waiting, and screens.json with it; true when it wrote. */
-  const flushTabs = useCallback(() => {
+  /** Writes tabs.json now when a write is waiting, and screens.json with it; null when nothing was waiting, else the writes. */
+  const flushTabs = useCallback((): Promise<unknown> | null => {
     clearTimeout(saveTabsTimer.current);
     const contents = unsavedTabs.current;
-    if (contents === null) return false;
+    if (contents === null) return null;
     unsavedTabs.current = null;
     lastSavedTabs.current = contents;
-    void invoke("tabs_state_save", { contents }).catch(() => {});
+    const tabsWritten = invoke("tabs_state_save", { contents }).catch(() => {});
     // What tabs.json now holds joins the layout history when the layout changed and the last snapshot is old enough.
     const saved = parseTabsDocument(contents);
     // With the tabs' titles as shown, when they are still the tabs being saved.
@@ -1475,8 +1482,7 @@ function AppContent() {
     const doc = saved && (serializeTabs(untitled) === contents ? titled : saved);
     const history = doc && recordLayout(layoutHistoryRef.current, doc, Date.now());
     if (history) writeLayoutHistory(history);
-    saveScreens.current();
-    return true;
+    return Promise.all([tabsWritten, saveScreens.current()]);
   }, [writeLayoutHistory]);
   useEffect(() => {
     if (!startupDone || explicitLaunch.current) return;
@@ -1497,15 +1503,20 @@ function AppContent() {
     saveTabsTimer.current = setTimeout(flushTabs, TABS_SAVE_DELAY_MS);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startupDone, restoreTabs, state.tabs, state.activeKey, paneMeta, dev.state, workspaceFolders, flushTabs]);
+  saveBeforeQuit.current = () => flushTabs() ?? saveScreens.current();
   // Closing the window does not wait for the delay.
   // What the terminals show is saved then too, even when the tabs did not change.
   useEffect(() => {
-    const closing = () => {
-      if (!flushTabs()) saveScreens.current();
-    };
+    const closing = () => flushTabs() ?? saveScreens.current();
     window.addEventListener("beforeunload", closing);
+    // Closing the main window waits for these writes: the backend holds it until PlexusTerm may quit
+    // (app_quit_saved), else a screen typed just before closing would be lost.
+    const stop = listenHere("main-window-close-requested", () => {
+      void closing().finally(() => invoke("app_quit_saved").catch(() => {}));
+    });
     return () => {
       window.removeEventListener("beforeunload", closing);
+      void stop.then((unlisten) => unlisten()).catch(() => {});
       flushTabs();
     };
   }, [flushTabs]);
@@ -2274,9 +2285,11 @@ function AppContent() {
     else setNotice(t("app.tabSets.nameTaken", { name }));
   };
   /** Adds a past layout's tabs after the open ones and shows the first of them; nothing is closed. */
-  const openLayoutSnapshot = async (snapshot: LayoutSnapshot) => {
+  /** Opens a snapshot's tabs, or only its tab at `index`. */
+  const openLayoutSnapshot = async (snapshot: LayoutSnapshot, index?: number) => {
     setModal(null);
-    if ((await openTabsDocument(snapshot.tabs, true)) === 0) setNotice(t("app.layoutHistory.nothingLeft"));
+    const doc = index === undefined ? snapshot.tabs : { ...snapshot.tabs, active: 0, tabs: snapshot.tabs.tabs.slice(index, index + 1) };
+    if ((await openTabsDocument(doc, true)) === 0) setNotice(t("app.layoutHistory.nothingLeft"));
   };
   const summarizeSnapshot = (snapshot: LayoutSnapshot) =>
     summarizeLayout(snapshot.tabs, (id) => sessions.library.sessions.find((s) => s.id === id)?.name ?? null);
@@ -3408,6 +3421,7 @@ function AppContent() {
           snapshots={layoutHistory}
           summarize={summarizeSnapshot}
           onOpen={(snapshot) => void openLayoutSnapshot(snapshot)}
+          onOpenTab={(snapshot, index) => void openLayoutSnapshot(snapshot, index)}
           onDelete={(snapshot) => void deleteLayoutSnapshot(snapshot)}
           onClear={() => void clearLayoutHistory()}
           onClose={() => setModal(null)}

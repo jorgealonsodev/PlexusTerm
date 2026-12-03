@@ -152,6 +152,7 @@ export const app: Messages<typeof en> = {
     unreadable: "لا يمكن حفظ مجموعات الألسنة: تعذّرت قراءة ملفها.",
   },
   layoutHistory: {
+    openTabHint: "انقر نقرًا مزدوجًا لفتح علامة التبويب هذه فقط",
     view: "عرض",
     viewSnapshot: "عرض علامات تبويب التخطيط من {time}",
     tabsOf: "علامات تبويب التخطيط من {time}",

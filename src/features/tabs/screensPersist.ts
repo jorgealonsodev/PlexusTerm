@@ -118,9 +118,16 @@ export function screensFor(doc: ScreensDocument | null, tabs: string | null): Re
 const DIM = "\x1b[2m";
 const RESET = "\x1b[0m";
 
-/** What a restored pane prints before its new shell starts: the saved lines dimmed, then `separator`. */
+/**
+ * What a restored pane prints before its new shell starts: the saved lines dimmed, then `separator`.
+ * The separators of earlier restores, saved with the screen, are dropped: only the last one shows.
+ */
 export function restoredScreenOutput(text: string, separator: string): string {
-  const kept = clean(text);
+  const mark = sanitizeScreen(separator);
+  const kept = clean(text)
+    .split("\n")
+    .filter((line) => line.trim() !== mark.trim())
+    .join("\n");
   if (kept.trim() === "") return "";
-  return `${DIM}${kept.split("\n").join("\r\n")}\r\n${RESET}${DIM}${sanitizeScreen(separator)}${RESET}\r\n`;
+  return `${DIM}${kept.split("\n").join("\r\n")}\r\n${RESET}${DIM}${mark}${RESET}\r\n`;
 }

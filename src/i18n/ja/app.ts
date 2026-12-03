@@ -138,6 +138,7 @@ export const app: Messages<typeof en> = {
     unreadable: "タブセットを保存できません: タブセットのファイルを読み取れませんでした。",
   },
   layoutHistory: {
+    openTabHint: "ダブルクリックでこのタブだけを開く",
     view: "表示",
     viewSnapshot: "{time} のレイアウトのタブを表示",
     tabsOf: "{time} のレイアウトのタブ",

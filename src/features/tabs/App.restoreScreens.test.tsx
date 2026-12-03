@@ -139,6 +139,33 @@ describe("Restoring what terminals showed", () => {
     expect(last(screenSaves()).tabs).toBe(last(tabsSaves()));
   });
 
+  it("holds the closing window until the screens and tabs are written, then quits", async () => {
+    let onCloseRequested: (() => void) | null = null;
+    const { listen } = await import("@tauri-apps/api/event");
+    vi.mocked(listen).mockImplementation(async (event: string, handler: unknown) => {
+      if (event === "main-window-close-requested") onCloseRequested = handler as () => void;
+      return () => {};
+    });
+    shown.texts = ["first pane", "second pane"];
+    await start({ settings: { restoreScreens: true } });
+    await settle(SAVE_WAIT);
+    // The write of the screen typed just before closing takes a while.
+    let finishWrite = () => {};
+    const backend = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "screens_state_save") return new Promise<null>((resolve) => (finishWrite = () => resolve(null)));
+      return backend(cmd, args as never);
+    });
+    shown.texts = ["first pane\n$ ls\nREADME", "second pane"];
+    expect(onCloseRequested).not.toBeNull();
+    await act(async () => onCloseRequested!());
+    expect(last(screenSaves()).panes["pane-1"]).toBe("first pane\n$ ls\nREADME");
+    expect(calls("app_quit_saved")).toEqual([]);
+    await act(async () => finishWrite());
+    await settle();
+    expect(calls("app_quit_saved")).toHaveLength(1);
+  });
+
   it("saves what the terminals show while they run, without waiting for the window to close", async () => {
     shown.texts = ["$ ls", "$"];
     // Timers run as usual and can also be moved ahead.

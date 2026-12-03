@@ -144,6 +144,7 @@ export const app: Messages<typeof en> = {
     unreadable: "Não é possível salvar os conjuntos de abas: o arquivo deles não pôde ser lido.",
   },
   layoutHistory: {
+    openTabHint: "Clique duas vezes para abrir só esta aba",
     view: "Ver",
     viewSnapshot: "Ver as abas do layout de {time}",
     tabsOf: "Abas do layout de {time}",

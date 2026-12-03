@@ -144,6 +144,7 @@ export const app: Messages<typeof en> = {
     unreadable: "No se pueden guardar los conjuntos de pestañas: no se pudo leer su archivo.",
   },
   layoutHistory: {
+    openTabHint: "Doble clic para abrir solo esta pestaña",
     view: "Ver",
     viewSnapshot: "Ver las pestañas de la distribución del {time}",
     tabsOf: "Pestañas de la distribución del {time}",

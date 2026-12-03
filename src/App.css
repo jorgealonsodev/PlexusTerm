@@ -4517,3 +4517,15 @@ body.is-dragging-toolbar-item {
 .popup-commands__name {
   width: 10em;
 }
+
+.layout-history__tabs > li {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 2px 4px;
+}
+
+.layout-history__tabs > li:hover,
+.layout-history__tabs > li:focus-visible {
+  background: var(--surface-hover, rgb(255 255 255 / 0.06));
+  outline: none;
+}

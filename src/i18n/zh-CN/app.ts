@@ -137,6 +137,7 @@ export const app: Messages<typeof en> = {
     unreadable: "无法保存标签页组：无法读取标签页组文件。",
   },
   layoutHistory: {
+    openTabHint: "双击仅打开此标签页",
     view: "查看",
     viewSnapshot: "查看 {time} 的布局中的标签页",
     tabsOf: "{time} 的布局中的标签页",

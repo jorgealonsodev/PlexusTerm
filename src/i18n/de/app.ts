@@ -141,6 +141,7 @@ export const app: Messages<typeof en> = {
     unreadable: "Tab-Sets können nicht gespeichert werden: Die Datei der Tab-Sets konnte nicht gelesen werden.",
   },
   layoutHistory: {
+    openTabHint: "Doppelklicken, um nur diesen Tab zu öffnen",
     view: "Anzeigen",
     viewSnapshot: "Tabs des Layouts vom {time} anzeigen",
     tabsOf: "Tabs des Layouts vom {time}",

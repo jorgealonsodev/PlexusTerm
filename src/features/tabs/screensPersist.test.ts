@@ -105,6 +105,13 @@ describe("restoredScreenOutput", () => {
   it("prints nothing for an empty screen", () => {
     expect(restoredScreenOutput("", "— restored —")).toBe("");
   });
+
+  it("shows the separator once, dropping those of earlier restores the saved screen still holds", () => {
+    const saved = "$ ls\n— restored —\n$ pwd\n  — restored —  \n$";
+    expect(restoredScreenOutput(saved, "— restored —")).toBe("\x1b[2m$ ls\r\n$ pwd\r\n$\r\n\x1b[0m\x1b[2m— restored —\x1b[0m\r\n");
+    // A screen that held only earlier separators shows nothing.
+    expect(restoredScreenOutput("— restored —\n— restored —", "— restored —")).toBe("");
+  });
 });
 
 describe("screens from a tampered screens.json", () => {

@@ -134,7 +134,6 @@ describe("Layout history dialog", () => {
     // Each tab on its own line: its title, then what else it had.
     const lines = tabs.map((t) => Array.from(t.children, (part) => part.textContent));
     expect(lines).toEqual([["✳ Fix the build", "/home/me/repo · claude"], ["Prod", "Servers"], ["me@host: /home/me/repo"]]);
-    expect(tabs[0].children[0].getAttribute("title")).toBe("✳ Fix the build");
     fireEvent.click(view);
     expect(within(dialog).queryByRole("list", { name: `Tabs of the layout from ${when(NEW)}` })).toBeNull();
     // Nothing was opened.
@@ -154,6 +153,29 @@ describe("Layout history dialog", () => {
       { type: "local", program: "/usr/bin/fish", cwd: "/home/me/repo" },
       { type: "ssh", host: "prod.example", port: 22, username: "ops", auth: { method: "agent" } },
     ]);
+  });
+
+  it("opens only one of a snapshot's tabs by double-clicking it (or Enter) in its list", async () => {
+    await start(historyFile(snapshot(NEW, [fishTab, prodTab])));
+    const dialog = await openHistory();
+    fireEvent.click(within(dialog).getByRole("button", { name: `Show the tabs of the layout from ${when(NEW)}` }));
+    const items = within(within(dialog).getByRole("list", { name: `Tabs of the layout from ${when(NEW)}` })).getAllByRole("listitem");
+    expect(items[1].getAttribute("title")).toBe("Double-click to open only this tab");
+    fireEvent.doubleClick(items[1]);
+    await settle();
+    await settle();
+    expect(screen.queryByRole("dialog", { name: "Layout history" })).toBeNull();
+    expect(targets()).toEqual([{ type: "local" }, { type: "ssh", host: "prod.example", port: 22, username: "ops", auth: { method: "agent" } }]);
+    expect(tabs()[1].getAttribute("aria-selected")).toBe("true");
+    // The keyboard does the same.
+    const again = await openHistory();
+    fireEvent.click(within(again).getByRole("button", { name: `Show the tabs of the layout from ${when(NEW)}` }));
+    const first = within(within(again).getByRole("list", { name: `Tabs of the layout from ${when(NEW)}` })).getAllByRole("listitem")[0];
+    fireEvent.keyDown(first, { key: "Enter" });
+    await settle();
+    await settle();
+    expect(targets()).toHaveLength(3);
+    expect(targets()[2]).toEqual({ type: "local", program: "/usr/bin/fish", cwd: "/home/me/repo" });
   });
 
   it("is offered by the command palette", async () => {

@@ -137,6 +137,7 @@ export const app: Messages<typeof en> = {
     unreadable: "탭 세트를 저장할 수 없습니다: 탭 세트 파일을 읽을 수 없었습니다.",
   },
   layoutHistory: {
+    openTabHint: "두 번 클릭하면 이 탭만 엽니다",
     view: "보기",
     viewSnapshot: "{time} 레이아웃의 탭 보기",
     tabsOf: "{time} 레이아웃의 탭",

@@ -144,6 +144,7 @@ export const app: Messages<typeof en> = {
     unreadable: "Impossible d’enregistrer les ensembles d’onglets : leur fichier n’a pas pu être lu.",
   },
   layoutHistory: {
+    openTabHint: "Double-cliquez pour ouvrir uniquement cet onglet",
     view: "Voir",
     viewSnapshot: "Voir les onglets de la disposition du {time}",
     tabsOf: "Onglets de la disposition du {time}",

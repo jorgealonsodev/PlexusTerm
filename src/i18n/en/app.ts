@@ -138,6 +138,7 @@ export const app = {
     unreadable: "Tab sets cannot be saved: the tab sets file could not be read.",
   },
   layoutHistory: {
+    openTabHint: "Double-click to open only this tab",
     view: "View",
     viewSnapshot: "Show the tabs of the layout from {time}",
     tabsOf: "Tabs of the layout from {time}",
