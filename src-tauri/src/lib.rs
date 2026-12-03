@@ -1143,6 +1143,32 @@ fn tabs_state_save(app: AppHandle, contents: String) -> Result<(), StorageError>
     storage::save(&config_path(&app, TABS_STATE_FILE)?, &contents)
 }
 
+/// What the terminals of the open tabs showed (plain text, capped per pane: screensPersist.ts),
+/// kept only while Settings → General → "Restore what terminals showed" is on.
+const SCREENS_STATE_FILE: &str = "screens.json";
+/// screens.json at most: every pane's cap times a generous number of panes.
+const SCREENS_STATE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+#[tauri::command]
+async fn screens_state_load(app: AppHandle) -> Result<Option<String>, StorageError> {
+    let path = config_path(&app, SCREENS_STATE_FILE)?;
+    on_disk(move || storage::load_bounded(&path, SCREENS_STATE_MAX_BYTES)).await
+}
+
+#[tauri::command]
+fn screens_state_save(app: AppHandle, contents: String) -> Result<(), StorageError> {
+    storage::save_bounded(
+        &config_path(&app, SCREENS_STATE_FILE)?,
+        &contents,
+        SCREENS_STATE_MAX_BYTES,
+    )
+}
+
+#[tauri::command]
+fn screens_state_delete(app: AppHandle) -> Result<(), StorageError> {
+    storage::remove(&config_path(&app, SCREENS_STATE_FILE)?)
+}
+
 /// The named tab sets (copies of the open tabs, without secrets); local to this computer.
 const TAB_SETS_FILE: &str = "tab-sets.json";
 
@@ -1484,6 +1510,9 @@ pub fn run() {
             sessions_save,
             tabs_state_load,
             tabs_state_save,
+            screens_state_load,
+            screens_state_save,
+            screens_state_delete,
             tab_sets_load,
             tab_sets_save,
             sessions_sync_state_load,
