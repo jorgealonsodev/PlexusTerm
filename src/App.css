@@ -4048,6 +4048,11 @@ body.is-dragging-path {
   content: none;
 }
 
+/* In the column too, the group's bar marks its tabs: no second bar of a tab's own colour. */
+.tabbar--column .tab--grouped.tab--coloured {
+  box-shadow: none;
+}
+
 /* Folded column: the group is a thin bar of its colour, its name in the tooltip. */
 .tabbar--collapsed .tab-group--row {
   min-height: 6px;
