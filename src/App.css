@@ -3963,9 +3963,20 @@ body.is-dragging-path {
   outline-offset: 1px;
 }
 
+/* Like a browser's tab groups: a line of the group's colour along the bottom of its tabs, drawn over
+ * the tab's own marks (its colour, the active tab's background), so it always shows unbroken. */
 .tab--grouped {
   --group-color: var(--muted);
-  border-bottom: 2px solid var(--group-color);
+  position: relative;
+}
+
+.tab--grouped::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  background: var(--group-color);
+  pointer-events: none;
 }
 
 .tab-group--row {
@@ -3977,8 +3988,11 @@ body.is-dragging-path {
 
 .tabbar--column .tab--grouped {
   margin-inline-start: 8px;
-  border-bottom: none;
   border-inline-start: 3px solid var(--group-color);
+}
+
+.tabbar--column .tab--grouped::after {
+  content: none;
 }
 
 /* Folded column: the group is a thin bar of its colour, its name in the tooltip. */
