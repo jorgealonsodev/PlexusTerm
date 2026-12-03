@@ -134,6 +134,7 @@ describe("parseSettings", () => {
       paneFooterHeight: 22,
       dropDownShortcut: "",
       dropDownHeight: 50,
+      popupCommands: [],
     });
     expect(DEFAULT_SETTINGS.fontSize).toBe(14);
   });
@@ -293,7 +294,27 @@ describe("parseSettings", () => {
       paneFooterHeight: 22,
       dropDownShortcut: "",
       dropDownHeight: 50,
+      popupCommands: [],
     });
+  });
+
+  it("keeps valid popup commands and clears a shortcut an action already uses (S7)", () => {
+    const parsed = parseSettings(
+      JSON.stringify({
+        shortcuts: { newTerminal: "Ctrl+Alt+N" },
+        popupCommands: [
+          { name: "lazygit", command: "lazygit", shortcut: "Ctrl+Alt+N" },
+          { name: "htop", command: "htop", shortcut: "Ctrl+Alt+H" },
+          { name: "", command: "top" },
+          { name: "two", command: "a\nb" },
+        ],
+      }),
+    );
+    expect(parsed.popupCommands).toEqual([
+      { name: "lazygit", command: "lazygit", shortcut: "" },
+      { name: "htop", command: "htop", shortcut: "Ctrl+Alt+H" },
+    ]);
+    expect(parseSettings(JSON.stringify({ popupCommands: "lazygit" })).popupCommands).toEqual([]);
   });
 
   it("clamps the font size to 8..32 and rounds it", () => {
@@ -520,6 +541,7 @@ describe("serializeSettings", () => {
       paneFooterHeight: 30,
       dropDownShortcut: "Ctrl+Alt+K",
       dropDownHeight: 70,
+      popupCommands: [{ name: "lazygit", command: "lazygit", shortcut: "Ctrl+Alt+G" }],
     };
     const json = serializeSettings(settings);
     expect(JSON.parse(json)).toEqual({ version: 2, ...settings });

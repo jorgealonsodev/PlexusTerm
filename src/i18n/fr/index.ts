@@ -3,6 +3,7 @@ import { ai } from "./ai";
 import { app } from "./app";
 import { common } from "./common";
 import { macros } from "./macros";
+import { popup } from "./popup";
 import { sessions } from "./sessions";
 import { settings } from "./settings";
 import { share } from "./share";
@@ -12,4 +13,4 @@ import { tools } from "./tools";
 import { tunnels } from "./tunnels";
 
 /** The French catalogue. */
-export const fr: AppCatalog = { common, app, sessions, terminal, sftp, tools, tunnels, macros, settings, ai, share };
+export const fr: AppCatalog = { common, app, sessions, terminal, sftp, tools, tunnels, macros, settings, ai, share, popup };

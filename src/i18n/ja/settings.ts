@@ -409,6 +409,7 @@ export const settings: Messages<typeof en> = {
       openSettings: "設定を開く",
       commandPalette: "コマンドパレット",
       searchHistory: "コマンド履歴を検索",
+      popupShell: "ポップアップシェル (ポップアップターミナルの表示/非表示)",
       assistant: "AI アシスタント",
     },
     fixed: {

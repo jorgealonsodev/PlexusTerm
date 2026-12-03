@@ -76,7 +76,9 @@ export type Shortcut =
   /** Activates the next AI agent that needs the user: blocked first, then done-unseen (S3). */
   | { type: "nextAgent" }
   /** Lists every AI agent of every tab with its state, to go to one (S3, S12). */
-  | { type: "listAgents" };
+  | { type: "listAgents" }
+  /** Shows or hides the popup terminal over the tab; opens a shell in it when there is none. */
+  | { type: "popupShell" };
 
 export type ShortcutGroup = "tabs" | "connections" | "terminal" | "font" | "sidebar" | "tools" | "ai";
 
@@ -159,6 +161,7 @@ export const SHORTCUT_ACTIONS = {
   openSettings: { shortcut: { type: "openSettings" }, group: "tools", defaults: [] },
   commandPalette: { shortcut: { type: "commandPalette" }, group: "tools", defaults: ["Ctrl+Shift+P"] },
   searchHistory: { shortcut: { type: "searchHistory" }, group: "terminal", defaults: ["Ctrl+Shift+H"] },
+  popupShell: { shortcut: { type: "popupShell" }, group: "terminal", defaults: ["Ctrl+Shift+L"] },
 } satisfies Record<string, ShortcutAction>;
 
 export type ShortcutActionId = keyof typeof SHORTCUT_ACTIONS;

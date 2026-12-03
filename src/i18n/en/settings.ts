@@ -409,6 +409,7 @@ export const settings = {
       openSettings: "Open Settings",
       commandPalette: "Command palette",
       searchHistory: "Search the command history",
+      popupShell: "Popup shell (show or hide the popup terminal)",
       assistant: "AI assistant",
     },
     fixed: {

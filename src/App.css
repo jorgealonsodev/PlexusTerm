@@ -4398,3 +4398,65 @@ body.is-dragging-toolbar-item {
   align-items: center;
   gap: 6px;
 }
+
+/* Popup terminal (S7): a large panel over the active tab; its panes stay as they are. */
+.popup-terminal {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgb(0 0 0 / 0.35);
+}
+
+.popup-terminal[hidden] {
+  display: none;
+}
+
+.popup-terminal__panel {
+  display: flex;
+  flex-direction: column;
+  width: 90%;
+  height: 85%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 16px 48px rgb(0 0 0 / 0.45);
+  overflow: hidden;
+}
+
+.popup-terminal__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px 4px 12px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.9em;
+}
+
+.popup-terminal__name {
+  margin-inline-end: auto;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.popup-terminal__failed {
+  color: var(--danger);
+}
+
+.popup-terminal__hint {
+  white-space: nowrap;
+}
+
+.popup-terminal__body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.popup-commands__name {
+  width: 10em;
+}

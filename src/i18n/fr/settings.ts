@@ -410,6 +410,7 @@ export const settings: Messages<typeof en> = {
       openSettings: "Ouvrir les Paramètres",
       commandPalette: "Palette de commandes",
       searchHistory: "Rechercher dans l'historique des commandes",
+      popupShell: "Shell contextuel (afficher ou masquer le terminal contextuel)",
       assistant: "Assistant IA",
     },
     fixed: {

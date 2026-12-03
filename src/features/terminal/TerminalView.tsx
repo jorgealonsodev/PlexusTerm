@@ -37,6 +37,7 @@ import { parseOsc7, parseOsc9Cwd } from "../sftp/osc7";
 import { playMacro, type MacroRun, type MacroTarget } from "../macros/player";
 import type { Macro } from "../macros/macros";
 import { shortcutFor, type Shortcut } from "../panes/shortcuts";
+import { popupCommandFor } from "../popup/popupCommands";
 import { matchesShortcut } from "../settings/shortcutCapture";
 import { readText, writeText } from "./clipboard";
 import { attachTerminal, backendFor, detachTerminal, setTerminalFlow, type StartOptions, type TerminalEvent } from "./backend";
@@ -599,6 +600,8 @@ export function TerminalView({
       // The assistant shortcut (S3) is the window's, like the app shortcuts below.
       if (matchesShortcut(e, settingsRef.current.assistantShortcut)) return false;
       const shortcut = shortcutFor(e, settingsRef.current.shortcuts);
+      // A popup command's key (S7) is the window's too.
+      if (shortcut === null && popupCommandFor(e, settingsRef.current.popupCommands ?? []) !== null) return false;
       if (shortcut === null) {
         // With the protocol on, Escape and modified Enter, Tab and Backspace are sent as CSI u, typed
         // like any key (macros, multi-execution); off, nothing changes.

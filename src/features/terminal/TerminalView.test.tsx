@@ -783,6 +783,17 @@ describe("TerminalView", () => {
       expect(press(" ", { ctrlKey: true, shiftKey: true })).toBe(true);
     });
 
+    it("lets popup command keys through to the window and keeps the others for the shell (S7)", () => {
+      renderView({
+        settings: { ...DEFAULT_SETTINGS, popupCommands: [{ name: "lazygit", command: "lazygit", shortcut: "Ctrl+Alt+G" }] },
+      });
+      const press = (key: string, mods: Partial<KeyboardEvent>) =>
+        term().keyHandler({ type: "keydown", key, ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...mods });
+      expect(press("g", { ctrlKey: true, altKey: true })).toBe(false);
+      expect(press("O", { ctrlKey: true, shiftKey: true })).toBe(false);
+      expect(press("h", { ctrlKey: true, altKey: true })).toBe(true);
+    });
+
     it("lets the user's app shortcuts through and keeps the freed default for the shell", () => {
       renderView({ settings: { ...DEFAULT_SETTINGS, shortcuts: { newTerminal: "Alt+N", nextTab: "Ctrl+PageDown" } } });
       const press = (key: string, mods: Partial<KeyboardEvent>) =>

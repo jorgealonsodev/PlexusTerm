@@ -50,6 +50,8 @@ import { quotePath, shellFlavor } from "./features/terminal/shellPath";
 import { dropAction, sameMachine } from "./features/drop/dropAction";
 import { dropTargetAt, setDropHandler, type PathDrag, type PathOrigin } from "./features/drop/pathDrag";
 import { local } from "./features/local/localClient";
+import { PopupTerminal, type PopupState } from "./features/popup/PopupTerminal";
+import { popupCommandFor, popupTarget, type PopupCommand } from "./features/popup/popupCommands";
 import { resolvePath, type FileLinks } from "./features/terminal/fileLinks";
 import type { Reveal } from "./features/files/FileTree";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -1051,6 +1053,57 @@ function AppContent() {
   };
   openWorkspaceFileRef.current = openWorkspaceFile;
   openFolderRef.current = (folder) => open(localTargetOf({ localShell, localShellArgs, localCwd: folder }));
+
+  /**
+   * The popup terminal (S7): one at a time, over the workspace, on this computer. It starts where the
+   * active local terminal is (its program's folder, else its shell's), else in the starting folder.
+   */
+  const [popup, setPopup] = useState<PopupState | null>(null);
+  const popupSeq = useRef(0);
+  const openPopup = (name: string, command: string) => {
+    const localTab = activeTab?.target.type === "local";
+    const sessionId = localTab ? activeSession.sessionId : null;
+    const known = localTab ? (activeSession.cwd ?? devAnchor) : null;
+    const folder = sessionId === null ? Promise.resolve(null) : local.programCwd(sessionId).catch(() => null);
+    void folder.then((here) => {
+      const cwd = here ?? known ?? (localStart.trim() || null);
+      const target = popupTarget(command, { localShell, localShellArgs }, shells, platform, cwd);
+      setPopup({ id: ++popupSeq.current, name, command, target, hidden: false, failed: null });
+    });
+  };
+  /** Gives the keyboard back to the tab's terminal once the popup is gone or hidden. */
+  const focusPane = () => {
+    if (activePane) afterLayout(() => assistTargets.get(activePane)?.focus());
+  };
+  const showPopup = (hidden: boolean) => {
+    setPopup((current) => (current ? { ...current, hidden } : current));
+    if (hidden) focusPane();
+  };
+  const closePopup = () => {
+    setPopup(null);
+    focusPane();
+  };
+  /**
+   * The popup shell key (`entry` null) hides and shows the popup, whatever it runs, and opens a shell
+   * when there is none; a command's key does that for its own popup and replaces another one. From the
+   * palette, a hidden popup is shown instead of being toggled.
+   */
+  const runPopup = (entry: PopupCommand | null, fromPalette = false) => {
+    const current = popup;
+    const same = current !== null && (entry === null || (current.command === entry.command && current.name === entry.name));
+    if (same) return showPopup(fromPalette ? false : !current.hidden);
+    if (entry === null) return openPopup(t("popup.shell"), "");
+    openPopup(entry.name, entry.command);
+  };
+  /** Closes the popup when its process ends well; a failure stays on screen until it is closed. */
+  const popupExited = (id: number, code: number | null) => {
+    if (code === 0 || code === null) {
+      setPopup((current) => (current?.id === id ? null : current));
+      focusPane();
+    } else setPopup((current) => (current?.id === id ? { ...current, failed: code } : current));
+  };
+  const popupKeys = useRef({ run: runPopup, commands: terminalSettings.settings.popupCommands });
+  popupKeys.current = { run: runPopup, commands: terminalSettings.settings.popupCommands };
   /** A recent workspace file, read again: it may have changed or gone since. */
   const openRecentWorkspace = (file: string) =>
     void workspaceFoldersOf(file).then((folders) =>
@@ -1943,6 +1996,8 @@ function AppContent() {
         case "toggleDevColumn":
           if (terminalSettings.settings.devTabsLayout !== "column") return;
           return updateSettingsWith((s) => ({ devColumnCollapsed: !s.devColumnCollapsed }));
+        case "popupShell":
+          return popupKeys.current.run(null, fromPalette);
         case "recentFolders":
           // Under the toolbar, in the middle: the Explorer's button may be out of sight.
           return setRecentMenu({ x: Math.round(window.innerWidth / 2), y: 48 });
@@ -1994,7 +2049,13 @@ function AppContent() {
         return;
       }
       const shortcut = shortcutFor(e, shortcutKeys.current.overrides);
-      if (!shortcut) return;
+      if (!shortcut) {
+        // A popup command's key (S7); the actions keep any combination both have.
+        const entry = popupCommandFor(e, popupKeys.current.commands);
+        if (!entry) return;
+        e.preventDefault();
+        return popupKeys.current.run(entry);
+      }
       e.preventDefault();
       runShortcut(shortcut);
     };
@@ -2124,6 +2185,14 @@ function AppContent() {
     { id: "playRecording", group: "actions" as const, label: t("terminal.player.open"), run: () => void playRecording() },
     { id: "saveTabSet", group: "actions" as const, label: t("app.tabSets.saveAs"), run: () => void saveTabSet() },
     { id: "tabSets", group: "actions" as const, label: t("app.tabSets.menu"), run: () => setModal({ kind: "tabSets" }) },
+    ...settings.popupCommands.map((entry, i) => ({
+      id: `popup:${i}`,
+      group: "actions" as const,
+      label: t("popup.paletteItem", { name: entry.name }),
+      detail: entry.command,
+      shortcut: entry.shortcut || undefined,
+      run: () => popupKeys.current.run(entry, true),
+    })),
     ...tabSets.map((set) => ({
       id: `tabSet:${set.name}`,
       group: "actions" as const,
@@ -2970,6 +3039,15 @@ function AppContent() {
                   </button>
                 </div>
               </div>
+            )}
+            {popup && (
+              <PopupTerminal
+                popup={popup}
+                settings={terminalSettings.settings}
+                toggleShortcut={shortcutLabel("popupShell", settings.shortcuts)}
+                onExit={(code) => popupExited(popup.id, code)}
+                onClose={closePopup}
+              />
             )}
           </main>
         </section>

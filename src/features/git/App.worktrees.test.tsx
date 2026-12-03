@@ -50,7 +50,7 @@ async function start() {
     if (cmd === "settings_load") return JSON.stringify(DEFAULT_SETTINGS);
     if (cmd === "pty_cwd") return "/home/me/repo/src";
     if (cmd === "local_home") return "/home/me";
-    if (cmd === "git_branch") return "main";
+    if (cmd === "git_branch_status") return { branch: "main", tracking: null };
     if (cmd === "git_status") return [];
     if (cmd === "git_worktrees") return list;
     if (cmd === "git_worktree_default_path") return `/home/me/repo-worktrees/${String(a.branch).replace(/\//g, "-")}`;
