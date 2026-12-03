@@ -3974,7 +3974,7 @@ body.is-dragging-path {
   content: "";
   position: absolute;
   inset: auto 0 0;
-  height: 3px;
+  height: 2px;
   background: var(--group-color);
   pointer-events: none;
 }
@@ -4003,7 +4003,7 @@ body.is-dragging-path {
 
 .tabbar--column .tab--grouped {
   margin-inline-start: 8px;
-  border-inline-start: 3px solid var(--group-color);
+  border-inline-start: 2px solid var(--group-color);
 }
 
 .tabbar--column .tab--grouped::after {
