@@ -5,6 +5,7 @@ import { ColorMenu } from "../toolbar/ColorMenu";
 import { Code, Share2 } from "lucide-react";
 import { CliIcon, cliName } from "../devmode/CliIcon";
 import { titleWithoutCliMark } from "../devmode/devMode";
+import { mostUrgent, type AgentState } from "../devmode/agentState";
 import { clampTabColumnWidth, TAB_COLUMN_MAX_WIDTH, TAB_COLUMN_MIN_WIDTH } from "../settings/settings";
 import { DRAG_THRESHOLD } from "../drop/pathDrag";
 import { tabTitle, type Tab } from "./tabs";
@@ -29,6 +30,11 @@ interface TabBarProps {
   dev?: ReadonlySet<string>;
   /** Tabs whose AI CLI is working: a spinner shows it. */
   busy?: ReadonlySet<string>;
+  /**
+   * The state of each DEV tab's AI agent (S2): working shows the spinner, blocked and done a mark;
+   * a group's name shows the most urgent state of its tabs.
+   */
+  agents?: ReadonlyMap<string, AgentState>;
   /** DEV mode's layout (S13): a column of rows, each with its CLI's icon and project folder. */
   column?: boolean;
   /** The column folded to a narrow strip of its rows' icons, each titled with its tab's title. */
@@ -104,7 +110,16 @@ function hostOf(tab: Tab): string | null {
 }
 
 export function TabBar(props: TabBarProps) {
-  const { tabs, activeKey, logging, attention, dev, busy, column = false, details, onActivate, onClose, onNew } = props;
+  const { tabs, activeKey, logging, attention, dev, busy, agents, column = false, details, onActivate, onClose, onNew } = props;
+  /** The mark of an agent's state; none for idle. `place` is the tab's or the group's class. */
+  const agentMark = (state: AgentState | null | undefined, place: "tab" | "tab-group") => {
+    if (state === "working") {
+      return <span className={place === "tab" ? "tab__busy" : "tab-group__agent tab-group__agent--working"} role="img" aria-label={t("app.tabs.working")} title={t("app.tabs.working")} />;
+    }
+    if (state !== "blocked" && state !== "done") return null;
+    const label = t(state === "blocked" ? "app.tabs.agentBlocked" : "app.tabs.agentDone");
+    return <span className={`${place}__agent ${place}__agent--${state}`} role="img" aria-label={label} title={label} />;
+  };
   const folded = column && (props.collapsed ?? false);
   const t = useT();
   const [menu, setMenu] = useState<{ key: string; x: number; y: number } | null>(null);
@@ -316,6 +331,7 @@ export function TabBar(props: TabBarProps) {
         setGroupMenu({ name: group.name, x: e.clientX, y: e.clientY });
       }}
     >
+      {agents && agentMark(mostUrgent(tabs.flatMap((tab) => (tab.group && sameGroup(tab.group.name, group.name) && agents.get(tab.key)) || [])), "tab-group")}
       {!folded && (
         <span className="tab-group__name" dir="auto">
           {group.name}
@@ -363,9 +379,7 @@ export function TabBar(props: TabBarProps) {
             }}
           >
             {column && <CliIcon cli={details?.get(tab.key)?.cli ?? null} />}
-            {busy?.has(tab.key) && (
-              <span className="tab__busy" role="img" aria-label={t("app.tabs.working")} title={t("app.tabs.working")} />
-            )}
+            {agentMark(agents?.get(tab.key) ?? (busy?.has(tab.key) ? "working" : null), "tab")}
             {logging?.has(tab.key) && (
               <span className="tab__log" role="img" aria-label={t("app.tabs.logging")} title={t("app.tabs.logging")}>
                 ●

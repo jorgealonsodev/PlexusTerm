@@ -9,6 +9,8 @@ export const app: Messages<typeof en> = {
     hint: "↑↓ 选择 · Enter 运行 · Esc 关闭",
     historyTitle: "命令历史",
     historyPlaceholder: "输入之前在这台电脑上运行过的命令的一部分…",
+    agentsTitle: "智能体",
+    agentsPlaceholder: "输入标签页、智能体或状态（正在等你、已完成、工作中、空闲）…",
     groups: {
       actions: "操作",
       sessions: "会话",
@@ -16,6 +18,7 @@ export const app: Messages<typeof en> = {
       tabs: "标签页",
       settings: "设置",
       history: "历史",
+      agents: "智能体",
     },
   },
   findAll: {
@@ -65,6 +68,7 @@ export const app: Messages<typeof en> = {
   },
   notice: {
     dismiss: "关闭",
+    noAgentWaiting: "目前没有智能体需要你。",
     macrosUnreadable: "无法保存宏：无法读取宏文件。",
     nothingRecorded: "未录制任何内容。",
     macroRunning: "已有宏正在运行。",
@@ -155,6 +159,9 @@ export const app: Messages<typeof en> = {
     newLocal: "新建本地终端",
     attention: "需要关注",
     working: "工作中",
+    agentBlocked: "正在等你",
+    agentDone: "已完成，尚未查看",
+    agentIdle: "空闲",
     attentionNotice: "需要你的关注",
     branch: "git 分支：{branch}",
     switchBranch: "git 分支：{branch}。点击切换到其他分支",

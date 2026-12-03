@@ -1896,6 +1896,41 @@ body.is-moving-tab {
   animation: tab-busy 0.8s linear infinite;
 }
 
+/* Agent states (S2): blocked waits for you, done finished while you were not looking. */
+.tab__agent,
+.tab-group__agent {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+}
+
+.tab__agent--blocked,
+.tab-group__agent--blocked {
+  background: var(--warning);
+  transform: rotate(45deg);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warning) 35%, transparent);
+}
+
+.tab__agent--done,
+.tab-group__agent--done {
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+.tab-group__agent {
+  margin-inline-end: 5px;
+  outline: 1px solid var(--bg);
+}
+
+.tab-group__agent--working {
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  border-top-color: var(--accent);
+  animation: tab-busy 0.8s linear infinite;
+}
+
 @keyframes tab-busy {
   to {
     transform: rotate(360deg);
@@ -1903,7 +1938,8 @@ body.is-moving-tab {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tab__busy {
+  .tab__busy,
+  .tab-group__agent--working {
     animation: none;
     border-color: var(--accent);
   }

@@ -19,6 +19,17 @@ const NAMES: Record<string, string> = {
   agy: "Antigravity",
   opencode: "OpenCode",
   pi: "pi",
+  gemini: "Gemini CLI",
+  copilot: "Copilot CLI",
+  "cursor-agent": "Cursor Agent",
+  amp: "Amp",
+  qwen: "Qwen Code",
+  droid: "Droid",
+  kimi: "Kimi",
+  grok: "Grok",
+  cline: "Cline",
+  kilo: "Kilo Code",
+  "kiro-cli": "Kiro",
 };
 
 /** The name shown for a CLI's command: its product name when known, else the command. */

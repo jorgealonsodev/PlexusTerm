@@ -636,6 +636,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [logTimestamps, setLogTimestamps] = useState(settings.logTimestamps);
   const [shiftEnterNewline, setShiftEnterNewline] = useState(settings.shiftEnterNewline);
   const [attentionNotifications, setAttentionNotifications] = useState(settings.attentionNotifications);
+  const [agentSounds, setAgentSounds] = useState(settings.agentSounds);
   const [commandNotifySeconds, setCommandNotifySeconds] = useState(String(settings.commandNotifySeconds));
   const [highlightRules, setHighlightRules] = useState(settings.highlightRules);
   const [syncFolder, setSyncFolder] = useState(settings.syncFolder);
@@ -851,6 +852,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       shortcuts,
       shiftEnterNewline,
       attentionNotifications,
+      agentSounds,
       // Rules left without an expression are dropped.
       highlightRules: parseHighlightRules(highlightRules),
       commandNotifySeconds: Number.isFinite(notifySeconds)
@@ -1394,6 +1396,12 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
               />
               <span className="setting-title">
                 {t("settings.terminal.attentionNotifications")} <HelpTip text={t("settings.terminal.attentionNotificationsHelp")} />
+              </span>
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={agentSounds} onChange={(e) => setAgentSounds(e.target.checked)} />
+              <span className="setting-title">
+                {t("settings.terminal.agentSounds")} <HelpTip text={t("settings.terminal.agentSoundsHelp")} />
               </span>
             </label>
             <label className="field field--size">

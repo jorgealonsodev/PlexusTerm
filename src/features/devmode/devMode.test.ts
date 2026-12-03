@@ -61,6 +61,22 @@ describe("cliOfTitle (S10 fallback)", () => {
   });
 });
 
+describe("more agents by default (S15)", () => {
+  it("recognises Copilot CLI, Cursor, Gemini, Amp and the other agents herdr knows", () => {
+    for (const cli of ["copilot", "cursor-agent", "gemini", "amp", "qwen", "droid", "kimi", "grok", "cline", "kilo", "kiro-cli"]) {
+      expect(cliOfCommand(`${cli} --help`, commands), cli).toBe(cli);
+    }
+    expect(cliOfTitle("GitHub Copilot", commands)).toBe("copilot");
+    expect(cliOfTitle("Cursor Agent", commands)).toBe("cursor-agent");
+    expect(cliOfTitle("Gemini - proj", commands)).toBe("gemini");
+  });
+
+  it("upgrades a saved list that is exactly the previous defaults, and keeps any list the user changed", () => {
+    expect(cleanDevCommands(["claude", "codex", "agy", "opencode", "pi", "gentle-shell"])).toEqual([...DEFAULT_DEV_COMMANDS]);
+    expect(cleanDevCommands(["claude", "codex"])).toEqual(["claude", "codex"]);
+  });
+});
+
 describe("the DEV commands setting", () => {
   it("keeps names, drops blanks, duplicates and invalid entries", () => {
     expect(cleanDevCommands(["claude", " codex ", "", "claude", "two words", 3])).toEqual(["claude", "codex"]);

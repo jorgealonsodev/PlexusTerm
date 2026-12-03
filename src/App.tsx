@@ -177,6 +177,10 @@ import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { CastPlayer } from "./features/recording/CastPlayer";
 import { themeById } from "./features/terminal/themes";
 import { useDevMode, type LocateProject } from "./features/devmode/useDevMode";
+import { byUrgency, detectAgentScreen, nextAgentToVisit, observedAgent, type AgentState, type ScreenVerdict } from "./features/devmode/agentState";
+import { useAgentStates } from "./features/devmode/useAgentStates";
+import { cliName } from "./features/devmode/CliIcon";
+import { playAgentSound, type AgentSound } from "./features/notifications/agentSounds";
 import { basename } from "./features/local/localPath";
 import { assignResumes, canResume, LISTED_CLIS } from "./features/devmode/agentResume";
 import { cleanGroupName, findGroup, MAX_GROUP_NAME, nextGroupColor, sameGroup } from "./features/tabs/tabGroups";
@@ -244,6 +248,8 @@ interface PaneMeta {
   busy: boolean;
   /** The terminal's own title (its shell's), or null before it sets one. */
   title: string | null;
+  /** What the screen of a DEV tab's AI CLI shows (S2): waiting for the user, working, or not sure (null). */
+  screen: ScreenVerdict | null;
 }
 
 /** "Open in terminal" over SSH: the shell is ready once its login output is quiet this long... */
@@ -274,6 +280,7 @@ const NO_SESSION: PaneMeta = {
   tracking: null,
   busy: false,
   title: null,
+  screen: null,
 };
 
 /** The terminal pane a tab's focus stands for: an AI chat pane stands for its terminal (S9). */
@@ -585,7 +592,8 @@ function AppContent() {
         next.branch === current.branch &&
         sameTracking(next.tracking, current.tracking) &&
         next.busy === current.busy &&
-        next.title === current.title
+        next.title === current.title &&
+        next.screen === current.screen
         ? prev
         : { ...prev, [paneId]: next };
     });
@@ -631,6 +639,8 @@ function AppContent() {
       return next;
     });
   /** Where the recent folders' menu opened by its shortcut shows, or null while closed. */
+  /** The last screen read of each DEV tab's AI CLI pane, to judge it again when its title changes (S2). */
+  const agentScreens = useRef(new Map<string, string>());
   const [recentMenu, setRecentMenu] = useState<{ x: number; y: number } | null>(null);
   /** The project each local DEV tab was last recorded with: a tab is recorded once per project. */
   const recordedDev = useRef(new Map<string, string>());
@@ -808,6 +818,55 @@ function AppContent() {
       .filter(([, tabDev]) => tabDev.cli !== null && tabDev.pane !== null && paneMeta[tabDev.pane]?.busy)
       .map(([key]) => key),
   );
+  /** What each DEV tab's AI CLI is seen doing now (S2), by tab. */
+  const observedAgents = new Map(
+    Object.entries(dev.state).flatMap(([key, tabDev]) =>
+      tabDev.cli !== null && tabDev.pane !== null
+        ? [[key, observedAgent(paneMeta[tabDev.pane]?.screen ?? null, paneMeta[tabDev.pane]?.busy ?? false)] as const]
+        : [],
+    ),
+  );
+  /** One sound per tab and kind at most every few seconds, with the notifications' limits (S11). */
+  const [agentSounder] = useState(() => createNotifier({ send: (sound) => playAgentSound(sound as AgentSound) }));
+  const agentSoundsOn = useRef(terminalSettings.settings.agentSounds);
+  agentSoundsOn.current = terminalSettings.settings.agentSounds;
+  /** The state of each DEV tab's agent (S2); a sound when one out of sight finishes or waits for an answer (S11). */
+  const agentStates = useAgentStates(observedAgents, activeTab?.key ?? null, (tab, from, to) => {
+    if (!agentSoundsOn.current || from === to) return;
+    const lookedAt = tab === activeTab?.key && document.hasFocus();
+    if (to === "done" || (to === "blocked" && !lookedAt)) agentSounder.notify(`${tab}:${to}`, to, "");
+  });
+  /** Every AI agent of every tab, local or remote (S3, S12), in the tabs' order. */
+  const agents = state.tabs.flatMap((tab) => {
+    const tabDev = dev.state[tab.key];
+    if (!tabDev?.cli || tabDev.pane === null) return [];
+    return [{ tab: tab.key, pane: tabDev.pane, cli: tabDev.cli, title: tabTitle(tab), state: agentStates.get(tab.key) ?? ("idle" as AgentState) }];
+  });
+  const [agentsOpen, setAgentsOpen] = useState(false);
+  const goToAgent = (agent: { tab: string; pane: string }) => {
+    dispatch({ type: "activate", key: agent.tab });
+    dispatch({ type: "focusPane", key: agent.tab, paneId: agent.pane });
+  };
+  const agentLabel = (state: AgentState) =>
+    t(state === "blocked" ? "app.tabs.agentBlocked" : state === "done" ? "app.tabs.agentDone" : state === "working" ? "app.tabs.working" : "app.tabs.agentIdle");
+  /** The agents' list (S3): most urgent first; typing a state's name keeps the agents in it. */
+  const agentItems = (): PaletteItem[] =>
+    byUrgency(agents).map((agent) => ({
+      id: agent.tab,
+      group: "agents" as const,
+      label: agent.title,
+      detail: `${agentLabel(agent.state)} · ${cliName(agent.cli)}`,
+      run: () => goToAgent(agent),
+    }));
+  const agentKeys = useRef({ next: () => {}, list: () => {} });
+  agentKeys.current = {
+    next: () => {
+      const agent = nextAgentToVisit(agents, state.activeKey);
+      if (agent) goToAgent(agent);
+      else setNotice(t("app.notice.noAgentWaiting"));
+    },
+    list: () => setAgentsOpen(true),
+  };
   /** The terminals of each DEV tab that keeps some out of sight, for the column; `shown`: the one on screen. */
   const hiddenPanes = new Map(
     state.tabs.flatMap((tab) => {
@@ -1867,6 +1926,10 @@ function AppContent() {
         case "toggleDevMode":
           if (activeTab) toggleDev(activeTab, terminalPaneOf(activeTab));
           return;
+        case "nextAgent":
+          return agentKeys.current.next();
+        case "listAgents":
+          return agentKeys.current.list();
         case "fontSize":
           // In the AI chat the keys size its text; anywhere else, the terminals'.
           if (document.activeElement?.closest(".chat")) {
@@ -2493,6 +2556,7 @@ function AppContent() {
             attention={attentionTabs}
             dev={devTabs}
             busy={busyTabs}
+            agents={agentStates}
             column={devColumn}
             collapsed={settings.devColumnCollapsed}
             details={tabDetails}
@@ -2661,7 +2725,12 @@ function AppContent() {
                             focused={paneId === tab.focusedPane}
                             onTitle={(title) => {
                               if (paneId === tab.focusedPane) dispatch({ type: "rename", key: tab.key, title });
-                              updatePane(paneId, { title });
+                              updatePane(paneId, {
+                                title,
+                                ...(tabDev?.cli && tabDev.pane === paneId
+                                  ? { screen: detectAgentScreen(tabDev.cli, agentScreens.current.get(paneId) ?? "", title) }
+                                  : {}),
+                              });
                               dev.title(tab.key, paneId, title, settings.devCommands);
                             }}
                             onExit={() => void dispatchKeepingEdits({ type: "closePane", key: tab.key, paneId }, true)}
@@ -2719,6 +2788,14 @@ function AppContent() {
                             onActivity={(busy) => {
                               if (!busy || tabDev?.cli) updatePane(paneId, { busy });
                             }}
+                            onScreen={
+                              tabDev?.cli && tabDev.pane === paneId
+                                ? (text) => {
+                                    agentScreens.current.set(paneId, text);
+                                    updatePane(paneId, { screen: detectAgentScreen(tabDev.cli!, text, paneMeta[paneId]?.title ?? "") });
+                                  }
+                                : undefined
+                            }
                             fileLinks={tab.target.type === "local" ? localFileLinks(paneId) : undefined}
                             onOutputQuiet={
                               tabDev?.pane === paneId && tabDev.prompt
@@ -2977,6 +3054,17 @@ function AppContent() {
           onNewSshSession={(host) =>
             setModal({ kind: "editSession", session: { ...draftSession(""), name: host, host }, isNew: true })
           }
+        />
+      )}
+      {agentsOpen && (
+        <CommandPalette
+          items={agentItems()}
+          title={t("app.palette.agentsTitle")}
+          placeholder={t("app.palette.agentsPlaceholder")}
+          onClose={(run) => {
+            setAgentsOpen(false);
+            if (run) setTimeout(run, 0);
+          }}
         />
       )}
       {historyItems && (

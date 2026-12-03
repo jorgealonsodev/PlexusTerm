@@ -9,6 +9,8 @@ export const app: Messages<typeof en> = {
     hint: "↑↓ للاختيار · Enter للتنفيذ · Esc للإغلاق",
     historyTitle: "سجل الأوامر",
     historyPlaceholder: "اكتب جزءًا من أمر نفّذته من قبل على هذا الجهاز…",
+    agentsTitle: "الوكلاء",
+    agentsPlaceholder: "اكتب علامة تبويب أو وكيلًا أو حالة (ينتظرك، انتهى، قيد العمل، خامل)…",
     groups: {
       actions: "إجراء",
       sessions: "جلسة",
@@ -16,6 +18,7 @@ export const app: Messages<typeof en> = {
       tabs: "علامة تبويب",
       settings: "الإعدادات",
       history: "السجل",
+      agents: "وكيل",
     },
   },
   findAll: {
@@ -70,6 +73,7 @@ export const app: Messages<typeof en> = {
   },
   notice: {
     dismiss: "تجاهل",
+    noAgentWaiting: "لا يحتاجك أي وكيل الآن.",
     macrosUnreadable: "لا يمكن حفظ وحدات الماكرو: تعذّرت قراءة ملف وحدات الماكرو.",
     nothingRecorded: "لم يُسجَّل أي شيء.",
     macroRunning: "يوجد ماكرو قيد التشغيل بالفعل.",
@@ -170,6 +174,9 @@ export const app: Messages<typeof en> = {
     newLocal: "طرفية محلية جديدة",
     attention: "يحتاج إلى انتباهك",
     working: "قيد العمل",
+    agentBlocked: "ينتظرك",
+    agentDone: "انتهى، لم يُشاهَد بعد",
+    agentIdle: "خامل",
     attentionNotice: "يحتاج إلى انتباهك",
     branch: "فرع git: {branch}",
     switchBranch: "فرع git: {branch}. انقر للتبديل إلى فرع آخر",
