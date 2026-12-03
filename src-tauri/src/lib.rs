@@ -1157,6 +1157,20 @@ fn tab_sets_save(app: AppHandle, contents: String) -> Result<(), StorageError> {
     storage::save(&config_path(&app, TAB_SETS_FILE)?, &contents)
 }
 
+/// The last layouts of the window's tabs (snapshots of tabs.json, without secrets); local to this computer.
+const LAYOUT_HISTORY_FILE: &str = "layout-history.json";
+
+#[tauri::command]
+async fn layout_history_load(app: AppHandle) -> Result<Option<String>, StorageError> {
+    let path = config_path(&app, LAYOUT_HISTORY_FILE)?;
+    on_disk(move || storage::load(&path)).await
+}
+
+#[tauri::command]
+fn layout_history_save(app: AppHandle, contents: String) -> Result<(), StorageError> {
+    storage::save(&config_path(&app, LAYOUT_HISTORY_FILE)?, &contents)
+}
+
 /// When each session and folder last changed or was deleted, for the sync of sessions.
 const SESSIONS_SYNC_STATE_FILE: &str = "sessions-sync.json";
 
@@ -1486,6 +1500,8 @@ pub fn run() {
             tabs_state_save,
             tab_sets_load,
             tab_sets_save,
+            layout_history_load,
+            layout_history_save,
             sessions_sync_state_load,
             sessions_sync_state_save,
             sessions_sync_read,

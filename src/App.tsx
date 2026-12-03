@@ -99,6 +99,15 @@ import {
   type TabSet,
 } from "./features/tabs/tabSets";
 import { TabSetsDialog } from "./features/tabs/TabSetsDialog";
+import {
+  parseLayoutHistory,
+  recordLayout,
+  removeLayoutSnapshot,
+  serializeLayoutHistory,
+  summarizeLayout,
+  type LayoutSnapshot,
+} from "./features/tabs/layoutHistory";
+import { LayoutHistoryDialog, snapshotTime } from "./features/tabs/LayoutHistoryDialog";
 import { chatAction, initialTabs, isTerminalPane, tabTitle, tabsReducer, terminalPaneOf, type ChatLink, type Tab, type TabsAction, type ViewerLink } from "./features/tabs/tabs";
 import { FileViewer } from "./features/viewer/FileViewer";
 import { imageType } from "./features/viewer/markdown";
@@ -174,6 +183,7 @@ import {
   Smartphone,
   Film,
   Layers,
+  History,
 } from "lucide-react";
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { CastPlayer } from "./features/recording/CastPlayer";
@@ -213,6 +223,7 @@ type Modal =
   | { kind: "openShared" }
   /** The saved tab sets (S2). */
   | { kind: "tabSets" }
+  | { kind: "layoutHistory" }
   | null;
 
 /** Short status of a pane's last failed AI suggestion (S2), with the full message as tooltip. */
@@ -1346,6 +1357,28 @@ function AppContent() {
   /** The contents waiting for the delay to be written, or null. */
   const unsavedTabs = useRef<string | null>(null);
   const saveTabsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  /** The layout history (S14), newest first, from layout-history.json; kept on this computer, never synced. */
+  const [layoutHistory, setLayoutHistory] = useState<LayoutSnapshot[]>([]);
+  const layoutHistoryRef = useRef(layoutHistory);
+  /** null while layout-history.json is read, false when it could not be: nothing is then written over it. */
+  const layoutHistoryReadable = useRef<boolean | null>(null);
+  useEffect(() => {
+    invoke<string | null>("layout_history_load").then(
+      (json) => {
+        layoutHistoryReadable.current = true;
+        layoutHistoryRef.current = parseLayoutHistory(json);
+        setLayoutHistory(layoutHistoryRef.current);
+      },
+      () => (layoutHistoryReadable.current = false),
+    );
+  }, []);
+  /** Keeps `history` and writes it to layout-history.json; `onError` hears of a failed write. */
+  const writeLayoutHistory = useCallback((history: LayoutSnapshot[], onError: (error: unknown) => void = () => {}) => {
+    if (layoutHistoryReadable.current !== true) return;
+    layoutHistoryRef.current = history;
+    setLayoutHistory(history);
+    void invoke("layout_history_save", { contents: serializeLayoutHistory(history) }).catch(onError);
+  }, []);
   const flushTabs = useCallback(() => {
     clearTimeout(saveTabsTimer.current);
     const contents = unsavedTabs.current;
@@ -1353,7 +1386,11 @@ function AppContent() {
     unsavedTabs.current = null;
     lastSavedTabs.current = contents;
     void invoke("tabs_state_save", { contents }).catch(() => {});
-  }, []);
+    // What tabs.json now holds joins the layout history when the layout changed and the last snapshot is old enough.
+    const doc = parseTabsDocument(contents);
+    const history = doc && recordLayout(layoutHistoryRef.current, doc, Date.now());
+    if (history) writeLayoutHistory(history);
+  }, [writeLayoutHistory]);
   useEffect(() => {
     if (!startupDone || explicitLaunch.current) return;
     if (!restoreTabs) {
@@ -2143,6 +2180,25 @@ function AppContent() {
     if (renamed) writeTabSets(renamed);
     else setNotice(t("app.tabSets.nameTaken", { name }));
   };
+  /** Adds a past layout's tabs after the open ones and shows the first of them; nothing is closed. */
+  const openLayoutSnapshot = async (snapshot: LayoutSnapshot) => {
+    setModal(null);
+    if ((await openTabsDocument(snapshot.tabs, true)) === 0) setNotice(t("app.layoutHistory.nothingLeft"));
+  };
+  const summarizeSnapshot = (snapshot: LayoutSnapshot) =>
+    summarizeLayout(snapshot.tabs, (id) => sessions.library.sessions.find((s) => s.id === id)?.name ?? null);
+  const deleteLayoutSnapshot = async (snapshot: LayoutSnapshot) => {
+    const message = t("app.layoutHistory.confirmDelete", { time: snapshotTime(snapshot.at) });
+    if (await dialogs.confirm({ message, confirmLabel: t("common.delete"), danger: true })) {
+      writeLayoutHistory(removeLayoutSnapshot(layoutHistoryRef.current, snapshot.at), (e) => setNotice(String(e)));
+    }
+  };
+  const clearLayoutHistory = async () => {
+    const message = t("app.layoutHistory.confirmClear");
+    if (await dialogs.confirm({ message, confirmLabel: t("app.layoutHistory.clearButton"), danger: true })) {
+      writeLayoutHistory([], (e) => setNotice(String(e)));
+    }
+  };
   const deleteTabSet = async (set: TabSet) => {
     const message = t("app.tabSets.confirmDelete", { name: set.name });
     if (await dialogs.confirm({ message, confirmLabel: t("common.delete"), danger: true })) {
@@ -2185,6 +2241,12 @@ function AppContent() {
     { id: "playRecording", group: "actions" as const, label: t("terminal.player.open"), run: () => void playRecording() },
     { id: "saveTabSet", group: "actions" as const, label: t("app.tabSets.saveAs"), run: () => void saveTabSet() },
     { id: "tabSets", group: "actions" as const, label: t("app.tabSets.menu"), run: () => setModal({ kind: "tabSets" }) },
+    {
+      id: "layoutHistory",
+      group: "actions" as const,
+      label: t("app.layoutHistory.menu"),
+      run: () => setModal({ kind: "layoutHistory" }),
+    },
     ...settings.popupCommands.map((entry, i) => ({
       id: `popup:${i}`,
       group: "actions" as const,
@@ -2293,6 +2355,7 @@ function AppContent() {
     openShared: { label: t("share.view.open"), icon: Link, onSelect: () => setModal({ kind: "openShared" }) },
     playRecording: { label: t("terminal.player.open"), icon: Film, onSelect: () => void playRecording() },
     tabSets: { label: t("app.tabSets.menu"), icon: Layers, onSelect: () => setModal({ kind: "tabSets" }) },
+    layoutHistory: { label: t("app.layoutHistory.menu"), icon: History, onSelect: () => setModal({ kind: "layoutHistory" }) },
     keyGen: {
       label: t("app.tools.keyGenerator"),
       icon: KeySquare,
@@ -3231,6 +3294,16 @@ function AppContent() {
           onOpen={(set) => void openTabSet(set)}
           onRename={(set) => void renameTabSetAsked(set)}
           onDelete={(set) => void deleteTabSet(set)}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal?.kind === "layoutHistory" && (
+        <LayoutHistoryDialog
+          snapshots={layoutHistory}
+          summarize={summarizeSnapshot}
+          onOpen={(snapshot) => void openLayoutSnapshot(snapshot)}
+          onDelete={(snapshot) => void deleteLayoutSnapshot(snapshot)}
+          onClear={() => void clearLayoutHistory()}
           onClose={() => setModal(null)}
         />
       )}

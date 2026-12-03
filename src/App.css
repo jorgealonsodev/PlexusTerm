@@ -533,6 +533,15 @@ textarea::placeholder {
   white-space: nowrap;
 }
 
+/* The layout history: what each snapshot holds, cut short when it does not fit. */
+.layout-history__summary {
+  flex: 2;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .app-dialog__message {
   display: flex;
   flex-direction: column;

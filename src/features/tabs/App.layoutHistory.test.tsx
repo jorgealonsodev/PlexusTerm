@@ -1,0 +1,171 @@
+// @vitest-environment jsdom
+import { useEffect } from "react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import App from "../../App";
+import { DEFAULT_SETTINGS } from "../settings/settings";
+import type { SessionTarget } from "../sessions/types";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
+/** Stands in for xterm: a terminal whose session starts at once. */
+vi.mock("../terminal/TerminalView", () => ({
+  TerminalView: function StubTerminal({ target, onSession }: { target: SessionTarget; onSession?: (id: number | null) => void }) {
+    useEffect(() => {
+      onSession?.(5);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+    return <div data-testid="terminal" data-target={JSON.stringify(target)} />;
+  },
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockImplementation(async () => null);
+});
+
+const settle = (ms = 20) => act(() => new Promise((resolve) => setTimeout(resolve, ms)));
+
+const prod = { id: "s1", name: "Prod", folder: "", host: "prod.example", port: 22, username: "ops", auth: { method: "agent" } };
+const prodTab = { source: { sessionId: "s1" }, layout: { kind: "pane", id: "pane-3" }, focused: "pane-3", panes: {}, group: { name: "Servers", color: "#ef4444" } };
+const fishTab = {
+  source: { target: { type: "local", program: "/usr/bin/fish" } },
+  layout: { kind: "pane", id: "pane-1" },
+  focused: "pane-1",
+  panes: { "pane-1": { cwd: "/home/me/repo" } },
+};
+const OLD = Date.UTC(2026, 0, 2, 9, 30);
+const NEW = Date.UTC(2026, 0, 3, 18, 45);
+const snapshot = (at: number, tabs: object[]) => ({ at, tabs: { version: 1, active: 0, tabs } });
+const historyFile = (...snapshots: object[]) => JSON.stringify({ version: 1, snapshots });
+const when = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+
+function renderApp(history: string | null | Error) {
+  vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+    if (cmd === "settings_load") return JSON.stringify(DEFAULT_SETTINGS);
+    if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions: [prod] });
+    if (cmd === "layout_history_load") {
+      if (history instanceof Error) throw history;
+      return history;
+    }
+    return cmd.endsWith("_list") ? [] : null;
+  });
+  render(<App />);
+}
+const start = async (history: string | null | Error = null) => {
+  renderApp(history);
+  await settle();
+  await settle();
+};
+
+const tabs = () => within(document.querySelector<HTMLElement>(".tabbar")!).getAllByRole("tab");
+const targets = () => screen.queryAllByTestId("terminal").map((t) => JSON.parse(t.dataset.target!));
+const written = (cmd: string) =>
+  vi
+    .mocked(invoke)
+    .mock.calls.filter(([c]) => c === cmd)
+    .map(([, args]) => (args as { contents: string }).contents);
+const lastHistory = () => JSON.parse(written("layout_history_save").slice(-1)[0]).snapshots;
+
+const openHistory = async () => {
+  fireEvent.click(screen.getByRole("button", { name: "More" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Layout history…" }));
+  return screen.findByRole("dialog", { name: "Layout history" });
+};
+const confirm = async (button: string) => {
+  fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: button }));
+  await settle();
+};
+
+describe("Recording the layout history", () => {
+  it("takes a snapshot when tabs.json is saved, holding what tabs.json holds", async () => {
+    await start();
+    await settle(700);
+    const [tabsJson] = written("tabs_state_save");
+    expect(JSON.parse(tabsJson).tabs).toHaveLength(1);
+    expect(lastHistory()).toHaveLength(1);
+    expect(lastHistory()[0].tabs).toEqual(JSON.parse(tabsJson));
+  });
+
+  it("writes nothing over a history file that could not be read", async () => {
+    await start(new Error("denied"));
+    await settle(700);
+    expect(written("tabs_state_save")).toHaveLength(1);
+    expect(written("layout_history_save")).toEqual([]);
+  });
+});
+
+describe("Layout history dialog", () => {
+  it("lists the snapshots newest first, with their time, tab count, groups and titles", async () => {
+    await start(historyFile(snapshot(OLD, [fishTab]), snapshot(NEW, [fishTab, prodTab])));
+    const items = within(await openHistory()).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(items[0].textContent).toContain(when(NEW));
+    expect(items[0].textContent).toContain("2 tabs");
+    expect(items[0].textContent).toContain("Servers");
+    expect(items[0].textContent).toContain("fish");
+    expect(items[0].textContent).toContain("Prod");
+    expect(items[1].textContent).toContain(when(OLD));
+    expect(items[1].textContent).toContain("1 tab");
+  });
+
+  it("opens a snapshot by adding its tabs, closing none", async () => {
+    await start(historyFile(snapshot(NEW, [fishTab, prodTab])));
+    const dialog = await openHistory();
+    fireEvent.click(within(dialog).getByRole("button", { name: `Open the layout from ${when(NEW)}` }));
+    await settle();
+    await settle();
+    expect(tabs()).toHaveLength(3);
+    expect(tabs()[1].getAttribute("aria-selected")).toBe("true");
+    expect(targets()).toEqual([
+      { type: "local" },
+      { type: "local", program: "/usr/bin/fish", cwd: "/home/me/repo" },
+      { type: "ssh", host: "prod.example", port: 22, username: "ops", auth: { method: "agent" } },
+    ]);
+  });
+
+  it("is offered by the command palette", async () => {
+    await start(historyFile(snapshot(NEW, [fishTab])));
+    act(() => void fireEvent.keyDown(window, { key: "P", ctrlKey: true, shiftKey: true }));
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "layout history" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("dialog", { name: "Layout history" })).toBeTruthy();
+  });
+
+  it("deletes one snapshot once confirmed", async () => {
+    await start(historyFile(snapshot(OLD, [fishTab]), snapshot(NEW, [prodTab])));
+    await settle(700);
+    const dialog = await openHistory();
+    const before = written("layout_history_save").length;
+    fireEvent.click(within(dialog).getByRole("button", { name: `Delete the layout from ${when(OLD)}` }));
+    await confirm("Cancel");
+    expect(written("layout_history_save")).toHaveLength(before);
+    fireEvent.click(within(dialog).getByRole("button", { name: `Delete the layout from ${when(OLD)}` }));
+    await confirm("Delete");
+    expect(lastHistory().map((s: { at: number }) => s.at)).not.toContain(OLD);
+    expect(lastHistory().map((s: { at: number }) => s.at)).toContain(NEW);
+    expect(within(dialog).getAllByRole("listitem").length).toBe(lastHistory().length);
+  });
+
+  it("clears the history once confirmed", async () => {
+    await start(historyFile(snapshot(OLD, [fishTab]), snapshot(NEW, [prodTab])));
+    const dialog = await openHistory();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Clear history…" }));
+    await confirm("Clear");
+    expect(lastHistory()).toEqual([]);
+    expect(within(dialog).getByText("No layout snapshots yet.")).toBeTruthy();
+    expect(tabs()).toHaveLength(1);
+  });
+
+  it("leaves Tab sets… in the More menu, opening its own dialog", async () => {
+    await start();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Tab sets…" }));
+    expect(await screen.findByRole("dialog", { name: "Tab sets" })).toBeTruthy();
+  });
+});
