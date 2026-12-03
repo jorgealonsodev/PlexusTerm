@@ -4,8 +4,32 @@
  * the shell's prompt comes back after it, unless it was turned on by hand.
  */
 
-/** The commands that turn DEV mode on, as Settings → Terminal lists them by default. */
-export const DEFAULT_DEV_COMMANDS: readonly string[] = ["claude", "codex", "agy", "opencode", "pi", "gentle-shell"];
+/**
+ * The commands that turn DEV mode on, as Settings → Terminal lists them by default (S15): the AI
+ * command-line tools herdr recognises whose names are not common words.
+ */
+export const DEFAULT_DEV_COMMANDS: readonly string[] = [
+  "claude",
+  "codex",
+  "agy",
+  "opencode",
+  "pi",
+  "gentle-shell",
+  "gemini",
+  "copilot",
+  "cursor-agent",
+  "amp",
+  "qwen",
+  "droid",
+  "kimi",
+  "grok",
+  "cline",
+  "kilo",
+  "kiro-cli",
+];
+
+/** The defaults before S15: a saved list equal to them was never changed, so it gets the new ones. */
+const PREVIOUS_DEFAULTS: readonly string[] = ["claude", "codex", "agy", "opencode", "pi", "gentle-shell"];
 
 export const MAX_DEV_COMMANDS = 50;
 const MAX_DEV_COMMAND_LENGTH = 64;
@@ -22,7 +46,8 @@ export function cleanDevCommands(value: unknown): string[] {
     names.push(name);
     if (names.length === MAX_DEV_COMMANDS) break;
   }
-  return names;
+  const unchanged = names.length === PREVIOUS_DEFAULTS.length && names.every((name, i) => name === PREVIOUS_DEFAULTS[i]);
+  return unchanged ? [...DEFAULT_DEV_COMMANDS] : names;
 }
 
 /**
@@ -51,7 +76,15 @@ export function cliOfCommand(command: string, commands: readonly string[]): stri
 }
 
 /** Titles some CLIs give their terminal, by command. */
-const TITLE_NAMES: Record<string, string> = { "claude code": "claude", antigravity: "agy", "π": "pi" };
+const TITLE_NAMES: Record<string, string> = {
+  "claude code": "claude",
+  antigravity: "agy",
+  "π": "pi",
+  "github copilot": "copilot",
+  "cursor agent": "cursor-agent",
+  "qwen code": "qwen",
+  "kiro": "kiro-cli",
+};
 
 /**
  * The listed CLI a terminal title names, or null: the title starts with the command (after a

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { EXAMPLE_RULE } from "../terminal/highlightRules";
+import { DEFAULT_DEV_COMMANDS } from "../devmode/devMode";
 import { stepTabColumnFontSize, cleanShareUrl, CURSOR_SHAPES, DEFAULT_FONT_FAMILY, DEFAULT_SETTINGS, focusBorderCss, FONT_WEIGHTS,
   FILE_LIST_REFRESH_SECONDS, LINE_HEIGHTS, parseSettings, serializeSettings, stepChatFontSize, stepFontSize } from "./settings";
 
@@ -106,7 +107,7 @@ describe("parseSettings", () => {
       viewerFontSize: 13,
       explorerFontSize: 13,
       tabColumnFontSize: 13,
-      devCommands: ["claude", "codex", "agy", "opencode", "pi", "gentle-shell"],
+      devCommands: [...DEFAULT_DEV_COMMANDS],
       tabColumnWidth: null,
       devTabsLayout: "column",
       devColumnCollapsed: false,
@@ -264,7 +265,7 @@ describe("parseSettings", () => {
       viewerFontSize: 13,
       explorerFontSize: 13,
       tabColumnFontSize: 13,
-      devCommands: ["claude", "codex", "agy", "opencode", "pi", "gentle-shell"],
+      devCommands: [...DEFAULT_DEV_COMMANDS],
       tabColumnWidth: null,
       devTabsLayout: "column",
       devColumnCollapsed: false,
@@ -653,7 +654,7 @@ describe("language setting", () => {
 
 describe("DEV mode commands setting (S10)", () => {
   it("lists the known AI CLIs by default and keeps an edited list, even an empty one", () => {
-    expect(parseSettings(null).devCommands).toEqual(["claude", "codex", "agy", "opencode", "pi", "gentle-shell"]);
+    expect(parseSettings(null).devCommands).toEqual([...DEFAULT_DEV_COMMANDS]);
     expect(parseSettings(JSON.stringify({ devCommands: ["aider", " claude ", "bad name"] })).devCommands).toEqual([
       "aider",
       "claude",
