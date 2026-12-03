@@ -25,7 +25,7 @@ export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onDelete, on
   const [viewed, setViewed] = useState<number | null>(null);
   return (
     <div className="overlay" onKeyDown={(e) => e.key === "Escape" && onClose()}>
-      <div className="dialog tab-sets" role="dialog" aria-labelledby="layout-history-title">
+      <div className="dialog tab-sets layout-history" role="dialog" aria-labelledby="layout-history-title">
         <h2 id="layout-history-title">{t("app.layoutHistory.title")}</h2>
         <p className="muted">{t("app.layoutHistory.help")}</p>
         {snapshots.length === 0 ? (
@@ -73,17 +73,28 @@ export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onDelete, on
                   </button>
                   {open && (
                     <ul className="layout-history__tabs" aria-label={t("app.layoutHistory.tabsOf", { time })}>
-                      {tabDetails.map((tab, i) => (
-                        <li key={i}>
-                          {[
-                            tab.title ?? t("app.layoutHistory.deletedSession"),
-                            ...(tab.group ? [tab.group] : []),
-                            ...tab.folders,
-                            ...(tab.panes > 1 ? [t("app.layoutHistory.panes", { count: tab.panes })] : []),
-                            ...(tab.cli ? [tab.cli] : []),
-                          ].join(" · ")}
-                        </li>
-                      ))}
+                      {tabDetails.map((tab, i) => {
+                        const title = tab.title ?? t("app.layoutHistory.deletedSession");
+                        // A folder the title already shows (a shell's "user@host: folder") is not repeated.
+                        const more = [
+                          ...(tab.group ? [tab.group] : []),
+                          ...tab.folders.filter((folder) => !title.includes(folder)),
+                          ...(tab.panes > 1 ? [t("app.layoutHistory.panes", { count: tab.panes })] : []),
+                          ...(tab.cli ? [tab.cli] : []),
+                        ].join(" · ");
+                        return (
+                          <li key={i}>
+                            <span className="layout-history__tab-title" title={title}>
+                              {title}
+                            </span>
+                            {more && (
+                              <span className="muted layout-history__tab-more" title={more}>
+                                {more}
+                              </span>
+                            )}
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </li>

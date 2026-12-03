@@ -542,13 +542,51 @@ textarea::placeholder {
   white-space: nowrap;
 }
 
+.dialog.layout-history {
+  width: min(760px, 96vw);
+  height: min(620px, calc(100vh - 32px));
+}
+
+/* The list takes whatever height the dialog has, so making the dialog taller shows more. */
+.layout-history .tab-sets__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+
+.layout-history .tab-sets__item {
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+  padding: 6px 0;
+}
+
 .layout-history__tabs {
   flex-basis: 100%;
-  margin: 4px 0 2px;
-  padding-left: 18px;
-  font-size: 0.9em;
-  color: var(--muted, inherit);
-  overflow-wrap: anywhere;
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg, rgb(0 0 0 / 0.15));
+  border-radius: 6px;
+}
+
+.layout-history__tabs > li {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.layout-history__tab-title,
+.layout-history__tab-more {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.layout-history__tab-more {
+  font-size: 0.85em;
 }
 
 

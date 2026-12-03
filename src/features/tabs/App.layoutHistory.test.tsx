@@ -122,14 +122,19 @@ describe("Layout history dialog", () => {
 
   it("shows a snapshot's tabs with their titles before opening it, and hides them again", async () => {
     const titled = { ...fishTab, title: "✳ Fix the build", dev: { pane: "pane-1", cli: "claude" } };
-    await start(historyFile(snapshot(NEW, [titled, prodTab])));
+    // A shell's title usually holds its folder already: it is not repeated below it.
+    const shell = { ...fishTab, title: "me@host: /home/me/repo" };
+    await start(historyFile(snapshot(NEW, [titled, prodTab, shell])));
     const dialog = await openHistory();
     const view = within(dialog).getByRole("button", { name: `Show the tabs of the layout from ${when(NEW)}` });
     expect(view.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(view);
     expect(view.getAttribute("aria-expanded")).toBe("true");
     const tabs = within(within(dialog).getByRole("list", { name: `Tabs of the layout from ${when(NEW)}` })).getAllByRole("listitem");
-    expect(tabs.map((t) => t.textContent)).toEqual(["✳ Fix the build · /home/me/repo · claude", "Prod · Servers"]);
+    // Each tab on its own line: its title, then what else it had.
+    const lines = tabs.map((t) => Array.from(t.children, (part) => part.textContent));
+    expect(lines).toEqual([["✳ Fix the build", "/home/me/repo · claude"], ["Prod", "Servers"], ["me@host: /home/me/repo"]]);
+    expect(tabs[0].children[0].getAttribute("title")).toBe("✳ Fix the build");
     fireEvent.click(view);
     expect(within(dialog).queryByRole("list", { name: `Tabs of the layout from ${when(NEW)}` })).toBeNull();
     // Nothing was opened.

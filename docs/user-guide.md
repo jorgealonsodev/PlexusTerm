@@ -378,6 +378,10 @@ The SFTP browser and **Follow terminal folder** use the focused pane of the acti
 
 Unlike macros, which type into the current terminal, a popup command never writes to your terminals.
 
+## Dialog size
+
+Every dialog (Settings, the layout history, tab sets, the session editor and the rest) can be made bigger or smaller by dragging any of its four corners: the pointer turns into a resize arrow over a corner. The dialog stays centred, so it grows on both sides; it never gets bigger than the window, and what no longer fits scrolls. The size lasts until the dialog is closed.
+
 ## Window title
 
 The window's title bar names what you are working on: `<tab title> — <repository> · PlexusTerm`.

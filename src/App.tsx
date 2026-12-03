@@ -27,6 +27,7 @@ import type { AppKey } from "./i18n/catalogs";
 import { forgetChatsExcept } from "./features/ai/chatMemory";
 import { PaneCloseButton } from "./features/panes/PaneCloseButton";
 import { DialogProvider, useDialogs } from "./features/dialogs/DialogProvider";
+import { installDialogResize } from "./features/dialogs/dialogResize";
 import { EditUploads } from "./features/sftp/EditUploads";
 import { writeText } from "./features/terminal/clipboard";
 import { PaneGrid } from "./features/panes/PaneGrid";
@@ -387,6 +388,8 @@ function AppContent() {
   const restoredScreens = useRef(new Map<string, string>());
   /** How each terminal pane lets its session go to another window, by pane id. */
   const paneDetachers = useRef(new Map<string, PaneDetach>());
+  // Every dialog grows or shrinks by dragging any of its corners.
+  useEffect(() => installDialogResize(document), []);
   useEffect(() => {
     if (!terminalSettings.loaded || started.current) return;
     started.current = true;
