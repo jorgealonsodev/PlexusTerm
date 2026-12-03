@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { assignResumes, canResume, resumeCommand } from "./agentResume";
+import { assignResumes, canResume, resumeCommand, runningSlot } from "./agentResume";
 
 describe("resumeCommand", () => {
   it("resumes a Claude Code conversation by id, else the folder's latest one", () => {
@@ -47,6 +47,17 @@ describe("assignResumes", () => {
         ["a", "claude --continue"],
         ["c", "codex resume --last"],
         ["e", "claude --continue"],
+      ]),
+    );
+  });
+
+  it("leaves a tab as a shell when its CLI already runs in its folder in an open tab, so two never share a conversation", () => {
+    const ids = new Map([["/src/app", ["new", "old"]]]);
+    const running = new Set([runningSlot("claude", "/src/app")]);
+    expect(assignResumes([claude("a"), claude("b", "/src/other"), { key: "c", cli: "codex", folder: "/src/app" }], ids, running)).toEqual(
+      new Map([
+        ["b", "claude --continue"],
+        ["c", "codex resume --last"],
       ]),
     );
   });

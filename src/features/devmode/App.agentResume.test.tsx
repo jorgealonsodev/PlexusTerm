@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -59,11 +59,12 @@ const devTab = (pane: string, cwd: string, cli: string | null) => ({
 });
 
 let sessionsAsked: unknown[] = [];
-async function start(tabs: object[], settings: object = {}, claudeIds: Record<string, string[]> = {}) {
+async function start(tabs: object[], settings: object = {}, claudeIds: Record<string, string[]> = {}, tabSets: object[] = []) {
   vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, ...settings });
     if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions: [] });
     if (cmd === "tabs_state_load") return JSON.stringify({ version: 1, active: 0, tabs });
+    if (cmd === "tab_sets_load") return JSON.stringify({ version: 1, sets: tabSets });
     if (cmd === "agent_sessions") {
       sessionsAsked.push(args);
       const { cli, cwd } = args as { cli: string; cwd: string };
@@ -111,5 +112,23 @@ describe("resuming AI conversations when tabs are restored", () => {
     await start([devTab("pane-1", "/src/app", "claude")], { devResumeAgents: false }, { "/src/app": ["c1"] });
     expect(ran()).toEqual([[]]);
     expect(sessionsAsked).toEqual([]);
+  });
+
+  it("leaves alone a tab set's Claude Code tab whose folder already runs Claude Code in an open tab", async () => {
+    const set = (cwd: string) => ({ name: cwd, tabs: { version: 1, active: 0, tabs: [devTab("pane-1", cwd, "claude")] } });
+    await start([devTab("pane-1", "/src/app", "claude")], {}, { "/src/app": ["c2", "c1"], "/src/web": ["w1"] }, [set("/src/app"), set("/src/web")]);
+    expect(ran()).toEqual([["claude --resume c2"]]);
+    const open = async (name: string) => {
+      fireEvent.click(screen.getByRole("button", { name: "More" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Tab sets…" }));
+      const manager = await screen.findByRole("dialog", { name: "Tab sets" });
+      fireEvent.click(within(manager).getByRole("button", { name: `Open the tab set “${name}”` }));
+      await settle();
+      await settle(1700);
+    };
+    await open("/src/app");
+    // Another folder still resumes.
+    await open("/src/web");
+    expect(ran()).toEqual([["claude --resume c2"], [], ["claude --resume w1"]]);
   });
 });

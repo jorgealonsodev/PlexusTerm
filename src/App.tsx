@@ -203,7 +203,7 @@ import { cliName } from "./features/devmode/CliIcon";
 import { withDefaultCommands } from "./features/devmode/devMode";
 import { playAgentSound, type AgentSound } from "./features/notifications/agentSounds";
 import { basename } from "./features/local/localPath";
-import { assignResumes, canResume, LISTED_CLIS } from "./features/devmode/agentResume";
+import { assignResumes, canResume, LISTED_CLIS, runningSlot } from "./features/devmode/agentResume";
 import { cleanGroupName, findGroup, MAX_GROUP_NAME, nextGroupColor, sameGroup } from "./features/tabs/tabGroups";
 import { parseWorkspaceFile } from "./features/files/workspaceFile";
 import { addRecentFolder, loadRecentFolders, loadRecentWorkspaces, saveRecentFolders, saveRecentWorkspaces } from "./features/devmode/recentFolders";
@@ -1283,7 +1283,24 @@ function AppContent() {
           }),
         ),
       );
-      for (const [pane, command] of assignResumes(entries, ids)) pendingResume.current.set(pane, command);
+      // Tabs added to open ones (a tab set, the layout history) leave a CLI that already runs in its
+      // folder alone: resuming it again would put two of them in one conversation.
+      // A pane PlexusTerm resumed a CLI in counts until the tab learns it from its shell.
+      const openPanes = new Set(stateRef.current.tabs.flatMap((tab) => paneIds(tab.layout)));
+      const running = new Set([
+        ...stateRef.current.tabs.flatMap((tab) => {
+          const open = dev.state[tab.key];
+          const folder = open && ((open.pane !== null ? paneMeta[open.pane]?.cwd : null) ?? open.folder ?? open.root);
+          return open?.cli && folder ? [runningSlot(open.cli, folder)] : [];
+        }),
+        ...[...resumedSlots.current].flatMap(([pane, slot]) => (openPanes.has(pane) ? [slot] : [])),
+      ]);
+      const byPane = new Map(entries.map((entry) => [entry.key, entry]));
+      for (const [pane, command] of assignResumes(entries, ids, running)) {
+        pendingResume.current.set(pane, command);
+        const entry = byPane.get(pane)!;
+        resumedSlots.current.set(pane, runningSlot(entry.cli, entry.folder));
+      }
     }
     const added = plan.dev.filter((d) => d.folders.length > 0);
     if (added.length) setWorkspaceFolders((prev) => ({ ...prev, ...Object.fromEntries(added.map((d) => [d.key, d.folders])) }));
@@ -1917,6 +1934,8 @@ function AppContent() {
   const pendingCd = useRef(new Map<string, string>());
   /** Restored DEV panes and the command that resumes their AI CLI's conversation once ready. */
   const pendingResume = useRef(new Map<string, string>());
+  /** The CLI (and folder, see runningSlot) PlexusTerm resumed in each pane, by pane id. */
+  const resumedSlots = useRef(new Map<string, string>());
   /**
    * Runs a pending `cd`, then a pending resume command, in a pane whose session just started, once
    * its shell is ready: when what it prints at login (banner, prompt) has gone quiet, or soon if it

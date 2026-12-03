@@ -36,18 +36,28 @@ export interface ResumeEntry {
   folder: string;
 }
 
+/** A CLI running in a folder, as `assignResumes` takes it in `running`. */
+export const runningSlot = (cli: string, folder: string) => `${cli}\n${folder}`;
+
 /**
  * The resume command of each entry, by key. `ids` holds the conversations of each folder, newest
  * first, for the CLIs in LISTED_CLIS: the entries of a folder take them in order, and one left
  * without stays a shell. For the other CLIs, or a folder with no known conversation, only the
  * first entry of a CLI in a folder continues the latest one: two tabs never resume the same.
+ * An entry whose CLI already runs in its folder in an open tab (`running`, see `runningSlot`) stays
+ * a shell: it would resume that tab's conversation too.
  */
-export function assignResumes(entries: readonly ResumeEntry[], ids: ReadonlyMap<string, readonly string[]>): Map<string, string> {
+export function assignResumes(
+  entries: readonly ResumeEntry[],
+  ids: ReadonlyMap<string, readonly string[]>,
+  running: ReadonlySet<string> = new Set(),
+): Map<string, string> {
   const commands = new Map<string, string>();
   const taken = new Map<string, number>();
   for (const { key, cli, folder } of entries) {
     if (!canResume(cli)) continue;
-    const slot = `${cli}\n${folder}`;
+    const slot = runningSlot(cli, folder);
+    if (running.has(slot)) continue;
     const n = taken.get(slot) ?? 0;
     taken.set(slot, n + 1);
     const known = LISTED_CLIS.includes(cli) ? (ids.get(folder) ?? []) : [];
