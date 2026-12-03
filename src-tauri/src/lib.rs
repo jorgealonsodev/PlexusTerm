@@ -515,6 +515,64 @@ async fn git_branches(path: String) -> git::Branches {
         .unwrap_or_default()
 }
 
+/// The worktrees of the repository of a local folder, the main one first (empty outside one).
+#[tauri::command]
+async fn git_worktrees(path: String) -> Vec<git::Worktree> {
+    tauri::async_runtime::spawn_blocking(move || git::worktrees_of(std::path::Path::new(&path)))
+        .await
+        .unwrap_or_default()
+}
+
+/// The folder a new worktree for `branch` gets by default, next to the repository of a local folder.
+#[tauri::command]
+async fn git_worktree_default_path(path: String, branch: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let main = git::worktrees_of(std::path::Path::new(&path))
+            .into_iter()
+            .next()?;
+        git::default_worktree_path(std::path::Path::new(&main.path), &branch)
+            .map(|p| p.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Creates a worktree for `branch` (a new branch from `HEAD` when it does not exist) at `target`
+/// (the default folder when empty); its folder.
+#[tauri::command]
+async fn git_worktree_add(
+    path: String,
+    branch: String,
+    target: Option<String>,
+) -> Result<String, git::WorktreeError> {
+    diaglog::info(&format!("git worktree add {branch} from {path}"));
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        git::add_worktree(std::path::Path::new(&path), &branch, target.as_deref())
+    })
+    .await
+    .map_err(|e| git::WorktreeError::Failed(e.to_string()))?;
+    if let Err(e) = &result {
+        diaglog::warn(&format!("git worktree add failed: {e:?}"));
+    }
+    result
+}
+
+/// Removes a worktree (never the main one; with uncommitted changes only when `force`); its branch stays.
+#[tauri::command]
+async fn git_worktree_remove(
+    path: String,
+    worktree: String,
+    force: bool,
+) -> Result<(), git::WorktreeError> {
+    diaglog::info(&format!("git worktree remove {worktree} (force: {force})"));
+    tauri::async_runtime::spawn_blocking(move || {
+        git::remove_worktree(std::path::Path::new(&path), &worktree, force)
+    })
+    .await
+    .map_err(|e| git::WorktreeError::Failed(e.to_string()))?
+}
+
 /// Switches the repository of a local folder to `branch` with `git switch`; git's message when it refuses.
 #[tauri::command]
 async fn git_switch(path: String, branch: String) -> Result<(), String> {
@@ -1476,6 +1534,10 @@ pub fn run() {
             diag::diag_latency_log,
             git_branches,
             git_switch,
+            git_worktrees,
+            git_worktree_default_path,
+            git_worktree_add,
+            git_worktree_remove,
             diaglog::diag_log_configure,
             diaglog::diag_log_default_dir,
             diaglog::diag_heartbeat,

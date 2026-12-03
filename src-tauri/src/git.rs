@@ -7,6 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
+mod worktrees;
+pub use worktrees::{
+    Worktree, WorktreeError, add_worktree, default_worktree_path, remove_worktree, worktrees_of,
+};
+
 /// `HEAD` is one short line; anything longer is not a `HEAD` file.
 const MAX_HEAD_BYTES: u64 = 4096;
 /// Longest branch name shown.
@@ -457,9 +462,16 @@ pub fn switch_branch(folder: &Path, branch: &str) -> Result<(), String> {
     if branch.starts_with('-') || !known.local.iter().chain(&known.remote).any(|b| b == branch) {
         return Err(format!("{branch}: not a branch of this repository"));
     }
+    git_action(folder, &["switch", branch])
+}
+
+/// Runs `git -c core.fsmonitor=false <args>` in the local `folder` for a change the user asked
+/// for (no prompt for credentials, nothing on stdin); git's message when it fails.
+fn git_action(folder: &Path, args: &[&str]) -> Result<(), String> {
     let mut command = std::process::Command::new("git");
     command
-        .args(["-c", "core.fsmonitor=false", "switch", branch])
+        .args(["-c", "core.fsmonitor=false"])
+        .args(args)
         .current_dir(folder)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null());
@@ -475,7 +487,7 @@ pub fn switch_branch(folder: &Path, branch: &str) -> Result<(), String> {
     }
     let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(if message.is_empty() {
-        format!("git switch {branch} failed")
+        format!("git {} failed", args.join(" "))
     } else {
         message
     })
@@ -645,7 +657,7 @@ mod status_tests {
     use std::fs;
     use std::process::Command;
 
-    fn has_git() -> bool {
+    pub(super) fn has_git() -> bool {
         Command::new("git")
             .arg("--version")
             .output()
@@ -653,7 +665,7 @@ mod status_tests {
     }
 
     /// Runs git in `dir` without the user's or system's configuration.
-    fn git(dir: &Path, args: &[&str]) {
+    pub(super) fn git(dir: &Path, args: &[&str]) {
         let out = Command::new("git")
             .args([
                 "-c",
@@ -679,7 +691,7 @@ mod status_tests {
     }
 
     /// A repository with `a.txt`, `src/lib.rs` and `src/deep/x.rs` committed.
-    fn repo() -> tempfile::TempDir {
+    pub(super) fn repo() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         git(p, &["init", "-q"]);
@@ -900,7 +912,10 @@ mod status_tests {
         let dir = repo();
         let p = dir.path();
         fs::write(p.join("src/lib.rs"), "changed\n").unwrap();
-        assert_eq!(head_text_of(&p.join("src/lib.rs")).as_deref(), Some("lib\n"));
+        assert_eq!(
+            head_text_of(&p.join("src/lib.rs")).as_deref(),
+            Some("lib\n")
+        );
         assert_eq!(head_text_of(&p.join("a.txt")).as_deref(), Some("a\n"));
         // Not committed: untracked, outside a repository, or no file at all.
         fs::write(p.join("src/new.rs"), "new\n").unwrap();
