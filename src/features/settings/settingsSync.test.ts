@@ -27,6 +27,12 @@ describe("settings sync", () => {
     expect(second.settings.localShell).toBeUndefined();
   });
 
+  it("never syncs saving what terminals showed: each computer turns it on itself", () => {
+    expect(LOCAL_SETTINGS.has("restoreScreens")).toBe(true);
+    const state = noteLocalSettings(withSettings({ restoreScreens: true }), emptySettingsSyncState, 100);
+    expect(state.settings.restoreScreens).toBeUndefined();
+  });
+
   it("keeps, for each setting, the change made last", () => {
     const local = withSettings({ fontSize: 18, theme: "catppuccin-mocha" });
     const state = stateOf({ fontSize: 18, theme: "catppuccin-mocha" }, 100);

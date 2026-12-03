@@ -106,3 +106,42 @@ describe("restoredScreenOutput", () => {
     expect(restoredScreenOutput("", "— restored —")).toBe("");
   });
 });
+
+describe("screens from a tampered screens.json", () => {
+  it("prints no control character but its own dimming, whatever escape the file holds", () => {
+    const evil = [
+      "a\x1b]52;c;U0VDUkVU\x07b",
+      "a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\b",
+      "\x1b]0;title\x07t",
+      "\x1bP+q\x1b\\d",
+      "\x1b_apc\x1b\\x",
+      "\x1b^pm\x1b\\x",
+      "\x1bXsos\x1b\\x",
+      "\x9b31m\x9d52;c;QQ\x07",
+      "\x1b\x1b[31m",
+      "secret\rOVER",
+      "abc\b\b\bxyz",
+      "\x1b]52;c;UNTERMINATED",
+      "\x1b\x9b2J",
+    ];
+    for (const text of evil) {
+      const body = restoredScreenOutput(text, "sep\x1b]0;x\x07").replace(/\x1b\[2m|\x1b\[0m/g, "").replace(/\r\n/g, "");
+      // eslint-disable-next-line no-control-regex
+      expect(body, JSON.stringify(text)).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/);
+    }
+  });
+
+  it("shows nothing when tabs.json differs even by a space", () => {
+    const tabs = '{"x":1}';
+    const doc = parseScreensDocument(JSON.stringify({ version: 1, tabs, panes: { p1: "hi" } }));
+    expect(Object.keys(screensFor(doc, `${tabs} `))).toEqual([]);
+  });
+
+  it("cuts a single line of several megabytes quickly", () => {
+    const start = performance.now();
+    const kept = capScreen("y".repeat(4_000_000));
+    expect(performance.now() - start).toBeLessThan(300);
+    expect(new TextEncoder().encode(kept).length).toBeLessThanOrEqual(SCREEN_MAX_BYTES);
+    expect(kept.length).toBeGreaterThan(SCREEN_MAX_BYTES - 4);
+  });
+});

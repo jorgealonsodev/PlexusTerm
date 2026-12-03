@@ -45,8 +45,13 @@ export function capScreen(text: string): string {
   let size = kept.reduce((sum, line) => sum + bytes(line) + 1, -1);
   while (kept.length > 1 && size > SCREEN_MAX_BYTES) size -= bytes(kept.shift()!) + 1;
   if (kept.length === 1 && size > SCREEN_MAX_BYTES) {
-    // One line longer than the cap: its end, cut on a character boundary.
-    const chars = Array.from(kept[0]);
+    // One line longer than the cap: its end, cut on a character boundary. Every character takes at
+    // least one byte, so only its last SCREEN_MAX_BYTES code units can be kept (a cut surrogate pair
+    // is dropped below).
+    const tail = kept[0].slice(-SCREEN_MAX_BYTES);
+    const whole = /^[\udc00-\udfff]/.test(tail) ? tail.slice(1) : tail;
+    const chars = Array.from(whole);
+    size = bytes(whole);
     let start = 0;
     while (size > SCREEN_MAX_BYTES) size -= bytes(chars[start++]);
     kept[0] = chars.slice(start).join("");

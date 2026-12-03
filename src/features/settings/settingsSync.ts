@@ -28,6 +28,8 @@ export const LOCAL_SETTINGS: ReadonlySet<string> = new Set<keyof TerminalSetting
   // System-wide shortcuts depend on each computer's desktop (and are unavailable on Wayland).
   "dropDownShortcut",
   "dropDownHeight",
+  // Terminal output saved on disk may hold secrets: only turned on where it is wanted.
+  "restoreScreens",
 ]);
 
 /** When a setting last changed, and its value as JSON. */
