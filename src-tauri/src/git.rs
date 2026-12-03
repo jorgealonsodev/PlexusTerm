@@ -47,6 +47,8 @@ pub struct RepoInfo {
     pub branch: String,
     /// Some file is changed, staged or untracked (ignored files do not count).
     pub dirty: bool,
+    /// How far the branch is from its upstream; `None` without one (or detached).
+    pub tracking: Option<Tracking>,
 }
 
 /// The repository holding `path` (a file or a folder), or `None` outside one or when its `HEAD`
@@ -62,6 +64,7 @@ pub fn repo_of(path: &Path) -> Option<RepoInfo> {
         root: root.to_string_lossy().into_owned(),
         branch,
         dirty,
+        tracking: tracking_of(root),
     })
 }
 
@@ -145,7 +148,8 @@ fn through_sh(script: &str) -> String {
 }
 
 /// The read-only command that prints the branch of the remote `folder` (or its short commit when
-/// detached), or nothing outside a repository or without git. It always ends with status 0, and
+/// detached), then, when the branch has an upstream, how far it is from it ([`TRACKING_ARGS`], on
+/// the server's refs: nothing is fetched); nothing outside a repository or without git. It always ends with status 0, and
 /// it runs through `sh` whatever the user's login shell is. `None` for a folder that cannot be
 /// passed safely.
 pub fn remote_command(folder: &str) -> Option<String> {
@@ -153,13 +157,14 @@ pub fn remote_command(folder: &str) -> Option<String> {
         return None;
     }
     let dir = quote(folder);
+    let tracking = TRACKING_ARGS.map(quote).join(" ");
     let script = format!(
-        "{{ git -C {dir} symbolic-ref --short -q HEAD || git -C {dir} rev-parse --short HEAD; }} 2>/dev/null; exit 0"
+        "{{ git -C {dir} symbolic-ref --short -q HEAD || git -C {dir} rev-parse --short HEAD; }} 2>/dev/null && git --no-optional-locks -C {dir} {tracking} 2>/dev/null; exit 0"
     );
     Some(through_sh(&script))
 }
 
-/// The branch printed by [`remote_command`], or `None` when it printed none.
+/// The branch printed by [`remote_command`] (its first line), or `None` when it printed none.
 pub fn parse_remote(output: &str) -> Option<String> {
     clean_name(output.lines().next()?.trim())
 }
@@ -481,6 +486,66 @@ pub fn switch_branch(folder: &Path, branch: &str) -> Result<(), String> {
     })
 }
 
+// ---------------------------------------------------------------------------------------------
+// How far the checked-out branch is from its upstream, shown next to the branch.
+// ---------------------------------------------------------------------------------------------
+
+/// Commits the checked-out branch has that its upstream lacks (`ahead`, not pushed yet) and the
+/// other way round (`behind`, not pulled yet), counted from the local refs: nothing is fetched, so
+/// `behind` is as of the last fetch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Tracking {
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+/// A folder's branch, with how far it is from its upstream (`None` without one, or detached).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BranchStatus {
+    pub branch: String,
+    pub tracking: Option<Tracking>,
+}
+
+/// The `git rev-list` arguments that print `<ahead>\t<behind>`; git fails without an upstream.
+const TRACKING_ARGS: [&str; 4] = ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"];
+
+/// [`Tracking`] from the `<ahead>\t<behind>` line of [`TRACKING_ARGS`], or `None` for anything else.
+pub fn parse_tracking(output: &str) -> Option<Tracking> {
+    let mut counts = output.trim().split('\t');
+    let ahead = counts.next()?.trim().parse().ok()?;
+    let behind = counts.next()?.trim().parse().ok()?;
+    counts
+        .next()
+        .is_none()
+        .then_some(Tracking { ahead, behind })
+}
+
+/// How far the branch checked out in the repository of the local `folder` is from its upstream;
+/// `None` outside a repository, without git, detached or without an upstream. One read-only git
+/// run on the local refs.
+pub fn tracking_of(folder: &Path) -> Option<Tracking> {
+    if !folder.is_dir() {
+        return None;
+    }
+    parse_tracking(&String::from_utf8_lossy(&run_git(folder, &TRACKING_ARGS)?))
+}
+
+/// The branch of the local `folder` ([`branch_of`]) and how far it is from its upstream.
+pub fn branch_status_of(folder: &Path) -> Option<BranchStatus> {
+    let branch = branch_of(folder)?;
+    Some(BranchStatus {
+        branch,
+        tracking: tracking_of(folder),
+    })
+}
+
+/// The branch and tracking printed by [`remote_command`], or `None` when it printed no branch.
+pub fn parse_remote_status(output: &str) -> Option<BranchStatus> {
+    let branch = parse_remote(output)?;
+    let tracking = output.lines().nth(1).and_then(parse_tracking);
+    Some(BranchStatus { branch, tracking })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,6 +773,7 @@ mod status_tests {
                 root: root.to_string_lossy().into_owned(),
                 branch: "feature".into(),
                 dirty: false,
+                tracking: None,
             }
         );
         assert_eq!(repo_of(&root.join("src")).unwrap().root, info.root);
@@ -900,7 +966,10 @@ mod status_tests {
         let dir = repo();
         let p = dir.path();
         fs::write(p.join("src/lib.rs"), "changed\n").unwrap();
-        assert_eq!(head_text_of(&p.join("src/lib.rs")).as_deref(), Some("lib\n"));
+        assert_eq!(
+            head_text_of(&p.join("src/lib.rs")).as_deref(),
+            Some("lib\n")
+        );
         assert_eq!(head_text_of(&p.join("a.txt")).as_deref(), Some("a\n"));
         // Not committed: untracked, outside a repository, or no file at all.
         fs::write(p.join("src/new.rs"), "new\n").unwrap();
@@ -1121,5 +1190,204 @@ mod status_tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(branches_of(dir.path()), Branches::default());
         assert!(switch_branch(dir.path(), "main").is_err());
+    }
+}
+
+#[cfg(test)]
+mod tracking_tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command;
+
+    fn has_git() -> bool {
+        Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    /// Runs git in `dir` without the user's or system's configuration.
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "init.defaultBranch=main",
+            ])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    fn commit(dir: &Path, name: &str) {
+        fs::write(dir.join(name), name).unwrap();
+        git(dir, &["add", name]);
+        git(dir, &["commit", "-q", "-m", name]);
+    }
+
+    /// A repository whose `main` has one commit and whose `feature` tracks `main`, two commits
+    /// ahead of it, while `main` gets one more: `feature` is 2 ahead and 1 behind.
+    fn diverged() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git(p, &["init", "-q"]);
+        commit(p, "a");
+        git(p, &["checkout", "-q", "-b", "feature", "--track", "main"]);
+        commit(p, "b");
+        commit(p, "c");
+        git(p, &["checkout", "-q", "main"]);
+        commit(p, "d");
+        git(p, &["checkout", "-q", "feature"]);
+        dir
+    }
+
+    #[test]
+    fn parses_the_ahead_and_behind_counts() {
+        let t = |ahead, behind| Some(Tracking { ahead, behind });
+        assert_eq!(parse_tracking("2\t1\n"), t(2, 1));
+        assert_eq!(parse_tracking("0\t0"), t(0, 0));
+        assert_eq!(parse_tracking("  5\t0  \n"), t(5, 0));
+        assert_eq!(parse_tracking(""), None);
+        assert_eq!(parse_tracking("\n"), None);
+        assert_eq!(parse_tracking("2"), None);
+        assert_eq!(parse_tracking("a\tb"), None);
+        assert_eq!(parse_tracking("-1\t2"), None);
+        assert_eq!(parse_tracking("1\t2\t3"), None);
+    }
+
+    #[test]
+    fn counts_the_commits_ahead_and_behind_the_upstream() {
+        if !has_git() {
+            return;
+        }
+        let dir = diverged();
+        let root = dir.path();
+        assert_eq!(
+            tracking_of(root),
+            Some(Tracking {
+                ahead: 2,
+                behind: 1
+            })
+        );
+        assert_eq!(
+            branch_status_of(root),
+            Some(BranchStatus {
+                branch: "feature".into(),
+                tracking: Some(Tracking {
+                    ahead: 2,
+                    behind: 1
+                }),
+            })
+        );
+        // `git_repo` (the Explorer's repository) carries the same counts.
+        assert_eq!(
+            repo_of(root).unwrap().tracking,
+            Some(Tracking {
+                ahead: 2,
+                behind: 1
+            })
+        );
+        // Level with the upstream: zero both ways, still an upstream.
+        git(root, &["reset", "-q", "--hard", "main"]);
+        assert_eq!(
+            tracking_of(root),
+            Some(Tracking {
+                ahead: 0,
+                behind: 0
+            })
+        );
+    }
+
+    #[test]
+    fn no_upstream_or_detached_has_no_counts_but_keeps_the_branch() {
+        if !has_git() {
+            return;
+        }
+        let dir = diverged();
+        let root = dir.path();
+        git(root, &["checkout", "-q", "main"]);
+        assert_eq!(tracking_of(root), None);
+        assert_eq!(
+            branch_status_of(root),
+            Some(BranchStatus {
+                branch: "main".into(),
+                tracking: None,
+            })
+        );
+        assert_eq!(repo_of(root).unwrap().tracking, None);
+        git(root, &["checkout", "-q", "--detach", "feature"]);
+        let status = branch_status_of(root).unwrap();
+        assert_eq!(status.branch.len(), 7);
+        assert_eq!(status.tracking, None);
+        // Outside a repository: nothing at all.
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(branch_status_of(plain.path()), None);
+        assert_eq!(tracking_of(plain.path()), None);
+    }
+
+    #[test]
+    fn parses_the_remote_branch_and_counts() {
+        assert_eq!(
+            parse_remote_status("main\n3\t0\n"),
+            Some(BranchStatus {
+                branch: "main".into(),
+                tracking: Some(Tracking {
+                    ahead: 3,
+                    behind: 0
+                }),
+            })
+        );
+        assert_eq!(
+            parse_remote_status("main\n"),
+            Some(BranchStatus {
+                branch: "main".into(),
+                tracking: None,
+            })
+        );
+        assert_eq!(parse_remote_status(""), None);
+        // The branch alone is still what `ssh_git_branch` reads from the same output.
+        assert_eq!(parse_remote("main\n3\t0\n"), Some("main".into()));
+    }
+
+    /// The remote command prints the counts after the branch, read-only, in `sh`.
+    #[cfg(unix)]
+    #[test]
+    fn the_remote_command_prints_the_counts_after_the_branch() {
+        if !has_git() {
+            return;
+        }
+        let dir = diverged();
+        let run = |folder: &Path| {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(remote_command(folder.to_str().unwrap()).unwrap())
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let output = run(dir.path());
+        assert_eq!(
+            parse_remote_status(&output),
+            Some(BranchStatus {
+                branch: "feature".into(),
+                tracking: Some(Tracking {
+                    ahead: 2,
+                    behind: 1
+                }),
+            })
+        );
+        assert_eq!(parse_remote(&output), Some("feature".into()));
+        git(dir.path(), &["checkout", "-q", "main"]);
+        assert_eq!(run(dir.path()), "main\n");
+        let script = super::tests::sh_script(&remote_command("/srv").unwrap());
+        assert!(!script.contains("fetch"), "{script}");
     }
 }

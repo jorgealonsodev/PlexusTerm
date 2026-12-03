@@ -156,6 +156,7 @@ export const app = {
     attentionNotice: "Needs your attention",
     branch: "Git branch: {branch}",
     switchBranch: "Git branch: {branch}. Click to switch to another branch",
+    tracking: "Commits ahead of the upstream branch (not pushed yet): {ahead}. Commits behind it (not pulled yet): {behind}. Counted as of the last fetch.",
     branchCurrent: "{branch} (current)",
     branchRemote: "{branch} (remote)",
     branchSwitched: "Switched to {branch}.",

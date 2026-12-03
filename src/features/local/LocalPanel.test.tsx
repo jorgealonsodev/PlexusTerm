@@ -1089,6 +1089,20 @@ describe("LocalPanel repository of the selection", () => {
     expect(within(footer()!).getByTitle("Branch main, with uncommitted changes")).toBeTruthy();
   });
 
+  it("shows how many commits the branch is ahead and behind its upstream, only when not level", async () => {
+    mocked.repoInfo.mockResolvedValue({
+      root: "/home/me/app",
+      branch: "main",
+      dirty: false,
+      tracking: { ahead: 0, behind: 4 },
+    });
+    render(panel({ devStyle: true, git: { enabled: true, visible: true, prompt: 0 } }));
+    fireEvent.click(await screen.findByText("notes.txt"));
+    await waitFor(() => expect(footer()?.textContent).toBe("appmain↓4"));
+    expect(within(footer()!).getByText("↓4").title).toMatch(/not pulled yet\): 4\./);
+    mocked.repoInfo.mockResolvedValue({ root: "/home/me/app", branch: "main", dirty: false, tracking: { ahead: 0, behind: 0 } });
+  });
+
   it("shows nothing outside a repository, and reads nothing outside DEV mode or with git status off", async () => {
     mocked.repoInfo.mockResolvedValue(null);
     const { unmount } = render(panel({ devStyle: true, git: { enabled: true, visible: true, prompt: 0 } }));

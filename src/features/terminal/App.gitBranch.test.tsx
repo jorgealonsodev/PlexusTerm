@@ -12,6 +12,8 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
 
 /** Whether the stub runs Claude Code (DEV mode) once its shell started. */
 const shell = vi.hoisted(() => ({ runsCli: false }));
+/** How far the stub's branch is from its upstream (null: no upstream). */
+const backend = { tracking: null as { ahead: number; behind: number } | null };
 
 /** Stands in for xterm: a local shell in /home/me/repo that reports its folder (OSC 7). */
 vi.mock("./TerminalView", () => ({
@@ -37,6 +39,7 @@ vi.mock("./TerminalView", () => ({
 afterEach(() => {
   cleanup();
   shell.runsCli = false;
+  backend.tracking = null;
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async () => null);
 });
@@ -44,7 +47,8 @@ afterEach(() => {
 const withBackend = (settings: object) =>
   vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
     if (cmd === "settings_load") return JSON.stringify(settings);
-    if (cmd === "git_branch") return (args as { path: string }).path === "/home/me/repo" ? "main" : null;
+    if (cmd === "git_branch_status")
+      return (args as { path: string }).path === "/home/me/repo" ? { branch: "main", tracking: backend.tracking } : null;
     return null;
   });
 
@@ -63,12 +67,37 @@ describe("git branch under the terminal", () => {
     expect(document.querySelector(".tabbar .tab__branch")).toBeNull();
   });
 
+  it("shows how many commits the branch is ahead and behind its upstream next to it, only when not level", async () => {
+    shell.runsCli = true;
+    backend.tracking = { ahead: 2, behind: 1 };
+    withBackend({});
+    render(<App />);
+    await screen.findByTestId("terminal");
+    await settle();
+    const counts = screen.getByText("↑2 ↓1");
+    expect(counts.closest(".pane-footer")).not.toBeNull();
+    expect(counts.title).toMatch(/^Commits ahead of the upstream branch \(not pushed yet\): 2\. Commits behind it \(not pulled yet\): 1\./);
+    // Next to the branch, which still shows as before.
+    expect(screen.getByTitle("Git branch: main. Click to switch to another branch")).toBeTruthy();
+  });
+
+  it("shows no counts level with the upstream", async () => {
+    shell.runsCli = true;
+    backend.tracking = { ahead: 0, behind: 0 };
+    withBackend({});
+    render(<App />);
+    await screen.findByTestId("terminal");
+    await settle();
+    expect(screen.getByTitle("Git branch: main. Click to switch to another branch")).toBeTruthy();
+    expect(document.querySelector(".branch-tracking")).toBeNull();
+  });
+
   it("shows nothing and reads nothing outside DEV mode (L5)", async () => {
     withBackend({});
     render(<App />);
     await screen.findByTestId("terminal");
     await settle();
     expect(screen.queryByTitle(/^Git branch: main/)).toBeNull();
-    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "git_branch")).toBe(false);
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "git_branch_status")).toBe(false);
   });
 });

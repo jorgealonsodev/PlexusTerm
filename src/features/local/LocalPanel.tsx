@@ -10,12 +10,13 @@ import { startPathDrag, type DirDrop } from "../drop/pathDrag";
 import { movesInto } from "../drop/dirDrop";
 import { ContextMenu, type ContextMenuItem } from "../menu/ContextMenu";
 import { writeText } from "../terminal/clipboard";
+import { BranchTracking } from "../terminal/BranchTracking";
 import { programsDir } from "../platform/programsDir";
 import { usePlatform } from "../platform/usePlatform";
 import { PermissionsDialog } from "../sftp/PermissionsDialog";
 import { PropertiesDialog } from "../sftp/PropertiesDialog";
 import type { OpenWith, SftpEntry } from "../sftp/sftpClient";
-import { describeLocalError, local } from "./localClient";
+import { describeLocalError, local, type RepoInfo } from "./localClient";
 import { basename, isRoot, joinPath, parentPath, validName } from "./localPath";
 import { HelpTip } from "../sidebar/HelpTip";
 import { FileTree, isInside, type Reveal } from "../files/FileTree";
@@ -573,7 +574,7 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
     showWorkspace && path !== null && workspaceMain !== null && (path === workspaceMain || isInside(path, workspaceMain));
 
   // The repository of the selected entry, as VS Code's status bar shows it (DEV mode, git status on).
-  const [repo, setRepo] = useState<{ root: string; branch: string; dirty: boolean } | null>(null);
+  const [repo, setRepo] = useState<RepoInfo | null>(null);
   const readRepo = devStyle && (git?.enabled ?? false) && selected !== null;
   const returns = useWindowReturns();
   // Another entry (or none) clears it; reading the same entry again keeps it until the answer.
@@ -973,6 +974,7 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
               {repo.branch}
               {repo.dirty && "*"}
             </span>
+            <BranchTracking tracking={repo.tracking} />
           </div>
         )}
         <HelpTip text={t("sftp.local.hint")} />

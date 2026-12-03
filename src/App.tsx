@@ -101,7 +101,8 @@ import { chatAction, initialTabs, isTerminalPane, tabTitle, tabsReducer, termina
 import { FileViewer } from "./features/viewer/FileViewer";
 import { imageType } from "./features/viewer/markdown";
 import type { AttentionNotice } from "./features/terminal/attention";
-import { branchSourceOf, GitBranchReporter } from "./features/terminal/gitBranch";
+import { branchSourceOf, GitBranchReporter, sameTracking, type Tracking } from "./features/terminal/gitBranch";
+import { BranchTracking } from "./features/terminal/BranchTracking";
 import { BranchSwitcher } from "./features/terminal/BranchSwitcher";
 import { UsageFooter } from "./features/usage/UsageFooter";
 import { applyPaneFooterHeight } from "./features/panes/paneFooter";
@@ -236,6 +237,8 @@ interface PaneMeta {
   prompts: number;
   /** Git branch of the pane's folder, or null outside a repository. */
   branch: string | null;
+  /** How far that branch is from its upstream (S10: ahead/behind), or null without one. */
+  tracking: Tracking | null;
   /** The pane is printing on its own (an AI CLI working). */
   busy: boolean;
   /** The terminal's own title (its shell's), or null before it sets one. */
@@ -267,6 +270,7 @@ const NO_SESSION: PaneMeta = {
   attention: false,
   prompts: 0,
   branch: null,
+  tracking: null,
   busy: false,
   title: null,
 };
@@ -578,6 +582,7 @@ function AppContent() {
         next.attention === current.attention &&
         next.prompts === current.prompts &&
         next.branch === current.branch &&
+        sameTracking(next.tracking, current.tracking) &&
         next.busy === current.busy &&
         next.title === current.title
         ? prev
@@ -2703,7 +2708,7 @@ function AppContent() {
                             // another app (VS Code) shows without relying on the window's focus event,
                             // which the Linux webview does not always send. A local read is one small file.
                             watch={tab.target.type === "local" || (tabDev?.cli != null && tabDev.pane === paneId)}
-                            onBranch={(branch) => updatePane(paneId, { branch })}
+                            onBranch={(branch, tracking) => updatePane(paneId, { branch, tracking })}
                           />
                           {paneIds(tab.layout).length > 1 && paneMeta[paneId]?.attention && (
                             <span
@@ -2788,7 +2793,8 @@ function AppContent() {
                                       branch={branch}
                                       ptyId={paneMeta[paneId]!.sessionId!}
                                       cwd={paneMeta[paneId]?.cwd ?? null}
-                                      onSwitched={(to) => updatePane(paneId, { branch: to })}
+                                      // Another branch: its counts are read again with it.
+                                      onSwitched={(to) => updatePane(paneId, { branch: to, tracking: null })}
                                       onNotice={setNotice}
                                     />
                                   ) : (
@@ -2797,6 +2803,7 @@ function AppContent() {
                                       <span className="pane-footer__branch-name">{branch}</span>
                                     </span>
                                   ))}
+                                {branch && <BranchTracking tracking={paneMeta[paneId]?.tracking} />}
                                 {monitor && <RemoteMonitorBar sessionId={paneMeta[paneId]?.sessionId ?? null} active={active} />}
                                 {(usage || usageOff) && (
                                   <UsageFooter

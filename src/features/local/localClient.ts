@@ -1,6 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { OpenWith, SftpEntry } from "../sftp/sftpClient";
 import type { GitStatusEntry } from "../files/gitStatus";
+import type { Tracking } from "../terminal/gitBranch";
+
+/** The git repository of a local file or folder (`git_repo`). */
+export interface RepoInfo {
+  root: string;
+  branch: string;
+  dirty: boolean;
+  /** How far the branch is from its upstream; null or missing without one. */
+  tracking?: Tracking | null;
+}
 
 /** Wrappers around the `local_*` commands; entries have the SFTP browser's shape. */
 export const local = {
@@ -27,8 +37,8 @@ export const local = {
   gitStatus: (path: string) => invoke<GitStatusEntry[]>("git_status", { path }),
   /** A text file's content (the first part of a long file). */
   readText: (path: string) => invoke<{ content: string }>("local_read_text", { path }).then((file) => file.content),
-  /** The git repository of a file or folder: its folder, branch and whether it has changes; null outside one. */
-  repoInfo: (path: string) => invoke<{ root: string; branch: string; dirty: boolean } | null>("git_repo", { path }),
+  /** The git repository of a file or folder: its folder, branch, whether it has changes and how far it is from its upstream; null outside one. */
+  repoInfo: (path: string) => invoke<RepoInfo | null>("git_repo", { path }),
   /** A file's text in its repository's last commit, for the viewer's changed lines; null when it has none. */
   committedText: (path: string) => invoke<string | null>("git_head_text", { path }),
   /** An image a Markdown file shows (up to 20 MiB), as raw bytes; only image files are read. */

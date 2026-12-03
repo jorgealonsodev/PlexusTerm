@@ -507,6 +507,16 @@ async fn git_branch(path: String) -> Option<String> {
         .flatten()
 }
 
+/// The git branch of a local folder (as `git_branch`) and how many commits it is ahead and behind
+/// its upstream, counted from the local refs (nothing is fetched); null outside a repository.
+#[tauri::command]
+async fn git_branch_status(path: String) -> Option<git::BranchStatus> {
+    tauri::async_runtime::spawn_blocking(move || git::branch_status_of(std::path::Path::new(&path)))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The branches the repository of a local folder can switch to (empty outside one).
 #[tauri::command]
 async fn git_branches(path: String) -> git::Branches {
@@ -546,6 +556,24 @@ async fn ssh_git_branch(
         .await
         .ok()
         .and_then(|output| git::parse_remote(&output)))
+}
+
+/// `ssh_git_branch` with how many commits the branch is ahead and behind its upstream on the
+/// server (from its refs, nothing is fetched), in the same single command.
+#[tauri::command]
+async fn ssh_git_branch_status(
+    id: u32,
+    path: String,
+    ssh: State<'_, SshManager>,
+) -> Result<Option<git::BranchStatus>, ()> {
+    let Some(command) = git::remote_command(&path) else {
+        return Ok(None);
+    };
+    Ok(ssh
+        .exec(id, &command)
+        .await
+        .ok()
+        .and_then(|output| git::parse_remote_status(&output)))
 }
 
 /// The git status of the files under a local folder (paths relative to it), for colouring the
@@ -1371,7 +1399,9 @@ pub fn run() {
             ssh_probe,
             ssh_shell_cwd,
             ssh_git_branch,
+            ssh_git_branch_status,
             git_branch,
+            git_branch_status,
             ssh_git_status,
             git_status,
             git_head_text,

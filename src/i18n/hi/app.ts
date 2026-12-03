@@ -158,6 +158,7 @@ export const app: Messages<typeof en> = {
     attentionNotice: "आपका ध्यान चाहिए",
     branch: "git ब्रांच: {branch}",
     switchBranch: "git ब्रांच: {branch}. दूसरी ब्रांच पर जाने के लिए क्लिक करें",
+    tracking: "upstream ब्रांच से आगे के commit (अभी push नहीं हुए): {ahead}. उससे पीछे के commit (अभी pull नहीं हुए): {behind}. पिछले fetch के अनुसार गिने गए।",
     branchCurrent: "{branch} (वर्तमान)",
     branchRemote: "{branch} (रिमोट)",
     branchSwitched: "{branch} पर स्विच किया।",

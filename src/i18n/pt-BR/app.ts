@@ -162,6 +162,7 @@ export const app: Messages<typeof en> = {
     attentionNotice: "Precisa da sua atenção",
     branch: "Branch do git: {branch}",
     switchBranch: "Branch do git: {branch}. Clique para mudar para outro branch",
+    tracking: "Commits à frente do branch upstream (ainda não enviados): {ahead}. Commits atrás dele (ainda não baixados): {behind}. Contados desde o último fetch.",
     branchCurrent: "{branch} (atual)",
     branchRemote: "{branch} (remoto)",
     branchSwitched: "Mudou para {branch}.",

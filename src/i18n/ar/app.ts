@@ -170,6 +170,7 @@ export const app: Messages<typeof en> = {
     attentionNotice: "يحتاج إلى انتباهك",
     branch: "فرع git: {branch}",
     switchBranch: "فرع git: {branch}. انقر للتبديل إلى فرع آخر",
+    tracking: "عمليات commit متقدمة على الفرع البعيد (لم تُرفع بعد): {ahead}. عمليات commit متأخرة عنه (لم تُسحب بعد): {behind}. محسوبة حسب آخر fetch.",
     branchCurrent: "{branch} (الحالي)",
     branchRemote: "{branch} (بعيد)",
     branchSwitched: "تم التبديل إلى {branch}.",

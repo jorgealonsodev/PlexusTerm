@@ -155,6 +155,7 @@ export const app: Messages<typeof en> = {
     attentionNotice: "需要你的关注",
     branch: "git 分支：{branch}",
     switchBranch: "git 分支：{branch}。点击切换到其他分支",
+    tracking: "领先上游分支的提交（尚未推送）：{ahead}。落后的提交（尚未拉取）：{behind}。按上次 fetch 计算。",
     branchCurrent: "{branch}（当前）",
     branchRemote: "{branch}（远程）",
     branchSwitched: "已切换到 {branch}。",

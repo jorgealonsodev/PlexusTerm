@@ -3088,6 +3088,18 @@ body.is-dragging-path {
   text-overflow: ellipsis;
 }
 
+/* S10: commits ahead (↑) and behind (↓) the branch's upstream, right after the branch. */
+.branch-tracking {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pane-footer .branch-tracking {
+  font-size: calc(12px * var(--ui-scale, 1) * var(--pane-footer-scale, 1));
+}
+
 /* DEV mode (S10): text at the right end of the bar under the terminal, like the bar's own items. */
 .pane-footer__dev {
   display: inline-flex;

@@ -76,7 +76,7 @@ const withBackend = (settings: object = {}) =>
     if (cmd === "pty_cwd") return "/home/me/repo/src";
     if (cmd === "local_home") return "/home/me";
     if (cmd === "local_list") return folders[path!] ?? [];
-    if (cmd === "git_branch") return "main";
+    if (cmd === "git_branch_status") return { branch: "main", tracking: null };
     if (cmd === "git_status") return [];
     if (cmd === "project_colors_get") return projectColors[(args as { folder: string }).folder] ?? { tabColor: null, toolbarColor: null };
     return null;
@@ -122,7 +122,7 @@ describe("DEV mode (S10, S13)", () => {
     expect(devButton().getAttribute("aria-label")).toBe("DEV mode: off");
     expect(devButton().classList.contains("pane-footer__dev--on")).toBe(false);
     expect(screen.queryByTitle(/^Git branch: main/)).toBeNull();
-    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "git_branch")).toBe(false);
+    expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "git_branch_status")).toBe(false);
     // Tabs on top, no DEV mark, flat file lists.
     expect(tabBar().classList.contains("tabbar--column")).toBe(false);
     expect(document.querySelector(".main--dev")).toBeNull();
@@ -328,7 +328,7 @@ describe("DEV mode (S10, S13)", () => {
     await screen.findByTitle(/^Git branch: main\./);
     const reads = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) =>
-      cmd === "git_branch" ? "master" : cmd === "pty_program_cwd" ? "/home/me/repo/src" : reads(cmd, args as never),
+      cmd === "git_branch_status" ? { branch: "master", tracking: null } : cmd === "pty_program_cwd" ? "/home/me/repo/src" : reads(cmd, args as never),
     );
     // No prompt and no focus event: the local terminal is read again on its own.
     await screen.findByTitle(/^Git branch: master\./, undefined, { timeout: 4000 });

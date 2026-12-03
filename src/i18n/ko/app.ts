@@ -155,6 +155,7 @@ export const app: Messages<typeof en> = {
     attentionNotice: "확인이 필요합니다",
     branch: "git 브랜치: {branch}",
     switchBranch: "git 브랜치: {branch}. 클릭하면 다른 브랜치로 전환합니다",
+    tracking: "업스트림 브랜치보다 앞선 커밋(아직 푸시 안 함): {ahead}. 뒤처진 커밋(아직 풀 안 함): {behind}. 마지막 fetch 기준입니다.",
     branchCurrent: "{branch} (현재)",
     branchRemote: "{branch} (원격)",
     branchSwitched: "{branch}(으)로 전환했습니다.",

@@ -162,6 +162,7 @@ export const app: Messages<typeof en> = {
     attentionNotice: "Requiere tu atención",
     branch: "Rama de git: {branch}",
     switchBranch: "Rama de git: {branch}. Haz clic para cambiar a otra rama",
+    tracking: "Commits por delante de la rama remota (sin subir aún): {ahead}. Commits por detrás (sin bajar aún): {behind}. Contados según el último fetch.",
     branchCurrent: "{branch} (en uso)",
     branchRemote: "{branch} (remota)",
     branchSwitched: "Cambiado a {branch}.",

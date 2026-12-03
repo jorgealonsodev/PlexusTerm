@@ -156,6 +156,7 @@ export const app: Messages<typeof en> = {
     attentionNotice: "確認が必要です",
     branch: "git ブランチ: {branch}",
     switchBranch: "git ブランチ: {branch}。クリックして別のブランチに切り替え",
+    tracking: "上流ブランチより進んでいるコミット（未プッシュ）: {ahead}。遅れているコミット（未プル）: {behind}。最後のフェッチ時点での件数です。",
     branchCurrent: "{branch}（現在）",
     branchRemote: "{branch}（リモート）",
     branchSwitched: "{branch} に切り替えました。",
