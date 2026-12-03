@@ -10,6 +10,7 @@ import { ShellsContext } from "../platform/useShells";
 import { UpdateInstallationProvider } from "../updates/UpdateInstallation";
 import type { ReactNode } from "react";
 import { EXAMPLE_RULE } from "../terminal/highlightRules";
+import { DEFAULT_DEV_COMMANDS, devCommandsText } from "../devmode/devMode";
 
 const render = (ui: ReactNode) => renderUi(<UpdateInstallationProvider>{ui}</UpdateInstallationProvider>);
 
@@ -307,7 +308,7 @@ describe("SettingsDialog", () => {
   it("edits the commands that turn DEV mode on (S10)", () => {
     const { onSave } = setup();
     const field = screen.getByLabelText("Commands that turn DEV mode on") as HTMLInputElement;
-    expect(field.value).toBe("claude, codex, agy, opencode, pi, gentle-shell");
+    expect(field.value).toBe(devCommandsText(DEFAULT_DEV_COMMANDS));
     fireEvent.change(field, { target: { value: "claude  aider, codex" } });
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, devCommands: ["claude", "aider", "codex"] });
