@@ -71,6 +71,8 @@ pub fn interval_of(provider: &str) -> Duration {
 pub const FORCED_MIN: Duration = Duration::from_secs(60);
 /// After failures the wait doubles each time, up to this.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+/// While reads fail, the last good usage is still shown until it is this old.
+pub const KEEP_GOOD: Duration = Duration::from_secs(60 * 60);
 
 /// The last answer of a provider, as the shared file keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +83,22 @@ pub struct CachedUsage {
     /// Failed reads in a row; 0 after a good one.
     pub failures: u32,
     pub result: Result<Usage, String>,
+    /// The last good usage and when it was read (Unix seconds), shown while reads fail.
+    #[serde(default)]
+    pub last_good: Option<(i64, Usage)>,
+}
+
+impl CachedUsage {
+    /// What it answers at `now`: its result, or after a failure the last good usage while it is
+    /// recent (a busy or unreachable service should not blank the bar every few minutes).
+    fn answer(&self, now: i64) -> Result<Usage, String> {
+        match (&self.result, &self.last_good) {
+            (Err(_), Some((at, usage))) if now - at < KEEP_GOOD.as_secs() as i64 => {
+                Ok(usage.clone())
+            }
+            (result, _) => result.clone(),
+        }
+    }
 }
 
 /// How long to wait after `cached` before asking again: the interval, doubled for each failure
@@ -136,7 +154,7 @@ where
 {
     let cached = read_cached(path);
     if !is_due(cached.as_ref(), now, interval, forced) {
-        return cached.map_or_else(|| Err("No usage was read yet.".into()), |c| c.result);
+        return cached.map_or_else(|| Err("No usage was read yet.".into()), |c| c.answer(now));
     }
     let result = read().await;
     let failures = match (&result, &cached) {
@@ -147,15 +165,18 @@ where
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    write_cached(
-        path,
-        &CachedUsage {
-            read_at: now,
-            failures,
-            result: result.clone(),
-        },
-    );
-    result
+    let last_good = match &result {
+        Ok(usage) => Some((now, usage.clone())),
+        Err(_) => cached.and_then(|c| c.last_good),
+    };
+    let fresh = CachedUsage {
+        read_at: now,
+        failures,
+        result,
+        last_good,
+    };
+    write_cached(path, &fresh);
+    fresh.answer(now)
 }
 
 fn now_secs() -> i64 {
@@ -536,21 +557,30 @@ pub async fn fetch_claude(
 }
 
 /// Claude Code's plan usage, read with the sign-in Claude Code keeps (never renewed here).
+///
+/// The sign-in is checked on every call, before the shared answer: an expired one is told at
+/// once and, as nothing was asked of Anthropic, does not make the next reads wait. The bar
+/// shows the usage again within a minute of Claude Code renewing it.
 #[tauri::command]
 pub async fn usage_claude(app: tauri::AppHandle, force: Option<bool>) -> Result<Usage, String> {
-    shared_usage(&app, "claude", force.unwrap_or(false), read_claude).await
-}
-
-async fn read_claude() -> Result<Usage, String> {
-    let auth = claude_auth(&claude_credentials().await?)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default();
+    let auth = signed_in(&claude_credentials().await?, now_ms)?;
+    shared_usage(&app, "claude", force.unwrap_or(false), || async move {
+        fetch_claude(&http_client()?, CLAUDE_USAGE_URL, &auth).await
+    })
+    .await
+}
+
+/// The plan sign-in in Claude Code's credentials, unless it expired by `now_ms`.
+pub fn signed_in(credentials: &str, now_ms: i64) -> Result<ClaudeAuth, String> {
+    let auth = claude_auth(credentials)?;
     if auth.expires_at.is_some_and(|at| at <= now_ms) {
         return Err("Claude Code's sign-in has expired: open Claude Code to renew it.".into());
     }
-    fetch_claude(&http_client()?, CLAUDE_USAGE_URL, &auth).await
+    Ok(auth)
 }
 
 /// Where Antigravity's language server answers the quota summary.
@@ -986,6 +1016,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_read_keeps_showing_the_last_good_usage_for_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai-usage-claude.json");
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let limited = || Err::<Usage, String>("Anthropic is limiting requests".into());
+        read_at(&path, 1000, false, Ok(usage_of(5.0)), &asked)
+            .await
+            .unwrap();
+        // The service fails: the last good usage is still shown, now and to the other windows.
+        assert_eq!(
+            read_at(&path, 1300, false, limited(), &asked).await,
+            Ok(usage_of(5.0))
+        );
+        assert_eq!(
+            read_at(&path, 1400, false, Ok(usage_of(9.0)), &asked).await,
+            Ok(usage_of(5.0))
+        );
+        // The failure still makes it wait longer before asking again.
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // An hour after the good read, the error shows.
+        assert_eq!(
+            read_at(&path, 1000 + 3600, false, limited(), &asked).await,
+            limited()
+        );
+        // A good read shows again.
+        assert_eq!(
+            read_at(&path, 1000 + 3600 + 60, true, Ok(usage_of(7.0)), &asked).await,
+            Ok(usage_of(7.0))
+        );
+    }
+
+    #[test]
+    fn a_cache_written_before_the_last_good_usage_was_kept_still_reads() {
+        let old = r#"{"readAt":5,"failures":1,"result":{"Err":"boom"}}"#;
+        let cached: CachedUsage = serde_json::from_str(old).unwrap();
+        assert_eq!(cached.last_good, None);
+    }
+
+    #[tokio::test]
     async fn failures_wait_twice_as_long_each_time_up_to_half_an_hour() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ai-usage-claude.json");
@@ -1233,6 +1302,16 @@ mod tests {
             Err("Claude Code shows plan usage only when signed in with a Claude plan.".to_string())
         );
         assert!(claude_auth("{").is_err());
+    }
+
+    #[test]
+    fn an_expired_claude_sign_in_is_told_before_asking_anthropic() {
+        let text = r#"{"claudeAiOauth":{"accessToken":"tok","expiresAt":2000}}"#;
+        assert_eq!(
+            signed_in(text, 2000),
+            Err("Claude Code's sign-in has expired: open Claude Code to renew it.".to_string())
+        );
+        assert_eq!(signed_in(text, 1999).unwrap(), claude_auth(text).unwrap());
     }
 
     #[tokio::test]
