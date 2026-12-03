@@ -99,6 +99,9 @@ export const app: Messages<typeof en> = {
     excluded: "बाहर",
     close: "पेन बंद करें",
     closeTitle: "पेन बंद करें ({shortcut} फ़ोकस वाला पेन बंद करता है)",
+    zoomed: "बड़ा किया गया",
+    unzoom: "सभी पेन दिखाएँ",
+    unzoomTitle: "सभी पेन दिखाएँ ({shortcut})",
   },
   multiExec: {
     banner: {

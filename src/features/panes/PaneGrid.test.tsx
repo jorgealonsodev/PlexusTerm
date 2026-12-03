@@ -63,6 +63,23 @@ describe("PaneGrid", () => {
     expect(unmounts.h3 ?? 0).toBe(0);
   });
 
+  it("shows a zoomed pane alone, keeps the others mounted, and unzooms from its badge", () => {
+    const layout = splitPane(splitPane(leaf("z1"), "z1", "row", "z2"), "z2", "column", "z3");
+    const onUnzoom = vi.fn();
+    const { container, rerender } = render(grid(layout, "z2", { zoomedPane: "z2", zoomLabel: "Zoomed", onUnzoom }));
+    const pane = (id: string) => container.querySelector<HTMLElement>(`[data-pane-id="${id}"]`)!;
+    expect(pane("z1").hidden).toBe(true);
+    expect(pane("z3").hidden).toBe(true);
+    expect(pane("z2").style.width).toBe("100%");
+    fireEvent.click(screen.getByRole("button", { name: "Zoomed" }));
+    expect(onUnzoom).toHaveBeenCalled();
+    rerender(grid(layout, "z2"));
+    expect(pane("z1").hidden).toBe(false);
+    expect(screen.queryByRole("button", { name: "Zoomed" })).toBeNull();
+    expect(unmounts.z1 ?? 0).toBe(0);
+    expect(unmounts.z3 ?? 0).toBe(0);
+  });
+
   it("shows every pane when all of them would be hidden", () => {
     const { container } = render(grid(splitPane(leaf("q1"), "q1", "row", "q2"), "q1", { hidden: ["q1", "q2"] }));
     expect(container.querySelectorAll(".pane[hidden]")).toHaveLength(0);

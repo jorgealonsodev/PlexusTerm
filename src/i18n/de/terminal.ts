@@ -58,6 +58,8 @@ export const terminal: Messages<typeof en> = {
     log: "In Datei protokollieren…",
     record: "Sitzung aufzeichnen…",
     stopRecording: "Aufzeichnung beenden",
+    zoom: "Bereich vergrößern",
+    unzoom: "Alle Bereiche anzeigen",
   },
   player: {
     open: "Aufzeichnung abspielen…",

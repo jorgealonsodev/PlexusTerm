@@ -78,4 +78,30 @@ describe("customised shortcuts in the app", () => {
     expect(screen.getAllByRole("button", { name: "Close pane" })[0].title).toBe("Close pane (Alt+X closes the focused one)");
     expect(screen.getByRole("button", { name: "Hide sidebar" }).title).toBe("Hide sidebar (Alt+B)");
   });
+
+  it("zooms the focused pane with Ctrl+Shift+O and shows every pane again", async () => {
+    await renderWith({});
+    key({ key: "D", ctrlKey: true, shiftKey: true });
+    expect(terminals()).toBe(2);
+    const shown = () => document.querySelectorAll(".pane:not([hidden])").length;
+    expect(shown()).toBe(2);
+    key({ key: "O", ctrlKey: true, shiftKey: true });
+    expect(shown()).toBe(1);
+    // The hidden pane keeps its terminal.
+    expect(terminals()).toBe(2);
+    expect(screen.getByRole("button", { name: /Zoomed/ })).toBeTruthy();
+    key({ key: "O", ctrlKey: true, shiftKey: true });
+    expect(shown()).toBe(2);
+  });
+
+  it("swaps the focused pane with Alt+Shift+Arrow, keeping its terminal", async () => {
+    await renderWith({});
+    key({ key: "D", ctrlKey: true, shiftKey: true });
+    const order = () => [...document.querySelectorAll<HTMLElement>(".pane")].map((p) => [p.dataset.paneId, p.style.left]);
+    const before = order();
+    key({ key: "ArrowLeft", altKey: true, shiftKey: true });
+    const after = order();
+    expect(after.map(([id]) => id)).toEqual(before.map(([id]) => id).reverse());
+    expect(terminals()).toBe(2);
+  });
 });

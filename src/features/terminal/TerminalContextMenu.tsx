@@ -15,7 +15,8 @@ export type MenuAction =
   | "find"
   | "save"
   | "log"
-  | "record";
+  | "record"
+  | "zoom";
 
 /** The shortcut action each menu action matches, for the keys shown beside it (S6). */
 const ACTION_SHORTCUTS: Partial<Record<MenuAction, ShortcutActionId>> = {
@@ -28,6 +29,7 @@ const ACTION_SHORTCUTS: Partial<Record<MenuAction, ShortcutActionId>> = {
   find: "find",
   save: "saveOutput",
   log: "toggleLogging",
+  zoom: "toggleZoom",
 };
 
 interface TerminalContextMenuProps {
@@ -46,6 +48,8 @@ interface TerminalContextMenuProps {
   commandOutput?: boolean;
   /** The user's shortcut changes (Settings → Shortcuts), for the keys shown beside each action. */
   shortcuts?: ShortcutOverrides;
+  /** The tab's zoom: "off" offers to zoom this pane, "on" to show every pane again; absent with one pane. */
+  zoom?: "on" | "off";
   onAction: (action: MenuAction) => void;
   onClose: () => void;
 }
@@ -66,6 +70,7 @@ export function TerminalContextMenu({
   canAskAi = false,
   commandOutput = false,
   shortcuts,
+  zoom,
   onAction,
   onClose,
 }: TerminalContextMenuProps) {
@@ -94,6 +99,9 @@ export function TerminalContextMenu({
     item("save", t("terminal.menu.save")),
     item("log", logging ? t("terminal.menu.stopLogging") : t("terminal.menu.log")),
     item("record", recording ? t("terminal.menu.stopRecording") : t("terminal.menu.record")),
+    ...(zoom
+      ? [{ separator: true } as const, item("zoom", zoom === "on" ? t("terminal.menu.unzoom") : t("terminal.menu.zoom"))]
+      : []),
   ];
   // keepFocus: the terminal keeps its selection (and focus) for Copy.
   return <ContextMenu x={x} y={y} keepFocus items={items} onClose={onClose} />;

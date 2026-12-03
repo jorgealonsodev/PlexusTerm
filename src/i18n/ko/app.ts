@@ -98,6 +98,9 @@ export const app: Messages<typeof en> = {
     excluded: "제외됨",
     close: "창 닫기",
     closeTitle: "창 닫기({shortcut}: 포커스된 창 닫기)",
+    zoomed: "확대됨",
+    unzoom: "모든 창 표시",
+    unzoomTitle: "모든 창 표시 ({shortcut})",
   },
   multiExec: {
     banner: {

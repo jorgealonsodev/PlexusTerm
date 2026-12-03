@@ -9,6 +9,7 @@ import {
   paneIds,
   setRatio,
   splitPane,
+  swapPanes,
   type FocusDirection,
   type PaneLayout,
   type SplitDirection,
@@ -59,6 +60,11 @@ export interface Tab {
   savedId?: string;
   /** The group the tab is in (see tabGroups.ts); the tabs of a group always sit together. */
   group?: TabGroup;
+  /**
+   * The pane shown alone, filling the tab (zoomed); the others stay open out of sight. Cleared when
+   * the layout changes or another pane gets the focus. Not saved in tabs.json.
+   */
+  zoomedPane?: string;
 }
 
 /** A pane that runs a terminal (not an AI chat or a file viewer). */
@@ -138,6 +144,10 @@ export type TabsAction =
   | { type: "closePane"; key: string; paneId: string }
   | { type: "focusPane"; key: string; paneId: string }
   | { type: "focusDirection"; key: string; direction: FocusDirection }
+  /** Zooms the focused pane (see `Tab.zoomedPane`), or shows the whole layout again. */
+  | { type: "toggleZoom"; key: string }
+  /** Exchanges the focused pane with its neighbour in `direction`, or with the next pane (wrapping). */
+  | { type: "swapPane"; key: string; direction: FocusDirection | "next" }
   | { type: "resizeSplit"; key: string; splitId: string; ratio: number };
 
 export const initialTabs: TabsState = { tabs: [], activeKey: null, nextSeq: 1, nextPaneSeq: 1 };
@@ -149,6 +159,21 @@ function closeTab(state: TabsState, key: string): TabsState {
   if (state.activeKey !== key) return { ...state, tabs };
   const neighbourTab = tabs[index] ?? tabs[index - 1] ?? null;
   return { ...state, tabs, activeKey: neighbourTab?.key ?? null };
+}
+
+/** The tab with its whole layout on screen (no zoomed pane). */
+function unzoomed(tab: Tab): Tab {
+  if (tab.zoomedPane === undefined) return tab;
+  const { zoomedPane: _zoomed, ...rest } = tab;
+  return rest;
+}
+
+/** The pane the focused one swaps places with; null when there is none. */
+function swapTarget(tab: Tab, direction: FocusDirection | "next"): string | null {
+  if (direction !== "next") return neighbour(tab.layout, tab.focusedPane, direction);
+  const ids = paneIds(tab.layout);
+  if (ids.length < 2) return null;
+  return ids[(ids.indexOf(tab.focusedPane) + 1) % ids.length];
 }
 
 /** Applies `fn` to one tab; returns the same state when the tab is unknown or unchanged. */
@@ -180,7 +205,12 @@ function openLinked(
   const link: ViewerLink = { terminalPaneId, path: file.path, origin: file.origin, opened };
   if (file.kind) link.kind = file.kind;
   if (existing) {
-    return updateTab(state, tab.key, (t) => ({ ...t, focusedPane: existing, viewers: { ...viewers, [existing]: link } }));
+    // The viewer gets the focus: a zoom on another pane ends.
+    return updateTab(state, tab.key, (t) => ({
+      ...(t.zoomedPane === existing ? t : unzoomed(t)),
+      focusedPane: existing,
+      viewers: { ...viewers, [existing]: link },
+    }));
   }
   const pane = `pane-${state.nextPaneSeq}`;
   const layout = splitPane(
@@ -192,7 +222,7 @@ function openLinked(
   );
   if (layout === tab.layout) return state;
   return {
-    ...updateTab(state, tab.key, (t) => ({ ...t, layout, focusedPane: pane, viewers: { ...viewers, [pane]: link } })),
+    ...updateTab(state, tab.key, (t) => ({ ...unzoomed(t), layout, focusedPane: pane, viewers: { ...viewers, [pane]: link } })),
     nextPaneSeq: state.nextPaneSeq + 1,
   };
 }
@@ -356,7 +386,7 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       const pane = `pane-${state.nextPaneSeq}`;
       const next = updateTab(state, action.key, (tab) => {
         const layout = splitPane(tab.layout, tab.focusedPane, action.direction, pane);
-        return layout === tab.layout ? tab : { ...tab, layout, focusedPane: pane };
+        return layout === tab.layout ? tab : { ...unzoomed(tab), layout, focusedPane: pane };
       });
       return next === state ? state : { ...next, nextPaneSeq: state.nextPaneSeq + 1 };
     }
@@ -373,7 +403,7 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       if (action.question) link.question = action.question;
       const chats = { ...tab.chats, [pane]: link };
       return {
-        ...updateTab(state, tab.key, (t) => ({ ...t, layout, focusedPane: pane, chats })),
+        ...updateTab(state, tab.key, (t) => ({ ...unzoomed(t), layout, focusedPane: pane, chats })),
         nextPaneSeq: state.nextPaneSeq + 1,
       };
     }
@@ -408,18 +438,29 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       }
       const chats = Object.fromEntries(Object.entries(tab.chats).filter(([id]) => !closing.includes(id)));
       const keptViewers = Object.fromEntries(Object.entries(viewers).filter(([id]) => !closing.includes(id)));
-      return updateTab(state, tab.key, (t) => ({ ...t, layout: layout!, focusedPane, chats, viewers: keptViewers }));
+      return updateTab(state, tab.key, (t) => ({ ...unzoomed(t), layout: layout!, focusedPane, chats, viewers: keptViewers }));
     }
     case "focusPane":
       return updateTab(state, action.key, (tab) =>
         tab.focusedPane !== action.paneId && paneIds(tab.layout).includes(action.paneId)
-          ? { ...tab, focusedPane: action.paneId }
+          ? { ...unzoomed(tab), focusedPane: action.paneId }
           : tab,
       );
     case "focusDirection":
       return updateTab(state, action.key, (tab) => {
         const target = neighbour(tab.layout, tab.focusedPane, action.direction);
-        return target ? { ...tab, focusedPane: target } : tab;
+        return target ? { ...unzoomed(tab), focusedPane: target } : tab;
+      });
+    case "toggleZoom":
+      return updateTab(state, action.key, (tab) => {
+        if (tab.zoomedPane !== undefined) return unzoomed(tab);
+        return paneIds(tab.layout).length > 1 ? { ...tab, zoomedPane: tab.focusedPane } : tab;
+      });
+    case "swapPane":
+      return updateTab(state, action.key, (tab) => {
+        const target = swapTarget(tab, action.direction);
+        const layout = target ? swapPanes(tab.layout, tab.focusedPane, target) : tab.layout;
+        return layout === tab.layout ? tab : { ...unzoomed(tab), layout };
       });
     case "resizeSplit":
       return updateTab(state, action.key, (tab) => {

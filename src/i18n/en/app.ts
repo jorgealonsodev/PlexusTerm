@@ -97,6 +97,9 @@ export const app = {
     excluded: "excluded",
     close: "Close pane",
     closeTitle: "Close pane ({shortcut} closes the focused one)",
+    zoomed: "Zoomed",
+    unzoom: "Show all panes",
+    unzoomTitle: "Show all panes ({shortcut})",
   },
   multiExec: {
     banner: {

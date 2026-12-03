@@ -58,6 +58,8 @@ export const terminal: Messages<typeof en> = {
     log: "फ़ाइल में लॉग करें…",
     record: "सत्र रिकॉर्ड करें…",
     stopRecording: "रिकॉर्डिंग रोकें",
+    zoom: "पेन बड़ा करें",
+    unzoom: "सभी पेन दिखाएँ",
   },
   player: {
     open: "रिकॉर्डिंग चलाएँ…",

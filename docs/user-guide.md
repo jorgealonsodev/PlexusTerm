@@ -359,6 +359,10 @@ The new pane opens another terminal for the same target: a local shell, or a new
 Drag the divider between two panes to resize them (each side keeps at least 15%). The focused pane has an accent border; click a pane or use Alt+Arrow to move the focus.
 Ctrl+Shift+W, or the shell exiting, closes only that pane; the tab closes with its last pane. While a tab is split, moving the pointer over a pane shows a **×** in its top-right corner that closes that pane.
 
+**Zoom** (Ctrl+Shift+O, or **Zoom pane** in a terminal's right-click menu) shows the focused pane alone, filling the tab; press it again, or click the **Zoomed** badge in the pane's top-right corner, to see every pane again. The other panes keep running out of sight. Splitting, closing a pane, swapping panes or moving the focus to another pane (Alt+Arrow) shows every pane again. A tab with a single pane has nothing to zoom, and the zoom is not kept when PlexusTerm restarts.
+
+**Swap panes** with Alt+Shift+Arrow: the focused pane trades places with its neighbour on that side, and the focus goes with it. **Swap with the next pane** (no keys by default; in the command palette and Settings → Shortcuts) trades places with the next pane in reading order, the last one with the first. Panes are only moved: their terminals keep running, nothing restarts. All of these are in the command palette too.
+
 **Multi-exec** (Ctrl+Shift+M) sends what you type in the focused pane to every other open terminal pane, in every tab. A banner shows how many terminals receive the input and has a **Turn off** button.
 While it is on, each pane shows an **exclude** toggle in its top-right corner to leave that pane out; panes that are still connecting do not receive input either. Typing in an excluded pane only reaches that pane.
 Multi-execution is off when the app starts and is never saved.
@@ -826,6 +830,8 @@ Menus show each action's shortcut beside it, discreetly at the right: the termin
 | Ctrl+Shift+E | Split the focused pane down |
 | Ctrl+Shift+W | Close the focused pane (the tab closes with its last pane) |
 | Alt+Arrow | Move the focus to the neighbouring pane |
+| Ctrl+Shift+O | Zoom the focused pane (show it alone) or show every pane again |
+| Alt+Shift+Arrow | Swap the focused pane with its neighbour on that side |
 | Ctrl+Shift+M | Turn multi-execution on or off |
 | Ctrl+Shift+F | Find in the focused terminal |
 | Ctrl+Shift+G | [Find in all tabs](#terminal-settings): search the scrollback of every terminal and jump to the chosen match |

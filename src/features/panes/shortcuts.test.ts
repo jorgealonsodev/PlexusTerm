@@ -28,6 +28,22 @@ describe("shortcutFor", () => {
     expect(shortcutFor(key("ArrowDown", { altKey: true }))).toEqual({ type: "focus", direction: "down" });
   });
 
+  it("maps Ctrl+Shift+O to the pane zoom and Alt+Shift+Arrow to pane swaps", () => {
+    expect(shortcutFor(ctrlShift("O"))).toEqual({ type: "toggleZoom" });
+    expect(shortcutFor(ctrlShift("Enter"))).toBeNull(); // AI tools read it (kitty keyboard protocol)
+    const altShift = (k: string) => key(k, { altKey: true, shiftKey: true });
+    expect(shortcutFor(altShift("ArrowLeft"))).toEqual({ type: "swap", direction: "left" });
+    expect(shortcutFor(altShift("ArrowRight"))).toEqual({ type: "swap", direction: "right" });
+    expect(shortcutFor(altShift("ArrowUp"))).toEqual({ type: "swap", direction: "up" });
+    expect(shortcutFor(altShift("ArrowDown"))).toEqual({ type: "swap", direction: "down" });
+    expect(SHORTCUT_ACTIONS.swapNext).toMatchObject({ shortcut: { type: "swap", direction: "next" }, defaults: [] });
+  });
+
+  it("gives no default combination to two actions", () => {
+    const all = Object.values(SHORTCUT_ACTIONS).flatMap((a) => [...a.defaults]);
+    expect(new Set(all).size).toBe(all.length);
+  });
+
   it("maps find, copy and paste (S15.1, S15.3)", () => {
     expect(shortcutFor(ctrlShift("F"))).toEqual({ type: "find" });
     expect(shortcutFor(ctrlShift("c"))).toEqual({ type: "copy" });

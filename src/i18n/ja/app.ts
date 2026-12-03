@@ -99,6 +99,9 @@ export const app: Messages<typeof en> = {
     excluded: "除外済み",
     close: "ペインを閉じる",
     closeTitle: "ペインを閉じる ({shortcut} でフォーカス中のペインを閉じる)",
+    zoomed: "拡大中",
+    unzoom: "すべてのペインを表示",
+    unzoomTitle: "すべてのペインを表示 ({shortcut})",
   },
   multiExec: {
     banner: {

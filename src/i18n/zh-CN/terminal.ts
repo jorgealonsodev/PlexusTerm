@@ -58,6 +58,8 @@ export const terminal: Messages<typeof en> = {
     log: "记录到文件…",
     record: "录制会话…",
     stopRecording: "停止录制",
+    zoom: "放大窗格",
+    unzoom: "显示所有窗格",
   },
   player: {
     open: "播放录制…",

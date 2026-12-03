@@ -8,6 +8,7 @@ import {
   paneRects,
   setRatio,
   splitPane,
+  swapPanes,
   type PaneLayout,
 } from "./paneLayout";
 
@@ -109,5 +110,22 @@ describe("neighbour", () => {
     layout = setRatio(layout, "split-p4", 0.8);
     expect(neighbour(layout, "p2", "right")).toBe("p3");
     expect(neighbour(layout, "p4", "left")).toBe("p2");
+  });
+});
+
+describe("swapPanes", () => {
+  it("exchanges two panes' places and keeps the splits and ratios", () => {
+    const layout = setRatio(threePanes(), "split-p3", 0.3);
+    const swapped = swapPanes(layout, "p1", "p3");
+    expect(paneIds(swapped)).toEqual(["p3", "p2", "p1"]);
+    expect(paneRects(swapped).p3).toEqual(paneRects(layout).p1);
+    expect(paneRects(swapped).p1).toEqual(paneRects(layout).p3);
+    expect(swapped).toMatchObject({ kind: "split", direction: "row", b: { ratio: 0.3 } });
+  });
+
+  it("returns the same layout for an unknown pane or a pane swapped with itself", () => {
+    const layout = threePanes();
+    expect(swapPanes(layout, "p1", "nope")).toBe(layout);
+    expect(swapPanes(layout, "p2", "p2")).toBe(layout);
   });
 });

@@ -21,6 +21,10 @@ export type Shortcut =
   | { type: "split"; direction: SplitDirection }
   | { type: "toggleMultiExec" }
   | { type: "focus"; direction: FocusDirection }
+  /** Shows the focused pane alone in its tab, and the whole layout again. */
+  | { type: "toggleZoom" }
+  /** Exchanges the focused pane with its neighbour in a direction, or with the next pane. */
+  | { type: "swap"; direction: FocusDirection | "next" }
   /** Pane-local: handled by the focused terminal itself (S15.1, S15.3). */
   | { type: "find" }
   /** Searches every terminal's buffer, in every tab, and jumps to the match chosen (S3). */
@@ -96,6 +100,12 @@ export const SHORTCUT_ACTIONS = {
   focusRight: { shortcut: { type: "focus", direction: "right" }, group: "tabs", defaults: ["Alt+ArrowRight"] },
   focusUp: { shortcut: { type: "focus", direction: "up" }, group: "tabs", defaults: ["Alt+ArrowUp"] },
   focusDown: { shortcut: { type: "focus", direction: "down" }, group: "tabs", defaults: ["Alt+ArrowDown"] },
+  toggleZoom: { shortcut: { type: "toggleZoom" }, group: "tabs", defaults: ["Ctrl+Shift+O"] },
+  swapLeft: { shortcut: { type: "swap", direction: "left" }, group: "tabs", defaults: ["Alt+Shift+ArrowLeft"] },
+  swapRight: { shortcut: { type: "swap", direction: "right" }, group: "tabs", defaults: ["Alt+Shift+ArrowRight"] },
+  swapUp: { shortcut: { type: "swap", direction: "up" }, group: "tabs", defaults: ["Alt+Shift+ArrowUp"] },
+  swapDown: { shortcut: { type: "swap", direction: "down" }, group: "tabs", defaults: ["Alt+Shift+ArrowDown"] },
+  swapNext: { shortcut: { type: "swap", direction: "next" }, group: "tabs", defaults: [] },
   toggleMultiExec: { shortcut: { type: "toggleMultiExec" }, group: "tabs", defaults: ["Ctrl+Shift+M"] },
   quickConnect: { shortcut: { type: "quickConnect" }, group: "connections", defaults: ["Ctrl+Shift+S"] },
   newSerial: { shortcut: { type: "newSerial" }, group: "connections", defaults: [] },

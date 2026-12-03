@@ -1896,6 +1896,8 @@ function AppContent() {
       if (shortcut.type === "closeTab") void dispatchKeepingEdits({ type: "close", key });
       else if (shortcut.type === "closePane") void dispatchKeepingEdits({ type: "closePane", key, paneId: activeTab.focusedPane });
       else if (shortcut.type === "split") dispatch({ type: "split", key, direction: shortcut.direction });
+      else if (shortcut.type === "toggleZoom") dispatch({ type: "toggleZoom", key });
+      else if (shortcut.type === "swap") dispatch({ type: "swapPane", key, direction: shortcut.direction });
       else dispatch({ type: "focusDirection", key, direction: shortcut.direction });
     };
     runShortcutRef.current = runShortcut;
@@ -2542,6 +2544,10 @@ function AppContent() {
                     onFocusPane={(paneId) => dispatch({ type: "focusPane", key: tab.key, paneId })}
                     onResize={(splitId, ratio) => dispatch({ type: "resizeSplit", key: tab.key, splitId, ratio })}
                     hidden={tabDev?.hidden}
+                    zoomedPane={tab.zoomedPane}
+                    zoomLabel={t("app.pane.zoomed")}
+                    zoomTitle={titleWith("app.pane.unzoomTitle", "app.pane.unzoom", "toggleZoom")}
+                    onUnzoom={() => dispatch({ type: "toggleZoom", key: tab.key })}
                     renderPane={(paneId) => {
                       const viewer = tab.viewers?.[paneId];
                       if (viewer?.kind === "recording") {
@@ -2673,6 +2679,11 @@ function AppContent() {
                             onSettingsChange={terminalSettings.update}
                             onLogging={(path) => updatePane(paneId, { logging: path !== null })}
                             onAskAi={() => askAiFrom(tab, paneId)}
+                            zoom={tab.zoomedPane ? "on" : paneIds(tab.layout).length > 1 ? "off" : undefined}
+                            onToggleZoom={() => {
+                              dispatch({ type: "focusPane", key: tab.key, paneId });
+                              dispatch({ type: "toggleZoom", key: tab.key });
+                            }}
                             onExplainFailure={(text, question) => explainFailure(tab, paneId, text, question)}
                             onAttention={(notice) => attend(tab, paneId, notice)}
                             onPrompt={(mark) => {

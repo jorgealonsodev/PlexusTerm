@@ -91,4 +91,15 @@ describe("TerminalContextMenu", () => {
     expect(find.hasAttribute("aria-keyshortcuts")).toBe(false);
     expect(screen.getByRole("menuitem", { name: "Select all" }).textContent).toBe("Select all");
   });
+
+  it("offers to zoom the pane when it can, and to show every pane when it is zoomed", () => {
+    const onAction = vi.fn<(action: MenuAction) => void>();
+    const { rerender } = render(
+      <TerminalContextMenu x={0} y={0} logging={false} zoom="off" onAction={onAction} onClose={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: /Zoom pane/ }));
+    expect(onAction).toHaveBeenCalledWith("zoom");
+    rerender(<TerminalContextMenu x={0} y={0} logging={false} zoom="on" onAction={onAction} onClose={() => {}} />);
+    expect(screen.getByRole("menuitem", { name: /Show all panes/ })).toBeTruthy();
+  });
 });

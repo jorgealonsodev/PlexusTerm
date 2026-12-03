@@ -136,6 +136,68 @@ describe("tabsReducer panes", () => {
     expect(tabsReducer(state, { type: "focusPane", key, paneId: "unknown" })).toBe(state);
   });
 
+  const zoom = (state: TabsState, index = 0) => tabsReducer(state, { type: "toggleZoom", key: state.tabs[index].key });
+
+  it("zooms the focused pane and toggles back", () => {
+    const state = split(open(initialTabs));
+    const [, b] = ids(state);
+    const zoomed = zoom(state);
+    expect(zoomed.tabs[0].zoomedPane).toBe(b);
+    expect(ids(zoomed)).toEqual(ids(state));
+    expect(zoom(zoomed).tabs[0].zoomedPane).toBeUndefined();
+  });
+
+  it("does not zoom a tab with a single pane", () => {
+    const one = open(initialTabs);
+    expect(zoom(one)).toBe(one);
+  });
+
+  it("splitting, closing or focusing another pane while zoomed unzooms", () => {
+    const state = split(open(initialTabs));
+    const key = state.tabs[0].key;
+    const [a, b] = ids(state);
+    const zoomed = zoom(state);
+    expect(split(zoomed).tabs[0].zoomedPane).toBeUndefined();
+    expect(tabsReducer(zoomed, { type: "closePane", key, paneId: b }).tabs[0].zoomedPane).toBeUndefined();
+    const focused = tabsReducer(zoomed, { type: "focusPane", key, paneId: a });
+    expect(focused.tabs[0].focusedPane).toBe(a);
+    expect(focused.tabs[0].zoomedPane).toBeUndefined();
+    const moved = tabsReducer(zoomed, { type: "focusDirection", key, direction: "left" });
+    expect(moved.tabs[0].focusedPane).toBe(a);
+    expect(moved.tabs[0].zoomedPane).toBeUndefined();
+    // Focusing the zoomed pane itself keeps the zoom.
+    expect(tabsReducer(zoomed, { type: "focusPane", key, paneId: b })).toBe(zoomed);
+  });
+
+  it("swaps the focused pane with its neighbour; the focus moves with it", () => {
+    const state = split(open(initialTabs));
+    const key = state.tabs[0].key;
+    const [a, b] = ids(state);
+    const swapped = tabsReducer(state, { type: "swapPane", key, direction: "left" });
+    expect(ids(swapped)).toEqual([b, a]);
+    expect(swapped.tabs[0].focusedPane).toBe(b);
+    // At the edge nothing changes.
+    expect(tabsReducer(swapped, { type: "swapPane", key, direction: "left" })).toBe(swapped);
+  });
+
+  it("swaps the focused pane with the next one, wrapping around", () => {
+    const state = split(split(open(initialTabs)));
+    const key = state.tabs[0].key;
+    const [a, b, c] = ids(state);
+    const swapped = tabsReducer(state, { type: "swapPane", key, direction: "next" });
+    expect(ids(swapped)).toEqual([c, b, a]);
+    expect(swapped.tabs[0].focusedPane).toBe(c);
+    expect(tabsReducer(open(initialTabs), { type: "swapPane", key: "tab-1", direction: "next" }).tabs[0].layout).toEqual(
+      open(initialTabs).tabs[0].layout,
+    );
+  });
+
+  it("swapping while zoomed unzooms", () => {
+    const zoomed = zoom(split(open(initialTabs)));
+    const swapped = tabsReducer(zoomed, { type: "swapPane", key: zoomed.tabs[0].key, direction: "next" });
+    expect(swapped.tabs[0].zoomedPane).toBeUndefined();
+  });
+
   it("resizes a split with the ratio clamped", () => {
     const state = split(open(initialTabs));
     const key = state.tabs[0].key;

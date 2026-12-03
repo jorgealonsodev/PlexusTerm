@@ -13,6 +13,12 @@ interface PaneGridProps {
    * these were closed. Ignored when it would hide every pane.
    */
   hidden?: readonly string[];
+  /** The pane shown alone (zoomed); the others stay mounted out of sight. */
+  zoomedPane?: string;
+  /** Name and tooltip of the badge on a zoomed pane; clicking it shows every pane again. */
+  zoomLabel?: string;
+  zoomTitle?: string;
+  onUnzoom?: () => void;
 }
 
 /** The grid's size in CSS pixels; null until measured (then positions fall back to percentages). */
@@ -58,7 +64,18 @@ const dividerPlacement = ({ direction, ratio, rect }: SplitBox, size: Size): CSS
  * changes the tree shape, and with nested containers React would remount the other panes, which
  * would kill their terminal sessions; flat keyed siblings are only moved.
  */
-export function PaneGrid({ layout, focusedPane, renderPane, onFocusPane, onResize, hidden = [] }: PaneGridProps) {
+export function PaneGrid({
+  layout,
+  focusedPane,
+  renderPane,
+  onFocusPane,
+  onResize,
+  hidden = [],
+  zoomedPane,
+  zoomLabel,
+  zoomTitle,
+  onUnzoom,
+}: PaneGridProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const drag = useRef<SplitBox | null>(null);
   const [size, setSize] = useState<Size>(null);
@@ -76,7 +93,9 @@ export function PaneGrid({ layout, focusedPane, renderPane, onFocusPane, onResiz
     return () => observer.disconnect();
   }, []);
   // The layout on screen: the hidden panes closed, their siblings taking their place.
-  const shown = shownLayout(layout, hidden);
+  // A zoomed pane fills the grid: every other pane is hidden as well.
+  const zoomed = zoomedPane !== undefined && paneIds(layout).includes(zoomedPane) ? zoomedPane : undefined;
+  const shown = shownLayout(layout, zoomed ? paneIds(layout).filter((id) => id !== zoomed) : hidden);
   const rects = paneRects(shown);
   const multiple = shown.kind === "split";
 
@@ -111,6 +130,19 @@ export function PaneGrid({ layout, focusedPane, renderPane, onFocusPane, onResiz
           onFocus={() => onFocusPane(id)}
         >
           {renderPane(id)}
+          {id === zoomed && zoomLabel && (
+            <button
+              type="button"
+              className="pane-zoom-badge"
+              title={zoomTitle}
+              aria-label={zoomLabel}
+              // Keep the keyboard focus in the terminal.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onUnzoom}
+            >
+              {zoomLabel}
+            </button>
+          )}
         </div>
       ))}
       {splitBoxes(shown).map((box) => (

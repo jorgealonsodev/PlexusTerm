@@ -62,6 +62,8 @@ export const terminal: Messages<typeof en> = {
     log: "Registrar en archivo…",
     record: "Grabar sesión…",
     stopRecording: "Detener grabación",
+    zoom: "Ampliar el panel",
+    unzoom: "Mostrar todos los paneles",
   },
   player: {
     open: "Reproducir grabación…",
