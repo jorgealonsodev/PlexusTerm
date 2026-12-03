@@ -89,6 +89,7 @@ import { TabBar } from "./features/tabs/TabBar";
 import { parseTabsDocument, planRestore, serializeTabs, snapshotTabs, type TabsDocument } from "./features/tabs/tabsPersist";
 import {
   SCREEN_MAX_LINES,
+  SCREENS_SAVE_INTERVAL_MS,
   parseScreensDocument,
   screensFor,
   serializeScreens,
@@ -1386,11 +1387,25 @@ function AppContent() {
    * (S9); written after tabs.json, so both describe the same panes.
    */
   const saveScreens = useRef(() => {});
+  /** The screens.json contents last written, so an unchanged screen is not written again. */
+  const lastSavedScreens = useRef<string | null>(null);
   saveScreens.current = () => {
     if (!startupDone || explicitLaunch.current || !restoreTabs || !restoreScreens) return;
     const screens = snapshotScreens(lastSavedTabs.current, (pane) => assistTargets.get(pane)?.screen?.(SCREEN_MAX_LINES) ?? null);
-    if (screens) void invoke("screens_state_save", { contents: serializeScreens(screens) }).catch(() => {});
+    if (!screens) return;
+    const contents = serializeScreens(screens);
+    // What the terminals show has not changed since the last save: nothing to write.
+    if (contents === lastSavedScreens.current) return;
+    lastSavedScreens.current = contents;
+    void invoke("screens_state_save", { contents }).catch(() => {});
   };
+  // Saved while the terminals run too, not only with tabs.json and on closing: the save when the
+  // window closes may not finish before PlexusTerm quits.
+  useEffect(() => {
+    if (!startupDone || !restoreTabs || !restoreScreens) return;
+    const timer = setInterval(() => saveScreens.current(), SCREENS_SAVE_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [startupDone, restoreTabs, restoreScreens]);
   // Turned off (or tabs no longer restored): what the terminals showed is deleted at once.
   useEffect(() => {
     if (terminalSettings.loaded && (!restoreTabs || !restoreScreens)) void invoke("screens_state_delete").catch(() => {});

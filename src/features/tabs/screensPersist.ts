@@ -11,6 +11,11 @@ import { parseTabsDocument } from "./tabsPersist";
 export const SCREENS_DOCUMENT_VERSION = 1;
 /** Lines of a pane's scrollback kept, the newest ones. */
 export const SCREEN_MAX_LINES = 1000;
+/**
+ * How often what the terminals show is saved while it changes: a save when the window closes may
+ * not finish before PlexusTerm quits, so the file must already be close to up to date.
+ */
+export const SCREENS_SAVE_INTERVAL_MS = 5000;
 /** UTF-8 bytes of a pane's saved text, at most. */
 export const SCREEN_MAX_BYTES = 128 * 1024;
 

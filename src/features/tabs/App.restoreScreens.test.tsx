@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import App from "../../App";
+import { SCREENS_SAVE_INTERVAL_MS } from "./screensPersist";
 import { DEFAULT_SETTINGS, type TerminalSettings } from "../settings/settings";
 import type { AssistTarget } from "../terminal/TerminalView";
 
@@ -27,13 +28,14 @@ vi.mock("../terminal/TerminalView", () => ({
     // Read once, as the real terminal does.
     const [printed] = useState(restoredScreen ?? "");
     useEffect(() => {
-      const text = shown.texts[shown.made++] ?? "";
+      const index = shown.made++;
       const unregister = registerAssistTarget?.({
         selection: () => "",
         focus: () => {},
         insert: () => {},
         run: () => false,
-        screen: () => text,
+        // Read when asked: what a terminal shows changes while it runs.
+        screen: () => shown.texts[index] ?? "",
       });
       onSession?.(5);
       return unregister;
@@ -44,6 +46,7 @@ vi.mock("../terminal/TerminalView", () => ({
 }));
 
 afterEach(() => {
+  vi.useRealTimers();
   cleanup();
   shown.texts = [];
   shown.made = 0;
@@ -129,9 +132,27 @@ describe("Restoring what terminals showed", () => {
     const tabs = last(tabsSaves());
     expect(last(screenSaves())).toEqual({ version: 1, tabs, panes: { "pane-1": "first pane", "pane-2": "second pane" } });
     const before = screenSaves().length;
+    shown.texts = ["first pane\n$ make", "second pane"];
     close();
     expect(screenSaves()).toHaveLength(before + 1);
+    expect(last(screenSaves()).panes["pane-1"]).toBe("first pane\n$ make");
     expect(last(screenSaves()).tabs).toBe(last(tabsSaves()));
+  });
+
+  it("saves what the terminals show while they run, without waiting for the window to close", async () => {
+    shown.texts = ["$ ls", "$"];
+    // Timers run as usual and can also be moved ahead.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await start({ settings: { restoreScreens: true } });
+    await settle(SAVE_WAIT);
+    shown.texts = ["$ ls\nREADME.md  src", "$"];
+    const before = screenSaves().length;
+    await act(() => vi.advanceTimersByTimeAsync(SCREENS_SAVE_INTERVAL_MS + 100));
+    expect(screenSaves()).toHaveLength(before + 1);
+    expect(last(screenSaves()).panes["pane-1"]).toBe("$ ls\nREADME.md  src");
+    // Nothing changed since: nothing is written again.
+    await act(() => vi.advanceTimersByTimeAsync(SCREENS_SAVE_INTERVAL_MS * 2));
+    expect(screenSaves()).toHaveLength(before + 1);
   });
 
   it("keeps restoring tabs as before when on (regression)", async () => {

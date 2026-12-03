@@ -412,7 +412,7 @@ The tabs are saved to `tabs.json` in the app config directory (atomic, mode `060
 
 ### What the terminals showed
 
-**Settings → General → Restore what terminals showed** (off by default, and only with **Restore tabs at startup** on) also brings back each terminal's last lines. When the tabs are saved and when the window closes, the last 1000 lines of each terminal pane (at most 128 KiB per pane; never a full-screen program such as vim or less) are written as plain text to `screens.json`, a separate file next to `tabs.json` (atomic, mode `0600`). At the next start each restored pane prints them dimmed, followed by a "— restored from last session —" line, before its new shell starts; the old programs are not running any more.
+**Settings → General → Restore what terminals showed** (off by default, and only with **Restore tabs at startup** on) also brings back each terminal's last lines. When the tabs are saved, every 5 seconds while what the terminals show changes, and when the window closes, the last 1000 lines of each terminal pane (at most 128 KiB per pane; never a full-screen program such as vim or less) are written as plain text to `screens.json`, a separate file next to `tabs.json` (atomic, mode `0600`). At the next start each restored pane prints them dimmed, followed by a "— restored from last session —" line, before its new shell starts; the old programs are not running any more.
 
 - Only text is kept: colours and every control sequence (clipboard writes with OSC 52, window titles, cursor moves…) are removed, when saving and again when printing.
 - `screens.json` is only used with the `tabs.json` it was saved with; tab sets and tabs moved to another window never carry it.
