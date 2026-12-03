@@ -3986,19 +3986,35 @@ body.is-dragging-path {
   padding: 3px 8px;
 }
 
-/* The selected tab of a group is outlined in its colour above and at the sides, open at the bottom. */
+/*
+ * The selected tab of a group, like a browser's: outlined in the group's colour above and at the
+ * sides, open at the bottom, its sides curving out at the foot into the group's line.
+ */
 .tabbar:not(.tabbar--column) .tab--grouped.tab--active {
   border-radius: 8px 8px 0 0;
   box-shadow: none;
 }
 
 .tabbar:not(.tabbar--column) .tab--grouped.tab--active::after {
-  inset: 0;
+  inset: 0 0 8px;
   height: auto;
   background: none;
   border: 2px solid var(--group-color);
   border-bottom: none;
   border-radius: 8px 8px 0 0;
+}
+
+/* The two curved feet: quarter rings from each side down to the bottom line. */
+.tabbar:not(.tabbar--column) .tab--grouped.tab--active::before {
+  content: "";
+  position: absolute;
+  inset: auto -6px 0;
+  z-index: 1;
+  height: 8px;
+  background:
+    radial-gradient(circle at 0 0, transparent 6px, var(--group-color) 6px 8px, transparent 8px) left bottom / 8px 8px no-repeat,
+    radial-gradient(circle at 100% 0, transparent 6px, var(--group-color) 6px 8px, transparent 8px) right bottom / 8px 8px no-repeat;
+  pointer-events: none;
 }
 
 .tabbar--column .tab--grouped {
