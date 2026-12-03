@@ -112,7 +112,8 @@ describe("File viewer in a tab", () => {
     const grid = document.querySelector(".tab-panes:not([hidden])")!;
     const viewer = grid.querySelector(".viewer")!;
     const terminal = grid.querySelector("[data-testid=terminal]")!;
-    expect(viewer.compareDocumentPosition(terminal) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const left = (el: Element) => parseFloat(el.closest<HTMLElement>(".pane")!.style.left || "0");
+    expect(left(viewer)).toBeLessThan(left(terminal));
     expect(vi.mocked(invoke)).toHaveBeenCalledWith("local_view_text", { path: "/home/me/a.txt" });
     // The viewer is not a terminal: no second session was started.
     expect(terminals).toHaveLength(1);

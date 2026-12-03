@@ -2,7 +2,7 @@
 import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { closePane, leaf, splitPane, type PaneLayout } from "./paneLayout";
+import { closePane, leaf, splitPane, swapPanes, type PaneLayout } from "./paneLayout";
 import { PaneGrid } from "./PaneGrid";
 
 afterEach(cleanup);
@@ -170,5 +170,17 @@ describe("PaneGrid pixel snapping", () => {
       rect.mockRestore();
       globalThis.ResizeObserver = original;
     }
+  });
+
+  it("keeps every pane where it is in the page when two panes swap places, so no terminal loses its drawing", () => {
+    const layout = splitPane(leaf("p1"), "p1", "row", "p2");
+    const { container, rerender } = render(grid(layout, "p1"));
+    const before = [...container.querySelectorAll<HTMLElement>("[data-pane-id]")];
+    rerender(grid(swapPanes(layout, "p1", "p2"), "p1"));
+    const after = [...container.querySelectorAll<HTMLElement>("[data-pane-id]")];
+    expect(after.map((pane) => pane.dataset.paneId)).toEqual(["p1", "p2"]);
+    expect(after).toEqual(before);
+    // Still shown in their new places: p2 on the left now.
+    expect(parseFloat(after[1].style.left || "0")).toBeLessThan(parseFloat(after[0].style.left || "0"));
   });
 });

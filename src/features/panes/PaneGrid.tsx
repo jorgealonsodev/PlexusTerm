@@ -97,6 +97,11 @@ export function PaneGrid({
   const zoomed = zoomedPane !== undefined && paneIds(layout).includes(zoomedPane) ? zoomedPane : undefined;
   const shown = shownLayout(layout, zoomed ? paneIds(layout).filter((id) => id !== zoomed) : hidden);
   const rects = paneRects(shown);
+  // The panes keep the order they first appeared in, whatever the layout's order: moving a pane in
+  // the page (two panes swapping places) would make WebKit drop its terminal's drawing.
+  const order = useRef<string[]>([]);
+  const ids = paneIds(layout);
+  order.current = [...order.current.filter((id) => ids.includes(id)), ...ids.filter((id) => !order.current.includes(id))];
   const multiple = shown.kind === "split";
 
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
@@ -118,7 +123,7 @@ export function PaneGrid({
 
   return (
     <div className="pane-grid" ref={rootRef}>
-      {paneIds(layout).map((id) => (
+      {order.current.map((id) => (
         <div
           key={id}
           className={`pane${multiple ? " pane--split" : ""}${multiple && id === focusedPane ? " pane--focused" : ""}`}

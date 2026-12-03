@@ -1624,7 +1624,11 @@ export function TerminalView({
     ];
 
     const observer = new ResizeObserver(() => {
-      if (host.offsetParent !== null) fit.fit();
+      if (host.offsetParent === null) return;
+      fit.fit();
+      // Shown again (another pane was zoomed, or a DEV tab showed another terminal) or moved: the
+      // renderer may have lost what it drew, and a fit to the same size draws nothing.
+      term.refresh(0, term.rows - 1);
     });
     observer.observe(host);
     // A font that finishes loading after the first fit changes the cell size, not the pane's:

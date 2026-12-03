@@ -194,6 +194,10 @@ vi.mock("@xterm/xterm", () => ({
     type(data: string) {
       this.dataHandlers.forEach((handler) => handler(data));
     }
+    refreshed: [number, number][] = [];
+    refresh(start: number, end: number) {
+      this.refreshed.push([start, end]);
+    }
     constructor(options: { fontSize?: number; fontFamily?: string; theme?: { background?: string } }) {
       this.options = { ...options };
       terms.push(this as unknown as FakeTerminal);
@@ -320,7 +324,12 @@ import { PlatformContext } from "../platform/usePlatform";
 
 const lastTerm = () => terms[terms.length - 1];
 
+/** The callbacks of the ResizeObservers created, newest last, to report a size change by hand. */
+const resized: (() => void)[] = [];
 globalThis.ResizeObserver = class {
+  constructor(callback: () => void) {
+    resized.push(callback);
+  }
   observe() {}
   disconnect() {}
 } as unknown as typeof ResizeObserver;
@@ -333,6 +342,22 @@ afterEach(() => {
 });
 
 describe("TerminalView", () => {
+  describe("drawing again once shown", () => {
+    it("redraws every row when the pane is shown again or resized, as a hidden or moved one lost its drawing", () => {
+      render(<TerminalView target={{ type: "local" }} active onTitle={() => {}} onExit={() => {}} />);
+      const term = terms[terms.length - 1] as unknown as { refreshed: [number, number][]; rows: number };
+      const shown = vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockReturnValue(document.body);
+      term.refreshed.length = 0;
+      act(() => resized[resized.length - 1]());
+      expect(term.refreshed).toEqual([[0, term.rows - 1]]);
+      // Hidden (zoom on another pane): nothing to draw.
+      shown.mockReturnValue(null);
+      act(() => resized[resized.length - 1]());
+      expect(term.refreshed).toHaveLength(1);
+      shown.mockRestore();
+    });
+  });
+
   describe("output flow control", () => {
     const started = async () => {
       let emit: (msg: import("./backend").TerminalEvent) => void = () => {};

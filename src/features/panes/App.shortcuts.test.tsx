@@ -97,7 +97,11 @@ describe("customised shortcuts in the app", () => {
   it("swaps the focused pane with Alt+Shift+Arrow, keeping its terminal", async () => {
     await renderWith({});
     key({ key: "D", ctrlKey: true, shiftKey: true });
-    const order = () => [...document.querySelectorAll<HTMLElement>(".pane")].map((p) => [p.dataset.paneId, p.style.left]);
+    // Left to right as shown (the panes keep their place in the page).
+    const order = () =>
+      [...document.querySelectorAll<HTMLElement>(".pane")]
+        .map((p) => [p.dataset.paneId, p.style.left] as const)
+        .sort((a, b) => parseFloat(a[1] || "0") - parseFloat(b[1] || "0"));
     const before = order();
     key({ key: "ArrowLeft", altKey: true, shiftKey: true });
     const after = order();
