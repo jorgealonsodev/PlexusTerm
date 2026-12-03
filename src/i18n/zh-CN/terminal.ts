@@ -82,6 +82,7 @@ export const terminal: Messages<typeof en> = {
     stillConnecting: "正在等待主机… {seconds} 秒（Ctrl+C 取消）",
     connectCancelled: "连接已取消",
     moveFailed: "无法将此终端移到另一个窗口",
+    restoredScreen: "— 从上次会话恢复 —",
     connectionLost: "连接已断开",
     reconnectWait: "正在重新连接… 第 {attempt}/{max} 次尝试，{seconds} 秒后开始（Ctrl+C 取消）",
     reconnecting: "正在重新连接到 {target}（第 {attempt}/{max} 次尝试）...",

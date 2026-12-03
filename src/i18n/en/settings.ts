@@ -420,7 +420,9 @@ export const settings = {
   },
   general: {
     restoreTabs: "Restore tabs at startup",
-    restoreTabsHelp: "Reopens the tabs, split panes and DEV mode of the last run: saved sessions reconnect with their current settings and local terminals open in their last folder. Passwords and terminal output are never saved. Opening PlexusTerm with a folder or workspace opens only that.",
+    restoreTabsHelp: "Reopens the tabs, split panes and DEV mode of the last run: saved sessions reconnect with their current settings and local terminals open in their last folder. Passwords are never saved; terminal output only with the option below. Opening PlexusTerm with a folder or workspace opens only that.",
+    restoreScreens: "Restore what terminals showed",
+    restoreScreensHelp: "With restored tabs, also keeps the last lines each terminal showed (up to 1000 per pane, plain text without colours) in screens.json in the settings folder, readable only by you, and prints them dimmed in the pane before its new shell starts. Off by default: commands and their output can hold secrets (tokens, keys, passwords printed on screen) and they are saved as shown; only the line being typed at a password prompt is left out. Turning it off deletes the saved file. Tab sets never keep it.",
 
     dropDownShortcut: "Drop-down shortcut",
     dropDownShortcutHelp: "A key combination that works in every application: it brings PlexusTerm down from the top of the screen under the pointer, at full width, and hides it when you press it again. Leave it empty to keep the window as it is. It does not work in a Wayland session, and another application may already use the combination.",

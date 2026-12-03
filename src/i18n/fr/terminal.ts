@@ -86,6 +86,7 @@ export const terminal: Messages<typeof en> = {
     stillConnecting: "En attente de l'hôte… {seconds} s (Ctrl+C annule)",
     connectCancelled: "Connexion annulée",
     moveFailed: "Impossible de déplacer ce terminal vers l'autre fenêtre",
+    restoredScreen: "— restauré de la dernière session —",
     connectionLost: "Connexion perdue",
     reconnectWait: "Reconnexion… tentative {attempt} sur {max} dans {seconds} s (Ctrl+C annule)",
     reconnecting: "Reconnexion à {target} (tentative {attempt} sur {max})...",

@@ -406,9 +406,19 @@ With **Settings → General → Restore tabs at startup** on (the default), Plex
 - Tabs that were in DEV mode come back in DEV mode on their folder, with the folders added to their workspace.
 - A local DEV tab that was running an AI command-line tool when PlexusTerm closed starts it again in its folder, back in its conversation: Claude Code with `claude --resume`, each tab its own conversation (the newest ones of the folder, read from the files Claude Code keeps in `~/.claude/projects`); Codex with `codex resume --last`, OpenCode, Pi and Antigravity with `--continue`, the folder's latest conversation, and only in the first such tab of a folder, so two tabs never share one. Nothing is installed or changed in the tools' settings. **Settings → DEV mode → Resume the AI conversation of DEV tabs when tabs are restored** turns it off. SSH and Mosh tabs come back with a shell.
 
-Not restored: what the terminals showed (scrollback and output), AI chat and file viewer panes, shared tabs opened from a link, and the tab titles set by the shell. Opening PlexusTerm with a folder or a VS Code workspace file (a file manager's action) opens only that, as before, and that window's tabs are not saved, so the next usual start still brings back the earlier ones; when nothing can be restored, the usual local terminal opens.
+Not restored: what the terminals showed (unless the option below is on), AI chat and file viewer panes, shared tabs opened from a link, and the tab titles set by the shell. Opening PlexusTerm with a folder or a VS Code workspace file (a file manager's action) opens only that, as before, and that window's tabs are not saved, so the next usual start still brings back the earlier ones; when nothing can be restored, the usual local terminal opens.
 
 The tabs are saved to `tabs.json` in the app config directory (atomic, mode `0600`) a moment after they change and when the window closes. Only what reopens a tab is written: the saved session's id, or the host, port, user and kind of login (no passwords, key passphrases or typed logins), and each local pane's folder. Turning the setting off stops saving and restoring.
+
+### What the terminals showed
+
+**Settings → General → Restore what terminals showed** (off by default, and only with **Restore tabs at startup** on) also brings back each terminal's last lines. When the tabs are saved and when the window closes, the last 1000 lines of each terminal pane (at most 128 KiB per pane; never a full-screen program such as vim or less) are written as plain text to `screens.json`, a separate file next to `tabs.json` (atomic, mode `0600`). At the next start each restored pane prints them dimmed, followed by a "— restored from last session —" line, before its new shell starts; the old programs are not running any more.
+
+- Only text is kept: colours and every control sequence (clipboard writes with OSC 52, window titles, cursor moves…) are removed, when saving and again when printing.
+- `screens.json` is only used with the `tabs.json` it was saved with; tab sets and tabs moved to another window never carry it.
+- Turning the option (or **Restore tabs at startup**) off deletes `screens.json`.
+
+Residual risk: the text is saved as the terminal showed it, so anything printed on screen (tokens, keys, a password echoed by a program, the output of `cat .env`) ends up in the file. What you type at a password prompt is not echoed by the shell, and a line being typed at a prompt PlexusTerm recognises as a password prompt when the window closes is left out, but nothing else is filtered. Leave the option off on shared computers or when terminals show secrets.
 
 ## Tab sets
 

@@ -86,6 +86,31 @@ pub fn save(path: &Path, contents: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Like `save`, refusing contents larger than `max_bytes` before touching the file.
+pub fn save_bounded(path: &Path, contents: &str, max_bytes: u64) -> Result<(), StorageError> {
+    if contents.len() as u64 > max_bytes {
+        return Err(too_large(path, max_bytes));
+    }
+    save(path, contents)
+}
+
+/// Like `load`, refusing a file larger than `max_bytes` (bytes that are not UTF-8 become U+FFFD).
+pub fn load_bounded(path: &Path, max_bytes: u64) -> Result<Option<String>, StorageError> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    read_text_bounded(path, max_bytes).map(Some)
+}
+
+/// Deletes the file; a file that does not exist is already deleted.
+pub fn remove(path: &Path) -> Result<(), StorageError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(io(path, err)),
+    }
+}
+
 fn io(path: &Path, err: std::io::Error) -> StorageError {
     StorageError::Io(format!("{}: {err}", path.display()))
 }
@@ -304,5 +329,38 @@ mod tests {
         save(&path, "{}").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn save_bounded_refuses_contents_over_the_limit_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("screens.json");
+        save_bounded(&path, "{\"a\":1}", 16).unwrap();
+        let err = save_bounded(&path, &format!("\"{}\"", "x".repeat(32)), 16)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("too large"), "{err}");
+        assert_eq!(load(&path).unwrap().as_deref(), Some("{\"a\":1}"));
+    }
+
+    #[test]
+    fn load_bounded_reads_small_files_and_refuses_big_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("screens.json");
+        assert_eq!(load_bounded(&path, 16).unwrap(), None);
+        std::fs::write(&path, "{}").unwrap();
+        assert_eq!(load_bounded(&path, 16).unwrap().as_deref(), Some("{}"));
+        std::fs::write(&path, vec![b'x'; 32]).unwrap();
+        assert!(load_bounded(&path, 16).is_err());
+    }
+
+    #[test]
+    fn remove_deletes_the_file_and_accepts_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("screens.json");
+        save(&path, "{}").unwrap();
+        remove(&path).unwrap();
+        assert!(!path.exists());
+        remove(&path).unwrap();
     }
 }

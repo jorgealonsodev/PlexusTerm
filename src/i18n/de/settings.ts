@@ -421,7 +421,9 @@ export const settings: Messages<typeof en> = {
   },
   general: {
     restoreTabs: "Tabs beim Start wiederherstellen",
-    restoreTabsHelp: "Öffnet die Tabs, geteilten Bereiche und den DEV-Modus der letzten Sitzung erneut: Gespeicherte Sitzungen verbinden sich mit ihren aktuellen Einstellungen, lokale Terminals öffnen sich in ihrem letzten Ordner. Passwörter und Terminalausgaben werden nie gespeichert. Wird PlexusTerm mit einem Ordner oder Arbeitsbereich geöffnet, wird nur dieser geöffnet.",
+    restoreTabsHelp: "Öffnet die Tabs, geteilten Bereiche und den DEV-Modus der letzten Sitzung erneut: Gespeicherte Sitzungen verbinden sich mit ihren aktuellen Einstellungen, lokale Terminals öffnen sich in ihrem letzten Ordner. Passwörter werden nie gespeichert, Terminalausgaben nur mit der Option darunter. Wird PlexusTerm mit einem Ordner oder Arbeitsbereich geöffnet, wird nur dieser geöffnet.",
+    restoreScreens: "Anzeige der Terminals wiederherstellen",
+    restoreScreensHelp: "Speichert bei wiederhergestellten Tabs auch die letzten Zeilen, die jedes Terminal zeigte (bis zu 1000 pro Bereich, reiner Text ohne Farben), in screens.json im Einstellungsordner, nur für dich lesbar, und zeigt sie abgeblendet im Bereich, bevor die neue Shell startet. Standardmäßig aus: Befehle und ihre Ausgabe können Geheimnisse enthalten (Tokens, Schlüssel, auf dem Bildschirm angezeigte Passwörter) und werden so gespeichert, wie sie angezeigt wurden; nur die Zeile, die an einer Passwortabfrage getippt wird, wird ausgelassen. Beim Ausschalten wird die gespeicherte Datei gelöscht. Tab-Sets speichern sie nie.",
     dropDownShortcut: "Tastenkürzel für das Ausklappfenster",
     dropDownShortcutHelp: "Eine Tastenkombination, die in jeder Anwendung funktioniert: Sie lässt PlexusTerm auf dem Bildschirm unter dem Mauszeiger von oben in voller Breite herunterfahren und blendet es beim erneuten Drücken aus. Leer lassen, damit das Fenster bleibt, wie es ist. Funktioniert nicht in einer Wayland-Sitzung, und eine andere Anwendung kann die Kombination bereits verwenden.",
     dropDownHeight: "Höhe des Ausklappfensters (% des Bildschirms)",

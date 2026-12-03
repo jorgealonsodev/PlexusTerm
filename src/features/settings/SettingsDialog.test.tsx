@@ -1322,6 +1322,22 @@ describe("Updates in About", () => {
     expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, restoreTabs: false });
   });
 
+  it("saves the restore screens choice from General, off by default and only with restored tabs", () => {
+    const onSave = vi.fn();
+    render(<SettingsDialog settings={DEFAULT_SETTINGS} onSave={onSave} onCancel={vi.fn()} initialSection="general" />);
+    const box = screen.getByLabelText(/Restore what terminals showed/) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    expect(box.closest("label")!.querySelector(".help-tip")).not.toBeNull();
+    fireEvent.click(box);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, restoreScreens: true });
+    cleanup();
+    render(
+      <SettingsDialog settings={{ ...DEFAULT_SETTINGS, restoreTabs: false }} onSave={vi.fn()} onCancel={vi.fn()} initialSection="general" />,
+    );
+    expect((screen.getByLabelText(/Restore what terminals showed/) as HTMLInputElement).disabled).toBe(true);
+  });
+
   it("sets a drop-down shortcut and height in General, explained by help tips", () => {
     const onSave = vi.fn();
     render(<SettingsDialog settings={DEFAULT_SETTINGS} onSave={onSave} onCancel={vi.fn()} initialSection="general" />);

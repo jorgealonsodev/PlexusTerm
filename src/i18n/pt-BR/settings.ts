@@ -421,7 +421,9 @@ export const settings: Messages<typeof en> = {
   },
   general: {
     restoreTabs: "Restaurar as abas ao iniciar",
-    restoreTabsHelp: "Reabre as abas, os painéis divididos e o modo DEV da última execução: as sessões salvas se reconectam com as configurações atuais e os terminais locais abrem na última pasta. Senhas e a saída do terminal nunca são salvas. Ao abrir o PlexusTerm com uma pasta ou um espaço de trabalho, apenas ele é aberto.",
+    restoreTabsHelp: "Reabre as abas, os painéis divididos e o modo DEV da última execução: as sessões salvas se reconectam com as configurações atuais e os terminais locais abrem na última pasta. Senhas nunca são salvas; a saída do terminal, só com a opção abaixo. Ao abrir o PlexusTerm com uma pasta ou um espaço de trabalho, apenas ele é aberto.",
+    restoreScreens: "Restaurar o que os terminais mostravam",
+    restoreScreensHelp: "Com as abas restauradas, guarda também as últimas linhas que cada terminal mostrava (até 1000 por painel, texto sem cores) em screens.json, na pasta de configurações, legível só por você, e as mostra esmaecidas no painel antes de o novo shell iniciar. Desativado por padrão: comandos e sua saída podem conter segredos (tokens, chaves, senhas exibidas na tela) e são salvos como foram mostrados; só a linha digitada em um pedido de senha fica de fora. Desativar apaga o arquivo salvo. Os conjuntos de abas nunca o guardam.",
     dropDownShortcut: "Atalho da janela suspensa",
     dropDownShortcutHelp: "Uma combinação de teclas que funciona em qualquer aplicativo: faz o PlexusTerm descer do topo da tela sob o ponteiro, na largura toda, e o oculta quando você a pressiona de novo. Deixe vazio para manter a janela como está. Não funciona em uma sessão Wayland, e outro aplicativo pode já usar a combinação.",
     dropDownHeight: "Altura da janela suspensa (% da tela)",
