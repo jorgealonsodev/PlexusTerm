@@ -124,6 +124,49 @@ pub fn is_due(cached: Option<&CachedUsage>, now: i64, interval: Duration, forced
     age as u64 >= wait.as_secs()
 }
 
+/// The diagnostic log line for a read of `provider`: a failure when its reason differs from the
+/// last one logged, and the first good read after failures; None otherwise, so a reason that keeps
+/// failing is logged once. `last` keeps the last reason logged by provider. Errors never hold the
+/// sign-in token (see `fetch_claude`).
+pub fn usage_log_line(
+    last: &mut std::collections::HashMap<String, String>,
+    provider: &str,
+    result: &Result<(), String>,
+    failures: u32,
+    wait_secs: u64,
+) -> Option<String> {
+    match result {
+        Err(reason) => {
+            if last.get(provider) == Some(reason) {
+                return None;
+            }
+            last.insert(provider.to_string(), reason.clone());
+            Some(format!(
+                "AI usage {provider}: read failed ({failures} in a row): {reason}; next try in {} min",
+                wait_secs.div_ceil(60)
+            ))
+        }
+        Ok(()) => last
+            .remove(provider)
+            .map(|_| format!("AI usage {provider}: read again after failing")),
+    }
+}
+
+/// Writes the read of `provider` to the diagnostic log (Settings > About) when it is news.
+fn log_usage(provider: &str, result: &Result<(), String>, failures: u32, wait: Duration) {
+    static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    let mut last = LAST
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match usage_log_line(&mut last, provider, result, failures, wait.as_secs()) {
+        Some(line) if result.is_err() => crate::diaglog::warn(&line),
+        Some(line) => crate::diaglog::info(&line),
+        None => {}
+    }
+}
+
 fn read_cached(path: &Path) -> Option<CachedUsage> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
@@ -175,6 +218,17 @@ where
         result,
         last_good,
     };
+    // The provider, from the file's name (ai-usage-<provider>.json).
+    let provider = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map_or("?", |s| s.trim_start_matches("ai-usage-"));
+    log_usage(
+        provider,
+        &fresh.result.as_ref().map(|_| ()).map_err(Clone::clone),
+        failures,
+        wait_after(&fresh, interval),
+    );
     write_cached(path, &fresh);
     fresh.answer(now)
 }
@@ -567,7 +621,11 @@ pub async fn usage_claude(app: tauri::AppHandle, force: Option<bool>) -> Result<
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or_default();
-    let auth = signed_in(&claude_credentials().await?, now_ms)?;
+    // Nothing is asked of Anthropic: the reason is logged, and the bar asks again in a minute.
+    let auth = claude_credentials()
+        .await
+        .and_then(|text| signed_in(&text, now_ms))
+        .inspect_err(|err| log_usage("claude", &Err(err.clone()), 1, Duration::from_secs(60)))?;
     shared_usage(&app, "claude", force.unwrap_or(false), || async move {
         fetch_claude(&http_client()?, CLAUDE_USAGE_URL, &auth).await
     })
@@ -1013,6 +1071,39 @@ mod tests {
             Ok(usage_of(9.0))
         );
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn the_log_tells_each_new_failure_reason_and_the_recovery_once() {
+        let mut last = std::collections::HashMap::new();
+        let failed = |m: &str| Err::<(), String>(m.to_string());
+        assert_eq!(
+            usage_log_line(&mut last, "claude", &failed("Anthropic answered with HTTP 403."), 1, 600),
+            Some("AI usage claude: read failed (1 in a row): Anthropic answered with HTTP 403.; next try in 10 min".into())
+        );
+        // The same reason again is not logged again.
+        assert_eq!(
+            usage_log_line(
+                &mut last,
+                "claude",
+                &failed("Anthropic answered with HTTP 403."),
+                2,
+                1200
+            ),
+            None
+        );
+        // Another reason is.
+        assert_eq!(
+            usage_log_line(&mut last, "claude", &failed("Anthropic did not answer in time."), 3, 1800),
+            Some("AI usage claude: read failed (3 in a row): Anthropic did not answer in time.; next try in 30 min".into())
+        );
+        // Other providers are apart.
+        assert!(usage_log_line(&mut last, "codex", &Ok(()), 0, 300).is_none());
+        assert_eq!(
+            usage_log_line(&mut last, "claude", &Ok(()), 0, 300),
+            Some("AI usage claude: read again after failing".into())
+        );
+        assert_eq!(usage_log_line(&mut last, "claude", &Ok(()), 0, 300), None);
     }
 
     #[tokio::test]
