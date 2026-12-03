@@ -4008,17 +4008,29 @@ body.is-dragging-path {
   border-radius: 8px 8px 0 0;
 }
 
-/* The two curved feet: quarter rings from each side down to the bottom line. */
-.tabbar:not(.tabbar--column) .tab--grouped.tab--active::before {
-  content: "";
+/* Its two feet: from each side down, curving out to the bottom line. */
+.tab__foot {
   position: absolute;
-  inset: auto -6px 0;
+  bottom: 0;
   z-index: 1;
+  box-sizing: border-box;
+  width: 8px;
   height: 8px;
-  background:
-    radial-gradient(circle at 0 0, transparent 6px, var(--group-color) 6px 8px, transparent 8px) left bottom / 8px 8px no-repeat,
-    radial-gradient(circle at 100% 0, transparent 6px, var(--group-color) 6px 8px, transparent 8px) right bottom / 8px 8px no-repeat;
+  border: 0 solid var(--group-color);
+  border-bottom-width: 2px;
   pointer-events: none;
+}
+
+.tab__foot--start {
+  right: calc(100% - 2px);
+  border-right-width: 2px;
+  border-bottom-right-radius: 8px;
+}
+
+.tab__foot--end {
+  left: calc(100% - 2px);
+  border-left-width: 2px;
+  border-bottom-left-radius: 8px;
 }
 
 .tabbar--column .tab--grouped {
