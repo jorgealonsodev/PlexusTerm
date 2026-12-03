@@ -3990,9 +3990,13 @@ body.is-dragging-path {
  * The selected tab of a group, like a browser's: outlined in the group's colour above and at the
  * sides, open at the bottom, its sides curving out at the foot into the group's line.
  */
+/* In a group the group's line marks the tabs: no top line of their own colour or of the selection. */
+.tabbar:not(.tabbar--column) .tab--grouped {
+  box-shadow: none;
+}
+
 .tabbar:not(.tabbar--column) .tab--grouped.tab--active {
   border-radius: 8px 8px 0 0;
-  box-shadow: none;
 }
 
 .tabbar:not(.tabbar--column) .tab--grouped.tab--active::after {
