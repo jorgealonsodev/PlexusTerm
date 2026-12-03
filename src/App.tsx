@@ -418,9 +418,13 @@ function AppContent() {
           return setStartupDone(true);
         }
         const folder = await invoke<string | null>("launch_folder_take").catch(() => null);
-        if (folder) explicitLaunch.current = true;
+        // Another PlexusTerm already running owns tabs.json, screens.json and the layout history:
+        // this one opens a new terminal and never reads or writes them (it would reopen, and
+        // resume, the other one's tabs, and the two would write over each other's).
+        const secondary = (await invoke<boolean | null>("instance_is_primary").catch(() => null)) === false;
+        if (folder || secondary) explicitLaunch.current = true;
         const settings = terminalSettings.settings;
-        if (!folder && settings.restoreTabs) {
+        if (!folder && !secondary && settings.restoreTabs) {
           const [text, screens] = await Promise.all([
             invoke<string | null>("tabs_state_load").catch(() => null),
             settings.restoreScreens ? invoke<string | null>("screens_state_load").catch(() => null) : null,

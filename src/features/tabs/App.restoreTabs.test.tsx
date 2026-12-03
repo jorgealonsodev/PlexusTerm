@@ -63,14 +63,17 @@ interface Backend {
   tabs?: string | null;
   sessions?: object[];
   launchFolder?: string | null;
+  /** False: another PlexusTerm was already running when this one started. */
+  primary?: boolean | null;
 }
 
-function renderApp({ settings = {}, tabs = null, sessions = [prod], launchFolder = null }: Backend) {
+function renderApp({ settings = {}, tabs = null, sessions = [prod], launchFolder = null, primary = null }: Backend) {
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, ...settings });
     if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions });
     if (cmd === "tabs_state_load") return tabs;
     if (cmd === "launch_folder_take") return launchFolder;
+    if (cmd === "instance_is_primary") return primary;
     // File lists (the SFTP browser of an SSH tab) are empty.
     return cmd.endsWith("_list") ? [] : null;
   });
@@ -144,6 +147,31 @@ describe("Restoring tabs at startup", () => {
     // That window's tabs never replace the saved ones.
     await settle(SAVE_WAIT);
     expect(saves()).toEqual([]);
+  });
+});
+
+describe("A second PlexusTerm running at the same time", () => {
+  it("opens one new terminal, restores nothing, and never writes over the first one's tabs", async () => {
+    renderApp({ tabs: savedTabs([localTab, prodTab]), primary: false });
+    await settle();
+    await settle();
+    expect(targets()).toEqual([{ type: "local" }]);
+    const asked = vi.mocked(invoke).mock.calls.map(([cmd]) => cmd);
+    expect(asked).not.toContain("tabs_state_load");
+    expect(asked).not.toContain("screens_state_load");
+    // A change of its tabs is not saved either.
+    act(() => void fireEvent.keyDown(window, { key: "T", ctrlKey: true, shiftKey: true }));
+    await settle(SAVE_WAIT);
+    expect(tabs()).toHaveLength(2);
+    expect(saves()).toEqual([]);
+    expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).not.toContain("layout_history_save");
+  });
+
+  it("restores as usual when it is the only one", async () => {
+    renderApp({ tabs: savedTabs([localTab, prodTab]), primary: true });
+    await settle();
+    await settle();
+    expect(tabs()).toHaveLength(2);
   });
 });
 

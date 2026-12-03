@@ -1,4 +1,5 @@
 mod agent_sessions;
+mod instance;
 mod ai;
 mod diag;
 mod diaglog;
@@ -1442,6 +1443,18 @@ pub fn run() {
         .manage(launch)
         .manage(dropdown::DropDown::default())
         .setup(move |app| {
+            // The first PlexusTerm running owns the saved tabs; later ones leave them alone.
+            let lock = app
+                .path()
+                .app_config_dir()
+                .map(|dir| dir.join(instance::LOCK_FILE))
+                .unwrap_or_else(|_| std::env::temp_dir().join("plexusterm-instance.lock"));
+            let instance = if app.state::<launch::LaunchWorkspace>().given() {
+                instance::Instance::without_tabs()
+            } else {
+                instance::Instance::claim(&lock)
+            };
+            app.manage(instance);
             launch::listen(app.handle().clone());
             if let Ok(dir) = app.path().app_config_dir() {
                 if let Err(e) = app
@@ -1504,6 +1517,7 @@ pub fn run() {
             window_handoff_take,
             window_close_self,
             app_quit_saved,
+            instance::instance_is_primary,
             zmodem_enabled,
             zmodem_receive,
             zmodem_send,

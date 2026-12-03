@@ -86,6 +86,11 @@ impl LaunchWorkspace {
         Self(Mutex::new(path))
     }
 
+    /// Whether this launch was given a workspace file or a folder (it then never restores tabs).
+    pub fn given(&self) -> bool {
+        self.0.lock().is_ok_and(|path| path.is_some())
+    }
+
     /// Whether this launch's workspace file went to an open PlexusTerm (false without one).
     pub fn forwarded(&self) -> bool {
         let file = self.0.lock().ok().and_then(|file| file.clone());

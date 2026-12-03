@@ -416,6 +416,8 @@ The tabs are saved to `tabs.json` in the app config directory (atomic, mode `060
 
 ### What the terminals showed
 
+**Several PlexusTerm running at once:** only the first one started restores the tabs at startup and keeps `tabs.json`, `screens.json` and the layout history up to date. One started while it runs opens a new terminal instead, and never reads or writes them, so it neither reopens (nor resumes the AI tools of) the tabs the first one has open, nor writes over them. Once the first one quits, the next PlexusTerm started takes over. A PlexusTerm opened with a folder or a workspace file never restores tabs, so it does not take over either.
+
 **Settings → General → Restore what terminals showed** (off by default, and only with **Restore tabs at startup** on) also brings back each terminal's last lines. When the tabs are saved, every 5 seconds while what the terminals show changes, and when the window closes, the last 1000 lines of each terminal pane (at most 128 KiB per pane; never a full-screen program such as vim or less) are written as plain text to `screens.json`, a separate file next to `tabs.json` (atomic, mode `0600`). At the next start each restored pane prints them dimmed, followed by a "— restored from last session —" line, before its new shell starts; the old programs are not running any more. Only the latest of those lines shows: the ones of earlier restores are dropped. Closing the main window waits until the tabs and the screens are written (two seconds at most) before PlexusTerm quits, so what you typed just before closing is kept.
 
 - Only text is kept: colours and every control sequence (clipboard writes with OSC 52, window titles, cursor moves…) are removed, when saving and again when printing.
