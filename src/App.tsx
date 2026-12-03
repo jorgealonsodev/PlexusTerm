@@ -104,6 +104,7 @@ import type { AttentionNotice } from "./features/terminal/attention";
 import { branchSourceOf, GitBranchReporter, sameTracking, type Tracking } from "./features/terminal/gitBranch";
 import { BranchTracking } from "./features/terminal/BranchTracking";
 import { BranchSwitcher } from "./features/terminal/BranchSwitcher";
+import { WorktreesMenu } from "./features/git/WorktreesMenu";
 import { UsageFooter } from "./features/usage/UsageFooter";
 import { applyPaneFooterHeight } from "./features/panes/paneFooter";
 import { providerFor } from "./features/usage/aiUsage";
@@ -1581,6 +1582,23 @@ function AppContent() {
     if (!name) return;
     dispatch({ type: "setGroup", key, name, color: nextGroupColor(stateRef.current.tabs) });
   };
+  /**
+   * Opens a git worktree of tab `fromKey`'s repository in a new local tab in its folder (a DEV tab
+   * from a DEV tab), in the tab group named after the repository: created when missing, with the
+   * tab it was opened from joining it when that tab is in no group, so a repository's worktrees sit together.
+   */
+  const openWorktree = (fromKey: string, path: string, repo: string) => {
+    const { tabs, nextSeq } = stateRef.current;
+    const from = tabs.find((t) => t.key === fromKey);
+    if (!from || from.target.type !== "local") return;
+    const key = `tab-${nextSeq}`;
+    if (dev.state[fromKey]) devOnStart.current = key;
+    const name = cleanGroupName(repo);
+    const color = nextGroupColor(tabs);
+    if (name && !from.group) dispatch({ type: "setGroup", key: fromKey, name, color });
+    open({ ...from.target, cwd: path });
+    if (name) dispatch({ type: "setGroup", key, name, color });
+  };
   const renameGroup = async (name: string) => {
     const to = await askGroupName(name);
     if (!to) return;
@@ -2799,15 +2817,23 @@ function AppContent() {
                                 )}
                                 {branch &&
                                   (tab.target.type === "local" && paneMeta[paneId]?.sessionId != null ? (
-                                    // A local terminal's branch can be switched from here.
-                                    <BranchSwitcher
-                                      branch={branch}
-                                      ptyId={paneMeta[paneId]!.sessionId!}
-                                      cwd={paneMeta[paneId]?.cwd ?? null}
-                                      // Another branch: its counts are read again with it.
-                                      onSwitched={(to) => updatePane(paneId, { branch: to, tracking: null })}
-                                      onNotice={setNotice}
-                                    />
+                                    // A local terminal's branch can be switched from here, and its repository's worktrees opened.
+                                    <>
+                                      <BranchSwitcher
+                                        branch={branch}
+                                        ptyId={paneMeta[paneId]!.sessionId!}
+                                        cwd={paneMeta[paneId]?.cwd ?? null}
+                                        // Another branch: its counts are read again with it.
+                                        onSwitched={(to) => updatePane(paneId, { branch: to, tracking: null })}
+                                        onNotice={setNotice}
+                                      />
+                                      <WorktreesMenu
+                                        ptyId={paneMeta[paneId]!.sessionId!}
+                                        cwd={paneMeta[paneId]?.cwd ?? null}
+                                        onOpen={(path, repo) => openWorktree(tab.key, path, repo)}
+                                        onNotice={setNotice}
+                                      />
+                                    </>
                                   ) : (
                                     <span className="pane-footer__branch" dir="auto" title={t("app.tabs.branch", { branch })}>
                                       <GitBranch size={13} aria-hidden="true" />

@@ -613,6 +613,16 @@ On a local terminal, click the branch to list the repository's branches: first t
 
 The folder is the one the shell reports with OSC 7; for shells that do not, PlexusTerm asks for the shell's folder (Linux servers for SSH). The branch is read again when the folder changes and when the prompt comes back after a command, so `git checkout` or `git switch` shows up as soon as it finishes. While an AI tool runs in the terminal its prompt does not come back, so the branch is also read every 1.5 seconds (every 5 seconds over SSH, where each read runs commands on the server), in the folder of the tool itself: a branch it switches or a git worktree it moves to shows at once. On Windows, where the tool's folder cannot be read, the shell's is used. A local terminal is also read every 1.5 seconds while no tool runs, so a branch switched in another app (such as VS Code) shows within moments, and the branch, the Explorer's repository and its git marks are read again whenever the PlexusTerm window comes back to the front. Nothing is read while the window is minimised. Outside DEV mode no branch is shown and nothing is read.
 
+#### Git worktrees
+
+On a local terminal, the folder button right after the branch (**Git worktrees**) lists the worktrees of the terminal's repository (`git worktree list`): the one the terminal is in, marked **(this terminal)**, then the others by branch (or by folder when detached).
+
+- **Open** one to get a new tab in its folder (a DEV mode tab when opened from one).
+- **New worktree…** asks for a branch: an existing one (local, or remote, which becomes a local branch that tracks it) is checked out; any other name becomes a new branch from the commit checked out now. Then it asks for the folder, by default next to the repository: `<repository>-worktrees/<branch>`, with the branch's slashes as dashes (for example `~/src/PlexusTerm-worktrees/feat-login` for `feat/login` in `~/src/PlexusTerm`). The worktree opens at once in a new tab. A name git does not accept as a branch, or a folder that is not a full path, is refused before git runs; when git refuses (the branch is checked out in another worktree, the folder is not empty), a notice gives git's reason.
+- **Remove…** asks first and runs `git worktree remove`. A worktree with uncommitted changes is kept unless you confirm a second question that those changes will be lost. The repository's main worktree is never offered, and the branch of a removed worktree is never deleted.
+
+A worktree's tab joins the [tab group](#tab-groups) named after the repository (created with the next free colour when there is none), and so does the tab it was opened from when it is in no group, so a repository's worktrees sit together. git runs with its arguments as a list, never through a shell. SSH tabs do not offer worktrees.
+
 ### AI plan usage
 
 The bar under a terminal can show how much of an AI plan's limits is spent, next to the DEV button: for example `5h 42%  7d 18%`, the 5-hour window and the week. A window at 80% or more turns amber, a reached limit red. Rest the pointer on it (or reach it with the keyboard) to open a card with every window: a bar of how much is used, the percentage, and how long until it resets and at what time (OpenCode Go also has a monthly window, and Antigravity one row per group of models, shown there).
