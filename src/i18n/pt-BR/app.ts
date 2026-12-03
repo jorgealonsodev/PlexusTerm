@@ -144,6 +144,14 @@ export const app: Messages<typeof en> = {
     unreadable: "Não é possível salvar os conjuntos de abas: o arquivo deles não pôde ser lido.",
   },
   layoutHistory: {
+    view: "Ver",
+    viewSnapshot: "Ver as abas do layout de {time}",
+    tabsOf: "Abas do layout de {time}",
+    deletedSession: "Sessão excluída",
+    panes: {
+      one: "{count} painel",
+      other: "{count} painéis",
+    },
     menu: "Histórico de layouts…",
     title: "Histórico de layouts",
     help: "Os últimos 20 layouts das suas abas, tirados de vez em quando enquanto você trabalha e guardados neste computador. Abrir um adiciona as abas dele depois das abertas.",

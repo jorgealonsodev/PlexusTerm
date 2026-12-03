@@ -45,6 +45,17 @@ const inputOf = (state: TabsState, extra: Partial<PersistInput> = {}): PersistIn
 const terminalLayout = (tab: Tab) => paneIds(tab.layout).filter((id) => !tab.chats[id] && !tab.viewers?.[id]);
 
 describe("tabs.json", () => {
+  it("keeps each tab's title only when asked (the layout history), cleaned of controls and capped", () => {
+    const state = twoTabs();
+    expect(snapshotTabs(inputOf(state)).tabs.every((tab) => !("title" in tab))).toBe(true);
+    const titled = snapshotTabs(inputOf(state, { titleOf: (key) => (key === state.tabs[0].key ? "✳ Fix\x1b[31m the build" : "Prod") }));
+    expect(titled.tabs.map((tab) => tab.title)).toEqual(["✳ Fix[31m the build", "Prod"]);
+    const long = snapshotTabs(inputOf(state, { titleOf: () => "x".repeat(500) }));
+    expect(long.tabs[0].title).toHaveLength(200);
+    const back = parseTabsDocument(JSON.stringify({ ...titled, tabs: [{ ...titled.tabs[0], title: "ok\u0007" }, { ...titled.tabs[1], title: 5 }] }))!;
+    expect(back.tabs.map((tab) => tab.title)).toEqual(["ok", undefined]);
+  });
+
   it("never saves a recording player (S6): its tab comes back with its terminals only", () => {
     let state = tabsReducer(initialTabs, { type: "open", target: local });
     state = tabsReducer(state, { type: "openPlayer", key: state.tabs[0].key, path: "/rec/a.cast" });

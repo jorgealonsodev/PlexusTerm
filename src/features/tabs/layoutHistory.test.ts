@@ -57,6 +57,11 @@ describe("recording the layout", () => {
     ]);
   });
 
+  it("takes no snapshot when only a tab's title changed", () => {
+    const first = recordLayout([], doc([tab("p1", { title: "bash" })]), T0)!;
+    expect(recordLayout(first, doc([tab("p1", { title: "✳ Claude Code" })]), T0 + 10 * MIN)).toBeNull();
+  });
+
   it("takes at most one snapshot every few minutes", () => {
     const history = recordLayout([], doc([tab("p1")]), T0)!;
     const changed = doc([tab("p1"), tab("p2")]);
@@ -134,6 +139,23 @@ describe("summary of a snapshot", () => {
       ]),
       (id) => (id === "s1" ? "Prod" : null),
     );
-    expect(summary).toEqual({ tabs: 4, groups: ["Work", "Ops"], titles: ["Prod", "bob@srv", "Local shell"] });
+    expect(summary).toMatchObject({ tabs: 4, groups: ["Work", "Ops"], titles: ["Prod", "bob@srv", "Local shell"] });
+  });
+
+  it("describes each tab: its title, group, folders, panes and AI tool", () => {
+    const split = { kind: "split", id: "s", direction: "row", ratio: 0.5, a: { kind: "pane", id: "p1" }, b: { kind: "pane", id: "p2" } } as const;
+    const { details } = summarizeLayout(
+      doc([
+        tab("p1", { title: "✳ Fix the build", layout: split, group: { name: "Work" }, panes: { p1: { cwd: "/src/app" }, p2: { cwd: "/src/app" } }, dev: { pane: "p1", cli: "claude" } }),
+        tab("p3", { source: { sessionId: "s1" } }),
+        tab("p4", { source: { sessionId: "gone" } }),
+      ]),
+      (id) => (id === "s1" ? "Prod" : null),
+    );
+    expect(details).toEqual([
+      { title: "✳ Fix the build", group: "Work", folders: ["/src/app"], panes: 2, cli: "claude" },
+      { title: "Prod", group: null, folders: [], panes: 1, cli: null },
+      { title: null, group: null, folders: [], panes: 1, cli: null },
+    ]);
   });
 });

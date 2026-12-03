@@ -84,13 +84,18 @@ const confirm = async (button: string) => {
 };
 
 describe("Recording the layout history", () => {
-  it("takes a snapshot when tabs.json is saved, holding what tabs.json holds", async () => {
+  it("takes a snapshot when tabs.json is saved, holding what tabs.json holds and each tab's title", async () => {
     await start();
     await settle(700);
     const [tabsJson] = written("tabs_state_save");
     expect(JSON.parse(tabsJson).tabs).toHaveLength(1);
+    // tabs.json never holds titles: they change too often.
+    expect(JSON.parse(tabsJson).tabs[0].title).toBeUndefined();
     expect(lastHistory()).toHaveLength(1);
-    expect(lastHistory()[0].tabs).toEqual(JSON.parse(tabsJson));
+    const { tabs: snapshotTabs, ...rest } = lastHistory()[0].tabs;
+    const { tabs: savedTabs, ...savedRest } = JSON.parse(tabsJson);
+    expect(rest).toEqual(savedRest);
+    expect(snapshotTabs).toEqual(savedTabs.map((tab: object) => ({ ...tab, title: "Local shell" })));
   });
 
   it("writes nothing over a history file that could not be read", async () => {
@@ -113,6 +118,22 @@ describe("Layout history dialog", () => {
     expect(items[0].textContent).toContain("Prod");
     expect(items[1].textContent).toContain(when(OLD));
     expect(items[1].textContent).toContain("1 tab");
+  });
+
+  it("shows a snapshot's tabs with their titles before opening it, and hides them again", async () => {
+    const titled = { ...fishTab, title: "✳ Fix the build", dev: { pane: "pane-1", cli: "claude" } };
+    await start(historyFile(snapshot(NEW, [titled, prodTab])));
+    const dialog = await openHistory();
+    const view = within(dialog).getByRole("button", { name: `Show the tabs of the layout from ${when(NEW)}` });
+    expect(view.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(view);
+    expect(view.getAttribute("aria-expanded")).toBe("true");
+    const tabs = within(within(dialog).getByRole("list", { name: `Tabs of the layout from ${when(NEW)}` })).getAllByRole("listitem");
+    expect(tabs.map((t) => t.textContent)).toEqual(["✳ Fix the build · /home/me/repo · claude", "Prod · Servers"]);
+    fireEvent.click(view);
+    expect(within(dialog).queryByRole("list", { name: `Tabs of the layout from ${when(NEW)}` })).toBeNull();
+    // Nothing was opened.
+    expect(screen.getAllByTestId("terminal")).toHaveLength(1);
   });
 
   it("opens a snapshot by adding its tabs, closing none", async () => {

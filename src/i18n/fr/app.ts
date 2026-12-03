@@ -144,6 +144,14 @@ export const app: Messages<typeof en> = {
     unreadable: "Impossible d’enregistrer les ensembles d’onglets : leur fichier n’a pas pu être lu.",
   },
   layoutHistory: {
+    view: "Voir",
+    viewSnapshot: "Voir les onglets de la disposition du {time}",
+    tabsOf: "Onglets de la disposition du {time}",
+    deletedSession: "Session supprimée",
+    panes: {
+      one: "{count} volet",
+      other: "{count} volets",
+    },
     menu: "Historique des dispositions…",
     title: "Historique des dispositions",
     help: "Les 20 dernières dispositions de vos onglets, prises de temps en temps pendant que vous travaillez et gardées sur cet ordinateur. En ouvrir une ajoute ses onglets après ceux ouverts.",

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useT } from "../../i18n/i18n";
 import type { LayoutSnapshot, LayoutSummary } from "./layoutHistory";
 
@@ -20,6 +21,8 @@ export const snapshotTime = (at: number) => new Date(at).toLocaleString(undefine
 /** The layout history (S14): open a past layout of the tabs, delete one, or clear them all. */
 export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onDelete, onClear, onClose }: LayoutHistoryDialogProps) {
   const t = useT();
+  /** The snapshot whose tabs are shown, by its time. */
+  const [viewed, setViewed] = useState<number | null>(null);
   return (
     <div className="overlay" onKeyDown={(e) => e.key === "Escape" && onClose()}>
       <div className="dialog tab-sets" role="dialog" aria-labelledby="layout-history-title">
@@ -31,7 +34,8 @@ export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onDelete, on
           <ul className="tab-sets__list">
             {snapshots.map((snapshot) => {
               const time = snapshotTime(snapshot.at);
-              const { tabs, groups, titles } = summarize(snapshot);
+              const { tabs, groups, titles, details: tabDetails } = summarize(snapshot);
+              const open = viewed === snapshot.at;
               const shown = titles.slice(0, SHOWN_TITLES).join(", ") + (titles.length > SHOWN_TITLES ? ", …" : "");
               const details = [
                 t("app.tabSets.tabCount", { count: tabs }),
@@ -42,6 +46,15 @@ export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onDelete, on
                 <li key={snapshot.at} className="tab-sets__item">
                   <span className="tab-sets__name">{time}</span>
                   <span className="muted layout-history__summary">{details.join(" · ")}</span>
+                  <button
+                    type="button"
+                    className="btn"
+                    aria-expanded={open}
+                    aria-label={t("app.layoutHistory.viewSnapshot", { time })}
+                    onClick={() => setViewed(open ? null : snapshot.at)}
+                  >
+                    {t("app.layoutHistory.view")}
+                  </button>
                   <button
                     type="button"
                     className="btn btn--primary"
@@ -58,6 +71,21 @@ export function LayoutHistoryDialog({ snapshots, summarize, onOpen, onDelete, on
                   >
                     {t("common.delete")}
                   </button>
+                  {open && (
+                    <ul className="layout-history__tabs" aria-label={t("app.layoutHistory.tabsOf", { time })}>
+                      {tabDetails.map((tab, i) => (
+                        <li key={i}>
+                          {[
+                            tab.title ?? t("app.layoutHistory.deletedSession"),
+                            ...(tab.group ? [tab.group] : []),
+                            ...tab.folders,
+                            ...(tab.panes > 1 ? [t("app.layoutHistory.panes", { count: tab.panes })] : []),
+                            ...(tab.cli ? [tab.cli] : []),
+                          ].join(" · ")}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                 </li>
               );
             })}

@@ -138,6 +138,14 @@ export const app = {
     unreadable: "Tab sets cannot be saved: the tab sets file could not be read.",
   },
   layoutHistory: {
+    view: "View",
+    viewSnapshot: "Show the tabs of the layout from {time}",
+    tabsOf: "Tabs of the layout from {time}",
+    deletedSession: "Deleted session",
+    panes: {
+      one: "{count} pane",
+      other: "{count} panes",
+    },
     menu: "Layout history…",
     title: "Layout history",
     help: "The last 20 layouts of your tabs, taken now and then while you work and kept on this computer. Opening one adds its tabs after the open ones.",

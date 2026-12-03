@@ -32,6 +32,8 @@ export interface SavedTab {
    * `cli`: the AI CLI it was running, resumed when the tab is restored.
    */
   dev?: { pane: string; folders?: string[]; cli?: string };
+  /** The tab's title as shown then: only in layout history snapshots (it changes too often for tabs.json). */
+  title?: string;
 }
 
 export interface TabsDocument {
@@ -50,6 +52,8 @@ export interface PersistInput {
   devOf: (tabKey: string) => { pane: string | null; folder: string | null; cli?: string | null } | undefined;
   /** Folders added to a DEV tab's workspace. */
   workspaceOf: (tabKey: string) => readonly string[] | undefined;
+  /** Each tab's title as shown, kept only when given (layout history snapshots). */
+  titleOf?: (tabKey: string) => string | null;
 }
 
 type Json = Record<string, unknown>;
@@ -61,6 +65,16 @@ const isPort = (value: unknown): value is number =>
 const COLOR = /^#[0-9a-f]{6}$/i;
 /** A CLI's name as DEV mode knows it: a plain command name. */
 const CLI = /^[A-Za-z0-9_.-]{1,64}$/;
+/** The longest tab title kept. */
+const MAX_TITLE = 200;
+// eslint-disable-next-line no-control-regex
+const CONTROLS = /[\u0000-\u001f\u007f-\u009f]/g;
+/** A title as kept: no control characters (escape sequences), trimmed, at most MAX_TITLE; null when empty. */
+const cleanTitle = (value: unknown): string | null => {
+  if (!isText(value)) return null;
+  const title = Array.from(value.replace(CONTROLS, "").trim()).slice(0, MAX_TITLE).join("");
+  return title || null;
+};
 
 function sanitizeAuth(value: unknown): SshAuth | null {
   if (!isObject(value)) return null;
@@ -188,6 +202,7 @@ export function snapshotTabs(input: PersistInput): TabsDocument {
     const folders = dev ? (input.workspaceOf(tab.key) ?? []).filter(isFilled) : [];
     if (tab.key === input.activeKey) active = tabs.length;
     const group = readGroup(tab.group);
+    const title = input.titleOf ? cleanTitle(input.titleOf(tab.key)) : null;
     tabs.push({
       source: tab.savedId ? { sessionId: tab.savedId } : { target: target! },
       layout,
@@ -198,6 +213,7 @@ export function snapshotTabs(input: PersistInput): TabsDocument {
       ...(devPane
         ? { dev: { pane: devPane, ...(folders.length ? { folders } : {}), ...(dev?.cli && CLI.test(dev.cli) ? { cli: dev.cli } : {}) } }
         : {}),
+      ...(title ? { title } : {}),
     });
   }
   return { version: TABS_DOCUMENT_VERSION, active, tabs };
@@ -254,6 +270,8 @@ function parseTab(value: unknown): SavedTab | null {
     const cli = isText(value.dev.cli) && CLI.test(value.dev.cli) ? value.dev.cli : null;
     saved.dev = { pane: value.dev.pane as string, ...(folders.length ? { folders } : {}), ...(cli ? { cli } : {}) };
   }
+  const title = cleanTitle(value.title);
+  if (title) saved.title = title;
   return saved;
 }
 

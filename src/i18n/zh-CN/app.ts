@@ -137,6 +137,14 @@ export const app: Messages<typeof en> = {
     unreadable: "无法保存标签页组：无法读取标签页组文件。",
   },
   layoutHistory: {
+    view: "查看",
+    viewSnapshot: "查看 {time} 的布局中的标签页",
+    tabsOf: "{time} 的布局中的标签页",
+    deletedSession: "已删除的会话",
+    panes: {
+      one: "{count} 个窗格",
+      other: "{count} 个窗格",
+    },
     menu: "布局历史…",
     title: "布局历史",
     help: "标签页最近的 20 个布局，在你工作时不时记录，保存在这台电脑上。打开其中一个会把它的标签页添加到已打开的标签页之后。",

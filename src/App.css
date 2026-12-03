@@ -542,6 +542,16 @@ textarea::placeholder {
   white-space: nowrap;
 }
 
+.layout-history__tabs {
+  flex-basis: 100%;
+  margin: 4px 0 2px;
+  padding-left: 18px;
+  font-size: 0.9em;
+  color: var(--muted, inherit);
+  overflow-wrap: anywhere;
+}
+
+
 .app-dialog__message {
   display: flex;
   flex-direction: column;

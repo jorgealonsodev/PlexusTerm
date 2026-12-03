@@ -138,6 +138,14 @@ export const app: Messages<typeof en> = {
     unreadable: "タブセットを保存できません: タブセットのファイルを読み取れませんでした。",
   },
   layoutHistory: {
+    view: "表示",
+    viewSnapshot: "{time} のレイアウトのタブを表示",
+    tabsOf: "{time} のレイアウトのタブ",
+    deletedSession: "削除されたセッション",
+    panes: {
+      one: "{count} 個のペイン",
+      other: "{count} 個のペイン",
+    },
     menu: "レイアウト履歴…",
     title: "レイアウト履歴",
     help: "作業中にときどき記録された、タブの直近 20 件のレイアウトです。このコンピューターに保存されます。開くと、そのタブが開いているタブの後ろに追加されます。",

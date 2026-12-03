@@ -144,6 +144,14 @@ export const app: Messages<typeof en> = {
     unreadable: "No se pueden guardar los conjuntos de pestañas: no se pudo leer su archivo.",
   },
   layoutHistory: {
+    view: "Ver",
+    viewSnapshot: "Ver las pestañas de la distribución del {time}",
+    tabsOf: "Pestañas de la distribución del {time}",
+    deletedSession: "Sesión eliminada",
+    panes: {
+      one: "{count} panel",
+      other: "{count} paneles",
+    },
     menu: "Historial de distribuciones…",
     title: "Historial de distribuciones",
     help: "Las últimas 20 distribuciones de tus pestañas, tomadas de vez en cuando mientras trabajas y guardadas en este equipo. Abrir una añade sus pestañas tras las abiertas.",

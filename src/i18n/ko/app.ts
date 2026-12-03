@@ -137,6 +137,14 @@ export const app: Messages<typeof en> = {
     unreadable: "탭 세트를 저장할 수 없습니다: 탭 세트 파일을 읽을 수 없었습니다.",
   },
   layoutHistory: {
+    view: "보기",
+    viewSnapshot: "{time} 레이아웃의 탭 보기",
+    tabsOf: "{time} 레이아웃의 탭",
+    deletedSession: "삭제된 세션",
+    panes: {
+      one: "창 {count}개",
+      other: "창 {count}개",
+    },
     menu: "레이아웃 기록…",
     title: "레이아웃 기록",
     help: "작업하는 동안 가끔 기록된 탭의 최근 레이아웃 20개로, 이 컴퓨터에 보관됩니다. 하나를 열면 그 탭들이 열린 탭 뒤에 추가됩니다.",

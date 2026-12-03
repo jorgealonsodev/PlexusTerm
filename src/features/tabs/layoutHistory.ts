@@ -4,6 +4,7 @@
  * `layout-history.json`, next to tabs.json; each snapshot holds the same document tabs.json does,
  * written and read with the same sanitizer (tabsPersist.ts), so nothing secret is kept.
  */
+import { paneIds } from "../panes/paneLayout";
 import { targetTitle } from "../sessions/types";
 import { readTabsDocument, type TabsDocument } from "./tabsPersist";
 
@@ -19,7 +20,7 @@ export interface LayoutSnapshot {
 }
 
 /** What makes a layout: the tabs, their splits, groups and folders, but not which tab or pane has the focus. */
-const layoutOf = (doc: TabsDocument) => JSON.stringify(doc.tabs.map(({ focused: _focused, ...tab }) => tab));
+const layoutOf = (doc: TabsDocument) => JSON.stringify(doc.tabs.map(({ focused: _focused, title: _title, ...tab }) => tab));
 
 /**
  * `history` (newest first) with `doc` taken at `now` as the newest snapshot, the oldest dropped past
@@ -67,16 +68,33 @@ export interface LayoutSummary {
   groups: string[];
   /** Each tab's title: its saved session's name, or where it connects; a deleted session's tab has none. */
   titles: string[];
+  /** Each tab, in order, to see what a snapshot holds before opening it. */
+  details: TabDetail[];
+}
+
+export interface TabDetail {
+  /** Its title as shown then, else as in `titles`; null for a deleted session's tab. */
+  title: string | null;
+  group: string | null;
+  /** Its panes' folders, once each. */
+  folders: string[];
+  panes: number;
+  /** The AI CLI its DEV mode ran. */
+  cli: string | null;
 }
 
 /** What a snapshot holds, to tell it apart in the list; `sessionName` names a saved session by id (null: deleted). */
 export function summarizeLayout(doc: TabsDocument, sessionName: (id: string) => string | null): LayoutSummary {
   const groups: string[] = [];
   const titles: string[] = [];
-  for (const { source, group } of doc.tabs) {
+  const details: TabDetail[] = [];
+  for (const { source, group, layout, panes, dev, title: shown } of doc.tabs) {
     if (group && !groups.includes(group.name)) groups.push(group.name);
     const title = "target" in source ? targetTitle(source.target) : sessionName(source.sessionId);
     if (title) titles.push(title);
+    const ids = paneIds(layout);
+    const folders = [...new Set(ids.flatMap((id) => (panes[id]?.cwd ? [panes[id].cwd!] : [])))];
+    details.push({ title: shown ?? title, group: group?.name ?? null, folders, panes: ids.length, cli: dev?.cli ?? null });
   }
-  return { tabs: doc.tabs.length, groups, titles };
+  return { tabs: doc.tabs.length, groups, titles, details };
 }

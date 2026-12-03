@@ -141,6 +141,14 @@ export const app: Messages<typeof en> = {
     unreadable: "Tab-Sets können nicht gespeichert werden: Die Datei der Tab-Sets konnte nicht gelesen werden.",
   },
   layoutHistory: {
+    view: "Anzeigen",
+    viewSnapshot: "Tabs des Layouts vom {time} anzeigen",
+    tabsOf: "Tabs des Layouts vom {time}",
+    deletedSession: "Gelöschte Sitzung",
+    panes: {
+      one: "{count} Bereich",
+      other: "{count} Bereiche",
+    },
     menu: "Layout-Verlauf…",
     title: "Layout-Verlauf",
     help: "Die letzten 20 Layouts deiner Tabs, ab und zu während der Arbeit aufgenommen und auf diesem Computer gespeichert. Beim Öffnen werden seine Tabs nach den offenen hinzugefügt.",

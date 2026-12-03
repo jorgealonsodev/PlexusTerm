@@ -1338,8 +1338,9 @@ function AppContent() {
   }, [state.tabs, paneMeta, dev.state, toggleDev]);
 
   /** What tabs.json (or a tab set) holds for the tabs open now. */
-  const openTabsSnapshot = () =>
+  const openTabsSnapshot = (titled = false) =>
     snapshotTabs({
+      ...(titled ? { titleOf: (key: string) => { const tab = state.tabs.find((t) => t.key === key); return tab ? tabTitle(tab) : null; } } : {}),
       tabs: state.tabs,
       activeKey: state.activeKey,
       cwdOf: (pane) => paneMeta[pane]?.cwd ?? restoredCwds.current.get(pane) ?? null,
@@ -1404,6 +1405,9 @@ function AppContent() {
    * (S9); written after tabs.json, so both describe the same panes.
    */
   const saveScreens = useRef(() => {});
+  /** What tabs.json holds with each tab's title, for the layout history; set at every render. */
+  const titledTabs = useRef<() => TabsDocument>(() => ({ version: 1, active: 0, tabs: [] }));
+  titledTabs.current = () => openTabsSnapshot(true);
   /** The screens.json contents last written, so an unchanged screen is not written again. */
   const lastSavedScreens = useRef<string | null>(null);
   saveScreens.current = () => {
@@ -1461,7 +1465,11 @@ function AppContent() {
     lastSavedTabs.current = contents;
     void invoke("tabs_state_save", { contents }).catch(() => {});
     // What tabs.json now holds joins the layout history when the layout changed and the last snapshot is old enough.
-    const doc = parseTabsDocument(contents);
+    const saved = parseTabsDocument(contents);
+    // With the tabs' titles as shown, when they are still the tabs being saved.
+    const titled = titledTabs.current();
+    const untitled = { ...titled, tabs: titled.tabs.map(({ title: _title, ...tab }) => tab) };
+    const doc = saved && (serializeTabs(untitled) === contents ? titled : saved);
     const history = doc && recordLayout(layoutHistoryRef.current, doc, Date.now());
     if (history) writeLayoutHistory(history);
     saveScreens.current();
