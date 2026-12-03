@@ -1790,12 +1790,25 @@ body.is-moving-tab {
   gap: 6px;
 }
 
-/* Startup notice of a newer release: a card floating over the bottom-right corner. */
-.update-toast {
+/* Cards floating over the bottom-right corner: the app's notices, then a newer release's. */
+.toast-stack {
   position: fixed;
   right: 16px;
   bottom: 16px;
   z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.toast-stack > * {
+  pointer-events: auto;
+}
+
+/* Startup notice of a newer release (and the app's notices): a floating card. */
+.update-toast {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1822,6 +1835,11 @@ body.is-moving-tab {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 15%, transparent);
   border-radius: 6px;
+}
+
+.notice-toast__text {
+  flex: 1;
+  overflow-wrap: anywhere;
 }
 
 .update-toast__text {
@@ -1863,16 +1881,6 @@ body.is-moving-tab {
 .settings__updates {
   display: flex;
   gap: 8px;
-}
-
-.notice {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 4px 12px;
-  color: var(--on-warning);
-  background: var(--warning);
 }
 
 /* Jump hosts of a saved SSH session (session edit dialog). */

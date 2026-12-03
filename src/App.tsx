@@ -19,6 +19,7 @@ import { PlatformProvider, usePlatform } from "./features/platform/usePlatform";
 import { ShellsProvider, useShells } from "./features/platform/useShells";
 import { localTargetOf, runningShellOf } from "./features/terminal/localShell";
 import { UpdateNotice } from "./features/updates/UpdateNotice";
+import { NoticeToast } from "./features/notifications/NoticeToast";
 import { UpdateInstallationProvider } from "./features/updates/UpdateInstallation";
 import { checkForUpdate, type Release } from "./features/updates/updates";
 import { MultiExecBanner } from "./features/panes/MultiExecBanner";
@@ -2609,13 +2610,10 @@ function AppContent() {
           onClose={() => setRecentMenu(null)}
         />
       )}
-      {update && <UpdateNotice release={update} onClose={() => setUpdate(null)} />}
-      {notice && (
-        <div className="notice" role="status">
-          <span>{notice}</span>
-          <button className="btn" onClick={() => setNotice(null)}>
-            {t("app.notice.dismiss")}
-          </button>
+      {(update || notice) && (
+        <div className="toast-stack">
+          {notice && <NoticeToast text={notice} onClose={() => setNotice(null)} />}
+          {update && <UpdateNotice release={update} onClose={() => setUpdate(null)} />}
         </div>
       )}
       {recording && <RecordingIndicator onStop={toggleRecording} />}
