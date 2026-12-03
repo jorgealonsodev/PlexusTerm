@@ -101,6 +101,9 @@ export const app: Messages<typeof en> = {
     excluded: "ignorado",
     close: "Fechar painel",
     closeTitle: "Fechar painel ({shortcut} fecha o painel em foco)",
+    zoomed: "Ampliado",
+    unzoom: "Mostrar todos os painéis",
+    unzoomTitle: "Mostrar todos os painéis ({shortcut})",
   },
   multiExec: {
     banner: {

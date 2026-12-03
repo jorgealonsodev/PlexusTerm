@@ -71,6 +71,26 @@ export function closePane(layout: PaneLayout, paneId: string): PaneLayout | null
   return mapNode(layout, paneId, () => null);
 }
 
+/**
+ * Exchanges the places of two panes; the splits and their ratios stay. The panes keep their ids,
+ * so their terminals are only moved, never restarted. Returns the same layout when either pane is
+ * unknown or both are the same.
+ */
+export function swapPanes(layout: PaneLayout, first: string, second: string): PaneLayout {
+  const ids = paneIds(layout);
+  if (first === second || !ids.includes(first) || !ids.includes(second)) return layout;
+  const swap = (node: PaneLayout): PaneLayout => {
+    if (node.kind === "pane") {
+      if (node.id === first) return leaf(second);
+      return node.id === second ? leaf(first) : node;
+    }
+    const a = swap(node.a);
+    const b = swap(node.b);
+    return a === node.a && b === node.b ? node : { ...node, a, b };
+  };
+  return swap(layout);
+}
+
 /** The layout on screen with `hidden` panes out of sight: as if closed; the whole layout if all would be. */
 export function shownLayout(layout: PaneLayout, hidden: readonly string[]): PaneLayout {
   return hidden.reduce<PaneLayout | null>((l, id) => l && closePane(l, id), layout) ?? layout;

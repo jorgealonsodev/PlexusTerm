@@ -101,6 +101,9 @@ export const app: Messages<typeof en> = {
     excluded: "exclu",
     close: "Fermer le volet",
     closeTitle: "Fermer le volet ({shortcut} ferme le volet actif)",
+    zoomed: "Agrandi",
+    unzoom: "Afficher tous les volets",
+    unzoomTitle: "Afficher tous les volets ({shortcut})",
   },
   multiExec: {
     banner: {

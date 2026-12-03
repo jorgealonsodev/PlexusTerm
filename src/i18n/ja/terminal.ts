@@ -58,6 +58,8 @@ export const terminal: Messages<typeof en> = {
     log: "ファイルにログを記録…",
     record: "セッションを録画…",
     stopRecording: "録画を停止",
+    zoom: "ペインを拡大",
+    unzoom: "すべてのペインを表示",
   },
   player: {
     open: "録画を再生…",

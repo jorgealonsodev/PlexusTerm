@@ -103,6 +103,9 @@ export const app: Messages<typeof en> = {
     excluded: "مستبعد",
     close: "إغلاق الجزء",
     closeTitle: "إغلاق الجزء ({shortcut} يغلق الجزء النشط)",
+    zoomed: "مكبَّر",
+    unzoom: "إظهار كل الأجزاء",
+    unzoomTitle: "إظهار كل الأجزاء ({shortcut})",
   },
   multiExec: {
     banner: {

@@ -379,6 +379,28 @@ textarea::placeholder {
   border-color: var(--focus-border, color-mix(in srgb, var(--accent) 55%, var(--bg)));
 }
 
+/* A zoomed pane fills its tab; the badge says so and shows every pane again when clicked. */
+.pane-zoom-badge {
+  position: absolute;
+  top: 6px;
+  right: 18px;
+  z-index: 5;
+  padding: 2px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--bg));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 16px;
+  cursor: pointer;
+  opacity: 0.85;
+}
+
+.pane-zoom-badge:hover {
+  opacity: 1;
+  background: var(--surface-2);
+}
+
 .pane-divider {
   position: absolute;
   z-index: 2;

@@ -101,6 +101,9 @@ export const app: Messages<typeof en> = {
     excluded: "excluido",
     close: "Cerrar panel",
     closeTitle: "Cerrar panel ({shortcut} cierra el que tiene el foco)",
+    zoomed: "Ampliado",
+    unzoom: "Mostrar todos los paneles",
+    unzoomTitle: "Mostrar todos los paneles ({shortcut})",
   },
   multiExec: {
     banner: {

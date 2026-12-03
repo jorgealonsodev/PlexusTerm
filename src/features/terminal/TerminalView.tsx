@@ -119,6 +119,10 @@ interface TerminalViewProps {
   registerFindTarget?: (target: FindTarget) => () => void;
   /** Opens this pane's AI chat with its selection attached; without it the menu has no "Ask the AI". */
   onAskAi?: () => void;
+  /** The tab's zoom for the menu: "off" offers to zoom this pane, "on" to show every pane; absent with one pane. */
+  zoom?: "on" | "off";
+  /** Zooms this pane, or shows every pane again (the menu's zoom item). */
+  onToggleZoom?: () => void;
   /** A failed command's dot was clicked: ask the AI about `text` (the command and its output) with `question`. */
   onExplainFailure?: (text: string, question: string) => void;
   /**
@@ -391,6 +395,8 @@ export function TerminalView({
   registerAssistTarget,
   registerFindTarget,
   onAskAi,
+  zoom,
+  onToggleZoom,
   onExplainFailure,
   onAttention,
   onPrompt,
@@ -2132,6 +2138,9 @@ export function TerminalView({
       case "record":
         void toggleRecording();
         break;
+      case "zoom":
+        onToggleZoom?.();
+        break;
     }
     focusTerminal();
   };
@@ -2269,6 +2278,7 @@ export function TerminalView({
           commandOutput={menu.output !== null}
           canAskAi={onAskAi !== undefined}
           shortcuts={settings.shortcuts}
+          zoom={zoom}
           onAction={runMenuAction}
           onClose={() => {
             setMenu(null);

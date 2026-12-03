@@ -98,6 +98,9 @@ export const app: Messages<typeof en> = {
     excluded: "已排除",
     close: "关闭窗格",
     closeTitle: "关闭窗格（{shortcut} 关闭当前焦点窗格）",
+    zoomed: "已放大",
+    unzoom: "显示所有窗格",
+    unzoomTitle: "显示所有窗格 ({shortcut})",
   },
   multiExec: {
     banner: {

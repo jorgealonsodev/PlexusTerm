@@ -56,6 +56,8 @@ export const terminal = {
     log: "Log to file…",
     record: "Record session…",
     stopRecording: "Stop recording",
+    zoom: "Zoom pane",
+    unzoom: "Show all panes",
   },
   player: {
     open: "Play recording…",

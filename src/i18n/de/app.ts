@@ -100,6 +100,9 @@ export const app: Messages<typeof en> = {
     excluded: "ausgeschlossen",
     close: "Bereich schließen",
     closeTitle: "Bereich schließen ({shortcut} schließt den aktiven)",
+    zoomed: "Vergrößert",
+    unzoom: "Alle Bereiche anzeigen",
+    unzoomTitle: "Alle Bereiche anzeigen ({shortcut})",
   },
   multiExec: {
     banner: {

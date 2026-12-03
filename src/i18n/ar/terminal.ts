@@ -65,6 +65,8 @@ export const terminal: Messages<typeof en> = {
     log: "التسجيل في ملف…",
     record: "تسجيل الجلسة…",
     stopRecording: "إيقاف التسجيل",
+    zoom: "تكبير الجزء",
+    unzoom: "إظهار كل الأجزاء",
   },
   player: {
     open: "تشغيل تسجيل…",

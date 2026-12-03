@@ -58,6 +58,8 @@ export const terminal: Messages<typeof en> = {
     log: "파일에 기록…",
     record: "세션 녹화…",
     stopRecording: "녹화 중지",
+    zoom: "창 확대",
+    unzoom: "모든 창 표시",
   },
   player: {
     open: "녹화 재생…",
