@@ -195,14 +195,19 @@ textarea::placeholder {
   max-width: 220px;
   padding: 6px 8px 6px 12px;
   color: var(--muted);
-  border-inline-end: 1px solid var(--border);
+  /* The separator: a short line at the end, centred, not reaching the bar's top and bottom. */
+  background-image: linear-gradient(var(--border), var(--border));
+  background-position: 100% 50%;
+  background-size: 1px 50%;
+  background-repeat: no-repeat;
   cursor: pointer;
   user-select: none;
 }
 
 .tab--active {
   color: var(--text);
-  background: var(--bg);
+  background-color: var(--bg);
+  background-image: none;
   box-shadow: inset 0 2px 0 var(--accent);
 }
 
@@ -3371,6 +3376,7 @@ body.is-dragging-path {
 }
 
 .tab--row {
+  background-image: none;
   max-width: none;
   font-size: calc(14px * var(--ui-scale, 1));
   gap: 6px;
@@ -3918,12 +3924,12 @@ body.is-dragging-path {
 
 /* A tab's colour: a tinted background and a bar on top (on the left in DEV mode's column). */
 .tab--coloured {
-  background: color-mix(in srgb, var(--tab-color) 18%, transparent);
+  background-color: color-mix(in srgb, var(--tab-color) 18%, transparent);
   box-shadow: inset 0 2px 0 var(--tab-color);
 }
 
 .tab--coloured.tab--active {
-  background: color-mix(in srgb, var(--tab-color) 30%, var(--bg));
+  background-color: color-mix(in srgb, var(--tab-color) 30%, var(--bg));
 }
 
 .tab--row.tab--coloured {
