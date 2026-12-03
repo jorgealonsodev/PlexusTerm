@@ -705,6 +705,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [fileListRefreshSeconds, setFileListRefreshSeconds] = useState(settings.fileListRefreshSeconds);
   const [gitFileStatus, setGitFileStatus] = useState(settings.gitFileStatus);
   const [viewerAutoSave, setViewerAutoSave] = useState(settings.viewerAutoSave);
+  const [viewerTabs, setViewerTabs] = useState(settings.viewerTabs);
   const [viewerPosition, setViewerPosition] = useState(settings.viewerPosition);
   const [fileIconsList, setFileIconsList] = useState(settings.fileIconsList);
   const [fileIconsTree, setFileIconsTree] = useState(settings.fileIconsTree);
@@ -819,6 +820,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       fileListRefreshSeconds,
       gitFileStatus,
       viewerAutoSave,
+      viewerTabs,
       viewerPosition,
       fileIconsList,
       fileIconsTree,
@@ -1698,6 +1700,12 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
                 <option value="right">{t("settings.files.viewerRight")}</option>
                 <option value="below">{t("settings.files.viewerBelow")}</option>
               </select>
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={viewerTabs} onChange={(e) => setViewerTabs(e.target.checked)} />
+              <span className="setting-title">
+                {t("settings.files.viewerTabs")} <HelpTip text={t("settings.files.viewerTabsHelp")} />
+              </span>
             </label>
             <label className="check">
               <input type="checkbox" checked={viewerAutoSave} onChange={(e) => setViewerAutoSave(e.target.checked)} />

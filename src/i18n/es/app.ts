@@ -269,6 +269,8 @@ export const app: Messages<typeof en> = {
     resizeHint: "Arrastra para cambiar el ancho de la barra lateral; doble clic para volver al ancho por defecto",
   },
   viewer: {
+    openFiles: "Ficheros abiertos",
+    closeFile: "Cerrar {name}",
     full: "Esta pestaña ya tiene 4 paneles: cierra uno para ver el archivo.",
     close: "Cerrar el visor",
     loading: "Leyendo el archivo…",

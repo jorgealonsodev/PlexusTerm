@@ -257,6 +257,8 @@ export const settings: Messages<typeof en> = {
     },
     gitStatus: "Afficher l’état git dans les listes de fichiers",
     gitStatusHelp: "Dans un dépôt git, l’Explorateur et le navigateur SFTP colorent chaque élément comme VS Code : modifié, ajouté, supprimé, renommé, non suivi, ignoré ou en conflit, avec sa lettre à droite ; un dossier prend la couleur du changement le plus important qu’il contient. L’état est relu quand le dossier est listé, quand l’invite revient et pendant que le terminal affiche (au plus toutes les 2 secondes). En SSH, git s’exécute sur le serveur par la même connexion. Ne s’applique qu’aux listes de fichiers du mode DEV.",
+    viewerTabs: "Ouvrir les fichiers dans des onglets",
+    viewerTabsHelp: "Chaque fichier affiché s'ouvre dans un onglet de la visionneuse, à côté de ceux déjà ouverts ; le × d'un onglet ferme son fichier et le × de la visionneuse les ferme tous. Désactivé, un nouveau fichier remplace celui affiché.",
     autoSave: "Enregistrer automatiquement les fichiers modifiés",
     autoSaveHelp: "Activé, un fichier modifié dans la visionneuse est enregistré tout seul une seconde après la dernière frappe. Désactivé, enregistrez-le avec le bouton d’enregistrement ou Ctrl+S. Dans les deux cas, un fichier modifié par quelqu’un d’autre depuis son ouverture n’est jamais écrasé.",
     viewerPosition: "Ouvrir la visionneuse",

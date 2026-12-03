@@ -254,6 +254,8 @@ export const settings = {
     },
     gitStatus: "Show git status in file lists",
     gitStatusHelp: "Inside a git repository, the Explorer and the SFTP browser colour each entry like VS Code: modified, added, deleted, renamed, untracked, ignored or in conflict, with its letter at the right; a folder takes the colour of the most important change inside it. It is read again when the folder is listed, when the prompt comes back and while the terminal prints (at most every 2 seconds). SSH lists run git on the server over the same connection. It applies only to the file lists of DEV mode.",
+    viewerTabs: "Open files in tabs",
+    viewerTabsHelp: "Each file you view opens in a tab of the file viewer, next to the ones already open; the × of a tab closes its file and the viewer's own × closes them all. Off, a new file replaces the one shown.",
     autoSave: "Save edited files automatically",
     autoSaveHelp: "When on, a file edited in the file viewer is saved by itself a second after you stop typing. When off, save it with the save button or Ctrl+S. Either way, a file changed by someone else since it was opened is never overwritten.",
     viewerPosition: "Open the file viewer",

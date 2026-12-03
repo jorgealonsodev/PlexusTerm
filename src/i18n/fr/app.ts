@@ -269,6 +269,8 @@ export const app: Messages<typeof en> = {
     resizeHint: "Faites glisser pour changer la largeur de la barre latérale ; double-cliquez pour revenir à la largeur par défaut",
   },
   viewer: {
+    openFiles: "Fichiers ouverts",
+    closeFile: "Fermer {name}",
     full: "Cet onglet a déjà 4 volets : fermez-en un pour afficher le fichier.",
     close: "Fermer la visionneuse",
     loading: "Lecture du fichier…",

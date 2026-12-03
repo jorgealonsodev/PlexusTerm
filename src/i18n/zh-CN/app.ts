@@ -262,6 +262,8 @@ export const app: Messages<typeof en> = {
     resizeHint: "拖动可更改侧边栏宽度；双击恢复默认宽度",
   },
   viewer: {
+    openFiles: "打开的文件",
+    closeFile: "关闭 {name}",
     full: "此标签页已有 4 个窗格：关闭一个以查看文件。",
     close: "关闭查看器",
     loading: "正在读取文件…",

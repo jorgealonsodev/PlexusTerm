@@ -304,6 +304,57 @@ describe("AI chat panes (S9)", () => {
   });
 });
 
+describe("file viewer with tabs", () => {
+  const tab = (state: TabsState) => state.tabs[0];
+  const local = { kind: "local" } as const;
+  const view = (state: TabsState, path: string) =>
+    tabsReducer(state, { type: "openViewer", key: tab(state).key, path, origin: local, tabs: true });
+  const files = (state: TabsState) => tab(state).viewers!["pane-2"].files!.map((f) => f.path);
+  const shown = (state: TabsState) => tab(state).viewers!["pane-2"].path;
+
+  it("keeps every file viewed in the same viewer as a tab, showing the last one", () => {
+    const state = view(view(view(open(initialTabs), "/p/a.ts"), "/p/b.ts"), "/p/c.ts");
+    expect(paneIds(tab(state).layout)).toEqual(["pane-2", "pane-1"]);
+    expect(files(state)).toEqual(["/p/a.ts", "/p/b.ts", "/p/c.ts"]);
+    expect(shown(state)).toBe("/p/c.ts");
+  });
+
+  it("shows a file already open in its tab, reading it again, without adding another", () => {
+    const state = view(view(view(open(initialTabs), "/p/a.ts"), "/p/b.ts"), "/p/a.ts");
+    expect(files(state)).toEqual(["/p/a.ts", "/p/b.ts"]);
+    expect(shown(state)).toBe("/p/a.ts");
+    expect(tab(state).viewers!["pane-2"].files![0].opened).toBe(2);
+    expect(tab(state).viewers!["pane-2"].files![1].opened).toBe(1);
+  });
+
+  it("selects a tab without reading its file again", () => {
+    const viewed = view(view(open(initialTabs), "/p/a.ts"), "/p/b.ts");
+    const state = tabsReducer(viewed, { type: "selectViewerFile", key: "tab-1", paneId: "pane-2", index: 0 });
+    expect(shown(state)).toBe("/p/a.ts");
+    expect(tab(state).viewers!["pane-2"].files).toEqual(tab(viewed).viewers!["pane-2"].files);
+    expect(tab(state).focusedPane).toBe("pane-2");
+  });
+
+  it("closes one tab, showing its neighbour, and closes the viewer with its last tab", () => {
+    let state = view(view(view(open(initialTabs), "/p/a.ts"), "/p/b.ts"), "/p/c.ts");
+    state = tabsReducer(state, { type: "closeViewerFile", key: "tab-1", paneId: "pane-2", index: 2 });
+    expect(files(state)).toEqual(["/p/a.ts", "/p/b.ts"]);
+    expect(shown(state)).toBe("/p/b.ts");
+    // Closing a tab that is not shown keeps the shown one.
+    state = tabsReducer(state, { type: "closeViewerFile", key: "tab-1", paneId: "pane-2", index: 0 });
+    expect(files(state)).toEqual(["/p/b.ts"]);
+    expect(shown(state)).toBe("/p/b.ts");
+    state = tabsReducer(state, { type: "closeViewerFile", key: "tab-1", paneId: "pane-2", index: 0 });
+    expect(tab(state).viewers).toEqual({});
+    expect(paneIds(tab(state).layout)).toEqual(["pane-1"]);
+  });
+
+  it("without tabs, a new file replaces the shown one as before (regression)", () => {
+    const state = tabsReducer(view(open(initialTabs), "/p/a.ts"), { type: "openViewer", key: "tab-1", path: "/p/b.ts", origin: local });
+    expect(tab(state).viewers!["pane-2"]).toEqual({ terminalPaneId: "pane-1", path: "/p/b.ts", origin: local, opened: 2 });
+  });
+});
+
 describe("file viewer panes", () => {
   const tab = (state: TabsState) => state.tabs[0];
   const local = { kind: "local" } as const;

@@ -5,6 +5,7 @@ import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import App from "../../App";
+import { DEFAULT_SETTINGS } from "../settings/settings";
 import type { SessionTarget } from "../sessions/types";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
@@ -67,6 +68,9 @@ const entry = (path: string, kind = "file") => ({
   group: null,
 });
 
+/** What settings_load returns (null: the defaults). */
+const settingsJson: { value: string | null } = { value: null };
+
 /** Times the viewed local file was "edited" on disk. */
 const edits = { n: 0 };
 
@@ -81,11 +85,13 @@ const library = {
 beforeEach(() => {
   terminals.length = 0;
   edits.n = 0;
+  settingsJson.value = null;
   vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
     const path = (args as { path?: string } | undefined)?.path;
     if (cmd === "sessions_load") return JSON.stringify(library);
     if (cmd === "local_home") return "/home/me";
-    if (cmd === "local_list") return path === "/home/me" ? [entry("/home/me/my proj", "dir"), entry("/home/me/a.txt")] : [];
+    if (cmd === "settings_load") return settingsJson.value;
+    if (cmd === "local_list") return path === "/home/me" ? [entry("/home/me/my proj", "dir"), entry("/home/me/a.txt"), entry("/home/me/c.txt")] : [];
     if (cmd === "sftp_home") return "/srv";
     if (cmd === "sftp_list") return path === "/srv" ? [entry("/srv/it's here", "dir"), entry("/srv/b.txt")] : [];
     if (cmd === "local_view_text") return { path, content: `local ${path}${edits.n ? ` v${edits.n}` : ""}`, truncated: false };
@@ -210,4 +216,70 @@ describe("Closing a viewer with unsaved edits", () => {
     await waitFor(() => expect(document.querySelector(".viewer")).toBeNull());
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
+});
+
+describe("File viewer tabs (Settings → Files → Open files in tabs)", () => {
+  /** The text of the file shown (the other tabs' files stay open, hidden). */
+  const shownText = () => document.querySelector(".viewer-files__page:not([hidden]) .cm-content")?.textContent;
+  const view = async (name: string) => {
+    fireEvent.contextMenu(screen.getAllByText(name).find((el) => el.closest("li"))!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "View" }));
+  };
+  const fileTabs = () => within(screen.getByRole("tablist", { name: "Open files" })).getAllByRole("tab");
+
+  it("opens each viewed file in a tab of the same viewer; a tab shows its file and its × closes it", async () => {
+    render(<App />);
+    await screen.findByText("c.txt");
+    await view("a.txt");
+    await waitFor(() => expect(shownText()).toBe("local /home/me/a.txt"));
+    await view("c.txt");
+    await waitFor(() => expect(shownText()).toBe("local /home/me/c.txt"));
+    expect(document.querySelectorAll(".pane .viewer-files")).toHaveLength(1);
+    expect(fileTabs().map((t) => t.textContent)).toEqual(["a.txt", "c.txt"]);
+    expect(fileTabs()[1].getAttribute("aria-selected")).toBe("true");
+    fireEvent.click(fileTabs()[0]);
+    await waitFor(() => expect(shownText()).toBe("local /home/me/a.txt"));
+    // Selecting a tab does not read its file again.
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "local_view_text")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: "Close c.txt" }));
+    await waitFor(() => expect(fileTabs().map((t) => t.textContent)).toEqual(["a.txt"]));
+    // The viewer's own × closes every file.
+    await view("c.txt");
+    await waitFor(() => expect(fileTabs()).toHaveLength(2));
+    fireEvent.click(screen.getByRole("button", { name: "Close viewer" }));
+    await waitFor(() => expect(document.querySelector(".viewer")).toBeNull());
+  });
+
+  it("asks before closing a tab whose file has unsaved edits", async () => {
+    render(<App />);
+    await screen.findByText("c.txt");
+    await view("a.txt");
+    await waitFor(() => expect(shownText()).toBe("local /home/me/a.txt"));
+    act(() => {
+      const view = EditorView.findFromDOM(document.querySelector<HTMLElement>(".viewer-files__page:not([hidden]) .cm-editor")!)!;
+      view.dispatch({ changes: { from: 0, insert: "edited " }, userEvent: "input.type" });
+    });
+    await view("c.txt");
+    await waitFor(() => expect(shownText()).toBe("local /home/me/c.txt"));
+    // Another tab took the front: the edits of a.txt are kept, nothing was asked.
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Close a.txt" }));
+    const question = 'Close "a.txt" without saving? Your changes will be lost.';
+    fireEvent.click(within(await screen.findByRole("alertdialog", { name: question })).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(fileTabs()).toHaveLength(2);
+  });
+
+  it("without the setting, a viewed file replaces the shown one, with no tabs (as before)", async () => {
+    settingsJson.value = JSON.stringify({ ...DEFAULT_SETTINGS, viewerTabs: false });
+    render(<App />);
+    await screen.findByText("c.txt");
+    await view("a.txt");
+    await waitFor(() => expect(viewerText()).toBe("local /home/me/a.txt"));
+    await view("c.txt");
+    await waitFor(() => expect(viewerText()).toBe("local /home/me/c.txt"));
+    expect(screen.queryByRole("tablist", { name: "Open files" })).toBeNull();
+    expect(document.querySelectorAll(".viewer")).toHaveLength(1);
+  });
+  const viewerText = () => document.querySelector(".viewer .cm-content")?.textContent;
 });

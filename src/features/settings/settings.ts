@@ -165,6 +165,8 @@ export interface TerminalSettings {
   gitFileStatus: boolean;
   /** The file viewer saves an edited file by itself a moment after typing stops. */
   viewerAutoSave: boolean;
+  /** Each file viewed opens in a tab of the file viewer; off, a new file replaces the shown one. */
+  viewerTabs: boolean;
   /** Where a file viewer opens next to its terminal. */
   viewerPosition: ViewerPosition;
   /** The file viewer marks the lines changed since the file's last commit, like VS Code (its own button). */
@@ -353,6 +355,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   gpuAcceleration: true,
   gitFileStatus: true,
   viewerAutoSave: false,
+  viewerTabs: true,
   viewerPosition: "left",
   viewerChangedLines: true,
   toolbarIconsOnly: false,
@@ -643,6 +646,7 @@ export function parseSettings(json: string | null): TerminalSettings {
     gpuAcceleration: bool(value.gpuAcceleration, d.gpuAcceleration),
     gitFileStatus: bool(value.gitFileStatus, d.gitFileStatus),
     viewerAutoSave: bool(value.viewerAutoSave, d.viewerAutoSave),
+    viewerTabs: bool(value.viewerTabs, d.viewerTabs),
     viewerPosition: (VIEWER_POSITIONS as readonly unknown[]).includes(value.viewerPosition)
       ? (value.viewerPosition as ViewerPosition)
       : d.viewerPosition,

@@ -118,7 +118,7 @@ import {
   type LayoutSnapshot,
 } from "./features/tabs/layoutHistory";
 import { LayoutHistoryDialog, snapshotTime } from "./features/tabs/LayoutHistoryDialog";
-import { chatAction, initialTabs, isTerminalPane, tabTitle, tabsReducer, terminalPaneOf, type ChatLink, type Tab, type TabsAction, type ViewerLink } from "./features/tabs/tabs";
+import { chatAction, initialTabs, isTerminalPane, tabTitle, tabsReducer, terminalPaneOf, viewerFiles, type ChatLink, type Tab, type TabsAction, type ViewerLink } from "./features/tabs/tabs";
 import { FileViewer } from "./features/viewer/FileViewer";
 import { imageType } from "./features/viewer/markdown";
 import type { AttentionNotice } from "./features/terminal/attention";
@@ -194,6 +194,7 @@ import {
   Film,
   Layers,
   History,
+  X,
 } from "lucide-react";
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import { CastPlayer } from "./features/recording/CastPlayer";
@@ -482,8 +483,9 @@ function AppContent() {
   stateRef.current = state;
   /** Viewers holding unsaved edits, as `tabKey\npaneId`. */
   const unsavedViewers = useRef(new Set<string>());
-  const markUnsaved = (tabKey: string, paneId: string, dirty: boolean) => {
-    const id = `${tabKey}\n${paneId}`;
+  /** Marks the file `path` of a viewer pane as holding unsaved edits, or not. */
+  const markUnsaved = (tabKey: string, paneId: string, path: string, dirty: boolean) => {
+    const id = `${tabKey}\n${paneId}\n${path}`;
     if (dirty) unsavedViewers.current.add(id);
     else unsavedViewers.current.delete(id);
   };
@@ -509,14 +511,21 @@ function AppContent() {
       if (!(await dialogs.confirm({ message: question, confirmLabel: t("share.close.confirm"), danger: true }))) return;
       closingShared.forEach((id) => shares.stop(id));
     }
+    // A file with unsaved edits is lost when it is no longer open in its viewer, or is read again.
     const lost = before.tabs.flatMap((tab) =>
-      Object.entries(tab.viewers ?? {})
-        .filter(([paneId, viewer]) => {
-          if (!unsavedViewers.current.has(`${tab.key}\n${paneId}`)) return false;
-          const kept = after.tabs.find((next) => next.key === tab.key)?.viewers?.[paneId];
-          return kept?.opened !== viewer.opened;
-        })
-        .map(([, viewer]) => basename(viewer.path)),
+      Object.entries(tab.viewers ?? {}).flatMap(([paneId, viewer]) => {
+        const kept = after.tabs.find((next) => next.key === tab.key)?.viewers?.[paneId];
+        const keptFiles = kept ? viewerFiles(kept) : [];
+        const single = !viewer.files;
+        return viewerFiles(viewer)
+          .filter((file) => {
+            if (!unsavedViewers.current.has(`${tab.key}\n${paneId}\n${file.path}`)) return false;
+            // Without tabs, the viewer reads its file again whenever its count changes.
+            if (single) return kept?.opened !== viewer.opened;
+            return !keptFiles.some((k) => k.path === file.path && k.opened === file.opened);
+          })
+          .map((file) => basename(file.path));
+      }),
     );
     if (lost.length > 0) {
       const question = t("app.viewer.discardQuestion", { name: lost.join(", ") });
@@ -1924,7 +1933,7 @@ function AppContent() {
     const hasViewer = Object.values(activeTab.viewers ?? {}).some((v) => v.terminalPaneId === terminal && !v.kind);
     if (!hasViewer && paneIds(activeTab.layout).length >= MAX_PANES) return setNotice(t("app.viewer.full"));
     const position = terminalSettings.settings.viewerPosition;
-    void dispatchKeepingEdits({ type: "openViewer", key: activeTab.key, path, origin, position });
+    void dispatchKeepingEdits({ type: "openViewer", key: activeTab.key, path, origin, position, tabs: terminalSettings.settings.viewerTabs });
   };
   /** "Play recording…" (S6): a `.cast` file picked here plays in a player next to the active tab's terminal. */
   const playRecording = async () => {
@@ -2890,25 +2899,26 @@ function AppContent() {
                         );
                       }
                       if (viewer) {
-                        return (
+                        /** The viewer of one file of the pane (the shown one, or one of its tabs). */
+                        const fileViewer = (file: ViewerLink, key: string | number) => (
                           <FileViewer
                             // Each View reads the file again (it may have changed, or come from elsewhere).
-                            key={viewer.opened}
-                            path={viewer.path}
-                            load={(encoding) => viewFile(viewer, encoding)}
-                            loadImage={(imagePath) => viewImage(viewer, imagePath)}
-                            save={(expected, content, encoding, readAs) => saveViewedFile(viewer, expected, content, encoding, readAs)}
+                            key={key}
+                            path={file.path}
+                            load={(encoding) => viewFile(file, encoding)}
+                            loadImage={(imagePath) => viewImage(file, imagePath)}
+                            save={(expected, content, encoding, readAs) => saveViewedFile(file, expected, content, encoding, readAs)}
                             autoSave={terminalSettings.settings.viewerAutoSave}
-                            onDirtyChange={(dirty) => markUnsaved(tab.key, paneId, dirty)}
+                            onDirtyChange={(dirty) => markUnsaved(tab.key, paneId, file.path, dirty)}
                             confirmDiscard={() =>
                               dialogs.confirm({
-                                message: t("app.viewer.reloadQuestion", { name: basename(viewer.path) }),
+                                message: t("app.viewer.reloadQuestion", { name: basename(file.path) }),
                                 confirmLabel: t("app.viewer.discard"),
                                 danger: true,
                               })
                             }
                             // Changed lines against the last commit, for local files (git on this machine).
-                            loadCommitted={viewer.origin.kind === "local" ? () => local.committedText(viewer.path) : undefined}
+                            loadCommitted={file.origin.kind === "local" ? () => local.committedText(file.path) : undefined}
                             showChanges={terminalSettings.settings.viewerChangedLines}
                             onShowChangesChange={(show) => updateSettingsWith(() => ({ viewerChangedLines: show }))}
                             // It follows the file while its terminal works (an AI tool editing it).
@@ -2916,6 +2926,46 @@ function AppContent() {
                             prompt={paneMeta[viewer.terminalPaneId]?.prompts ?? 0}
                             onClose={() => void dispatchKeepingEdits({ type: "closePane", key: tab.key, paneId })}
                           />
+                        );
+                        if (!viewer.files) return fileViewer(viewer, viewer.opened);
+                        // One viewer per open file, kept while another tab is shown (its edits and scroll stay).
+                        return (
+                          <div className="viewer-files">
+                            <div className="viewer-files__tabs" role="tablist" aria-label={t("app.viewer.openFiles")}>
+                              {viewer.files.map((file, index) => {
+                                const name = basename(file.path);
+                                const shown = file.path === viewer.path;
+                                return (
+                                  <div key={file.path} className={`viewer-files__tab${shown ? " viewer-files__tab--on" : ""}`} title={file.path}>
+                                    <button
+                                      type="button"
+                                      role="tab"
+                                      aria-selected={shown}
+                                      className="viewer-files__name"
+                                      onClick={() => dispatch({ type: "selectViewerFile", key: tab.key, paneId, index })}
+                                      onAuxClick={(e) => e.button === 1 && void dispatchKeepingEdits({ type: "closeViewerFile", key: tab.key, paneId, index })}
+                                    >
+                                      {name}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="viewer-files__close"
+                                      aria-label={t("app.viewer.closeFile", { name })}
+                                      title={t("app.viewer.closeFile", { name })}
+                                      onClick={() => void dispatchKeepingEdits({ type: "closeViewerFile", key: tab.key, paneId, index })}
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {viewer.files.map((file) => (
+                              <div key={file.path} className="viewer-files__page" hidden={file.path !== viewer.path}>
+                                {fileViewer({ ...viewer, path: file.path, origin: file.origin }, file.opened)}
+                              </div>
+                            ))}
+                          </div>
                         );
                       }
                       const link = tab.chats[paneId];

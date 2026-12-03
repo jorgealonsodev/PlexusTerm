@@ -264,6 +264,8 @@ export const app = {
     resizeHint: "Drag to change the sidebar width; double-click to restore the default width",
   },
   viewer: {
+    openFiles: "Open files",
+    closeFile: "Close {name}",
     full: "This tab already has 4 panes: close one to view the file.",
     close: "Close viewer",
     loading: "Reading the file…",

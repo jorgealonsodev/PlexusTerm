@@ -35,7 +35,27 @@ export interface ViewerLink {
   opened: number;
   /** "recording": an asciicast player (S6), read-only, kept apart from the file viewer. */
   kind?: "recording";
+  /**
+   * With Settings → Files → "Open files in tabs": every file viewed in it, in order, as tabs; `path`
+   * and `origin` are the one shown. Absent without tabs (a new file replaces the shown one).
+   */
+  files?: ViewerFile[];
 }
+
+/** A file open in a tab of a file viewer. */
+export interface ViewerFile {
+  path: string;
+  origin: PathOrigin;
+  /** Counts the times it was viewed, so viewing it again reads it again. */
+  opened: number;
+}
+
+const sameFile = (a: Pick<ViewerFile, "path" | "origin">, b: Pick<ViewerFile, "path" | "origin">) =>
+  a.path === b.path && JSON.stringify(a.origin) === JSON.stringify(b.origin);
+
+/** The files of a viewer: its tabs, or the one it shows. */
+export const viewerFiles = (link: ViewerLink): ViewerFile[] =>
+  link.files ?? [{ path: link.path, origin: link.origin, opened: link.opened }];
 
 export interface Tab {
   key: string;
@@ -138,7 +158,12 @@ export type TabsAction =
   | { type: "openChat"; key: string; selection: string; question?: string }
   /** Shows a file in the viewer of the focused terminal, opening one at its left if it has none. */
   /** `position` places a new viewer next to its terminal; "left" when omitted. */
-  | { type: "openViewer"; key: string; path: string; origin: PathOrigin; position?: ViewerPosition }
+  /** `tabs`: the file joins the viewer's tabs instead of replacing the shown one. */
+  | { type: "openViewer"; key: string; path: string; origin: PathOrigin; position?: ViewerPosition; tabs?: boolean }
+  /** Shows the file of tab `index` of a file viewer. */
+  | { type: "selectViewerFile"; key: string; paneId: string; index: number }
+  /** Closes tab `index` of a file viewer; its last one closes the viewer. */
+  | { type: "closeViewerFile"; key: string; paneId: string; index: number }
   /** Plays a recording (a local `.cast` file) in the player of the focused terminal, opening one at its right if it has none. */
   | { type: "openPlayer"; key: string; path: string; position?: ViewerPosition }
   | { type: "closePane"; key: string; paneId: string }
@@ -193,6 +218,7 @@ function openLinked(
   key: string,
   file: Pick<ViewerLink, "path" | "origin" | "kind">,
   position: ViewerPosition,
+  tabs = false,
 ): TabsState {
   const tab = state.tabs.find((t) => t.key === key);
   if (!tab) return state;
@@ -204,6 +230,14 @@ function openLinked(
   const opened = (existing ? viewers[existing].opened : 0) + 1;
   const link: ViewerLink = { terminalPaneId, path: file.path, origin: file.origin, opened };
   if (file.kind) link.kind = file.kind;
+  if (tabs && !file.kind) {
+    const before = existing ? viewerFiles(viewers[existing]) : [];
+    const at = before.findIndex((f) => sameFile(f, file));
+    link.files =
+      at < 0
+        ? [...before, { path: file.path, origin: file.origin, opened: 1 }]
+        : before.map((f, i) => (i === at ? { ...f, opened: f.opened + 1 } : f));
+  }
   if (existing) {
     // The viewer gets the focus: a zoom on another pane ends.
     return updateTab(state, tab.key, (t) => ({
@@ -408,7 +442,29 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       };
     }
     case "openViewer":
-      return openLinked(state, action.key, { path: action.path, origin: action.origin }, action.position ?? "left");
+      return openLinked(state, action.key, { path: action.path, origin: action.origin }, action.position ?? "left", action.tabs);
+    case "selectViewerFile":
+    case "closeViewerFile": {
+      const tab = state.tabs.find((t) => t.key === action.key);
+      const link = tab?.viewers?.[action.paneId];
+      const files = link?.files;
+      if (!tab || !link || !files?.[action.index]) return state;
+      const shownAt = files.findIndex((f) => sameFile(f, link));
+      let left = files;
+      let show = action.index;
+      if (action.type === "closeViewerFile") {
+        left = files.filter((_, i) => i !== action.index);
+        if (left.length === 0) return tabsReducer(state, { type: "closePane", key: tab.key, paneId: action.paneId });
+        // The shown tab stays shown; closing it shows the one that takes its place, else the one before.
+        show = shownAt === action.index ? Math.min(action.index, left.length - 1) : left.findIndex((f) => sameFile(f, link));
+      }
+      const { path, origin } = left[show];
+      return updateTab(state, tab.key, (t) => ({
+        ...(t.zoomedPane === action.paneId ? t : unzoomed(t)),
+        focusedPane: action.paneId,
+        viewers: { ...t.viewers, [action.paneId]: { ...link, path, origin, files: left } },
+      }));
+    }
     case "openPlayer":
       return openLinked(state, action.key, { path: action.path, origin: { kind: "local" }, kind: "recording" }, action.position ?? "right");
     case "closePane": {

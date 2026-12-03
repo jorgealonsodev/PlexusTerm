@@ -257,6 +257,8 @@ export const settings: Messages<typeof en> = {
     },
     gitStatus: "Mostrar o status do git nas listas de arquivos",
     gitStatusHelp: "Dentro de um repositório git, o Explorador e o navegador SFTP colorem cada item como o VS Code: modificado, adicionado, excluído, renomeado, não rastreado, ignorado ou em conflito, com sua letra à direita; uma pasta assume a cor da alteração mais importante dentro dela. O status é lido de novo quando a pasta é listada, quando o prompt volta e enquanto o terminal imprime (no máximo a cada 2 segundos). No SSH, o git roda no servidor pela mesma conexão. Vale apenas para as listas de arquivos do modo DEV.",
+    viewerTabs: "Abrir arquivos em abas",
+    viewerTabsHelp: "Cada arquivo exibido abre em uma aba do visualizador, junto aos já abertos; o × de uma aba fecha o arquivo dela e o × do visualizador fecha todos. Desativado, um novo arquivo substitui o exibido.",
     autoSave: "Salvar automaticamente os arquivos editados",
     autoSaveHelp: "Ativado, um arquivo editado no visualizador é salvo sozinho um segundo depois que você para de digitar. Desativado, salve com o botão de salvar ou Ctrl+S. Em ambos os casos, um arquivo alterado por outra pessoa desde que foi aberto nunca é sobrescrito.",
     viewerPosition: "Abrir o visualizador de arquivos",

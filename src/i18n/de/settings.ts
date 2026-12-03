@@ -257,6 +257,8 @@ export const settings: Messages<typeof en> = {
     },
     gitStatus: "Git-Status in Dateilisten anzeigen",
     gitStatusHelp: "In einem Git-Repository färben der Explorer und der SFTP-Browser jeden Eintrag wie VS Code: geändert, hinzugefügt, gelöscht, umbenannt, nicht verfolgt, ignoriert oder im Konflikt, mit seinem Buchstaben rechts; ein Ordner übernimmt die Farbe der wichtigsten Änderung darin. Er wird neu gelesen, wenn der Ordner aufgelistet wird, wenn die Eingabeaufforderung zurückkehrt und während das Terminal ausgibt (höchstens alle 2 Sekunden). Bei SSH läuft git auf dem Server über dieselbe Verbindung. Gilt nur für die Dateilisten des DEV-Modus.",
+    viewerTabs: "Dateien in Tabs öffnen",
+    viewerTabsHelp: "Jede angezeigte Datei öffnet sich in einem Tab des Dateibetrachters neben den bereits geöffneten; das × eines Tabs schließt dessen Datei, das × des Betrachters schließt alle. Aus: Eine neue Datei ersetzt die angezeigte.",
     autoSave: "Bearbeitete Dateien automatisch speichern",
     autoSaveHelp: "Wenn aktiviert, wird eine im Dateibetrachter bearbeitete Datei eine Sekunde nach der letzten Eingabe von selbst gespeichert. Wenn deaktiviert, speichern Sie sie mit der Speichern-Schaltfläche oder Strg+S. In beiden Fällen wird eine Datei, die seit dem Öffnen von jemand anderem geändert wurde, nie überschrieben.",
     viewerPosition: "Dateibetrachter öffnen",

@@ -263,6 +263,8 @@ export const app: Messages<typeof en> = {
     resizeHint: "ドラッグでサイドバーの幅を変更し、ダブルクリックで既定の幅に戻します",
   },
   viewer: {
+    openFiles: "開いているファイル",
+    closeFile: "{name} を閉じる",
     full: "このタブにはすでに 4 つのペインがあります。ファイルを表示するには 1 つ閉じてください。",
     close: "ビューアーを閉じる",
     loading: "ファイルを読み込んでいます…",
