@@ -88,6 +88,13 @@ import { QuickConnectDialog } from "./features/ssh/QuickConnectDialog";
 import { TabBar } from "./features/tabs/TabBar";
 import { parseTabsDocument, planRestore, serializeTabs, snapshotTabs, type TabsDocument } from "./features/tabs/tabsPersist";
 import {
+  SCREEN_MAX_LINES,
+  parseScreensDocument,
+  screensFor,
+  serializeScreens,
+  snapshotScreens,
+} from "./features/tabs/screensPersist";
+import {
   MAX_TAB_SET_NAME,
   cleanTabSetName,
   findTabSet,
@@ -361,6 +368,10 @@ function AppContent() {
   const movedIn = useRef<MovedTab | null>(null);
   /** Sessions moved here from another window, by their pane id here (each pane reads its own once). */
   const adoptions = useRef(new Map<string, Adoption>());
+  /** What the panes of tabs.json showed last run (Settings → General), by saved pane id, until restored. */
+  const startupScreens = useRef<Record<string, string>>({});
+  /** What each restored pane prints before its shell starts, by pane id, until its session starts. */
+  const restoredScreens = useRef(new Map<string, string>());
   /** How each terminal pane lets its session go to another window, by pane id. */
   const paneDetachers = useRef(new Map<string, PaneDetach>());
   useEffect(() => {
@@ -394,8 +405,15 @@ function AppContent() {
         if (folder) explicitLaunch.current = true;
         const settings = terminalSettings.settings;
         if (!folder && settings.restoreTabs) {
-          const saved = parseTabsDocument(await invoke<string | null>("tabs_state_load").catch(() => null));
-          if (saved && saved.tabs.length > 0) return setPendingRestore(saved);
+          const [text, screens] = await Promise.all([
+            invoke<string | null>("tabs_state_load").catch(() => null),
+            settings.restoreScreens ? invoke<string | null>("screens_state_load").catch(() => null) : null,
+          ]);
+          const saved = parseTabsDocument(text);
+          if (saved && saved.tabs.length > 0) {
+            startupScreens.current = screensFor(parseScreensDocument(screens), text);
+            return setPendingRestore(saved);
+          }
         }
         dispatch({ type: "open", target: localTargetOf(folder ? { ...settings, localCwd: folder } : settings) });
         setStartupDone(true);
@@ -1198,8 +1216,13 @@ function AppContent() {
   /**
    * Adds the tabs of `doc` after the open ones (tabs.json at startup, or a tab set), each saved
    * session as it is saved now; a deleted session's tab is skipped. Resolves to how many were added.
+   * `screens`: what its panes showed, by saved pane id (tabs.json at startup only, never a tab set).
    */
-  const openTabsDocument = async (doc: TabsDocument, activateFirst: boolean): Promise<number> => {
+  const openTabsDocument = async (
+    doc: TabsDocument,
+    activateFirst: boolean,
+    screens: Record<string, string> = {},
+  ): Promise<number> => {
     const targets = await Promise.all(
       doc.tabs.map(({ source }) => {
         if ("target" in source) return source.target;
@@ -1207,8 +1230,9 @@ function AppContent() {
         return session ? savedTarget(session).catch(() => null) : null;
       }),
     );
-    const plan = planRestore(doc, targets, stateRef.current);
+    const plan = planRestore(doc, targets, stateRef.current, screens);
     if (plan.tabs.length === 0) return 0;
+    for (const [pane, text] of Object.entries(plan.screens)) restoredScreens.current.set(pane, text);
     const moved = movedIn.current;
     if (moved) {
       movedIn.current = null;
@@ -1260,7 +1284,9 @@ function AppContent() {
   useEffect(() => {
     if (!pendingRestore || sessions.status.state === "loading" || restoring.current) return;
     restoring.current = true;
-    void openTabsDocument(pendingRestore, false).then((added) => {
+    const screens = startupScreens.current;
+    startupScreens.current = {};
+    void openTabsDocument(pendingRestore, false, screens).then((added) => {
       if (added === 0) dispatch({ type: "open", target: localTargetOf(terminalSettings.settings) });
       setPendingRestore(null);
       setStartupDone(true);
@@ -1341,18 +1367,35 @@ function AppContent() {
     if (movedWindow && startupDone && state.tabs.length === 0) void invoke("window_close_self").catch(() => {});
   }, [movedWindow, startupDone, state.tabs.length]);
   // tabs.json follows the open tabs, a moment after they change, once startup has opened its own (S2.1).
-  const { restoreTabs } = terminalSettings.settings;
+  const { restoreTabs, restoreScreens } = terminalSettings.settings;
   const lastSavedTabs = useRef<string | null>(null);
+  /**
+   * Saves what each pane of the last saved tabs.json shows into screens.json, when Settings keep it
+   * (S9); written after tabs.json, so both describe the same panes.
+   */
+  const saveScreens = useRef(() => {});
+  saveScreens.current = () => {
+    if (!startupDone || explicitLaunch.current || !restoreTabs || !restoreScreens) return;
+    const screens = snapshotScreens(lastSavedTabs.current, (pane) => assistTargets.get(pane)?.screen?.(SCREEN_MAX_LINES) ?? null);
+    if (screens) void invoke("screens_state_save", { contents: serializeScreens(screens) }).catch(() => {});
+  };
+  // Turned off (or tabs no longer restored): what the terminals showed is deleted at once.
+  useEffect(() => {
+    if (terminalSettings.loaded && (!restoreTabs || !restoreScreens)) void invoke("screens_state_delete").catch(() => {});
+  }, [terminalSettings.loaded, restoreTabs, restoreScreens]);
   /** The contents waiting for the delay to be written, or null. */
   const unsavedTabs = useRef<string | null>(null);
   const saveTabsTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  /** Writes tabs.json now when a write is waiting, and screens.json with it; true when it wrote. */
   const flushTabs = useCallback(() => {
     clearTimeout(saveTabsTimer.current);
     const contents = unsavedTabs.current;
-    if (contents === null) return;
+    if (contents === null) return false;
     unsavedTabs.current = null;
     lastSavedTabs.current = contents;
     void invoke("tabs_state_save", { contents }).catch(() => {});
+    saveScreens.current();
+    return true;
   }, []);
   useEffect(() => {
     if (!startupDone || explicitLaunch.current) return;
@@ -1374,10 +1417,14 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [startupDone, restoreTabs, state.tabs, state.activeKey, paneMeta, dev.state, workspaceFolders, flushTabs]);
   // Closing the window does not wait for the delay.
+  // What the terminals show is saved then too, even when the tabs did not change.
   useEffect(() => {
-    window.addEventListener("beforeunload", flushTabs);
+    const closing = () => {
+      if (!flushTabs()) saveScreens.current();
+    };
+    window.addEventListener("beforeunload", closing);
     return () => {
-      window.removeEventListener("beforeunload", flushTabs);
+      window.removeEventListener("beforeunload", closing);
       flushTabs();
     };
   }, [flushTabs]);
@@ -2807,6 +2854,7 @@ function AppContent() {
                             onSession={(sessionId) => {
                               updatePane(paneId, { sessionId });
                               if (sessionId !== null) cdWhenReady(paneId, tab.target);
+                              if (sessionId !== null) restoredScreens.current.delete(paneId);
                               const reconnected = sessionId !== null && connectedPanes.current.has(paneId);
                               if (sessionId !== null) connectedPanes.current.add(paneId);
                               // A new SSH connection brings its file browser to the front, but not again when
@@ -2830,6 +2878,7 @@ function AppContent() {
                             registerFindTarget={(target) => findTargets.register(paneId, target)}
                             registerSharePane={(pane) => sharesRef.current.registerPane(paneId, pane)}
                             adopt={adoptions.current.get(paneId)}
+                            restoredScreen={restoredScreens.current.get(paneId)}
                             registerDetach={(detach) => {
                               paneDetachers.current.set(paneId, detach);
                               return () => paneDetachers.current.delete(paneId);

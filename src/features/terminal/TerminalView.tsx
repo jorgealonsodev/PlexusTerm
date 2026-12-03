@@ -50,6 +50,7 @@ import { usePlatform } from "../platform/usePlatform";
 import { FindBar, type FindDirection, type FindOptions } from "./FindBar";
 import { commandOnScreen, EMPTY_LINE, feedExternal, feedInput, isSecretPrompt, promptBefore, type LineState, promptOnlyOnScreen } from "./lineTracker";
 import { bufferText, type BufferLine } from "./output";
+import { restoredScreenOutput } from "../tabs/screensPersist";
 import { pastePlan } from "./paste";
 import { PasteConfirm } from "./PasteConfirm";
 import { ZmodemBar } from "./ZmodemBar";
@@ -168,6 +169,11 @@ interface TerminalViewProps {
    */
   adopt?: Adoption;
   /**
+   * What the pane showed when PlexusTerm last closed (its tab restored at startup, with Settings →
+   * General → "Restore what terminals showed" on): printed dimmed, as plain text, before the shell starts.
+   */
+  restoredScreen?: string;
+  /**
    * Hands out how to let this pane's session go to another window (its tab moves there); returns
    * its unregister function. See {@link PaneDetach}.
    */
@@ -210,6 +216,11 @@ export interface AssistTarget {
    * prompt and no full-screen program. Unknown lines (after Tab or arrows) are not empty.
    */
   lineEmpty?: () => boolean;
+  /**
+   * The text of the last `maxRows` rows of the shell's screen and scrollback (never a full-screen
+   * program's), wrapped rows joined; a line being typed at a password prompt is left out.
+   */
+  screen?: (maxRows: number) => string;
 }
 
 export interface AiSuggestContext {
@@ -415,6 +426,7 @@ export function TerminalView({
   fileLinks,
   registerSharePane,
   adopt,
+  restoredScreen,
   registerDetach,
 }: TerminalViewProps) {
   const paneRef = useRef<HTMLDivElement>(null);
@@ -515,6 +527,8 @@ export function TerminalView({
   callbacks.current = { onTitle, onExit, onCwd, onSession, onInput, registerWriter, onLogging, registerMacroTarget, aiSuggest, registerAssistTarget, onAttention, onPrompt, onCommand, onOutputQuiet, onActivity, onScreen, registerSharePane, onExplainFailure, registerDetach };
   /** Read once, by the first start. */
   const adoptRef = useRef(adopt);
+  /** Read once, by the first start. */
+  const restoredScreenRef = useRef(restoredScreen);
   // The platform arrives from the backend after the first render.
   const platform = usePlatform();
   const platformRef = useRef(platform);
@@ -951,6 +965,12 @@ export function TerminalView({
       const seq = ++startSeq;
       // A new session (or a reconnection) starts with the keys of a fresh terminal.
       kitty.reset();
+      const restored = restoredScreenRef.current;
+      if (restored) {
+        // Printed once, before anything of the new session.
+        restoredScreenRef.current = undefined;
+        term.write(restoredScreenOutput(restored, t("terminal.view.restoredScreen")));
+      }
       const attempt = reconnectAttempt;
       const jumps = jumpsRef.current.map((j) => j.name).join(", ");
       const say = (plain: AppKey, withJumps: AppKey, where: string) =>
@@ -1467,6 +1487,17 @@ export function TerminalView({
         // the prompt is there.
         const empty = line.uncertain ? promptOnlyOnScreen(row.toCursor) : line.text === "";
         return empty && !row.textAfter;
+      },
+      screen: (maxRows) => {
+        const buffer = term.buffer.normal;
+        // At a password prompt the cursor row, and anything under it, is left out.
+        const end = !fullScreen() && atSecretPrompt() ? buffer.baseY + buffer.cursorY : buffer.length;
+        const rows: BufferLine[] = [];
+        for (let i = Math.max(0, end - maxRows); i < end; i++) {
+          const row = buffer.getLine(i);
+          if (row) rows.push({ text: row.translateToString(true), isWrapped: row.isWrapped });
+        }
+        return bufferText(rows);
       },
     });
 

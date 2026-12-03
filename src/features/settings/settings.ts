@@ -121,6 +121,11 @@ export interface TerminalSettings {
   checkUpdates: boolean;
   /** Reopen the tabs of the last run at startup, from `tabs.json` (S2). */
   restoreTabs: boolean;
+  /**
+   * With `restoreTabs`, also keep what each terminal showed (its last lines, plain text) in
+   * `screens.json` and print it in the restored pane. Off by default: output can hold secrets.
+   */
+  restoreScreens: boolean;
   /** Keep AI conversations in `ai-chats.json` after closing PlexusTerm (S9). */
   aiSaveChats: boolean;
   /** Interface language; "system" follows the operating system, English when it is not supported. */
@@ -334,6 +339,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   sidebarWidth: null,
   checkUpdates: true,
   restoreTabs: true,
+  restoreScreens: false,
   aiSaveChats: true,
   language: "system",
   shortcuts: {},
@@ -624,6 +630,7 @@ export function parseSettings(json: string | null): TerminalSettings {
         : d.sidebarWidth,
     checkUpdates: bool(value.checkUpdates, d.checkUpdates),
     restoreTabs: bool(value.restoreTabs, d.restoreTabs),
+    restoreScreens: bool(value.restoreScreens, d.restoreScreens),
     aiSaveChats: bool(value.aiSaveChats, d.aiSaveChats),
     language: isLanguageSetting(value.language) ? value.language : d.language,
     shortcuts,

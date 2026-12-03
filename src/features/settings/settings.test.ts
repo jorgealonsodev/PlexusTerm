@@ -77,6 +77,7 @@ describe("parseSettings", () => {
       sidebarWidth: null,
       checkUpdates: true,
       restoreTabs: true,
+      restoreScreens: false,
       aiSaveChats: true,
       fileDetails: false,
       fileListRefreshSeconds: 3,
@@ -235,6 +236,7 @@ describe("parseSettings", () => {
       sidebarWidth: 320,
       checkUpdates: false,
       restoreTabs: true,
+      restoreScreens: false,
       aiSaveChats: false,
       fileDetails: true,
       fileListRefreshSeconds: 3,
@@ -486,6 +488,7 @@ describe("serializeSettings", () => {
       sidebarWidth: 480,
       checkUpdates: false,
       restoreTabs: false,
+      restoreScreens: true,
       errorHighlight: false,
       shellIntegration: false,
       zmodem: false,
@@ -651,6 +654,14 @@ describe("diagnostic log settings", () => {
     const bad = parseSettings(JSON.stringify({ diagnosticLog: "yes", diagnosticLogDir: 7 }));
     expect(bad.diagnosticLog).toBe(false);
     expect(bad.diagnosticLogDir).toBe("");
+  });
+});
+
+describe("restore screens setting", () => {
+  it("is off by default and keeps only a saved boolean", () => {
+    expect(DEFAULT_SETTINGS.restoreScreens).toBe(false);
+    expect(parseSettings(JSON.stringify({ restoreScreens: true })).restoreScreens).toBe(true);
+    expect(parseSettings(JSON.stringify({ restoreScreens: "yes" })).restoreScreens).toBe(false);
   });
 });
 

@@ -674,6 +674,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [devTabsLayout, setDevTabsLayout] = useState(settings.devTabsLayout);
   const [checkUpdates, setCheckUpdates] = useState(settings.checkUpdates);
   const [restoreTabs, setRestoreTabs] = useState(settings.restoreTabs);
+  const [restoreScreens, setRestoreScreens] = useState(settings.restoreScreens);
   const [aiSaveChats, setAiSaveChats] = useState(settings.aiSaveChats);
   const [diagnosticLog, setDiagnosticLog] = useState(settings.diagnosticLog);
   const [diagnosticLogDir, setDiagnosticLogDir] = useState(settings.diagnosticLogDir);
@@ -848,6 +849,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       devTabsLayout,
       checkUpdates,
       restoreTabs,
+      restoreScreens,
       aiSaveChats,
       diagnosticLog,
       diagnosticLogDir: cleanLocalShell(diagnosticLogDir),
@@ -1019,6 +1021,17 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
               <input type="checkbox" checked={restoreTabs} onChange={(e) => setRestoreTabs(e.target.checked)} />
               <span className="setting-title">
                 {t("settings.general.restoreTabs")} <HelpTip text={t("settings.general.restoreTabsHelp")} />
+              </span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={restoreScreens}
+                disabled={!restoreTabs}
+                onChange={(e) => setRestoreScreens(e.target.checked)}
+              />
+              <span className="setting-title">
+                {t("settings.general.restoreScreens")} <HelpTip text={t("settings.general.restoreScreensHelp")} />
               </span>
             </label>
             <label className="check">

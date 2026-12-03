@@ -80,6 +80,7 @@ export const terminal = {
     stillConnecting: "Waiting for the host… {seconds} s (Ctrl+C cancels)",
     connectCancelled: "Connection cancelled",
     moveFailed: "Could not move this terminal to the other window",
+    restoredScreen: "— restored from last session —",
     connectionLost: "Connection lost",
     reconnectWait: "Reconnecting… attempt {attempt} of {max} in {seconds} s (Ctrl+C cancels)",
     reconnecting: "Reconnecting to {target} (attempt {attempt} of {max})...",

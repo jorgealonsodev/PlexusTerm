@@ -118,6 +118,23 @@ describe("tabs.json", () => {
     expect(parseTabsDocument(JSON.stringify(bad))!.tabs.map((t) => t.group ?? null)).toEqual([null, { name: "x" }]);
   });
 
+  it("gives each restored pane the screen saved for it, by its new id", () => {
+    let state = tabsReducer(initialTabs, { type: "open", target: local });
+    state = tabsReducer(state, { type: "split", key: state.tabs[0].key, direction: "row" });
+    state = tabsReducer(state, { type: "open", target: local });
+    const doc = parseTabsDocument(serializeTabs(snapshotTabs(inputOf(state))))!;
+    expect(doc.tabs.flatMap((t) => paneIds(t.layout))).toEqual(["pane-1", "pane-2", "pane-3"]);
+    const plan = planRestore(doc, [local, local], { nextSeq: 4, nextPaneSeq: 7 }, { "pane-1": "one", "pane-3": "three" });
+    expect(plan.tabs.flatMap((t) => paneIds(t.layout))).toEqual(["pane-7", "pane-8", "pane-9"]);
+    expect(plan.screens).toEqual({ "pane-7": "one", "pane-9": "three" });
+  });
+
+  it("restores no screen when none is given (tab sets, a moved tab)", () => {
+    const state = tabsReducer(initialTabs, { type: "open", target: local });
+    const doc = parseTabsDocument(serializeTabs(snapshotTabs(inputOf(state))))!;
+    expect(planRestore(doc, [local], { nextSeq: 1, nextPaneSeq: 1 }).screens).toEqual({});
+  });
+
   it("keeps the AI CLI a DEV tab was running, and drops one that is not a plain name", () => {
     let state = tabsReducer(initialTabs, { type: "open", target: local });
     state = tabsReducer(state, { type: "open", target: local });

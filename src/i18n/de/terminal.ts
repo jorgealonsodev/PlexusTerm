@@ -82,6 +82,7 @@ export const terminal: Messages<typeof en> = {
     stillConnecting: "Warte auf den Host … {seconds} s (Strg+C bricht ab)",
     connectCancelled: "Verbindung abgebrochen",
     moveFailed: "Dieses Terminal konnte nicht in das andere Fenster verschoben werden",
+    restoredScreen: "— aus der letzten Sitzung wiederhergestellt —",
     connectionLost: "Verbindung verloren",
     reconnectWait: "Neu verbinden … Versuch {attempt} von {max} in {seconds} s (Strg+C bricht ab)",
     reconnecting: "Neu verbinden mit {target} (Versuch {attempt} von {max}) ...",

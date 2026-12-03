@@ -421,7 +421,9 @@ export const settings: Messages<typeof en> = {
   },
   general: {
     restoreTabs: "Restaurar las pestañas al iniciar",
-    restoreTabsHelp: "Vuelve a abrir las pestañas, los paneles divididos y el modo DEV de la última vez: las sesiones guardadas se reconectan con su configuración actual y los terminales locales se abren en su última carpeta. Nunca se guardan contraseñas ni la salida del terminal. Al abrir PlexusTerm con una carpeta o un espacio de trabajo, solo se abre eso.",
+    restoreTabsHelp: "Vuelve a abrir las pestañas, los paneles divididos y el modo DEV de la última vez: las sesiones guardadas se reconectan con su configuración actual y los terminales locales se abren en su última carpeta. Nunca se guardan contraseñas; la salida del terminal, solo con la opción de abajo. Al abrir PlexusTerm con una carpeta o un espacio de trabajo, solo se abre eso.",
+    restoreScreens: "Recuperar lo que mostraban los terminales",
+    restoreScreensHelp: "Con las pestañas restauradas, guarda también las últimas líneas que mostraba cada terminal (hasta 1000 por panel, texto sin colores) en screens.json, en la carpeta de configuración y legible solo por ti, y las muestra atenuadas en el panel antes de que arranque su nuevo shell. Desactivado por defecto: los comandos y su salida pueden contener secretos (tokens, claves, contraseñas mostradas en pantalla) y se guardan tal como se vieron; solo se omite la línea que se escribe en una petición de contraseña. Al desactivarlo se borra el archivo guardado. Los conjuntos de pestañas nunca lo guardan.",
     dropDownShortcut: "Atajo de la ventana desplegable",
     dropDownShortcutHelp: "Una combinación de teclas que funciona en cualquier aplicación: baja PlexusTerm desde arriba de la pantalla donde está el puntero, a todo lo ancho, y lo oculta al pulsarla de nuevo. Déjalo vacío para que la ventana siga como está. No funciona en una sesión Wayland, y otra aplicación puede estar usando ya la combinación.",
     dropDownHeight: "Altura de la ventana desplegable (% de la pantalla)",

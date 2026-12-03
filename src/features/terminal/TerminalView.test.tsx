@@ -170,17 +170,16 @@ vi.mock("@xterm/xterm", () => ({
         translateToString: (trim?: boolean, start = 0, end?: number) =>
           trim ? line.slice(start, end).trimEnd() : line.slice(start, end),
       };
-      return {
-        active: {
-          type: this.bufferType,
-          length: 1,
-          cursorX: line.length,
-          cursorY: 0,
-          baseY: 0,
-          viewportY: 0,
-          getLine: (i: number) => (i === 0 ? row : undefined),
-        },
+      const active = {
+        type: this.bufferType,
+        length: 1,
+        cursorX: line.length,
+        cursorY: 0,
+        baseY: 0,
+        viewportY: 0,
+        getLine: (i: number) => (i === 0 ? row : undefined),
       };
+      return { active, normal: { ...active, type: "normal" } };
     }
     /** Markers (OSC 133 B) on the only row there is. */
     registerMarker() {
@@ -2800,6 +2799,15 @@ describe("TerminalView", () => {
       expect(assist!.lineEmpty!()).toBe(false);
     });
 
+    it("gives the text the terminal shows, without the line typed at a password prompt", async () => {
+      let assist: { screen?: (maxRows: number) => string } | null = null;
+      await renderView({ registerAssistTarget: (target) => ((assist = target), () => {}) });
+      act(() => void (term().line = "me@box:~$ ls"));
+      expect(assist!.screen!(1000)).toBe("me@box:~$ ls\n");
+      act(() => void (term().line = "[sudo] password for jorge: "));
+      expect(assist!.screen!(1000)).toBe("");
+    });
+
     it("refuses to run a command with line breaks or control characters", async () => {
       let assist: { run: (text: string) => boolean } | null = null;
       await renderView({ registerAssistTarget: (target) => ((assist = target), () => {}) });
@@ -2993,6 +3001,32 @@ describe("TerminalView", () => {
       await vi.waitFor(() => expect(backend.start).toHaveBeenCalled());
       await expect(detach!()).resolves.toBeNull();
       expect(moves.detachTerminal).not.toHaveBeenCalled();
+    });
+
+    it("prints what the pane showed last session, dimmed and marked, before its new shell starts", async () => {
+      let writtenAtStart = "";
+      backend.start.mockImplementationOnce(() => {
+        writtenAtStart = lastTerm().written.join("");
+        return new Promise<number>(() => {});
+      });
+      render(
+        <TerminalView target={{ type: "local" }} active onTitle={() => {}} onExit={() => {}} restoredScreen={"old line\x1b]52;c;eA==\x07"} />,
+      );
+      await vi.waitFor(() => expect(writtenAtStart).not.toBe(""));
+      expect(writtenAtStart).toContain("\x1b[2mold line\r\n\x1b[0m");
+      expect(writtenAtStart).toContain("— restored from last session —");
+      expect(writtenAtStart).not.toContain("]52;");
+    });
+
+    it("prints nothing of a last session when there is none (regression)", async () => {
+      let writtenAtStart: string | null = null;
+      backend.start.mockImplementationOnce(() => {
+        writtenAtStart = lastTerm().written.join("");
+        return new Promise<number>(() => {});
+      });
+      render(<TerminalView target={{ type: "local" }} active onTitle={() => {}} onExit={() => {}} />);
+      await vi.waitFor(() => expect(writtenAtStart).not.toBeNull());
+      expect(writtenAtStart).not.toContain("restored from last session");
     });
 
     it("takes a session moved from another window instead of starting one, showing what it showed there", async () => {

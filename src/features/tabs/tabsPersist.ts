@@ -291,18 +291,22 @@ export interface RestorePlan {
   cwds: Record<string, string>;
   /** Tabs to turn DEV mode on in, from `pane`, with the folders of their workspace. */
   dev: { key: string; pane: string; folders: string[]; cli?: string }[];
+  /** What each restored pane showed last time (screensPersist.ts), by new pane id. */
+  screens: Record<string, string>;
 }
 
 /**
  * The tabs to open for `doc`, given the target each saved tab resolved to (null: its saved
- * session is gone, the tab is skipped). Keys and pane ids continue from `start`.
+ * session is gone, the tab is skipped). Keys and pane ids continue from `start`. `screens`: what
+ * the panes showed, by saved pane id (only tabs.json at startup has them, never a tab set).
  */
 export function planRestore(
   doc: TabsDocument,
   targets: readonly (SessionTarget | null)[],
   start: { nextSeq: number; nextPaneSeq: number },
+  screens: Readonly<Record<string, string>> = {},
 ): RestorePlan {
-  const plan: RestorePlan = { tabs: [], activeKey: null, cwds: {}, dev: [] };
+  const plan: RestorePlan = { tabs: [], activeKey: null, cwds: {}, dev: [], screens: {} };
   let paneSeq = start.nextPaneSeq;
   doc.tabs.forEach((saved, index) => {
     let target = targets[index];
@@ -310,6 +314,7 @@ export function planRestore(
     const key = `tab-${start.nextSeq + plan.tabs.length}`;
     const renamed = new Map<string, string>();
     for (const id of paneIds(saved.layout)) renamed.set(id, `pane-${paneSeq++}`);
+    for (const [id, pane] of renamed) if (Object.prototype.hasOwnProperty.call(screens, id)) plan.screens[pane] = screens[id];
     const rebuild = (node: PaneLayout): PaneLayout => {
       if (node.kind === "pane") return leaf(renamed.get(node.id)!);
       const b = rebuild(node.b);
