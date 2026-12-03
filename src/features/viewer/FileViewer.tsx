@@ -42,7 +42,8 @@ interface FileViewerProps {
    * again when `path` changes.
    */
   load: (encoding?: string) => Promise<ViewedText>;
-  onClose: () => void;
+  /** Closes the viewer; without it there is no × in the header (a viewer with tabs has its own). */
+  onClose?: () => void;
   /** Opens a web link of a Markdown preview; the system browser by default. */
   onOpenLink?: (url: string) => void;
   /** Reads an image a Markdown file shows from its own disk (local or SFTP); without it they stay blank. */
@@ -556,9 +557,11 @@ export function FileViewer({
             <Save size={14} aria-hidden="true" />
           </button>
         )}
-        <button type="button" className="viewer__close" aria-label={t("app.viewer.close")} title={t("app.viewer.close")} onClick={onClose}>
-          <X size={14} aria-hidden="true" />
-        </button>
+        {onClose && (
+          <button type="button" className="viewer__close" aria-label={t("app.viewer.close")} title={t("app.viewer.close")} onClick={onClose}>
+            <X size={14} aria-hidden="true" />
+          </button>
+        )}
       </header>
       {loaded.state === "loading" && <p className="sidebar__note">{t("app.viewer.loading")}</p>}
       {loaded.state === "error" && (

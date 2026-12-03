@@ -243,10 +243,12 @@ describe("File viewer tabs (Settings → Files → Open files in tabs)", () => {
     expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "local_view_text")).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "Close c.txt" }));
     await waitFor(() => expect(fileTabs().map((t) => t.textContent)).toEqual(["a.txt"]));
-    // The viewer's own × closes every file.
+    // The viewer's own × closes every file: one, on the row of the tabs, not in each file's header.
     await view("c.txt");
     await waitFor(() => expect(fileTabs()).toHaveLength(2));
-    fireEvent.click(screen.getByRole("button", { name: "Close viewer" }));
+    const closeAll = screen.getByRole("button", { name: "Close viewer" });
+    expect(closeAll.closest(".viewer-files__bar")).not.toBeNull();
+    fireEvent.click(closeAll);
     await waitFor(() => expect(document.querySelector(".viewer")).toBeNull());
   });
 

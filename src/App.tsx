@@ -2900,7 +2900,8 @@ function AppContent() {
                       }
                       if (viewer) {
                         /** The viewer of one file of the pane (the shown one, or one of its tabs). */
-                        const fileViewer = (file: ViewerLink, key: string | number) => (
+                        const closeViewer = () => void dispatchKeepingEdits({ type: "closePane", key: tab.key, paneId });
+                        const fileViewer = (file: ViewerLink, key: string | number, closable = true) => (
                           <FileViewer
                             // Each View reads the file again (it may have changed, or come from elsewhere).
                             key={key}
@@ -2924,13 +2925,14 @@ function AppContent() {
                             // It follows the file while its terminal works (an AI tool editing it).
                             subscribeOutput={outputOf(viewer.terminalPaneId)}
                             prompt={paneMeta[viewer.terminalPaneId]?.prompts ?? 0}
-                            onClose={() => void dispatchKeepingEdits({ type: "closePane", key: tab.key, paneId })}
+                            onClose={closable ? closeViewer : undefined}
                           />
                         );
                         if (!viewer.files) return fileViewer(viewer, viewer.opened);
                         // One viewer per open file, kept while another tab is shown (its edits and scroll stay).
                         return (
                           <div className="viewer-files">
+                            <div className="viewer-files__bar">
                             <div className="viewer-files__tabs" role="tablist" aria-label={t("app.viewer.openFiles")}>
                               {viewer.files.map((file, index) => {
                                 const name = basename(file.path);
@@ -2960,9 +2962,14 @@ function AppContent() {
                                 );
                               })}
                             </div>
+                            {/* Closes every file: the viewer itself. */}
+                            <button type="button" className="viewer__close viewer-files__close-all" aria-label={t("app.viewer.close")} title={t("app.viewer.close")} onClick={closeViewer}>
+                              <X size={14} aria-hidden="true" />
+                            </button>
+                            </div>
                             {viewer.files.map((file) => (
                               <div key={file.path} className="viewer-files__page" hidden={file.path !== viewer.path}>
-                                {fileViewer({ ...viewer, path: file.path, origin: file.origin }, file.opened)}
+                                {fileViewer({ ...viewer, path: file.path, origin: file.origin }, file.opened, false)}
                               </div>
                             ))}
                           </div>

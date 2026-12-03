@@ -4546,12 +4546,23 @@ body.is-dragging-toolbar-item {
   min-height: 0;
 }
 
-.viewer-files__tabs {
+.viewer-files__bar {
   display: flex;
   flex: none;
-  overflow-x: auto;
+  align-items: center;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
+}
+
+.viewer-files__tabs {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.viewer-files__close-all {
+  margin: 0 6px;
 }
 
 .viewer-files__tab {
