@@ -943,6 +943,20 @@ describe("SettingsDialog", () => {
       expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ devTabsLayout: "bar" }));
     });
 
+    it("chooses what going from a DEV tab to a tab without DEV mode does", () => {
+      const { onSave } = setup();
+      const select = screen.getByLabelText("Going to a tab without DEV mode") as HTMLSelectElement;
+      expect(select.value).toBe("normal");
+      expect([...select.options].map((o) => o.textContent)).toEqual([
+        "Go back to the usual look",
+        "Keep the DEV look while a DEV tab is open",
+        "Turn DEV mode on in that tab",
+      ]);
+      fireEvent.change(select, { target: { value: "keep" } });
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ devOtherTab: "keep" }));
+    });
+
     it("chooses how many recent DEV mode folders to keep, and whether the bar under a DEV terminal names its folder", () => {
       const { onSave } = setup();
       fireEvent.click(screen.getByRole("tab", { name: "Terminal" }));

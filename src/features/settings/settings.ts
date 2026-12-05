@@ -191,6 +191,11 @@ export interface TerminalSettings {
   tabColumnWidth: number | null;
   /** Where DEV mode puts the tabs: in a column at the right (S13), or in the usual bar at the top. */
   devTabsLayout: DevTabsLayout;
+  /**
+   * Going from a DEV tab to a tab without DEV mode: the usual look comes back (`normal`), the DEV
+   * look stays while a DEV tab is open (`keep`), or DEV mode turns on in that tab (`activate`).
+   */
+  devOtherTab: DevOtherTab;
   /** DEV mode's tab column is folded to its icons (the toolbar button or its shortcut). */
   devColumnCollapsed: boolean;
   /** Folding hides DEV mode's tab column completely instead of leaving its icons. */
@@ -381,6 +386,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   focusBorderStrength: 55,
   paneFooterHeight: 22,
   devTabsLayout: "column",
+  devOtherTab: "normal",
   devColumnCollapsed: false,
   devColumnHideWhenCollapsed: false,
   devColumnAtStartup: "last",
@@ -523,6 +529,9 @@ export type ViewerPosition = (typeof VIEWER_POSITIONS)[number];
 export const DEV_TABS_LAYOUTS = ["column", "bar"] as const;
 export type DevTabsLayout = (typeof DEV_TABS_LAYOUTS)[number];
 
+export const DEV_OTHER_TAB = ["normal", "keep", "activate"] as const;
+export type DevOtherTab = (typeof DEV_OTHER_TAB)[number];
+
 export const SIDEBAR_AT_STARTUP = ["last", "expanded", "collapsed"] as const;
 export type SidebarAtStartup = (typeof SIDEBAR_AT_STARTUP)[number];
 const sidebarAtStartupOf = (value: unknown): SidebarAtStartup =>
@@ -605,6 +614,7 @@ export function parseSettings(json: string | null): TerminalSettings {
     devTabsLayout: (DEV_TABS_LAYOUTS as readonly unknown[]).includes(value.devTabsLayout)
       ? (value.devTabsLayout as DevTabsLayout)
       : d.devTabsLayout,
+    devOtherTab: (DEV_OTHER_TAB as readonly unknown[]).includes(value.devOtherTab) ? (value.devOtherTab as DevOtherTab) : d.devOtherTab,
     devColumnCollapsed:
       sidebarAtStartupOf(value.devColumnAtStartup) === "last"
         ? bool(value.devColumnCollapsed, d.devColumnCollapsed)

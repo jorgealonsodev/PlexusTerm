@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "Abas no modo DEV",
     devTabsColumn: "Em uma coluna à direita",
     devTabsBar: "Na barra superior",
+    devOtherTab: "Ao ir para uma aba sem modo DEV",
+    devOtherTabNormal: "Voltar à aparência normal",
+    devOtherTabKeep: "Manter a aparência DEV enquanto houver uma aba DEV aberta",
+    devOtherTabActivate: "Ativar o modo DEV nessa aba",
     hideDevColumn: "Ocultar totalmente a coluna de abas DEV ao recolhê-la",
     devColumnAtStartup: "Coluna de abas DEV ao abrir o PlexusTerm",
     devColumnHelp:

@@ -134,6 +134,10 @@ export const settings = {
     devTabsLayout: "DEV mode tabs",
     devTabsColumn: "In a column at the right",
     devTabsBar: "In the bar at the top",
+    devOtherTab: "Going to a tab without DEV mode",
+    devOtherTabNormal: "Go back to the usual look",
+    devOtherTabKeep: "Keep the DEV look while a DEV tab is open",
+    devOtherTabActivate: "Turn DEV mode on in that tab",
     hideDevColumn: "Hide the DEV tab column completely when folded",
     devColumnAtStartup: "DEV tab column when PlexusTerm opens",
     devColumnHelp:

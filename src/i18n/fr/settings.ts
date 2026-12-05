@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "Onglets en mode DEV",
     devTabsColumn: "Dans une colonne à droite",
     devTabsBar: "Dans la barre du haut",
+    devOtherTab: "Passage à un onglet sans mode DEV",
+    devOtherTabNormal: "Revenir à l’apparence habituelle",
+    devOtherTabKeep: "Garder l’apparence DEV tant qu’un onglet DEV est ouvert",
+    devOtherTabActivate: "Activer le mode DEV dans cet onglet",
     hideDevColumn: "Masquer entièrement la colonne d’onglets DEV une fois repliée",
     devColumnAtStartup: "Colonne d’onglets DEV à l’ouverture de PlexusTerm",
     devColumnHelp:

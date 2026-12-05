@@ -799,8 +799,26 @@ function AppContent() {
   // DEV mode of the active tab (S10): its file lists stay at the project the CLI started in.
   const activeDev = activeTab ? dev.state[activeTab.key] : undefined;
   const devAnchor = activeDev ? (activeDev.root ?? activeDev.folder) : null;
+  /**
+   * The DEV look (tab column, VS Code-style lists): the active tab's DEV mode, or, when Settings keep
+   * it, any open DEV tab's.
+   */
+  const keepDevLook =
+    terminalSettings.settings.devOtherTab === "keep" && state.tabs.some((tab) => dev.state[tab.key] !== undefined);
+  const devLook = activeDev !== undefined || keepDevLook;
   /** DEV mode lays the tabs out as a column at the right (S13), unless Settings keep the usual bar. */
-  const devColumn = activeDev !== undefined && terminalSettings.settings.devTabsLayout === "column";
+  const devColumn = devLook && terminalSettings.settings.devTabsLayout === "column";
+  /** The active tab as last seen, and whether it was in DEV mode then. */
+  const lastActive = useRef<{ key: string; dev: boolean } | null>(null);
+  // Settings may turn DEV mode on in a tab gone to from a DEV tab (still open, so not one closed).
+  useEffect(() => {
+    const before = lastActive.current;
+    lastActive.current = activeTab ? { key: activeTab.key, dev: activeDev !== undefined } : null;
+    if (!activeTab || !before || before.key === activeTab.key || !before.dev || activeDev !== undefined) return;
+    if (terminalSettings.settings.devOtherTab !== "activate" || !DEV_TARGETS.has(activeTab.target.type)) return;
+    if (!state.tabs.some((tab) => tab.key === before.key)) return;
+    toggleDev(activeTab, terminalPaneOf(activeTab));
+  });
   const sftpSessionId = activeTab?.target.type === "ssh" ? activeSession.sessionId : null;
   /**
    * The DEV tab whose Explorer view is pinned (Pin Explorer view): the Explorer keeps showing its
@@ -2693,7 +2711,7 @@ function AppContent() {
                   onOpenInTerminal={openInTerminal}
                   onView={(path) => viewInTab({ kind: "local" }, path)}
                   // DEV mode's tree, icons and git status (S10).
-                  devStyle={explorerDev !== undefined}
+                  devStyle={explorerDev !== undefined || keepDevLook}
                   git={{
                     enabled: terminalSettings.settings.gitFileStatus,
                     visible: localShown,
@@ -2723,7 +2741,7 @@ function AppContent() {
                   onOpenInTerminal={openInTerminal}
                   onView={(path) => sftpSessionId !== null && viewInTab({ kind: "sftp", sessionId: sftpSessionId }, path)}
                   // DEV mode's tree, icons and git status (S10).
-                  devStyle={activeDev !== undefined}
+                  devStyle={devLook}
                   git={{
                     enabled: terminalSettings.settings.gitFileStatus,
                     visible: sftpShown,

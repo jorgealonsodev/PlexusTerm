@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "DEV モードのタブ",
     devTabsColumn: "右側の列に表示",
     devTabsBar: "上部のバーに表示",
+    devOtherTab: "DEV モードでないタブへ移動したとき",
+    devOtherTabNormal: "通常の表示に戻す",
+    devOtherTabKeep: "DEV タブが開いている間は DEV の表示を保つ",
+    devOtherTabActivate: "そのタブで DEV モードをオンにする",
     hideDevColumn: "折りたたむときに DEV タブ列を完全に隠す",
     devColumnAtStartup: "PlexusTerm 起動時の DEV タブ列",
     devColumnHelp:

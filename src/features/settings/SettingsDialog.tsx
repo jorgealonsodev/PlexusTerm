@@ -81,7 +81,7 @@ import {
   cleanHexColor,
   focusBorderCss,
   type AiProvider,
-  type TerminalSettings, type CursorShape, type SidebarAtStartup, type DevTabsLayout, type ViewerPosition, type NewTerminalFolder, type AiUsageChoice } from "./settings";
+  type TerminalSettings, type CursorShape, type SidebarAtStartup, type DevTabsLayout, type DevOtherTab, type ViewerPosition, type NewTerminalFolder, type AiUsageChoice } from "./settings";
 import { ShortcutsPanel } from "./ShortcutsPanel";
 import { shortcutConflict, shortcutLabel, type ShortcutOverrides } from "../panes/shortcuts";
 import { isValidShortcut, shortcutFromEvent } from "./shortcutCapture";
@@ -672,6 +672,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [devColumnHideWhenCollapsed, setDevColumnHideWhenCollapsed] = useState(settings.devColumnHideWhenCollapsed);
   const [devColumnAtStartup, setDevColumnAtStartup] = useState(settings.devColumnAtStartup);
   const [devTabsLayout, setDevTabsLayout] = useState(settings.devTabsLayout);
+  const [devOtherTab, setDevOtherTab] = useState(settings.devOtherTab);
   const [checkUpdates, setCheckUpdates] = useState(settings.checkUpdates);
   const [restoreTabs, setRestoreTabs] = useState(settings.restoreTabs);
   const [restoreScreens, setRestoreScreens] = useState(settings.restoreScreens);
@@ -849,6 +850,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       devColumnHideWhenCollapsed,
       devColumnAtStartup,
       devTabsLayout,
+      devOtherTab,
       checkUpdates,
       restoreTabs,
       restoreScreens,
@@ -1476,6 +1478,14 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
               <span className="setting-title">
                 {t("settings.terminal.devResumeAgents")} <HelpTip text={t("settings.terminal.devResumeAgentsHelp")} />
               </span>
+            </label>
+            <label className="field">
+              {t("settings.appearance.devOtherTab")}
+              <select value={devOtherTab} onChange={(e) => setDevOtherTab(e.target.value as DevOtherTab)}>
+                <option value="normal">{t("settings.appearance.devOtherTabNormal")}</option>
+                <option value="keep">{t("settings.appearance.devOtherTabKeep")}</option>
+                <option value="activate">{t("settings.appearance.devOtherTabActivate")}</option>
+              </select>
             </label>
             <h3 className="settings__group">{t("settings.groups.devColumn")}</h3>
             <label className="field">

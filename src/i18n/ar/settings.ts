@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "علامات التبويب في وضع DEV",
     devTabsColumn: "في عمود على الجانب",
     devTabsBar: "في الشريط العلوي",
+    devOtherTab: "عند الانتقال إلى علامة تبويب بدون وضع DEV",
+    devOtherTabNormal: "العودة إلى المظهر المعتاد",
+    devOtherTabKeep: "إبقاء مظهر DEV ما دامت علامة تبويب DEV مفتوحة",
+    devOtherTabActivate: "تشغيل وضع DEV في علامة التبويب تلك",
     hideDevColumn: "إخفاء عمود علامات تبويب DEV بالكامل عند طيّه",
     devColumnAtStartup: "عمود علامات تبويب DEV عند فتح PlexusTerm",
     devColumnHelp:

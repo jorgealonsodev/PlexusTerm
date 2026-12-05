@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "DEV 模式下的标签页",
     devTabsColumn: "在右侧的列中",
     devTabsBar: "在顶部的栏中",
+    devOtherTab: "转到未开启 DEV 模式的标签页时",
+    devOtherTabNormal: "恢复常规外观",
+    devOtherTabKeep: "只要有 DEV 标签页打开就保持 DEV 外观",
+    devOtherTabActivate: "在该标签页中开启 DEV 模式",
     hideDevColumn: "折叠时完全隐藏 DEV 标签列",
     devColumnAtStartup: "PlexusTerm 打开时的 DEV 标签列",
     devColumnHelp:

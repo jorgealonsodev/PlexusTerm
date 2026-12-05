@@ -320,6 +320,58 @@ describe("DEV mode (S10, S13)", () => {
     await waitFor(() => expect(document.querySelector("[role=tree]")).not.toBeNull());
   });
 
+  describe("going from a DEV tab to a tab without DEV mode, as Settings choose", () => {
+    /** Two tabs, the second in DEV mode by hand; then the first one is clicked. */
+    const leaveDevTab = async (devOtherTab?: string) => {
+      await renderApp(devOtherTab ? { devOtherTab } : {});
+      fireEvent.click(within(tabBar()).getByRole("button", { name: "New local terminal" }));
+      await settle();
+      fireEvent.click(devButton());
+      await settle();
+      expect(tabBar().classList.contains("tabbar--column")).toBe(true);
+      fireEvent.mouseDown(within(tabBar()).getAllByRole("tab")[0], { button: 0 });
+      await settle();
+      expect(within(tabBar()).getAllByRole("tab")[0].getAttribute("aria-selected")).toBe("true");
+    };
+
+    it("goes back to the usual look by default", async () => {
+      await leaveDevTab();
+      expect(devOn()).toBe(false);
+      expect(tabBar().classList.contains("tabbar--column")).toBe(false);
+      expect(document.querySelector(".main--dev")).toBeNull();
+    });
+
+    it("keeps the DEV look while a DEV tab is open, without turning DEV mode on there", async () => {
+      await leaveDevTab("keep");
+      expect(devOn()).toBe(false);
+      expect(tabBar().classList.contains("tabbar--column")).toBe(true);
+      expect(document.querySelector(".main--dev")).not.toBeNull();
+      expect(within(within(tabBar()).getAllByRole("tab")[0]).queryByLabelText("DEV mode")).toBeNull();
+      // Once no tab is in DEV mode, the usual look comes back.
+      fireEvent.mouseDown(within(tabBar()).getAllByRole("tab")[1], { button: 0 });
+      await settle();
+      fireEvent.click(devButton());
+      await settle();
+      expect(tabBar().classList.contains("tabbar--column")).toBe(false);
+    });
+
+    it("turns DEV mode on in the tab gone to", async () => {
+      await leaveDevTab("activate");
+      expect(devOn()).toBe(true);
+      expect(tabBar().classList.contains("tabbar--column")).toBe(true);
+      expect(within(within(tabBar()).getAllByRole("tab")[0]).getByLabelText("DEV mode")).toBeTruthy();
+    });
+
+    it("turns DEV mode on only when coming from a DEV tab", async () => {
+      await renderApp({ devOtherTab: "activate" });
+      fireEvent.click(within(tabBar()).getByRole("button", { name: "New local terminal" }));
+      await settle();
+      fireEvent.mouseDown(within(tabBar()).getAllByRole("tab")[0], { button: 0 });
+      await settle();
+      expect(devOn()).toBe(false);
+    });
+  });
+
   it("shows a branch switched in another app while the shell waits at its prompt (no CLI running)", async () => {
     await renderApp();
     fireEvent.click(devButton());

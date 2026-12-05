@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "Pestañas en modo DEV",
     devTabsColumn: "En una columna a la derecha",
     devTabsBar: "En la barra superior",
+    devOtherTab: "Al ir a una pestaña sin modo DEV",
+    devOtherTabNormal: "Volver al aspecto normal",
+    devOtherTabKeep: "Mantener el aspecto DEV mientras haya una pestaña DEV abierta",
+    devOtherTabActivate: "Activar el modo DEV en esa pestaña",
     hideDevColumn: "Ocultar por completo la columna de pestañas DEV al plegarla",
     devColumnAtStartup: "Columna de pestañas DEV al abrir PlexusTerm",
     devColumnHelp:

@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "DEV मोड के टैब",
     devTabsColumn: "दाईं ओर एक कॉलम में",
     devTabsBar: "ऊपर की पट्टी में",
+    devOtherTab: "DEV मोड के बिना टैब पर जाने पर",
+    devOtherTabNormal: "सामान्य रूप पर लौटें",
+    devOtherTabKeep: "DEV टैब खुला रहने तक DEV रूप बनाए रखें",
+    devOtherTabActivate: "उस टैब में DEV मोड चालू करें",
     hideDevColumn: "मोड़ने पर DEV टैब कॉलम को पूरी तरह छिपाएँ",
     devColumnAtStartup: "PlexusTerm खुलने पर DEV टैब कॉलम",
     devColumnHelp:

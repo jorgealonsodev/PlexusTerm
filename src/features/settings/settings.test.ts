@@ -113,6 +113,7 @@ describe("parseSettings", () => {
       devCommands: [...DEFAULT_DEV_COMMANDS],
       tabColumnWidth: null,
       devTabsLayout: "column",
+      devOtherTab: "normal",
       devColumnCollapsed: false,
       devColumnHideWhenCollapsed: false,
       devColumnAtStartup: "last",
@@ -166,6 +167,10 @@ describe("parseSettings", () => {
     expect(parseSettings("{}").devTabsLayout).toBe("column");
     expect(parseSettings(JSON.stringify({ devTabsLayout: "bar" })).devTabsLayout).toBe("bar");
     expect(parseSettings(JSON.stringify({ devTabsLayout: "sideways" })).devTabsLayout).toBe("column");
+    expect(parseSettings("{}").devOtherTab).toBe("normal");
+    expect(parseSettings(JSON.stringify({ devOtherTab: "keep" })).devOtherTab).toBe("keep");
+    expect(parseSettings(JSON.stringify({ devOtherTab: "activate" })).devOtherTab).toBe("activate");
+    expect(parseSettings(JSON.stringify({ devOtherTab: "sideways" })).devOtherTab).toBe("normal");
   });
 
   it("keeps between 1 and 50 recent DEV mode folders, 10 by default", () => {
@@ -275,6 +280,7 @@ describe("parseSettings", () => {
       devCommands: [...DEFAULT_DEV_COMMANDS],
       tabColumnWidth: null,
       devTabsLayout: "column",
+      devOtherTab: "normal",
       devColumnCollapsed: false,
       devColumnHideWhenCollapsed: false,
       devColumnAtStartup: "last",
@@ -524,6 +530,7 @@ describe("serializeSettings", () => {
       devCommands: ["aider"],
       tabColumnWidth: 300,
       devTabsLayout: "bar" as const,
+      devOtherTab: "keep" as const,
       devColumnCollapsed: true,
       devColumnHideWhenCollapsed: true,
       devColumnAtStartup: "last" as const,

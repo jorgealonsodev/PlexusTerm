@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "Tabs im DEV-Modus",
     devTabsColumn: "In einer Spalte rechts",
     devTabsBar: "In der Leiste oben",
+    devOtherTab: "Wechsel zu einem Tab ohne DEV-Modus",
+    devOtherTabNormal: "Zur üblichen Ansicht zurückkehren",
+    devOtherTabKeep: "DEV-Ansicht behalten, solange ein DEV-Tab offen ist",
+    devOtherTabActivate: "DEV-Modus in diesem Tab einschalten",
     hideDevColumn: "DEV-Tab-Spalte beim Einklappen ganz ausblenden",
     devColumnAtStartup: "DEV-Tab-Spalte beim Start von PlexusTerm",
     devColumnHelp:

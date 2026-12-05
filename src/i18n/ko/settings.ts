@@ -137,6 +137,10 @@ export const settings: Messages<typeof en> = {
     devTabsLayout: "DEV 모드의 탭",
     devTabsColumn: "오른쪽 열에 표시",
     devTabsBar: "위쪽 막대에 표시",
+    devOtherTab: "DEV 모드가 아닌 탭으로 이동할 때",
+    devOtherTabNormal: "일반 모양으로 돌아가기",
+    devOtherTabKeep: "DEV 탭이 열려 있는 동안 DEV 모양 유지",
+    devOtherTabActivate: "그 탭에서 DEV 모드 켜기",
     hideDevColumn: "접을 때 DEV 탭 열을 완전히 숨기기",
     devColumnAtStartup: "PlexusTerm을 열 때 DEV 탭 열",
     devColumnHelp:
