@@ -3,8 +3,10 @@
 //! Claude Code stores each pasted image as
 //! `<temp>/<project folder, every non-alphanumeric character a dash>/<session id>/images/<N>.<ext>`,
 //! where `<temp>` is `<CLAUDE_CODE_TMPDIR or /tmp>/claude-<uid>` (Windows: `<CLAUDE_CODE_TMPDIR or
-//! %TEMP%>\claude`). The session id is not known here, so the newest `<N>.<ext>` of the project wins.
+//! %TEMP%>\claude`, and the project folder is a hash of that name: [`hashed_folder_name`]).
+//! The session id is not known here, so the newest `<N>.<ext>` of the project wins.
 
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -22,6 +24,13 @@ pub fn project_folder_name(cwd: &str) -> String {
     cwd.chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect()
+}
+
+/// The name Claude Code gives a project's temp folder on Windows: the first 16 hex digits of the
+/// SHA-256 of the lowercased [`project_folder_name`] (`C:\Users\me\app` → sha256(`c--users-me-app`)).
+pub fn hashed_folder_name(cwd: &str) -> String {
+    let digest = Sha256::digest(project_folder_name(cwd).to_lowercase().as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Claude Code's temp folders to look in, the first found winning: the one `claude_tmpdir` (the
@@ -62,6 +71,7 @@ fn user_folder() -> String {
 pub fn find(roots: &[PathBuf], cwd: &str, n: u32) -> Option<PathBuf> {
     let name = project_folder_name(cwd);
     let prefix: String = name.chars().take(NAME_PREFIX).collect();
+    let hashed = hashed_folder_name(cwd);
     let mut best: Option<(SystemTime, PathBuf)> = None;
     for root in roots {
         let Ok(projects) = fs::read_dir(root) else {
@@ -70,6 +80,7 @@ pub fn find(roots: &[PathBuf], cwd: &str, n: u32) -> Option<PathBuf> {
         for project in projects.flatten() {
             let project_name = project.file_name().to_string_lossy().into_owned();
             let same = project_name == name
+                || project_name == hashed
                 || (name.len() > NAME_PREFIX && project_name.starts_with(&prefix));
             if !same {
                 continue;
@@ -164,6 +175,14 @@ mod tests {
         let hashed = format!("{}-abc123", &project_folder_name(&cwd)[..100]);
         let want = image(root.path(), &hashed, "s1", "1.png", 0);
         assert_eq!(find(&[root.path().to_path_buf()], &cwd, 1), Some(want));
+    }
+
+    #[test]
+    fn a_windows_project_folder_named_by_its_hash_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let want = image(root.path(), "8e3e0377468ebc41", "s1", "1.png", 0);
+        let cwd = r"C:\Users\jorge\proyectos\PlexusTerm";
+        assert_eq!(find(&[root.path().to_path_buf()], cwd, 1), Some(want));
     }
 
     #[test]
