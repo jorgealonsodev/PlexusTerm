@@ -3,8 +3,10 @@ import { imageType } from "../viewer/markdown";
 
 /** Room kept between the pointer and the preview, and around the window's edges. */
 const GAP = 12;
-/** The preview's largest size; a smaller image keeps its own. */
-export const PREVIEW_MAX = { width: 360, height: 270 };
+/** The preview's largest size, within the window; a smaller image keeps its own. */
+export const PREVIEW_MAX = { width: 720, height: 540 };
+/** The preview box's padding and border on both sides (App.css `.image-preview`). */
+const FRAME = 10;
 
 export type ReadImage = (path: string) => Promise<ArrayBuffer>;
 
@@ -45,12 +47,14 @@ function useImageUrl(path: string, read: ReadImage): string | null {
 export function ImagePreview({ at, read }: { at: ImagePreviewAt; read: ReadImage }) {
   const url = useImageUrl(at.path, read);
   if (!url) return null;
+  const width = Math.min(PREVIEW_MAX.width, window.innerWidth - 2 * GAP - FRAME);
+  const height = Math.min(PREVIEW_MAX.height, window.innerHeight - 2 * GAP - FRAME);
   // Below and right of the pointer, flipped to the other side where the window ends.
-  const left = at.x + GAP + PREVIEW_MAX.width > window.innerWidth ? Math.max(GAP, at.x - GAP - PREVIEW_MAX.width) : at.x + GAP;
-  const top = at.y + GAP + PREVIEW_MAX.height > window.innerHeight ? Math.max(GAP, at.y - GAP - PREVIEW_MAX.height) : at.y + GAP;
+  const left = at.x + GAP + width + FRAME > window.innerWidth ? Math.max(GAP, at.x - GAP - width - FRAME) : at.x + GAP;
+  const top = at.y + GAP + height + FRAME > window.innerHeight ? Math.max(GAP, at.y - GAP - height - FRAME) : at.y + GAP;
   return (
     <div className="image-preview" style={{ left, top }} role="tooltip">
-      <img src={url} alt="" style={{ maxWidth: PREVIEW_MAX.width, maxHeight: PREVIEW_MAX.height }} />
+      <img src={url} alt="" style={{ maxWidth: width, maxHeight: height }} />
     </div>
   );
 }
