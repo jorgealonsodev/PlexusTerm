@@ -2167,6 +2167,11 @@ function AppContent() {
           return tabBeside(1);
         case "previousTab":
           return tabBeside(-1);
+        case "goToTab": {
+          const tab = shortcutKeys.current.tabs[shortcut.index - 1];
+          if (tab) dispatch({ type: "activate", key: tab.key });
+          return;
+        }
         // Handled by the focused terminal itself.
         case "find":
         case "copy":

@@ -57,6 +57,8 @@ export type Shortcut =
   | { type: "closeTab" }
   | { type: "nextTab" }
   | { type: "previousTab" }
+  /** Activates tab `index` (1..9) of the bar; nothing when there are fewer tabs. */
+  | { type: "goToTab"; index: number }
   | { type: "newSerial" }
   | { type: "newTelnet" }
   | { type: "newMosh" }
@@ -100,6 +102,15 @@ export const SHORTCUT_ACTIONS = {
   closeTab: { shortcut: { type: "closeTab" }, group: "tabs", defaults: [] },
   nextTab: { shortcut: { type: "nextTab" }, group: "tabs", defaults: [] },
   previousTab: { shortcut: { type: "previousTab" }, group: "tabs", defaults: [] },
+  goToTab1: { shortcut: { type: "goToTab", index: 1 }, group: "tabs", defaults: ["Alt+1"] },
+  goToTab2: { shortcut: { type: "goToTab", index: 2 }, group: "tabs", defaults: ["Alt+2"] },
+  goToTab3: { shortcut: { type: "goToTab", index: 3 }, group: "tabs", defaults: ["Alt+3"] },
+  goToTab4: { shortcut: { type: "goToTab", index: 4 }, group: "tabs", defaults: ["Alt+4"] },
+  goToTab5: { shortcut: { type: "goToTab", index: 5 }, group: "tabs", defaults: ["Alt+5"] },
+  goToTab6: { shortcut: { type: "goToTab", index: 6 }, group: "tabs", defaults: ["Alt+6"] },
+  goToTab7: { shortcut: { type: "goToTab", index: 7 }, group: "tabs", defaults: ["Alt+7"] },
+  goToTab8: { shortcut: { type: "goToTab", index: 8 }, group: "tabs", defaults: ["Alt+8"] },
+  goToTab9: { shortcut: { type: "goToTab", index: 9 }, group: "tabs", defaults: ["Alt+9"] },
   splitRight: { shortcut: { type: "split", direction: "row" }, group: "tabs", defaults: ["Ctrl+Shift+D"] },
   splitDown: { shortcut: { type: "split", direction: "column" }, group: "tabs", defaults: ["Ctrl+Shift+E"] },
   focusLeft: { shortcut: { type: "focus", direction: "left" }, group: "tabs", defaults: ["Alt+ArrowLeft"] },

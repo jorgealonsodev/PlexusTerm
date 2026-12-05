@@ -115,6 +115,15 @@ describe("customised shortcuts", () => {
     expect(shortcutLabel("toggleSidebar", { toggleSidebar: "" })).toBe("");
   });
 
+  it("Alt+1..9 go to tabs 1 to 9, and can be rebound or cleared", () => {
+    expect(shortcutFor(key("1", { altKey: true }))).toEqual({ type: "goToTab", index: 1 });
+    expect(shortcutFor(key("9", { altKey: true }))).toEqual({ type: "goToTab", index: 9 });
+    expect(shortcutFor(key("0", { altKey: true }))).toBeNull();
+    expect(shortcutFor(key("1", { altKey: true }), { goToTab1: "" })).toBeNull();
+    expect(shortcutFor(key("F1"), { goToTab1: "F1" })).toEqual({ type: "goToTab", index: 1 });
+    expect(shortcutLabel("goToTab3")).toBe("Alt+3");
+  });
+
   it("actions without a default do nothing until bound", () => {
     expect(SHORTCUT_ACTIONS.nextTab.defaults).toEqual([]);
     expect(shortcutFor(key("PageDown", { ctrlKey: true }))).toBeNull();

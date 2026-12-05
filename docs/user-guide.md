@@ -389,6 +389,10 @@ The window's title bar names what you are working on: `<tab title> — <reposito
 - **Tab title:** the focused tab's title, as the tab bar shows it. It follows the focus from tab to tab and changes when a tab is renamed or its terminal retitles it.
 - **Repository:** the name of the git repository the tab works in: the project of a DEV tab, or the repository holding a local terminal's folder, updated as you `cd`. It sits next to the app name. Outside a repository, and in SSH, Telnet, serial and Mosh tabs, the title shows the tab's title alone.
 
+## Moving between tabs
+
+**Alt+1** to **Alt+9** go to the first nine tabs of the bar, in order; a number past the last tab does nothing. For tabs after the ninth, use **Next tab** and **Previous tab** (no keys by default). All of them can be changed or cleared in Settings → Shortcuts, under Tabs, for example to leave Alt+number to a program running in the terminal.
+
 ## Tab groups
 
 Put tabs under a name and a colour, as a browser's tab groups do, to see which project each tab belongs to.

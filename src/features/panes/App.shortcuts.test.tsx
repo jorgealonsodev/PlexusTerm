@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../../App";
 
@@ -68,6 +68,21 @@ describe("customised shortcuts in the app", () => {
     expect(selected()).toEqual(before);
     key({ key: "q", altKey: true });
     expect(terminals()).toBe(1);
+  });
+
+  it("Alt+number goes to that tab, and does nothing past the last one", async () => {
+    await renderWith({});
+    key({ key: "T", ctrlKey: true, shiftKey: true });
+    key({ key: "T", ctrlKey: true, shiftKey: true });
+    const tabs = () => within(document.querySelector<HTMLElement>(".tabbar")!).getAllByRole("tab");
+    const selectedIndex = () => tabs().findIndex((t) => t.getAttribute("aria-selected") === "true");
+    expect(tabs()).toHaveLength(3);
+    key({ key: "1", altKey: true });
+    expect(selectedIndex()).toBe(0);
+    key({ key: "2", altKey: true });
+    expect(selectedIndex()).toBe(1);
+    key({ key: "9", altKey: true });
+    expect(selectedIndex()).toBe(1);
   });
 
   it("shows the effective shortcut in the pane close button and the toolbar", async () => {
