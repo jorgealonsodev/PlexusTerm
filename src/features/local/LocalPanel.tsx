@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes,
 import { DEFAULT_ICON_PACKS, type FileIconPacks } from "../files/iconPacks";
 import { ToolButton } from "../files/ToolButton";
 import { GitBranch, Laptop } from "lucide-react";
-import { ChevronsDownUp, FilePlus, History, FolderInput, FolderOpen, FolderPlus, Layers, Pencil, Save, Trash2, RefreshCw, LocateFixed, Pin, type LucideIcon } from "lucide-react";
+import { ChevronsDownUp, FilePlus, FolderClock, FolderInput, FolderOpen, FolderPlus, Layers, Pencil, Save, Trash2, RefreshCw, LocateFixed, Pin, type LucideIcon } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useDialogs } from "../dialogs/DialogProvider";
 import { useT } from "../../i18n/i18n";
@@ -835,7 +835,7 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
             />
             {devStyle && recent && (
               <ToolButton
-                icon={History}
+                icon={FolderClock}
                 label={t("sftp.panel.recent")}
                 disabled={recent.folders.length === 0 && (recent.workspaces?.length ?? 0) === 0}
                 onClick={(e) => {
