@@ -172,6 +172,20 @@ describe("UsageFooter", () => {
     expect(onChange).toHaveBeenCalledWith(["auto", "codex"]);
   });
 
+  it("opens its menu outside the bar, so the bar's items keep their places", async () => {
+    mockedInvoke.mockResolvedValue({ windows: [] });
+    const { container } = render(
+      <div>
+        <UsageFooter providers={["claude"]} sources={["claude"]} active onChange={vi.fn()} />
+        <button type="button" className="pane-footer__dev">DEV</button>
+      </div>,
+    );
+    const bar = container.firstElementChild as HTMLElement;
+    fireEvent.click(bar.querySelector(".usage-footer") as HTMLElement);
+    await screen.findByRole("menuitem", { name: "Codex" });
+    expect(bar.querySelector(".usage-footer")?.nextElementSibling?.className).toBe("pane-footer__dev");
+  });
+
   it("with nothing ticked, keeps an off icon that reads nothing and whose menu ticks one again", async () => {
     const onChange = vi.fn();
     render(<UsageFooter providers={[]} sources={[]} active onChange={onChange} />);

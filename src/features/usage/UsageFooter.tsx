@@ -229,7 +229,8 @@ export function UsageFooter({
           <UsageSegment key={provider} provider={provider} active={active} onMenu={open} menuOpen={menu !== null} />
         ))
       )}
-      {menu && <ContextMenu x={menu.x} y={menu.y} items={items} onClose={() => setMenu(null)} />}
+      {/* On the page, not in the bar: in the bar it would part the usage from the DEV button. */}
+      {menu && createPortal(<ContextMenu x={menu.x} y={menu.y} items={items} onClose={() => setMenu(null)} />, document.body)}
     </>
   );
 }
