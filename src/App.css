@@ -1673,6 +1673,25 @@ body.is-moving-tab {
   line-height: inherit;
 }
 
+/* The Changes list: the folder a changed file is in, after its name. */
+.sftp-change__dir {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 0.9em;
+}
+
+.sftp__changes .sftp-row__name {
+  flex: 0 1 auto;
+}
+
+.sftp__changes .sftp-row__git {
+  margin-inline-start: auto;
+}
+
 .sftp-row__name {
   flex: 1;
   min-width: 0;
@@ -3943,6 +3962,17 @@ body.is-dragging-path {
   border-color: transparent;
   background: var(--toolbar-btn-hover);
   color: var(--toolbar-btn-hover-fg);
+}
+
+/* Settings → Appearance → Tab groups: a colour, ticked to use it, and its place in the order. */
+.settings__group-color {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.settings__group-color .check {
+  flex: 1;
 }
 
 .context-menu__swatch {

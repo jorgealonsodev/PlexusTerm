@@ -31,6 +31,17 @@ describe("nextGroupColor", () => {
     expect(nextGroupColor([tab(TOOLBAR_COLORS[0][1])])).toBe(TOOLBAR_COLORS[1][1]);
     expect(nextGroupColor(TOOLBAR_COLORS.map(([, c]) => tab(c)))).toBe(TOOLBAR_COLORS[0][1]);
   });
+
+  it("follows the order, the single colour or no colour that Settings choose", () => {
+    const tab = (color: string) => ({ group: { name: color, color } }) as Tab;
+    const order = ["#16a085", "#c0392b"];
+    expect(nextGroupColor([], "cycle", order)).toBe("#16a085");
+    expect(nextGroupColor([tab("#16a085")], "cycle", order)).toBe("#c0392b");
+    expect(nextGroupColor([tab("#16a085"), tab("#c0392b")], "cycle", order)).toBe("#16a085");
+    expect(nextGroupColor([tab("#16a085")], "same", order)).toBe("#16a085");
+    expect(nextGroupColor([], "none", order)).toBeUndefined();
+    expect(nextGroupColor([], "cycle", [])).toBeUndefined();
+  });
 });
 
 describe("groupRuns", () => {

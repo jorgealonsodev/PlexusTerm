@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { TOOLBAR_COLORS } from "../toolbar/toolbarColor";
 import { EXAMPLE_RULE } from "../terminal/highlightRules";
 import { DEFAULT_DEV_COMMANDS } from "../devmode/devMode";
 import { type AiUsageSource, stepTabColumnFontSize, cleanShareUrl, CURSOR_SHAPES, DEFAULT_FONT_FAMILY, DEFAULT_SETTINGS, focusBorderCss, FONT_WEIGHTS,
@@ -108,6 +109,8 @@ describe("parseSettings", () => {
       toolbarLayout: null,
       uiFont: "Segoe UI",
       editorFont: "",
+      groupColorMode: "cycle" as const,
+      groupColors: TOOLBAR_COLORS.map(([, c]) => c),
       uiFontSize: 13,
       chatFontSize: 13,
       viewerFontSize: 13,
@@ -188,6 +191,17 @@ describe("parseSettings", () => {
     expect(parseSettings("{}").devResumeAgents).toBe(true);
     expect(parseSettings(JSON.stringify({ devResumeAgents: false })).devResumeAgents).toBe(false);
     expect(parseSettings(JSON.stringify({ aiUsageInFooter: false })).aiUsageInFooter).toBe(false);
+  });
+
+  it("keeps how new tab groups are coloured: the preset colours in turn by default", () => {
+    const parsed = (value: object) => parseSettings(JSON.stringify(value));
+    expect(parseSettings("{}").groupColorMode).toBe("cycle");
+    expect(parseSettings("{}").groupColors).toEqual(TOOLBAR_COLORS.map(([, c]) => c));
+    expect(parsed({ groupColorMode: "same" }).groupColorMode).toBe("same");
+    expect(parsed({ groupColorMode: "none" }).groupColorMode).toBe("none");
+    expect(parsed({ groupColorMode: "rainbow" }).groupColorMode).toBe("cycle");
+    expect(parsed({ groupColors: ["#16A085", "#16a085", "red", 3, "#c0392b"] }).groupColors).toEqual(["#16a085", "#c0392b"]);
+    expect(parsed({ groupColors: [] }).groupColors).toEqual([]);
   });
 
   it("keeps the editor font, the terminal's by default", () => {
@@ -324,6 +338,8 @@ describe("parseSettings", () => {
       toolbarLayout: null,
       uiFont: "Segoe UI",
       editorFont: "",
+      groupColorMode: "cycle" as const,
+      groupColors: TOOLBAR_COLORS.map(([, c]) => c),
       uiFontSize: 13,
       chatFontSize: 13,
       viewerFontSize: 13,
@@ -578,6 +594,8 @@ describe("serializeSettings", () => {
       toolbarLayout: null,
       uiFont: "Segoe UI",
       editorFont: "",
+      groupColorMode: "cycle" as const,
+      groupColors: TOOLBAR_COLORS.map(([, c]) => c),
       uiFontSize: 15,
       chatFontSize: 17,
       viewerFontSize: 13,

@@ -35,10 +35,19 @@ export function lastOfGroup(tabs: readonly Tab[], name: string): number {
   return -1;
 }
 
-/** The colour for a new group: the first preset colour no group uses, else the first one. */
-export function nextGroupColor(tabs: readonly Pick<Tab, "group">[]): string {
+/**
+ * The colour for a new group, as Settings choose: in turn (`cycle`), the first colour of the list
+ * no group uses, else the first one; always the first one (`same`); or none (`none`, or no colours).
+ */
+export function nextGroupColor(
+  tabs: readonly Pick<Tab, "group">[],
+  mode: "cycle" | "same" | "none" = "cycle",
+  colors: readonly string[] = TOOLBAR_COLORS.map(([, color]) => color),
+): string | undefined {
+  if (mode === "none" || colors.length === 0) return undefined;
+  if (mode === "same") return colors[0];
   const used = new Set(tabs.map((tab) => tab.group?.color?.toLowerCase()));
-  return (TOOLBAR_COLORS.find(([, color]) => !used.has(color)) ?? TOOLBAR_COLORS[0])[1];
+  return colors.find((color) => !used.has(color.toLowerCase())) ?? colors[0];
 }
 
 /** The tabs in their order, each group's tabs gathered where its first tab is. */

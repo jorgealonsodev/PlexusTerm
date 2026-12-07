@@ -70,6 +70,33 @@ describe("App settings (S15.2, S15.6)", () => {
     }
   });
 
+  it("sizes the Explorer, the file viewer or DEV mode's tab column with Ctrl+= / Ctrl+-, as Ctrl+wheel does", async () => {
+    render(<App />);
+    await act(() => Promise.resolve());
+    const area = (className: string) => {
+      const box = document.createElement("div");
+      box.className = className;
+      const button = document.createElement("button");
+      box.appendChild(button);
+      document.body.appendChild(box);
+      return { box, button };
+    };
+    const places = [area("sidebar__panel sftp"), area("viewer__code"), area("tabbar tabbar--column")];
+    try {
+      for (const { button } of places) {
+        button.focus();
+        act(() => void fireEvent.keyDown(button, { key: "=", ctrlKey: true }));
+        act(() => void fireEvent.keyDown(button, { key: "-", ctrlKey: true }));
+        act(() => void fireEvent.keyDown(button, { key: "=", ctrlKey: true }));
+      }
+      await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+      const last = saved().slice(-1)[0];
+      expect(last).toMatchObject({ explorerFontSize: 14, viewerFontSize: 14, tabColumnFontSize: 14, fontSize: 14 });
+    } finally {
+      for (const { box } of places) box.remove();
+    }
+  });
+
   it("draws the interface in Segoe UI by default, or in the font chosen in Settings", async () => {
     render(<App />);
     await act(() => Promise.resolve());

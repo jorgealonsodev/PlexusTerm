@@ -1,4 +1,5 @@
 import { isLanguageSetting, type LanguageSetting } from "../../i18n/i18n";
+import { TOOLBAR_COLORS } from "../toolbar/toolbarColor";
 import { DEFAULT_THEME_ID, isThemeId } from "../terminal/themes";
 import {
   actionUsing,
@@ -185,6 +186,10 @@ export interface TerminalSettings {
   uiFont: string;
   /** Font of the file viewer and editor: a CSS font-family, "" for the terminal's. */
   editorFont: string;
+  /** How a new tab group is coloured: the next colour of `groupColors`, always the first one, or none. */
+  groupColorMode: GroupColorMode;
+  /** The colours new tab groups take, in order (#rrggbb). */
+  groupColors: string[];
   /** Text size of the interface (bars, lists, dialogs) in pixels, 10..20; the terminal has its own. */
   uiFontSize: number;
   /** Text size of the AI chat in pixels, 10..24. */
@@ -385,6 +390,8 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   toolbarLayout: null,
   uiFont: DEFAULT_UI_FONT,
   editorFont: "",
+  groupColorMode: "cycle",
+  groupColors: TOOLBAR_COLORS.map(([, color]) => color),
   uiFontSize: 13,
   chatFontSize: 13,
   viewerFontSize: 13,
@@ -459,6 +466,16 @@ export function cleanUiFont(value: unknown): string {
   if (typeof value !== "string") return DEFAULT_UI_FONT;
   const name = value.trim();
   return name === "" || (name.length <= 64 && /^[\p{L}\p{N} ._-]+$/u.test(name)) ? name : DEFAULT_UI_FONT;
+}
+
+/** How new tab groups are coloured: in turn from the list, always its first colour, or none. */
+export const GROUP_COLOR_MODES = ["cycle", "same", "none"] as const;
+export type GroupColorMode = (typeof GROUP_COLOR_MODES)[number];
+
+/** The #rrggbb colours of a list, lower-cased, each once, in order. */
+export function cleanGroupColors(values: readonly unknown[]): string[] {
+  const colors = values.filter((v): v is string => typeof v === "string" && /^#[0-9a-f]{6}$/i.test(v)).map((v) => v.toLowerCase());
+  return [...new Set(colors)];
 }
 
 /** The file viewer's font family, or "" (the terminal's) when it is not a usable one. */
@@ -715,6 +732,10 @@ export function parseSettings(json: string | null): TerminalSettings {
     toolbarLayout: cleanToolbarLayout(value.toolbarLayout),
     uiFont: cleanUiFont(value.uiFont),
     editorFont: cleanEditorFont(value.editorFont),
+    groupColorMode: (GROUP_COLOR_MODES as readonly unknown[]).includes(value.groupColorMode)
+      ? (value.groupColorMode as GroupColorMode)
+      : d.groupColorMode,
+    groupColors: Array.isArray(value.groupColors) ? cleanGroupColors(value.groupColors) : d.groupColors,
     uiFontSize: size(value.uiFontSize, clampUiFontSize, d.uiFontSize),
     chatFontSize: size(value.chatFontSize, clampChatFontSize, d.chatFontSize),
     viewerFontSize: size(value.viewerFontSize, clampViewerFontSize, d.viewerFontSize),

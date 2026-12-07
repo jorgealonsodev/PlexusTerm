@@ -271,6 +271,22 @@ describe("SettingsDialog", () => {
     expect(onSave).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, fontFamily: '"Cascadia Code Variable", monospace' });
   });
 
+  it("chooses how new tab groups are coloured: mode, colours ticked and their order", () => {
+    const { onSave } = setup();
+    fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+    fireEvent.click(screen.getByRole("button", { name: "Move Orange up" }));
+    fireEvent.click(screen.getByLabelText("Red"));
+    expect((screen.getByRole("button", { name: "Move Orange up" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Colour of new groups"), { target: { value: "same" } });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onSave).toHaveBeenCalledWith(
+      expect.objectContaining({
+        groupColorMode: "same",
+        groupColors: ["#d35400", "#d4ac0d", "#27ae60", "#16a085", "#2e86de", "#8e44ad", "#d63384"],
+      }),
+    );
+  });
+
   it("saves the edited settings, clamping the font size", () => {
     const { onSave } = setup();
     fireEvent.change(screen.getByLabelText("Terminal font size"), { target: { value: "40" } });

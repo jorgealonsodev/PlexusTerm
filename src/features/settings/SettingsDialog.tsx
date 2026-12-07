@@ -4,7 +4,7 @@ import { LicensesDialog } from "../licenses/LicensesDialog";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Code, FileText, Globe, Info, KeyRound, Keyboard, LayoutPanelTop, Palette, Search, Share2, SlidersHorizontal, Sparkles, SquareTerminal, type LucideIcon } from "lucide-react";
+import { ChevronDown, ChevronUp, Code, FileText, Globe, Info, KeyRound, Keyboard, LayoutPanelTop, Palette, Search, Share2, SlidersHorizontal, Sparkles, SquareTerminal, type LucideIcon } from "lucide-react";
 import { filterSettings } from "./settingsSearch";
 import { LOCALES, t as translate, useT, type LanguageSetting } from "../../i18n/i18n";
 import type { AppKey } from "../../i18n/catalogs";
@@ -83,7 +83,8 @@ import {
   cleanHexColor,
   focusBorderCss,
   type AiProvider,
-  type TerminalSettings, type CursorShape, type SidebarAtStartup, type DevTabsLayout, type DevOtherTab, type ViewerPosition, type NewTerminalFolder, AI_USAGE_SOURCES, cleanUsageSources, type AiUsageSource, type AiUsageWhere } from "./settings";
+  type TerminalSettings, type CursorShape, type SidebarAtStartup, type DevTabsLayout, type DevOtherTab, type ViewerPosition, type NewTerminalFolder, AI_USAGE_SOURCES, cleanUsageSources, type AiUsageSource, type AiUsageWhere, type GroupColorMode } from "./settings";
+import { TOOLBAR_COLORS } from "../toolbar/toolbarColor";
 import { ShortcutsPanel } from "./ShortcutsPanel";
 import { shortcutConflict, shortcutLabel, type ShortcutOverrides } from "../panes/shortcuts";
 import { isValidShortcut, shortcutFromEvent } from "./shortcutCapture";
@@ -621,6 +622,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [toolbarLayout, setToolbarLayout] = useState<ToolbarLayout | null>(settings.toolbarLayout);
   const [uiFont, setUiFont] = useState(settings.uiFont);
   const [editorFont, setEditorFont] = useState(settings.editorFont);
+  const [groupColorMode, setGroupColorMode] = useState(settings.groupColorMode);
+  const [groupColors, setGroupColors] = useState(settings.groupColors);
   const [uiFontSize, setUiFontSize] = useState(String(settings.uiFontSize));
   const [fontWeight, setFontWeight] = useState(settings.fontWeight);
   const [lineHeight, setLineHeight] = useState(settings.lineHeight);
@@ -799,6 +802,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       fontSize: Number.isFinite(size) ? clampFontSize(size) : settings.fontSize,
       uiFont,
       editorFont: cleanEditorFont(editorFont),
+      groupColorMode,
+      groupColors,
       uiFontSize: Number.isFinite(uiSize) ? clampUiFontSize(uiSize) : settings.uiFontSize,
       toolbarIconsOnly,
       toolbarLayout,
@@ -1357,6 +1362,67 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
                 onChange={(e) => setPaneFooterHeight(e.target.value)}
               />
             </label>
+            <h3 className="settings__group">{t("settings.groups.tabGroups")}</h3>
+            <label className="field">
+              <span className="setting-title">
+                {t("settings.appearance.groupColorMode")} <HelpTip text={t("settings.appearance.groupColorModeHelp")} />
+              </span>
+              <select value={groupColorMode} onChange={(e) => setGroupColorMode(e.target.value as GroupColorMode)}>
+                <option value="cycle">{t("settings.appearance.groupColorCycle")}</option>
+                <option value="same">{t("settings.appearance.groupColorSame")}</option>
+                <option value="none">{t("settings.appearance.groupColorNone")}</option>
+              </select>
+            </label>
+            <fieldset className="settings__checks settings__group-colors" disabled={groupColorMode === "none"}>
+              <legend>{t("settings.appearance.groupColors")}</legend>
+              {/* The ticked colours in their order, then the others. */}
+              {[...groupColors, ...TOOLBAR_COLORS.map(([, color]) => color).filter((color) => !groupColors.includes(color))].map((color) => {
+                const at = groupColors.indexOf(color);
+                const preset = TOOLBAR_COLORS.find(([, c]) => c === color);
+                const name = preset ? t(`app.toolbarColor.${preset[0]}`) : color;
+                const move = (by: number) =>
+                  setGroupColors((now) => {
+                    const next = [...now];
+                    [next[at], next[at + by]] = [next[at + by], next[at]];
+                    return next;
+                  });
+                return (
+                  <div key={color} className="settings__group-color">
+                    <label className="check">
+                      <input
+                        type="checkbox"
+                        checked={at !== -1}
+                        onChange={(e) =>
+                          setGroupColors((now) => (e.target.checked ? [...now, color] : now.filter((c) => c !== color)))
+                        }
+                      />
+                      <span className="context-menu__swatch" style={{ background: color }} aria-hidden="true" />
+                      <span>{name}</span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn--small btn--icon"
+                      aria-label={t("settings.appearance.groupColorUp", { name })}
+                      title={t("settings.appearance.groupColorUp", { name })}
+                      disabled={at <= 0}
+                      onClick={() => move(-1)}
+                    >
+                      <ChevronUp size={14} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--small btn--icon"
+                      aria-label={t("settings.appearance.groupColorDown", { name })}
+                      title={t("settings.appearance.groupColorDown", { name })}
+                      disabled={at === -1 || at === groupColors.length - 1}
+                      onClick={() => move(1)}
+                    >
+                      <ChevronDown size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
+            </fieldset>
           </div>
 
           <div {...panel("terminal")}>

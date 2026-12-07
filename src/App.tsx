@@ -57,8 +57,8 @@ import { popupCommandFor, popupTarget, type PopupCommand } from "./features/popu
 import { resolvePath, type FileLinks } from "./features/terminal/fileLinks";
 import type { Reveal } from "./features/files/FileTree";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { BASE_TEXT_SIZE, focusBorderCss, stepChatFontSize, stepExplorerFontSize, stepFontSize, stepTabColumnFontSize, stepViewerFontSize } from "./features/settings/settings";
-import { attachWheelZoom } from "./features/settings/wheelZoom";
+import { BASE_TEXT_SIZE, focusBorderCss } from "./features/settings/settings";
+import { attachWheelZoom, zoomed, zoomTargetOf } from "./features/settings/wheelZoom";
 import { SETTINGS_SECTIONS, SettingsDialog, type SettingsSection } from "./features/settings/SettingsDialog";
 import { TelnetDialog } from "./features/telnet/TelnetDialog";
 import { useSettings } from "./features/settings/useSettings";
@@ -1603,19 +1603,7 @@ function AppContent() {
   updateSettingsRef.current = updateSettingsWith;
   useEffect(
     () =>
-      attachWheelZoom(window, (where, step) =>
-        updateSettingsRef.current((s) =>
-          where === "chat"
-            ? { chatFontSize: stepChatFontSize(s.chatFontSize, step) }
-            : where === "explorer"
-              ? { explorerFontSize: stepExplorerFontSize(s.explorerFontSize, step) }
-              : where === "viewer"
-                ? { viewerFontSize: stepViewerFontSize(s.viewerFontSize, step) }
-                : where === "tabColumn"
-                  ? { tabColumnFontSize: stepTabColumnFontSize(s.tabColumnFontSize, step) }
-                  : { fontSize: stepFontSize(s.fontSize, step) },
-        ),
-      ),
+      attachWheelZoom(window, (where, step) => updateSettingsRef.current((s) => zoomed(s, where, step))),
     [],
   );
   // Settings → AI → keep conversations (S9): read before the first chat is listed.
@@ -1867,7 +1855,8 @@ function AppContent() {
   const groupTab = async (key: string) => {
     const name = await askGroupName((await repoNameOf(key)) ?? "");
     if (!name) return;
-    dispatch({ type: "setGroup", key, name, color: nextGroupColor(stateRef.current.tabs) });
+    const { groupColorMode, groupColors } = terminalSettings.settings;
+    dispatch({ type: "setGroup", key, name, color: nextGroupColor(stateRef.current.tabs, groupColorMode, groupColors) });
   };
   /**
    * Opens a git worktree of tab `fromKey`'s repository in a new local tab in its folder (a DEV tab
@@ -1881,7 +1870,7 @@ function AppContent() {
     const key = `tab-${nextSeq}`;
     if (dev.state[fromKey]) devOnStart.current = key;
     const name = cleanGroupName(repo);
-    const color = nextGroupColor(tabs);
+    const color = nextGroupColor(tabs, terminalSettings.settings.groupColorMode, terminalSettings.settings.groupColors);
     if (name && !from.group) dispatch({ type: "setGroup", key: fromKey, name, color });
     open({ ...from.target, cwd: path });
     if (name) dispatch({ type: "setGroup", key, name, color });
@@ -2161,11 +2150,14 @@ function AppContent() {
         case "listAgents":
           return agentKeys.current.list();
         case "fontSize":
-          // In the AI chat the keys size its text; anywhere else, the terminals'.
-          if (document.activeElement?.closest(".chat")) {
-            return updateSettingsWith((s) => ({ chatFontSize: stepChatFontSize(s.chatFontSize, shortcut.step) }));
-          }
-          return updateSettingsWith((s) => ({ fontSize: stepFontSize(s.fontSize, shortcut.step) }));
+        {
+          // The keys size the text Ctrl+wheel would: of the area with the focus, else of the one
+          // under the pointer (the AI chat, the Explorer, the file viewer, DEV mode's tab column),
+          // else the terminals'.
+          const hovered = [...document.querySelectorAll(":hover")].pop() ?? null;
+          const where = zoomTargetOf(document.activeElement) ?? zoomTargetOf(hovered) ?? "terminal";
+          return updateSettingsWith((s) => zoomed(s, where, shortcut.step));
+        }
         case "recordMacro":
           return macroKeys.current.toggleRecording();
         case "toggleSidebar":
