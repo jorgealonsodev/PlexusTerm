@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes, type KeyboardEvent, type LiHTMLAttributes } from "react";
+import { emptyHistory, moved, target as historyTarget, type FolderHistory, type FolderMove } from "../sftp/folderHistory";
 import { DEFAULT_ICON_PACKS, type FileIconPacks } from "../files/iconPacks";
 import { ToolButton } from "../files/ToolButton";
 import { GitBranch, Laptop } from "lucide-react";
-import { ChevronsDownUp, FilePlus, FolderClock, FolderInput, FolderOpen, FolderPlus, Layers, Pencil, Save, Trash2, RefreshCw, LocateFixed, Pin, type LucideIcon } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUp, ChevronsDownUp, House, RotateCw, FilePlus, FolderClock, FolderInput, FolderOpen, FolderPlus, Layers, Pencil, Save, Trash2, RefreshCw, LocateFixed, Pin, type LucideIcon } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useDialogs } from "../dialogs/DialogProvider";
 import { useT } from "../../i18n/i18n";
@@ -154,12 +155,15 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
   const listSeq = useRef(0);
   const current = useRef({ path, entries });
   current.current = { path, entries };
+  const [history, setHistory] = useState<FolderHistory>(emptyHistory);
 
-  const navigate = useCallback(async (target: string, user = false) => {
+  const navigate = useCallback(async (target: string, user = false, move?: FolderMove) => {
     const seq = ++listSeq.current;
     try {
       const list = await local.list(target);
       if (seq !== listSeq.current) return true;
+      const from = current.current.path;
+      setHistory((h) => moved(h, from, target, move));
       setPath(target);
       setInput(target);
       setEntries(list ?? []);
@@ -802,21 +806,6 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
             if (target) void navigate(target, true);
           }}
         >
-          <button
-            type="button"
-            className="btn btn--small"
-            title={t("sftp.panel.up")}
-            disabled={busy || (path !== null && isRoot(path))}
-            onClick={() => path && void navigate(parentPath(path), true)}
-          >
-            ↑
-          </button>
-          <button type="button" className="btn btn--small" title={t("sftp.panel.homeFolder")} onClick={() => void goHome(true)}>
-            ⌂
-          </button>
-          <button type="button" className="btn btn--small" title={t("common.refresh")} disabled={busy} onClick={refresh}>
-            ⟳
-          </button>
           <input
             className="sidebar__search sftp__path"
             aria-label={t("sftp.local.path")}
@@ -827,6 +816,35 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
         </form>
         {/* Grouped by what they do: open, create, change the selection, workspace, view. */}
         <div className="sftp__toolbar">
+          <div className="sftp__tool-group">
+            <ToolButton
+              icon={ArrowLeft}
+              label={t("sftp.panel.back")}
+              disabled={busy || historyTarget(history, "back") === null}
+              onClick={() => {
+                const to = historyTarget(history, "back");
+                if (to) void navigate(to, true, "back");
+              }}
+            />
+            <ToolButton
+              icon={ArrowRight}
+              label={t("sftp.panel.forward")}
+              disabled={busy || historyTarget(history, "forward") === null}
+              onClick={() => {
+                const to = historyTarget(history, "forward");
+                if (to) void navigate(to, true, "forward");
+              }}
+            />
+            <ToolButton
+              icon={ArrowUp}
+              label={t("sftp.panel.up")}
+              disabled={busy || (path !== null && isRoot(path))}
+              onClick={() => path && void navigate(parentPath(path), true)}
+            />
+            <ToolButton icon={House} label={t("sftp.panel.homeFolder")} onClick={() => void goHome(true)} />
+            {/* DEV mode has Refresh all further on. */}
+            {!devStyle && <ToolButton icon={RotateCw} label={t("common.refresh")} disabled={busy} onClick={refresh} />}
+          </div>
           <div className="sftp__tool-group">
             <ToolButton
               icon={FolderOpen}

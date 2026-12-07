@@ -102,6 +102,17 @@ describe("SftpPanel", () => {
     expect((screen.getByLabelText("Remote path") as HTMLInputElement).value).toBe("/home/u/src");
   });
 
+  it("goes back and forward through the folders shown", async () => {
+    render(panel());
+    fireEvent.doubleClick(await screen.findByText("src"));
+    await waitFor(() => expect(mocked.list).toHaveBeenLastCalledWith(1, "/home/u/src"));
+    fireEvent.click(screen.getByTitle("Back"));
+    await waitFor(() => expect(mocked.list).toHaveBeenLastCalledWith(1, "/home/u"));
+    fireEvent.click(screen.getByTitle("Forward"));
+    await waitFor(() => expect(mocked.list).toHaveBeenLastCalledWith(1, "/home/u/src"));
+    expect((screen.getByTitle("Forward") as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("follows the terminal folder only while following is on", async () => {
     const { rerender } = render(panel({ cwd: "/home/u" }));
     await screen.findByText("notes.txt");
@@ -486,7 +497,7 @@ describe("SftpPanel tree", () => {
     render(panel({ devStyle: true }));
     fireEvent.click(await screen.findByText("src"));
     await screen.findByText("main.ts");
-    fireEvent.click(screen.getByTitle("Refresh"));
+    fireEvent.click(screen.getByTitle("Refresh Explorer"));
     await waitFor(() => expect(mocked.list.mock.calls.filter((c) => c.includes("/home/u/src"))).toHaveLength(2));
     expect(screen.getByText("main.ts")).toBeTruthy();
     expect(row("src").getAttribute("aria-expanded")).toBe("true");

@@ -1,6 +1,8 @@
 /** The SFTP file browser and its dialogs. */
 export const sftp = {
   panel: {
+    back: "Back",
+    forward: "Forward",
     up: "Up",
     homeFolder: "Home folder",
     remotePath: "Remote path",

@@ -100,6 +100,29 @@ describe("LocalPanel", () => {
     await waitFor(() => expect(mocked.list).toHaveBeenLastCalledWith("/home/me"));
   });
 
+  it("goes back and forward through the folders shown, like a file manager", async () => {
+    render(panel());
+    const back = await screen.findByTitle("Back");
+    const forward = screen.getByTitle("Forward");
+    expect((back as HTMLButtonElement).disabled).toBe(true);
+    expect((forward as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.doubleClick(await screen.findByText("src"));
+    await waitFor(() => expect(mocked.list).toHaveBeenLastCalledWith("/home/me/src"));
+    fireEvent.click(back);
+    await waitFor(() => expect(mocked.list).toHaveBeenLastCalledWith("/home/me"));
+    expect((screen.getByLabelText("Local path") as HTMLInputElement).value).toBe("/home/me");
+    expect((back as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(forward);
+    await waitFor(() => expect(mocked.list).toHaveBeenLastCalledWith("/home/me/src"));
+    expect((forward as HTMLButtonElement).disabled).toBe(true);
+    // A new folder drops the folders ahead.
+    fireEvent.click(back);
+    await waitFor(() => expect((forward as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByTitle("Up"));
+    await waitFor(() => expect(mocked.list).toHaveBeenLastCalledWith("/home"));
+    expect((forward as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("shows size and date only when Settings ask for them (L15)", async () => {
     mocked.list.mockResolvedValue([{ ...entry("notes.txt", "file"), size: 2048, modified: 1_700_000_000 }]);
     const { container, rerender } = render(panel());
@@ -427,7 +450,7 @@ describe("LocalPanel tree", () => {
     render(panel({ devStyle: true }));
     fireEvent.click(await screen.findByText("src"));
     await screen.findByText("main.ts");
-    fireEvent.click(screen.getByTitle("Refresh"));
+    fireEvent.click(screen.getByTitle("Refresh Explorer"));
     await waitFor(() => expect(mocked.list.mock.calls.filter((c) => c.includes("/home/me/src"))).toHaveLength(2));
     expect(screen.getByText("main.ts")).toBeTruthy();
     expect(row("src").getAttribute("aria-expanded")).toBe("true");
@@ -636,7 +659,7 @@ describe("workspace folders in DEV mode", () => {
     await waitFor(() => expect(onOpenFolders).toHaveBeenCalledWith(["/work/api"]));
   });
 
-  it("groups the toolbar's actions: open, create, change the selection, workspace, view", async () => {
+  it("groups the toolbar's actions: go, open, create, change the selection, workspace, view", async () => {
     const recent = { folders: ["/work"], onOpen: () => {} };
     render(panel({ devStyle: true, recent, workspace: { folders: [], onAdd: () => {}, onRemove: () => {}, onOpenFolders: () => {} } }));
     await screen.findByText("notes.txt");
@@ -645,6 +668,7 @@ describe("workspace folders in DEV mode", () => {
       [...group.querySelectorAll("button")].map((button) => button.getAttribute("aria-label")),
     );
     expect(groups).toEqual([
+      ["Back", "Forward", "Up", "Home folder"],
       ["Open folder in a new DEV tab", "Open recent"],
       ["New file", "New folder"],
       ["Rename", "Delete"],

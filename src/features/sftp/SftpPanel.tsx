@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type LiHTMLAttributes } from "react";
+import { emptyHistory, moved, target as historyTarget, type FolderHistory, type FolderMove } from "./folderHistory";
 import { DEFAULT_ICON_PACKS, type FileIconPacks } from "../files/iconPacks";
 import { ToolButton } from "../files/ToolButton";
-import { ChevronsDownUp, Download, FilePlus, FolderPlus, Pencil, Trash2, Upload, RefreshCw } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUp, ChevronsDownUp, House, RotateCw, Download, FilePlus, FolderPlus, Pencil, Trash2, Upload, RefreshCw } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useDialogs } from "../dialogs/DialogProvider";
@@ -82,13 +83,16 @@ export function SftpPanel({ sessionId, cwd, follow, onFollowChange, onPathToTerm
   const listSeq = useRef(0);
   const current = useRef({ path, entries });
   current.current = { path, entries };
+  const [history, setHistory] = useState<FolderHistory>(emptyHistory);
 
   const navigate = useCallback(
-    async (target: string, user = false) => {
+    async (target: string, user = false, move?: FolderMove) => {
       const seq = ++listSeq.current;
       try {
         const list = await sftp.list(sessionId, target);
         if (seq !== listSeq.current) return true;
+        const from = current.current.path;
+        setHistory((h) => moved(h, from, target, move));
         setPath(target);
         setInput(target);
         setEntries(list);
@@ -425,21 +429,6 @@ export function SftpPanel({ sessionId, cwd, follow, onFollowChange, onPathToTerm
           if (target) void navigate(target, true);
         }}
       >
-        <button
-          type="button"
-          className="btn btn--small"
-          title={t("sftp.panel.up")}
-          disabled={busy || path === "/"}
-          onClick={() => path && void navigate(parentPath(path), true)}
-        >
-          ↑
-        </button>
-        <button type="button" className="btn btn--small" title={t("sftp.panel.homeFolder")} onClick={() => void goHome(true)}>
-          ⌂
-        </button>
-        <button type="button" className="btn btn--small" title={t("common.refresh")} disabled={busy} onClick={refresh}>
-          ⟳
-        </button>
         <input
           className="sidebar__search sftp__path"
           aria-label={t("sftp.panel.remotePath")}
@@ -449,6 +438,35 @@ export function SftpPanel({ sessionId, cwd, follow, onFollowChange, onPathToTerm
         />
       </form>
       <div className="sftp__toolbar">
+        <div className="sftp__tool-group">
+          <ToolButton
+            icon={ArrowLeft}
+            label={t("sftp.panel.back")}
+            disabled={busy || historyTarget(history, "back") === null}
+            onClick={() => {
+              const to = historyTarget(history, "back");
+              if (to) void navigate(to, true, "back");
+            }}
+          />
+          <ToolButton
+            icon={ArrowRight}
+            label={t("sftp.panel.forward")}
+            disabled={busy || historyTarget(history, "forward") === null}
+            onClick={() => {
+              const to = historyTarget(history, "forward");
+              if (to) void navigate(to, true, "forward");
+            }}
+          />
+          <ToolButton
+            icon={ArrowUp}
+            label={t("sftp.panel.up")}
+            disabled={busy || (path === "/")}
+            onClick={() => path && void navigate(parentPath(path), true)}
+          />
+          <ToolButton icon={House} label={t("sftp.panel.homeFolder")} onClick={() => void goHome(true)} />
+          {/* DEV mode has Refresh all further on. */}
+          {!devStyle && <ToolButton icon={RotateCw} label={t("common.refresh")} disabled={busy} onClick={refresh} />}
+        </div>
         <ToolButton icon={Upload} label={t("sftp.panel.upload")} disabled={busy} onClick={() => void pickUploads()} />
         <ToolButton icon={FolderPlus} label={t("sftp.panel.newFolder")} disabled={busy} onClick={() => void newFolder()} />
         <ToolButton icon={FilePlus} label={t("sftp.panel.newFile")} disabled={busy} onClick={() => void newFile()} />

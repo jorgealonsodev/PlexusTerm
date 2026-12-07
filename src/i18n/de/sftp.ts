@@ -3,6 +3,8 @@ import type { Messages } from "../types";
 
 export const sftp: Messages<typeof en> = {
   panel: {
+    back: "Zurück",
+    forward: "Vorwärts",
     up: "Nach oben",
     homeFolder: "Home-Ordner",
     remotePath: "Remote-Pfad",
