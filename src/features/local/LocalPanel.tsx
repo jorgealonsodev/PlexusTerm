@@ -3,7 +3,7 @@ import { emptyHistory, moved, target as historyTarget, type FolderHistory, type 
 import { DEFAULT_ICON_PACKS, type FileIconPacks } from "../files/iconPacks";
 import { ToolButton } from "../files/ToolButton";
 import { GitBranch, Laptop } from "lucide-react";
-import { ArrowLeft, ArrowRight, ArrowUp, ChevronsDownUp, House, RotateCw, FilePlus, FolderClock, FolderInput, FolderOpen, FolderPlus, Layers, Pencil, Save, Trash2, RefreshCw, LocateFixed, Pin, type LucideIcon } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUp, ChevronsDownUp, GitCompareArrows, House, RotateCw, FilePlus, FolderClock, FolderInput, FolderOpen, FolderPlus, Layers, Pencil, Save, Trash2, RefreshCw, LocateFixed, Pin, type LucideIcon } from "lucide-react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useDialogs } from "../dialogs/DialogProvider";
 import { useT } from "../../i18n/i18n";
@@ -22,7 +22,8 @@ import { basename, isRoot, joinPath, parentPath, validName } from "./localPath";
 import { HelpTip } from "../sidebar/HelpTip";
 import { FileTree, isInside, type Reveal } from "../files/FileTree";
 import { FlatFileList } from "../files/FlatFileList";
-import { indexGitStatus, rootDecoration } from "../files/gitStatus";
+import { changedFiles, indexGitStatus, rootDecoration } from "../files/gitStatus";
+import { ChangesList } from "../files/ChangesList";
 import { useGitStatus, type GitStatusOptions } from "../files/useGitStatus";
 import { WorkspaceFolder, WorkspaceRoot } from "../files/WorkspaceFolder";
 import { parseWorkspaceFile, WORKSPACE_EXTENSION, workspaceFileText } from "../files/workspaceFile";
@@ -149,6 +150,8 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
   const [loads, setLoads] = useState(0);
   /** Bumped by Collapse Folders (DEV mode): every open folder of the tree closes. */
   const [collapse, setCollapse] = useState(0);
+  /** DEV mode: the changed files take the tree's place. */
+  const [showChanges, setShowChanges] = useState(false);
   const onUserNavigateRef = useRef(onUserNavigate);
   onUserNavigateRef.current = onUserNavigate;
   // Only the latest listing request may update the view.
@@ -557,6 +560,7 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
     subscribeOutput: git?.subscribeOutput,
   });
   const gitIndex = useMemo(() => indexGitStatus(gitEntries), [gitEntries]);
+  const changes = useMemo(() => changedFiles(gitEntries), [gitEntries]);
   const gitOptions: GitStatusOptions = {
     enabled: devStyle && (git?.enabled ?? false),
     visible: git?.visible ?? false,
@@ -880,6 +884,14 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
           )}
           {devStyle && (
             <div className="sftp__tool-group">
+              {git?.enabled && (
+                <ToolButton
+                  icon={GitCompareArrows}
+                  label={t("sftp.panel.changes")}
+                  pressed={showChanges}
+                  onClick={() => setShowChanges((on) => !on)}
+                />
+              )}
               <ToolButton icon={RefreshCw} label={t("sftp.panel.refreshAll")} disabled={busy} onClick={refresh} />
               <ToolButton icon={ChevronsDownUp} label={t("sftp.panel.collapseAll")} onClick={collapseAll} />
             </div>
@@ -907,7 +919,18 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
         )}
         {status && <p className="sidebar__note">{status}</p>}
         {path !== null && entries.length === 0 && !error && <p className="sidebar__note">{t("sftp.panel.empty")}</p>}
-        {devStyle ? (
+        {devStyle && showChanges && git?.enabled ? (
+          <ChangesList
+            files={changes}
+            iconPack={iconPacks.tree}
+            onOpen={(rel) => {
+              if (path === null) return;
+              const file = joinPath(path, rel);
+              const entry: SftpEntry = { name: basename(file), path: file, kind: "file", size: 0, modified: null, permissions: null, uid: null, gid: null, user: null, group: null };
+              void openEntry(entry);
+            }}
+          />
+        ) : devStyle ? (
           asRoots && path !== null ? (
             <WorkspaceRoot
               name={basename(path)}

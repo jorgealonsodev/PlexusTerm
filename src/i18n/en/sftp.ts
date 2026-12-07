@@ -1,6 +1,8 @@
 /** The SFTP file browser and its dialogs. */
 export const sftp = {
   panel: {
+    changes: "Changes",
+    noChanges: "No changes",
     back: "Back",
     forward: "Forward",
     up: "Up",

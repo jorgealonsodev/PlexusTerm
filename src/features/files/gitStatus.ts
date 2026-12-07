@@ -173,3 +173,21 @@ export function rootDecoration(entries: GitStatusEntry[]): Decoration | null {
   for (const { status } of entries) if (propagates(status)) best = pick(best, status);
   return best === undefined ? null : decoration(best, true);
 }
+
+/** A changed file (or a whole untracked folder, ending in `/`) and how it shows. */
+export interface ChangedFile {
+  path: string;
+  decoration: Decoration;
+}
+
+/** The changed files under the listed folder, by path, each with its most important status; ignored ones left out. */
+export function changedFiles(entries: GitStatusEntry[]): ChangedFile[] {
+  const best = new Map<string, GitFileStatus>();
+  for (const { path, status } of entries) {
+    if (path === "" || status === "ignored") continue;
+    best.set(path, pick(best.get(path), status));
+  }
+  return [...best]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([path, status]) => ({ path, decoration: decoration(status, path.endsWith("/")) }));
+}

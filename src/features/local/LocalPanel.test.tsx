@@ -306,6 +306,41 @@ describe("LocalPanel", () => {
 describe("LocalPanel git status", () => {
   const git = { enabled: true, visible: true, prompt: 0 };
 
+  it("lists the changed files in place of the tree with the Changes button, and opens them", async () => {
+    mocked.gitStatus.mockResolvedValue([
+      { path: "src/lib/x.rs", status: "modified" },
+      { path: "notes.txt", status: "untracked" },
+      { path: "old.md", status: "deleted" },
+      { path: "build/", status: "ignored" },
+    ]);
+    const onView = vi.fn();
+    render(panel({ devStyle: true, git, onView }));
+    await screen.findByText("notes.txt");
+    const changes = screen.getByRole("button", { name: "Changes" });
+    expect(changes.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(changes);
+    expect(changes.getAttribute("aria-pressed")).toBe("true");
+    const list = await screen.findByRole("list", { name: "Changes" });
+    expect(screen.queryByRole("tree")).toBeNull();
+    const shown = (li: Element) =>
+      [".sftp-row__name", ".sftp-change__dir", ".sftp-row__git"].map((c) => li.querySelector(c)?.textContent ?? "").join("|");
+    expect([...list.querySelectorAll("li")].map(shown)).toEqual(["notes.txt||U", "old.md||D", "x.rs|src/lib|M"]);
+    fireEvent.click(within(list).getByText("x.rs"));
+    expect(onView).toHaveBeenCalledWith("/home/me/src/lib/x.rs");
+    // A deleted file has nothing left to open.
+    fireEvent.click(within(list).getByText("old.md"));
+    expect(onView).toHaveBeenCalledTimes(1);
+    fireEvent.click(changes);
+    expect(await screen.findByRole("tree")).toBeTruthy();
+  });
+
+  it("says so when nothing has changed", async () => {
+    render(panel({ devStyle: true, git }));
+    await screen.findByText("notes.txt");
+    fireEvent.click(screen.getByRole("button", { name: "Changes" }));
+    expect(await screen.findByText("No changes")).toBeTruthy();
+  });
+
   it("colours entries like VS Code: the letter and tooltip on files, the colour and a dot on folders", async () => {
     mocked.gitStatus.mockResolvedValue([
       { path: "notes.txt", status: "modified" },

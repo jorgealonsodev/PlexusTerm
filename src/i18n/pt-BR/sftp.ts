@@ -3,6 +3,8 @@ import type { Messages } from "../types";
 
 export const sftp: Messages<typeof en> = {
   panel: {
+    changes: "Alterações",
+    noChanges: "Sem alterações",
     back: "Voltar",
     forward: "Avançar",
     up: "Nível acima",
