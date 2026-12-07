@@ -34,6 +34,10 @@ export const DEFAULT_AI_MODELS: Record<AiProvider, string> = {
 };
 
 /** Terminal settings shared by every tab, stored in settings.json (S15.6). */
+/** Whose plan usages the bar under a terminal can show, in the order it shows them. */
+export const AI_USAGE_SOURCES = ["auto", "claude", "codex", "agy", "opencodeGo"] as const;
+export type AiUsageSource = (typeof AI_USAGE_SOURCES)[number];
+
 export interface TerminalSettings {
   /** Font size in pixels, 8..32. */
   fontSize: number;
@@ -171,6 +175,8 @@ export interface TerminalSettings {
   viewerPosition: ViewerPosition;
   /** The file viewer marks the lines changed since the file's last commit, like VS Code (its own button). */
   viewerChangedLines: boolean;
+  /** With the changes shown, the removed lines show on red above the new ones, on green (its own button). */
+  viewerOldLines: boolean;
   /** Hide toolbar labels visually, keeping tooltips and accessible names. */
   toolbarIconsOnly: boolean;
   /** Where each toolbar action sits (Settings → Toolbar); null follows the default layout. */
@@ -210,9 +216,11 @@ export interface TerminalSettings {
   devResumeAgents: boolean;
   /** The bar under each terminal shows the plan usage of an AI CLI (Claude Code, Codex, Antigravity, OpenCode Go). */
   aiUsageInFooter: boolean;
-  /** Whose usage that bar shows: the CLI running in the terminal (`auto`), always one provider, or
-   * nobody's (`off`: the bar keeps an "off" icon to turn it on again). */
-  aiUsageProvider: AiUsageChoice;
+  /**
+   * Whose usages that bar shows, one after another: the CLI running in the terminal (`auto`) and
+   * every provider ticked. None ticked, the bar keeps an "off" icon to tick one again.
+   */
+  aiUsageProviders: AiUsageSource[];
   /** Terminal sharing: the relay's `wss://` URL ("" until set). The relay token is in the keyring. */
   shareRelayUrl: string;
   /** Terminal sharing: the `https://` origin that serves the viewer page ("" until set). */
@@ -363,6 +371,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   viewerTabs: true,
   viewerPosition: "left",
   viewerChangedLines: true,
+  viewerOldLines: true,
   toolbarIconsOnly: false,
   toolbarLayout: null,
   uiFontSize: 13,
@@ -394,7 +403,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   devFolderInFooter: true,
   devResumeAgents: true,
   aiUsageInFooter: true,
-  aiUsageProvider: "off",
+  aiUsageProviders: [...AI_USAGE_SOURCES],
   dropDownShortcut: "",
   dropDownHeight: 50,
   popupCommands: [],
@@ -521,9 +530,19 @@ export const VIEWER_POSITIONS = ["left", "right", "below"] as const;
 /** Where the + starts a new local terminal: the starting folder, or the folder the active terminal is in. */
 export const NEW_TERMINAL_FOLDERS = ["start", "terminal"] as const;
 export type NewTerminalFolder = (typeof NEW_TERMINAL_FOLDERS)[number];
-/** Whose plan usage the bar under a terminal shows. */
-export const AI_USAGE_CHOICES = ["auto", "claude", "codex", "agy", "opencodeGo", "off"] as const;
-export type AiUsageChoice = (typeof AI_USAGE_CHOICES)[number];
+/** `sources` in the order of AI_USAGE_SOURCES, each once, unknown ones dropped. */
+export const cleanUsageSources = (sources: readonly unknown[]): AiUsageSource[] =>
+  AI_USAGE_SOURCES.filter((source) => sources.includes(source));
+
+/**
+ * The usages to show as saved; without a list, the one chosen when the bar showed one
+ * (`aiUsageProvider`). Its "off" was the default too, so it tells no choice: every usage shows.
+ */
+function usageSourcesOf(value: Record<string, unknown>): AiUsageSource[] {
+  if (Array.isArray(value.aiUsageProviders)) return cleanUsageSources(value.aiUsageProviders);
+  const old = cleanUsageSources([value.aiUsageProvider]);
+  return old.length > 0 ? old : [...AI_USAGE_SOURCES];
+}
 export type ViewerPosition = (typeof VIEWER_POSITIONS)[number];
 
 export const DEV_TABS_LAYOUTS = ["column", "bar"] as const;
@@ -625,9 +644,7 @@ export function parseSettings(json: string | null): TerminalSettings {
     devFolderInFooter: bool(value.devFolderInFooter, d.devFolderInFooter),
     devResumeAgents: bool(value.devResumeAgents, d.devResumeAgents),
     aiUsageInFooter: bool(value.aiUsageInFooter, d.aiUsageInFooter),
-    aiUsageProvider: (AI_USAGE_CHOICES as readonly unknown[]).includes(value.aiUsageProvider)
-      ? (value.aiUsageProvider as AiUsageChoice)
-      : d.aiUsageProvider,
+    aiUsageProviders: usageSourcesOf(value),
     localShell: cleanLocalShell(value.localShell),
     localShellArgs: cleanLocalShell(value.localShellArgs),
     localCwd: cleanLocalShell(value.localCwd),
@@ -661,6 +678,7 @@ export function parseSettings(json: string | null): TerminalSettings {
       ? (value.viewerPosition as ViewerPosition)
       : d.viewerPosition,
     viewerChangedLines: bool(value.viewerChangedLines, d.viewerChangedLines),
+    viewerOldLines: bool(value.viewerOldLines, d.viewerOldLines),
     toolbarIconsOnly: bool(value.toolbarIconsOnly, d.toolbarIconsOnly),
     toolbarLayout: cleanToolbarLayout(value.toolbarLayout),
     uiFontSize: size(value.uiFontSize, clampUiFontSize, d.uiFontSize),

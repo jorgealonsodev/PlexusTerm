@@ -12,6 +12,8 @@ export interface TabGroup {
   name: string;
   /** #rrggbb; without it the group shows in a neutral colour. */
   color?: string;
+  /** Folded in the DEV column: its tabs are out of sight. */
+  collapsed?: boolean;
 }
 
 /** Group names are compared regardless of case. */

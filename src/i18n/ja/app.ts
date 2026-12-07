@@ -225,6 +225,7 @@ export const app: Messages<typeof en> = {
     refresh: "今すぐ更新",
     off: "オフ",
     offTitle: "AI 使用量はオフです。クリックして再表示",
+    noCli: "このターミナルでは AI のコマンドラインツールが動いていません。クリックして表示する使用量を選択",
   },
   dev: {
     on: "DEV モード: オン",
@@ -278,6 +279,8 @@ export const app: Messages<typeof en> = {
     reloadQuestion: "「{name}」をディスクから再読み込みしますか？保存していない変更は失われます。",
     changedLines: "変更された行を表示",
     changedLinesHint: "最後のコミット (git) 以降に変更された行を VS Code のようにマークします",
+    oldLines: "古い行と新しい行を表示",
+    oldLinesHint: "削除された行を赤で、置き換えた行 (緑) の上に表示します",
     status: "ファイルの状態",
     selectAction: "操作を選択",
     reopenWithEncoding: "エンコードを指定して再度開く",

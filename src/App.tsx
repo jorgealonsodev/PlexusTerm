@@ -128,7 +128,7 @@ import { BranchSwitcher } from "./features/terminal/BranchSwitcher";
 import { WorktreesMenu } from "./features/git/WorktreesMenu";
 import { UsageFooter } from "./features/usage/UsageFooter";
 import { applyPaneFooterHeight } from "./features/panes/paneFooter";
-import { providerFor } from "./features/usage/aiUsage";
+import { providersFor } from "./features/usage/aiUsage";
 import { createNotifier } from "./features/notifications/notifier";
 import { showSystemNotification } from "./features/notifications/systemNotification";
 import { useShares, type ShareNotice } from "./features/share/useShares";
@@ -2849,6 +2849,9 @@ function AppContent() {
             onRenameGroup={(name) => void renameGroup(name)}
             onGroupColor={(name, color) => dispatch({ type: "setGroupColor", name, color })}
             onUngroup={(name) => dispatch({ type: "ungroup", name })}
+            onToggleGroup={(name) =>
+              dispatch({ type: "setGroupCollapsed", name, collapsed: !findGroup(state.tabs, name)?.collapsed })
+            }
             onClose={(key) => void dispatchKeepingEdits({ type: "close", key })}
             onNew={() => {
               // From the DEV column the new terminal stays in DEV mode, as the column does.
@@ -2945,6 +2948,8 @@ function AppContent() {
                             loadCommitted={file.origin.kind === "local" ? () => local.committedText(file.path) : undefined}
                             showChanges={terminalSettings.settings.viewerChangedLines}
                             onShowChangesChange={(show) => updateSettingsWith(() => ({ viewerChangedLines: show }))}
+                            showOldLines={terminalSettings.settings.viewerOldLines}
+                            onShowOldLinesChange={(show) => updateSettingsWith(() => ({ viewerOldLines: show }))}
                             // It follows the file while its terminal works (an AI tool editing it).
                             subscribeOutput={outputOf(viewer.terminalPaneId)}
                             prompt={paneMeta[viewer.terminalPaneId]?.prompts ?? 0}
@@ -3208,14 +3213,14 @@ function AppContent() {
                               tabDev && settings.devFolderInFooter
                                 ? (paneMeta[paneId]?.cwd ?? (tabDev.pane === paneId ? tabDev.folder : null))
                                 : null;
-                            // The plan usage of the AI CLI running here (or the one chosen), when Settings show it.
+                            // The plan usages ticked, and of the AI CLI running here, when Settings show them.
                             const usage =
                               settings.aiUsageInFooter && !bare
-                                ? providerFor(settings.aiUsageProvider, tabDev?.pane === paneId ? (tabDev.cli ?? null) : null)
-                                : null;
-                            // Turned off from its menu: an "off" icon stays, to turn it on again.
-                            const usageOff = settings.aiUsageInFooter && !bare && settings.aiUsageProvider === "off";
-                            if (!branch && !monitor && !devButton && !usage && !usageOff) return null;
+                                ? providersFor(settings.aiUsageProviders, tabDev?.pane === paneId ? (tabDev.cli ?? null) : null)
+                                : [];
+                            // None to show (all unticked, or Auto with no AI CLI here): an icon stays, to tick more.
+                            const usageOff = settings.aiUsageInFooter && !bare && usage.length === 0;
+                            if (!branch && !monitor && !devButton && usage.length === 0 && !usageOff) return null;
                             const devShortcut = shortcutLabel("toggleDevMode", settings.shortcuts);
                             return (
                               <div className={`pane-footer${bare ? " pane-footer--bare" : ""}`}>
@@ -3252,12 +3257,12 @@ function AppContent() {
                                   ))}
                                 {branch && <BranchTracking tracking={paneMeta[paneId]?.tracking} />}
                                 {monitor && <RemoteMonitorBar sessionId={paneMeta[paneId]?.sessionId ?? null} active={active} />}
-                                {(usage || usageOff) && (
+                                {(usage.length > 0 || usageOff) && (
                                   <UsageFooter
-                                    provider={usage}
-                                    choice={settings.aiUsageProvider}
+                                    providers={usage}
+                                    sources={settings.aiUsageProviders}
                                     active={active}
-                                    onChoose={(aiUsageProvider) => terminalSettings.update({ aiUsageProvider })}
+                                    onChange={(aiUsageProviders) => terminalSettings.update({ aiUsageProviders })}
                                   />
                                 )}
                                 {devButton && (

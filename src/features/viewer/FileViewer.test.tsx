@@ -454,6 +454,71 @@ describe("FileViewer changed lines against the last commit", () => {
     expect(screen.getByRole("button", { name: "Show changed lines" }).getAttribute("aria-pressed")).toBe("true");
   });
 
+  const withChanges = (props: Partial<Parameters<typeof FileViewer>[0]> = {}) => (
+    <FileViewer
+      path="/p/notes.txt"
+      load={file("one\nTWO\nthree\nnew")}
+      loadCommitted={committed}
+      showChanges
+      onShowChangesChange={() => {}}
+      onClose={() => {}}
+      {...props}
+    />
+  );
+  const removedShown = () => [...document.querySelectorAll(".cm-removed")].map((block) => block.textContent);
+  const newShown = () => [...document.querySelectorAll(".cm-line.cm-line--new")].map((line) => line.textContent);
+
+  it("shows the removed lines in red above the lines that replace them, and the new lines in green", async () => {
+    render(withChanges());
+    await waitFor(() => expect(removedShown()).toEqual(["two", "four"]));
+    expect(newShown()).toEqual(["TWO", "new"]);
+    // The old lines are not part of the text: nothing to select, copy or save.
+    expect(editorView().state.doc.toString()).toBe("one\nTWO\nthree\nnew");
+  });
+
+  it("hides the old and new lines with its button, keeping the marks in the gutter", async () => {
+    const onShowOldLinesChange = vi.fn();
+    const { rerender } = render(withChanges({ onShowOldLinesChange }));
+    const button = await screen.findByRole("button", { name: "Show old and new lines" });
+    expect(button.getAttribute("aria-pressed")).toBe("true");
+    await waitFor(() => expect(removedShown()).toHaveLength(2));
+    fireEvent.click(button);
+    expect(onShowOldLinesChange).toHaveBeenCalledWith(false);
+    rerender(withChanges({ showOldLines: false, onShowOldLinesChange }));
+    await waitFor(() => expect(removedShown()).toEqual([]));
+    expect(newShown()).toEqual([]);
+    expect(marks()).toEqual([
+      { line: 2, kind: "modified" },
+      { line: 4, kind: "modified" },
+    ]);
+    expect(screen.getByRole("button", { name: "Show old and new lines" }).getAttribute("aria-pressed")).toBe("false");
+  });
+
+  it("has no old-lines button while the changes are not shown", async () => {
+    render(withChanges({ showChanges: false }));
+    await screen.findByRole("button", { name: "Show changed lines" });
+    expect(screen.queryByRole("button", { name: "Show old and new lines" })).toBeNull();
+    expect(removedShown()).toEqual([]);
+  });
+
+  it("marks where the changes are on a strip at the right, and a click on a mark goes there", async () => {
+    render(withChanges({ load: file("zero\none\ntwo\nthree\nfour\nfive") }));
+    await waitFor(() => expect(document.querySelectorAll(".cm-overview__mark")).toHaveLength(2));
+    const kinds = [...document.querySelectorAll<HTMLElement>(".cm-overview__mark")].map((mark) => mark.dataset.kind);
+    expect(kinds).toEqual(["added", "added"]);
+    const last = document.querySelectorAll<HTMLElement>(".cm-overview__mark")[1];
+    fireEvent.mouseDown(last);
+    const view = editorView();
+    expect(view.state.selection.main.head).toBe(view.state.doc.line(6).from);
+  });
+
+  it("has no strip when nothing differs from the last commit", async () => {
+    render(withChanges({ load: file("one\ntwo\nthree\nfour") }));
+    await waitFor(() => expect(document.querySelector(".cm-content")?.textContent).toBe("onetwothreefour"));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(document.querySelector(".cm-overview")).toBeNull();
+  });
+
   it("marks nothing for a file outside git, and has no button without a commit to compare with", async () => {
     const { unmount } = render(
       <FileViewer path="/p/notes.txt" load={file("a")} loadCommitted={async () => null} showChanges onShowChangesChange={() => {}} onClose={() => {}} />,

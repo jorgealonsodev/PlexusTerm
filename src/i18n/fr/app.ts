@@ -231,6 +231,7 @@ export const app: Messages<typeof en> = {
     refresh: "Actualiser maintenant",
     off: "Désactivé",
     offTitle: "L'utilisation de l'IA est désactivée. Cliquez pour l'afficher à nouveau",
+    noCli: "Aucun outil d'IA en ligne de commande ne tourne dans ce terminal. Cliquez pour choisir les utilisations à afficher",
   },
   dev: {
     on: "Mode DEV : activé",
@@ -284,6 +285,8 @@ export const app: Messages<typeof en> = {
     reloadQuestion: "Recharger « {name} » depuis le disque ? Vos modifications non enregistrées seront perdues.",
     changedLines: "Afficher les lignes modifiées",
     changedLinesHint: "Marque les lignes modifiées depuis le dernier commit (git), comme VS Code",
+    oldLines: "Afficher les anciennes et nouvelles lignes",
+    oldLinesHint: "Affiche en rouge les lignes supprimées au-dessus des lignes qui les remplacent, en vert",
     status: "État du fichier",
     selectAction: "Choisir une action",
     reopenWithEncoding: "Rouvrir avec l’encodage",

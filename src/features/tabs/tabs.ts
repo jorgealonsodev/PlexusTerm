@@ -151,6 +151,8 @@ export type TabsAction =
   /** Renames a group; nothing changes when another group already has the name. */
   | { type: "renameGroup"; name: string; to: string }
   | { type: "setGroupColor"; name: string; color: string | null }
+  /** Folds a group in the DEV column (its tabs out of sight), or unfolds it. */
+  | { type: "setGroupCollapsed"; name: string; collapsed: boolean }
   /** Takes every tab of a group out of it; the tabs keep their places. */
   | { type: "ungroup"; name: string }
   | { type: "split"; key: string; direction: SplitDirection }
@@ -397,6 +399,13 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       if (!own || (own.color ?? null) === action.color) return state;
       const { color: _old, ...rest } = own;
       const group = action.color ? { ...rest, color: action.color } : rest;
+      return updateGroup(state, action.name, (t) => ({ ...t, group }));
+    }
+    case "setGroupCollapsed": {
+      const own = findGroup(state.tabs, action.name);
+      if (!own || (own.collapsed ?? false) === action.collapsed) return state;
+      const { collapsed: _old, ...rest } = own;
+      const group = action.collapsed ? { ...rest, collapsed: true } : rest;
       return updateGroup(state, action.name, (t) => ({ ...t, group }));
     }
     case "ungroup":

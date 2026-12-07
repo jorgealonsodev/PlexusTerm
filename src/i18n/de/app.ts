@@ -228,6 +228,7 @@ export const app: Messages<typeof en> = {
     refresh: "Jetzt aktualisieren",
     off: "Aus",
     offTitle: "KI-Nutzung ist aus. Klicken, um sie wieder anzuzeigen",
+    noCli: "In diesem Terminal läuft kein KI-Kommandozeilenwerkzeug. Klicken, um die angezeigten Nutzungen zu wählen",
   },
   dev: {
     on: "DEV-Modus: an",
@@ -281,6 +282,8 @@ export const app: Messages<typeof en> = {
     reloadQuestion: "„{name}“ vom Datenträger neu laden? Nicht gespeicherte Änderungen gehen verloren.",
     changedLines: "Geänderte Zeilen anzeigen",
     changedLinesHint: "Markiert die seit dem letzten Commit (git) geänderten Zeilen, wie VS Code",
+    oldLines: "Alte und neue Zeilen anzeigen",
+    oldLinesHint: "Zeigt die entfernten Zeilen rot über den Zeilen, die sie ersetzen, in Grün",
     status: "Dateistatus",
     selectAction: "Aktion wählen",
     reopenWithEncoding: "Mit Codierung erneut öffnen",

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { USAGE_PROVIDER_NAMES as USAGE_NAMES } from "../usage/aiUsage";
 import { LicensesDialog } from "../licenses/LicensesDialog";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -81,7 +82,7 @@ import {
   cleanHexColor,
   focusBorderCss,
   type AiProvider,
-  type TerminalSettings, type CursorShape, type SidebarAtStartup, type DevTabsLayout, type DevOtherTab, type ViewerPosition, type NewTerminalFolder, type AiUsageChoice } from "./settings";
+  type TerminalSettings, type CursorShape, type SidebarAtStartup, type DevTabsLayout, type DevOtherTab, type ViewerPosition, type NewTerminalFolder, AI_USAGE_SOURCES, cleanUsageSources, type AiUsageSource } from "./settings";
 import { ShortcutsPanel } from "./ShortcutsPanel";
 import { shortcutConflict, shortcutLabel, type ShortcutOverrides } from "../panes/shortcuts";
 import { isValidShortcut, shortcutFromEvent } from "./shortcutCapture";
@@ -649,7 +650,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [devFolderInFooter, setDevFolderInFooter] = useState(settings.devFolderInFooter);
   const [devResumeAgents, setDevResumeAgents] = useState(settings.devResumeAgents);
   const [aiUsageInFooter, setAiUsageInFooter] = useState(settings.aiUsageInFooter);
-  const [aiUsageProvider, setAiUsageProvider] = useState(settings.aiUsageProvider);
+  const [aiUsageProviders, setAiUsageProviders] = useState(settings.aiUsageProviders);
   const [sharing, setSharing] = useState<SharingValues>({
     shareRelayUrl: settings.shareRelayUrl,
     shareViewerOrigin: settings.shareViewerOrigin,
@@ -827,6 +828,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       fileIconsTree,
       // Set with the viewer's own button, not here.
       viewerChangedLines: settings.viewerChangedLines,
+      viewerOldLines: settings.viewerOldLines,
       terminalFollowsBrowser,
       inlineSuggestions,
       commandHistory: history,
@@ -873,7 +875,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       devFolderInFooter,
       devResumeAgents,
       aiUsageInFooter,
-      aiUsageProvider,
+      aiUsageProviders,
       ...sharing,
       shareRelayUrl: cleanShareUrl(sharing.shareRelayUrl, ["wss", "ws"]),
       shareViewerOrigin: cleanShareUrl(sharing.shareViewerOrigin, ["https", "http"]),
@@ -1527,21 +1529,23 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
                 {t("settings.terminal.aiUsageInFooter")} <HelpTip text={t("settings.terminal.aiUsageInFooterHelp")} />
               </span>
             </label>
-            <label className="field">
-              {t("settings.terminal.aiUsageProvider")}
-              <select
-                value={aiUsageProvider}
-                disabled={!aiUsageInFooter}
-                onChange={(e) => setAiUsageProvider(e.target.value as AiUsageChoice)}
-              >
-                <option value="auto">{t("settings.terminal.aiUsageAuto")}</option>
-                <option value="claude">Claude Code</option>
-                <option value="codex">Codex</option>
-                <option value="agy">Antigravity</option>
-                <option value="opencodeGo">OpenCode Go</option>
-                <option value="off">{t("app.usage.off")}</option>
-              </select>
-            </label>
+            <fieldset className="settings__checks" disabled={!aiUsageInFooter}>
+              <legend>{t("settings.terminal.aiUsageProvider")}</legend>
+              {AI_USAGE_SOURCES.map((source) => (
+                <label key={source} className="check">
+                  <input
+                    type="checkbox"
+                    checked={aiUsageProviders.includes(source)}
+                    onChange={(e) =>
+                      setAiUsageProviders((now) =>
+                        cleanUsageSources(e.target.checked ? [...now, source] : now.filter((s: AiUsageSource) => s !== source)),
+                      )
+                    }
+                  />
+                  <span>{source === "auto" ? t("settings.terminal.aiUsageAuto") : USAGE_NAMES[source]}</span>
+                </label>
+              ))}
+            </fieldset>
             {aiUsageInFooter && <ApiKeyField provider="opencode-go" usage />}
           </div>
 

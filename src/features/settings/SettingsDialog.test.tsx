@@ -427,6 +427,26 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("status").textContent).toMatch(/not a PlexusTerm sessions file/);
   });
 
+  it("ticks the plan usages the bar shows, all by default, and greys them out with the usage off", () => {
+    const { onSave } = setup();
+    fireEvent.click(screen.getByRole("tab", { name: "DEV mode" }));
+    const usages = within(screen.getByRole("group", { name: "Usage shown" }));
+    const boxes = usages.getAllByRole("checkbox") as HTMLInputElement[];
+    expect(boxes.map((box) => [box.labels?.[0]?.textContent, box.checked])).toEqual([
+      ["The CLI running in the terminal", true],
+      ["Claude Code", true],
+      ["Codex", true],
+      ["Antigravity", true],
+      ["OpenCode Go", true],
+    ]);
+    fireEvent.click(usages.getByLabelText("Codex"));
+    fireEvent.click(usages.getByLabelText("Antigravity"));
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ aiUsageProviders: ["auto", "claude", "opencodeGo"] }));
+    fireEvent.click(screen.getByLabelText("Show AI plan usage in the bar under each terminal"));
+    expect(boxes.every((box) => box.matches(":disabled"))).toBe(true);
+  });
+
   it("keeps an OpenCode Go key for the usage apart from the AI one, and hides it with the usage", async () => {
     const { onSave } = setup();
     // With the rest of the bar under the terminal, in DEV mode.

@@ -224,6 +224,7 @@ export const app: Messages<typeof en> = {
     refresh: "지금 새로 고침",
     off: "끄기",
     offTitle: "AI 사용량이 꺼져 있습니다. 다시 표시하려면 클릭하세요",
+    noCli: "이 터미널에서 실행 중인 AI 명령줄 도구가 없습니다. 표시할 사용량을 선택하려면 클릭하세요",
   },
   dev: {
     on: "DEV 모드: 켜짐",
@@ -277,6 +278,8 @@ export const app: Messages<typeof en> = {
     reloadQuestion: "\"{name}\"을(를) 디스크에서 다시 불러올까요? 저장하지 않은 변경 사항은 사라집니다.",
     changedLines: "변경된 줄 표시",
     changedLinesHint: "마지막 커밋(git) 이후 변경된 줄을 VS Code처럼 표시합니다",
+    oldLines: "이전 줄과 새 줄 표시",
+    oldLinesHint: "삭제된 줄을 빨간색으로, 이를 대체한 초록색 줄 위에 표시합니다",
     status: "파일 상태",
     selectAction: "작업 선택",
     reopenWithEncoding: "인코딩하여 다시 열기",

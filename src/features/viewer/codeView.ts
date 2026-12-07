@@ -1,6 +1,7 @@
 import { Annotation, Compartment, EditorState, Prec, RangeSet, StateEffect, StateField, Transaction, type Extension } from "@codemirror/state";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import {
+  Decoration,
   drawSelection,
   EditorView,
   gutter,
@@ -9,12 +10,16 @@ import {
   highlightSpecialChars,
   keymap,
   lineNumbers,
+  ViewPlugin,
+  WidgetType,
+  type DecorationSet,
+  type ViewUpdate,
 } from "@codemirror/view";
 import { HighlightStyle, LanguageDescription, syntaxHighlighting } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
 import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { tags } from "@lezer/highlight";
-import { changedLines, type LineChange } from "./changedLines";
+import { diffHunks, lineChangesOf, type DiffHunk, type LineChange } from "./changedLines";
 
 /**
  * Syntax colours from the window's colour scheme (`--syntax-*`, set from its ANSI palette by
@@ -94,6 +99,32 @@ const theme = EditorView.theme({
   },
   ".cm-change--deleted": { top: "-4px", bottom: "auto" },
   ".cm-change--deletedBelow": { top: "auto", bottom: "-4px" },
+  // VS Code's inline diff: the removed lines on red above the lines on green that replace them.
+  ".cm-removed": {
+    backgroundColor: "color-mix(in srgb, var(--git-deleted, #c74e39) 22%, transparent)",
+    color: "color-mix(in srgb, var(--text) 80%, transparent)",
+    userSelect: "none",
+  },
+  ".cm-removed__line": { padding: "0 2px 0 6px", minHeight: "1.5em", whiteSpace: "pre-wrap", wordBreak: "break-word" },
+  ".cm-line.cm-line--new": { backgroundColor: "color-mix(in srgb, var(--git-added, #81b88b) 18%, transparent)" },
+  // Where the changes are in the whole file, on a strip at the right (VS Code's overview ruler).
+  "&.cm-has-overview .cm-scroller": { marginRight: "12px" },
+  ".cm-overview": {
+    position: "absolute",
+    top: "0",
+    right: "0",
+    bottom: "0",
+    width: "12px",
+    zIndex: "3",
+    borderLeft: "1px solid var(--border)",
+    backgroundColor: "color-mix(in srgb, var(--text) 4%, transparent)",
+  },
+  ".cm-overview__mark": { position: "absolute", left: "2px", right: "2px", minHeight: "3px", borderRadius: "1px", cursor: "pointer" },
+  ".cm-overview__mark[data-kind=added]": { backgroundColor: "var(--git-added, #81b88b)" },
+  ".cm-overview__mark[data-kind=modified]": { backgroundColor: "#1b81a8" },
+  ".cm-overview__mark[data-kind=deleted], .cm-overview__mark[data-kind=deletedBelow]": {
+    backgroundColor: "var(--git-deleted, #c74e39)",
+  },
 });
 
 /** A bar in the changes gutter, coloured as VS Code colours added, modified and deleted lines. */
@@ -120,39 +151,159 @@ const MARKERS = {
 
 /** The file's text in its last commit, or null to mark no changed lines. */
 const setCommitted = StateEffect.define<string | null>();
+/** Whether the old lines (on red) and the new ones (on green) show in the text, besides the gutter. */
+const setOldLines = StateEffect.define<boolean>();
 
 interface Changes {
   committed: string | null;
+  oldLines: boolean;
+  /** The changed lines, in order (the gutter's and the overview's marks). */
+  lines: LineChange[];
   marks: RangeSet<GutterMarker>;
+  /** The removed lines and the new lines' backgrounds. */
+  inline: DecorationSet;
 }
 
-function changeMarks(committed: string | null, state: EditorState): RangeSet<GutterMarker> {
-  if (committed === null) return RangeSet.empty;
-  const ranges = changedLines(committed, fileText(state))
-    .filter((change) => change.line <= state.doc.lines)
-    .map((change) => MARKERS[change.kind].range(state.doc.line(change.line).from));
-  return RangeSet.of(ranges, true);
+/** Removed lines of the last commit, shown above the line they were before; not part of the text. */
+class RemovedLines extends WidgetType {
+  constructor(readonly lines: readonly string[]) {
+    super();
+  }
+  eq(other: RemovedLines) {
+    return other.lines.length === this.lines.length && other.lines.every((line, i) => line === this.lines[i]);
+  }
+  toDOM() {
+    const block = document.createElement("div");
+    block.className = "cm-removed";
+    for (const line of this.lines) {
+      const row = document.createElement("div");
+      row.className = "cm-removed__line";
+      row.textContent = line;
+      block.append(row);
+    }
+    return block;
+  }
+}
+
+const NEW_LINE = Decoration.line({ class: "cm-line--new" });
+
+function inlineDiff(hunks: readonly DiffHunk[], state: EditorState): DecorationSet {
+  const ranges = [];
+  for (const { at, removed, inserted } of hunks) {
+    if (removed.length > 0) {
+      const widget = new RemovedLines(removed);
+      ranges.push(
+        at < state.doc.lines
+          ? Decoration.widget({ widget, block: true, side: -1 }).range(state.doc.line(at + 1).from)
+          : Decoration.widget({ widget, block: true, side: 1 }).range(state.doc.length),
+      );
+    }
+    for (let i = 0; i < inserted && at + i < state.doc.lines; i++) ranges.push(NEW_LINE.range(state.doc.line(at + i + 1).from));
+  }
+  return Decoration.set(ranges, true);
+}
+
+function changesOf(committed: string | null, oldLines: boolean, state: EditorState): Changes {
+  if (committed === null) return { committed, oldLines, lines: [], marks: RangeSet.empty, inline: Decoration.none };
+  const hunks = diffHunks(committed, fileText(state));
+  const lines = lineChangesOf(hunks, state.doc.lines).filter((change) => change.line <= state.doc.lines);
+  const marks = RangeSet.of(lines.map((change) => MARKERS[change.kind].range(state.doc.line(change.line).from)), true);
+  return { committed, oldLines, lines, marks, inline: inlineDiff(hunks, state) };
 }
 
 /** The lines that differ from the last commit, marked again after every change of the text. */
 const changes = StateField.define<Changes>({
-  create: () => ({ committed: null, marks: RangeSet.empty }),
+  create: () => ({ committed: null, oldLines: true, lines: [], marks: RangeSet.empty, inline: Decoration.none }),
   update(value, tr) {
-    let committed = value.committed;
-    for (const effect of tr.effects) if (effect.is(setCommitted)) committed = effect.value;
-    if (committed === value.committed && !tr.docChanged) return value;
-    return { committed, marks: changeMarks(committed, tr.state) };
+    let { committed, oldLines } = value;
+    for (const effect of tr.effects) {
+      if (effect.is(setCommitted)) committed = effect.value;
+      if (effect.is(setOldLines)) oldLines = effect.value;
+    }
+    if (committed === value.committed && !tr.docChanged) return oldLines === value.oldLines ? value : { ...value, oldLines };
+    return changesOf(committed, oldLines, tr.state);
   },
+  provide: (field) => EditorView.decorations.from(field, (value) => (value.oldLines ? value.inline : Decoration.none)),
 });
+
+/** A strip at the right of the view with a mark where each run of changed lines is; a click on one goes there. */
+const overview = ViewPlugin.fromClass(
+  class {
+    strip: HTMLElement | null = null;
+    constructor(readonly view: EditorView) {
+      this.draw();
+    }
+    update(update: ViewUpdate) {
+      if (update.docChanged || update.geometryChanged || update.startState.field(changes) !== update.state.field(changes)) this.draw();
+    }
+    draw() {
+      const { view } = this;
+      const { lines } = view.state.field(changes);
+      if (lines.length === 0) return this.destroy();
+      if (!this.strip) {
+        this.strip = document.createElement("div");
+        this.strip.className = "cm-overview";
+        this.strip.setAttribute("aria-hidden", "true");
+        view.dom.append(this.strip);
+        view.dom.classList.add("cm-has-overview");
+      }
+      // A run of lines of one kind is one mark.
+      const runs: { kind: LineChange["kind"]; first: number; last: number }[] = [];
+      for (const { line, kind } of lines) {
+        const run = runs[runs.length - 1];
+        if (run && run.kind === kind && run.last === line - 1) run.last = line;
+        else runs.push({ kind, first: line, last: line });
+      }
+      const doc = view.state.doc;
+      const height = view.contentHeight;
+      // Where a line is along the file: by its height when laid out, else by its number.
+      const at = (line: number, end: boolean) => {
+        if (height > 0) {
+          const block = view.lineBlockAt(doc.line(line).from);
+          return ((end ? block.bottom : block.top) / height) * 100;
+        }
+        return ((end ? line : line - 1) / doc.lines) * 100;
+      };
+      this.strip.replaceChildren(
+        ...runs.map(({ kind, first, last }) => {
+          const mark = document.createElement("div");
+          mark.className = "cm-overview__mark";
+          mark.dataset.kind = kind;
+          const top = at(first, false);
+          mark.style.top = `${top}%`;
+          mark.style.height = `${Math.max(0, at(last, true) - top)}%`;
+          mark.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            const pos = doc.line(Math.min(first, view.state.doc.lines)).from;
+            view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "center" }) });
+            view.focus();
+          });
+          return mark;
+        }),
+      );
+    }
+    destroy() {
+      this.strip?.remove();
+      this.strip = null;
+      this.view.dom.classList.remove("cm-has-overview");
+    }
+  },
+);
 
 const changesGutter: Extension = [
   changes,
   gutter({ class: "cm-changes", markers: (view) => view.state.field(changes).marks }),
+  overview,
 ];
 
 /** Marks the lines that differ from `committed` (the file's text in its last commit); null marks none. */
 export function showChanges(view: EditorView, committed: string | null) {
   if (view.state.field(changes).committed !== committed) view.dispatch({ effects: setCommitted.of(committed) });
+}
+
+/** Shows the removed lines and the new lines' backgrounds in the text (true), or only the gutter's marks. */
+export function showOldLines(view: EditorView, show: boolean) {
+  if (view.state.field(changes).oldLines !== show) view.dispatch({ effects: setOldLines.of(show) });
 }
 
 /** The changed lines the view marks, for tests. */

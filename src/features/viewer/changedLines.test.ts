@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changedLines } from "./changedLines";
+import { changedLines, diffHunks } from "./changedLines";
 
 const text = (...lines: string[]) => lines.join("\n");
 
@@ -54,5 +54,21 @@ describe("changedLines (the viewer's gutter against the last commit)", () => {
     const marks = changedLines(before.join("\n"), after.join("\n"));
     expect(marks[0]).toEqual({ line: 1, kind: "modified" });
     expect(marks.every((mark) => mark.kind === "modified")).toBe(true);
+  });
+});
+
+describe("diffHunks (the lines shown in place of the old ones)", () => {
+  it("gives each run of changes its removed lines and how many lines replace them", () => {
+    expect(diffHunks(text("a", "b", "c", "d"), text("a", "B", "c", "x", "y", "d"))).toEqual([
+      { at: 1, removed: ["b"], inserted: 1 },
+      { at: 3, removed: [], inserted: 2 },
+    ]);
+  });
+
+  it("places removed lines before the line after them, or past the last line at the end", () => {
+    expect(diffHunks(text("a", "b", "c"), text("a", "c"))).toEqual([{ at: 1, removed: ["b"], inserted: 0 }]);
+    expect(diffHunks(text("a", "b", "c"), text("a"))).toEqual([{ at: 1, removed: ["b", "c"], inserted: 0 }]);
+    expect(diffHunks(text("a", "b"), "")).toEqual([{ at: 0, removed: ["a", "b"], inserted: 0 }]);
+    expect(diffHunks("a\r\nb\r\n", "a\nb\n")).toEqual([]);
   });
 });

@@ -129,6 +129,20 @@ describe("tabs.json", () => {
     expect(parseTabsDocument(JSON.stringify(bad))!.tabs.map((t) => t.group ?? null)).toEqual([null, { name: "x" }]);
   });
 
+  it("remembers a group folded in the DEV column, and only a real true", () => {
+    let state = tabsReducer(initialTabs, { type: "open", target: local });
+    state = tabsReducer(state, { type: "open", target: local });
+    state = tabsReducer(state, { type: "setGroup", key: state.tabs[0].key, name: "proyecto1" });
+    state = tabsReducer(state, { type: "setGroupCollapsed", name: "proyecto1", collapsed: true });
+    const doc = parseTabsDocument(serializeTabs(snapshotTabs(inputOf(state))))!;
+    expect(doc.tabs[0].group).toEqual({ name: "proyecto1", collapsed: true });
+    const plan = planRestore(doc, [local, local], { nextSeq: 1, nextPaneSeq: 1 });
+    expect(plan.tabs[0].group).toEqual({ name: "proyecto1", collapsed: true });
+    const odd = JSON.parse(serializeTabs(snapshotTabs(inputOf(state))));
+    odd.tabs[0].group.collapsed = "yes";
+    expect(parseTabsDocument(JSON.stringify(odd))!.tabs[0].group).toEqual({ name: "proyecto1" });
+  });
+
   it("gives each restored pane the screen saved for it, by its new id", () => {
     let state = tabsReducer(initialTabs, { type: "open", target: local });
     state = tabsReducer(state, { type: "split", key: state.tabs[0].key, direction: "row" });

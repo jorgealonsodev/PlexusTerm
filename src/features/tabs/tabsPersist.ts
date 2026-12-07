@@ -233,12 +233,19 @@ function parseLayout(value: unknown, depth = 0): PaneLayout | null {
   return { kind: "split", id: isFilled(value.id) ? value.id : "split", direction: value.direction, ratio: clampRatio(value.ratio), a, b };
 }
 
-/** A group as it is saved: a usable name, and a colour only when it is #rrggbb; null without a name. */
+/**
+ * A group as it is saved: a usable name, a colour only when it is #rrggbb, and folded only when
+ * `collapsed` is true; null without a name.
+ */
 function readGroup(value: unknown): TabGroup | null {
   if (!isObject(value) || !isText(value.name)) return null;
   const name = cleanGroupName(value.name);
   if (!name) return null;
-  return isText(value.color) && COLOR.test(value.color) ? { name, color: value.color } : { name };
+  return {
+    name,
+    ...(isText(value.color) && COLOR.test(value.color) ? { color: value.color } : {}),
+    ...(value.collapsed === true ? { collapsed: true } : {}),
+  };
 }
 
 function parseTab(value: unknown): SavedTab | null {

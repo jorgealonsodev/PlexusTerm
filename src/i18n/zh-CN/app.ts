@@ -224,6 +224,7 @@ export const app: Messages<typeof en> = {
     refresh: "立即刷新",
     off: "关闭",
     offTitle: "AI 用量已关闭。点击重新显示",
+    noCli: "此终端中没有运行 AI 命令行工具。点击选择要显示的用量",
   },
   dev: {
     on: "DEV 模式：开",
@@ -277,6 +278,8 @@ export const app: Messages<typeof en> = {
     reloadQuestion: "从磁盘重新加载“{name}”？未保存的更改将会丢失。",
     changedLines: "显示已更改的行",
     changedLinesHint: "像 VS Code 一样标记自上次提交 (git) 以来更改的行",
+    oldLines: "显示旧行和新行",
+    oldLinesHint: "以红色在替换它们的行（绿色）上方显示已删除的行",
     status: "文件状态",
     selectAction: "选择操作",
     reopenWithEncoding: "通过编码重新打开",

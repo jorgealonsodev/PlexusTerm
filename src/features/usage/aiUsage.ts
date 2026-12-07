@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { AiUsageChoice } from "../settings/settings";
+import type { AiUsageSource } from "../settings/settings";
 
 /** The AI plans whose usage PlexusTerm can read (plain opencode only keeps a cost total). */
 export type UsageProvider = "claude" | "codex" | "agy" | "opencodeGo";
 export const USAGE_PROVIDERS: UsageProvider[] = ["claude", "codex", "agy", "opencodeGo"];
+/** Each plan's name, the same in every language. */
+export const USAGE_PROVIDER_NAMES: Record<UsageProvider, string> = { claude: "Claude Code", codex: "Codex", agy: "Antigravity", opencodeGo: "OpenCode Go" };
 
 export type WindowKind = "fiveHour" | "weekly" | "monthly";
 
@@ -35,13 +37,20 @@ export interface UsageState {
  */
 export const USAGE_REFRESH_MS = 60_000;
 
-/** Whose usage a terminal's bar shows: the chosen provider, or the CLI running in it. */
-export function providerFor(choice: AiUsageChoice, cli: string | null): UsageProvider | null {
-  if (choice === "off") return null;
-  if (choice !== "auto") return choice;
+/** The plan whose usage the CLI `cli` spends, or null. */
+function providerOfCli(cli: string | null): UsageProvider | null {
   if (cli === "claude" || cli === "codex" || cli === "agy") return cli;
   if (cli === "opencode") return "opencodeGo";
   return null;
+}
+
+/**
+ * Whose usages a terminal's bar shows: every ticked provider, and with `auto` the one of the CLI
+ * running in it; each once, in the order of USAGE_PROVIDERS.
+ */
+export function providersFor(sources: readonly AiUsageSource[], cli: string | null): UsageProvider[] {
+  const auto = sources.includes("auto") ? providerOfCli(cli) : null;
+  return USAGE_PROVIDERS.filter((provider) => provider === auto || sources.includes(provider));
 }
 
 const COMMANDS: Record<UsageProvider, string> = {

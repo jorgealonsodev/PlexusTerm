@@ -74,6 +74,14 @@ describe("tab groups in the reducer", () => {
     expect(state.tabs.map((t) => t.group?.color ?? null)).toEqual(["#27ae60", "#27ae60", null]);
   });
 
+  it("folds and unfolds a group in the DEV column, on every tab of it", () => {
+    const folded = tabsReducer(withTabs(["a", "a", null]), { type: "setGroupCollapsed", name: "A", collapsed: true });
+    expect(folded.tabs.map((t) => t.group?.collapsed ?? null)).toEqual([true, true, null]);
+    const unfolded = tabsReducer(folded, { type: "setGroupCollapsed", name: "a", collapsed: false });
+    expect(unfolded.tabs.map((t) => t.group ?? null)).toEqual([{ name: "a", color: "#2e86de" }, { name: "a", color: "#2e86de" }, null]);
+    expect(tabsReducer(unfolded, { type: "setGroupCollapsed", name: "a", collapsed: false })).toBe(unfolded);
+  });
+
   it("ungroups every tab of a group, keeping their places", () => {
     const state = tabsReducer(withTabs([null, "a", "a"]), { type: "ungroup", name: "a" });
     expect(order(state)).toEqual(["tab-1", "tab-2", "tab-3"]);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EXAMPLE_RULE } from "../terminal/highlightRules";
 import { DEFAULT_DEV_COMMANDS } from "../devmode/devMode";
-import { stepTabColumnFontSize, cleanShareUrl, CURSOR_SHAPES, DEFAULT_FONT_FAMILY, DEFAULT_SETTINGS, focusBorderCss, FONT_WEIGHTS,
+import { type AiUsageSource, stepTabColumnFontSize, cleanShareUrl, CURSOR_SHAPES, DEFAULT_FONT_FAMILY, DEFAULT_SETTINGS, focusBorderCss, FONT_WEIGHTS,
   FILE_LIST_REFRESH_SECONDS, LINE_HEIGHTS, parseSettings, serializeSettings, stepChatFontSize, stepFontSize } from "./settings";
 
 describe("parseSettings", () => {
@@ -99,6 +99,7 @@ describe("parseSettings", () => {
       viewerTabs: true,
       viewerPosition: "left" as const,
       viewerChangedLines: true,
+      viewerOldLines: true,
       fontWeight: 400,
       lineHeight: 1,
       cursorShape: "bar" as const,
@@ -121,7 +122,7 @@ describe("parseSettings", () => {
       devFolderInFooter: true,
       devResumeAgents: true,
       aiUsageInFooter: true,
-      aiUsageProvider: "off" as const,
+      aiUsageProviders: ["auto", "claude", "codex", "agy", "opencodeGo"] as AiUsageSource[],
       shareRelayUrl: "",
       shareViewerOrigin: "",
       shareViewNeedsApproval: true,
@@ -184,11 +185,31 @@ describe("parseSettings", () => {
     expect(parseSettings("{}").devResumeAgents).toBe(true);
     expect(parseSettings(JSON.stringify({ devResumeAgents: false })).devResumeAgents).toBe(false);
     expect(parseSettings(JSON.stringify({ aiUsageInFooter: false })).aiUsageInFooter).toBe(false);
-    expect(parseSettings(JSON.stringify({ aiUsageProvider: "opencodeGo" })).aiUsageProvider).toBe("opencodeGo");
-    expect(parseSettings(JSON.stringify({ aiUsageProvider: "agy" })).aiUsageProvider).toBe("agy");
-    expect(parseSettings(JSON.stringify({ aiUsageProvider: "opencode" })).aiUsageProvider).toBe("off");
-    expect(parseSettings(JSON.stringify({ aiUsageProvider: "auto" })).aiUsageProvider).toBe("auto");
-    expect(parseSettings(JSON.stringify({ aiUsageProvider: "off" })).aiUsageProvider).toBe("off");
+  });
+
+  it("reads which plan usages the bar shows: every one by default, in a fixed order, unknown ones dropped", () => {
+    const of = (value: object) => parseSettings(JSON.stringify(value)).aiUsageProviders;
+    expect(of({})).toEqual(["auto", "claude", "codex", "agy", "opencodeGo"]);
+    expect(of({ aiUsageProviders: ["opencodeGo", "claude", "claude", "opencode", 3] })).toEqual(["claude", "opencodeGo"]);
+    // All unticked: no usage, and the bar keeps its "off" icon.
+    expect(of({ aiUsageProviders: [] })).toEqual([]);
+    expect(of({ aiUsageProviders: "claude" })).toEqual(["auto", "claude", "codex", "agy", "opencodeGo"]);
+  });
+
+  it("shows the old and new lines of the viewer's changes unless turned off", () => {
+    expect(parseSettings("{}").viewerOldLines).toBe(true);
+    expect(parseSettings(JSON.stringify({ viewerOldLines: false })).viewerOldLines).toBe(false);
+    expect(parseSettings(JSON.stringify({ viewerOldLines: "no" })).viewerOldLines).toBe(true);
+  });
+
+  it("keeps the one usage chosen before several could be shown", () => {
+    const of = (aiUsageProvider: unknown) => parseSettings(JSON.stringify({ aiUsageProvider })).aiUsageProviders;
+    expect(of("codex")).toEqual(["codex"]);
+    expect(of("auto")).toEqual(["auto"]);
+    // "off" was also the old default, so it cannot tell a choice: every usage shows, as for a new user.
+    expect(of("off")).toEqual(["auto", "claude", "codex", "agy", "opencodeGo"]);
+    expect(of("opencode")).toEqual(["auto", "claude", "codex", "agy", "opencodeGo"]);
+    expect(parseSettings(JSON.stringify({ aiUsageProvider: "codex", aiUsageProviders: ["agy"] })).aiUsageProviders).toEqual(["agy"]);
   });
 
   it("reads where the file viewer opens, the left when unknown", () => {
@@ -266,6 +287,7 @@ describe("parseSettings", () => {
       viewerTabs: true,
       viewerPosition: "left" as const,
       viewerChangedLines: true,
+      viewerOldLines: true,
       fontWeight: 400,
       lineHeight: 1,
       cursorShape: "bar" as const,
@@ -288,7 +310,7 @@ describe("parseSettings", () => {
       devFolderInFooter: true,
       devResumeAgents: true,
       aiUsageInFooter: true,
-      aiUsageProvider: "off" as const,
+      aiUsageProviders: ["auto", "claude", "codex", "agy", "opencodeGo"] as AiUsageSource[],
       shareRelayUrl: "",
       shareViewerOrigin: "",
       shareViewNeedsApproval: true,
@@ -516,6 +538,7 @@ describe("serializeSettings", () => {
       viewerTabs: false,
       viewerPosition: "left" as const,
       viewerChangedLines: false,
+      viewerOldLines: false,
       fontWeight: 500,
       lineHeight: 1,
       cursorShape: "bar" as const,
@@ -538,7 +561,7 @@ describe("serializeSettings", () => {
       devFolderInFooter: false,
       devResumeAgents: false,
       aiUsageInFooter: false,
-      aiUsageProvider: "codex" as const,
+      aiUsageProviders: ["codex"] as AiUsageSource[],
       shareRelayUrl: "wss://relay.example.com",
       shareViewerOrigin: "https://view.example.com",
       shareViewNeedsApproval: false,

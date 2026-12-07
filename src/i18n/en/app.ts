@@ -225,6 +225,7 @@ export const app = {
     refresh: "Refresh now",
     off: "Off",
     offTitle: "AI usage is off. Click to show it again",
+    noCli: "No AI command-line tool runs in this terminal. Click to choose which usages to show",
   },
   dev: {
     on: "DEV mode: on",
@@ -279,6 +280,8 @@ export const app = {
     reloadQuestion: "Reload \"{name}\" from disk? Your unsaved changes will be lost.",
     changedLines: "Show changed lines",
     changedLinesHint: "Mark the lines changed since the last commit (git), as VS Code does",
+    oldLines: "Show old and new lines",
+    oldLinesHint: "Show the removed lines on red above the lines that replace them, on green",
     status: "File status",
     selectAction: "Select an action",
     reopenWithEncoding: "Reopen with encoding",

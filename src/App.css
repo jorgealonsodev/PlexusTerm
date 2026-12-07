@@ -1473,6 +1473,26 @@ body.is-moving-tab {
   padding: 0;
 }
 
+/* The path bar's and the toolbar's buttons are bare icons: no box until the pointer is on one. */
+.sftp__pathbar .btn,
+.sftp__toolbar .btn {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.sftp__pathbar .btn:hover:not(:disabled),
+.sftp__toolbar .btn:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.sftp__pathbar .btn:focus-visible,
+.sftp__toolbar .btn:focus-visible {
+  outline: 1px solid var(--accent);
+}
+
 .sftp__path {
   flex: 1;
   min-width: 0;
@@ -3981,6 +4001,36 @@ body.is-dragging-path {
   white-space: nowrap;
 }
 
+/* In the DEV column a group's name folds and unfolds its tabs. */
+.tab-group--toggle {
+  gap: 4px;
+  cursor: pointer;
+}
+
+.tab-group--toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tab-group__chevron {
+  flex: none;
+}
+
+/* A folded group holding the tab on screen: outlined, as the active row is highlighted. */
+.tab-group--active {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+/* How many tabs a folded group holds, after its name. */
+.tab-group__count {
+  flex: none;
+  margin-inline-start: auto;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 25%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
 .tab-group.tab-group--drop {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -4712,4 +4762,44 @@ body.is-dragging-toolbar-item {
 .viewer-files__page > * {
   flex: 1 1 auto;
   min-height: 0;
+}
+
+/* Settings: a titled list of checkboxes (the plan usages the bar shows). */
+.settings__checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.settings__checks legend {
+  margin-bottom: 4px;
+  padding: 0;
+}
+
+.settings__checks:disabled {
+  opacity: 0.55;
+}
+
+/* Several plan usages sit together at the right of the bar, one after another. */
+.usage-footer + .usage-footer {
+  margin-inline-start: 2px;
+}
+
+/*
+ * The selected row of DEV mode's column, whatever colour its tab or group gives it: a tint and an
+ * outline of the accent colour, so it stands out among coloured and grouped rows.
+ */
+.tabbar--column .tab--row.tab--active,
+.tabbar--column .tab--row.tab--active.tab--coloured,
+.tabbar--column .tab--row.tab--active.tab--grouped.tab--coloured {
+  color: var(--text);
+  background-color: color-mix(in srgb, var(--accent) 24%, var(--bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 75%, transparent);
+}
+
+.tabbar--column .tab--row.tab--active .tab__title {
+  font-weight: 600;
 }

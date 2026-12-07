@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { UsageFooter } from "./UsageFooter";
-import { providerFor, resetUsageCache, type Usage } from "./aiUsage";
+import { providersFor, resetUsageCache, type Usage } from "./aiUsage";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const mockedInvoke = vi.mocked(invoke);
@@ -21,20 +21,22 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-describe("providerFor", () => {
+describe("providersFor", () => {
   it("follows the CLI running in the terminal on Auto", () => {
-    expect(providerFor("auto", "claude")).toBe("claude");
-    expect(providerFor("auto", "codex")).toBe("codex");
-    expect(providerFor("auto", "opencode")).toBe("opencodeGo");
-    expect(providerFor("auto", "agy")).toBe("agy");
-    expect(providerFor("auto", "pi")).toBeNull();
-    expect(providerFor("auto", null)).toBeNull();
+    expect(providersFor(["auto"], "claude")).toEqual(["claude"]);
+    expect(providersFor(["auto"], "codex")).toEqual(["codex"]);
+    expect(providersFor(["auto"], "opencode")).toEqual(["opencodeGo"]);
+    expect(providersFor(["auto"], "agy")).toEqual(["agy"]);
+    expect(providersFor(["auto"], "pi")).toEqual([]);
+    expect(providersFor(["auto"], null)).toEqual([]);
   });
 
-  it("shows the chosen provider whatever runs in the terminal", () => {
-    expect(providerFor("codex", null)).toBe("codex");
-    expect(providerFor("opencodeGo", "claude")).toBe("opencodeGo");
-    expect(providerFor("off", "claude")).toBeNull();
+  it("shows every ticked provider whatever runs in the terminal, each once, in a fixed order", () => {
+    expect(providersFor(["codex"], null)).toEqual(["codex"]);
+    expect(providersFor(["opencodeGo", "claude"], "codex")).toEqual(["claude", "opencodeGo"]);
+    expect(providersFor(["auto", "claude", "agy"], "claude")).toEqual(["claude", "agy"]);
+    expect(providersFor(["auto", "agy"], "codex")).toEqual(["codex", "agy"]);
+    expect(providersFor([], "claude")).toEqual([]);
   });
 });
 
@@ -43,8 +45,8 @@ describe("UsageFooter", () => {
     mockedInvoke.mockImplementation(async (command: string) => (command === "usage_codex" ? CODEX : null));
     render(
       <>
-        <UsageFooter provider="codex" choice="auto" active onChoose={vi.fn()} />
-        <UsageFooter provider="codex" choice="auto" active onChoose={vi.fn()} />
+        <UsageFooter providers={["codex"]} sources={["auto"]} active onChange={vi.fn()} />
+        <UsageFooter providers={["codex"]} sources={["auto"]} active onChange={vi.fn()} />
       </>,
     );
     expect(await screen.findAllByText("5h 3%")).toHaveLength(2);
@@ -57,7 +59,7 @@ describe("UsageFooter", () => {
     vi.useFakeTimers({ shouldAdvanceTime: true, now: 1_792_690_000_000 });
     try {
       mockedInvoke.mockImplementation(async (command: string) => (command === "usage_codex" ? CODEX : null));
-      render(<UsageFooter provider="codex" choice="auto" active onChoose={vi.fn()} />);
+      render(<UsageFooter providers={["codex"]} sources={["auto"]} active onChange={vi.fn()} />);
       const button = await screen.findByRole("button");
       await screen.findByText("5h 3%");
       expect(button.title).toBe("");
@@ -88,7 +90,7 @@ describe("UsageFooter", () => {
       ],
     };
     mockedInvoke.mockImplementation(async (command: string) => (command === "usage_agy" ? agy : null));
-    render(<UsageFooter provider="agy" choice="auto" active onChoose={vi.fn()} />);
+    render(<UsageFooter providers={["agy"]} sources={["auto"]} active onChange={vi.fn()} />);
     expect(await screen.findByText("5h 90%")).toBeTruthy();
     expect(screen.getByText("7d 25%")).toBeTruthy();
     expect(screen.queryByText("5h 0%")).toBeNull();
@@ -99,7 +101,7 @@ describe("UsageFooter", () => {
   });
 
   it("is not read while the bar is off screen", () => {
-    render(<UsageFooter provider="codex" choice="auto" active={false} onChoose={vi.fn()} />);
+    render(<UsageFooter providers={["codex"]} sources={["auto"]} active={false} onChange={vi.fn()} />);
     expect(mockedInvoke).not.toHaveBeenCalled();
   });
 
@@ -108,37 +110,71 @@ describe("UsageFooter", () => {
       if (command === "ai_opencode_go_usage") throw { kind: "noKey", message: "No OpenCode Go API key is saved." };
       return null;
     });
-    render(<UsageFooter provider="opencodeGo" choice="auto" active onChoose={vi.fn()} />);
+    render(<UsageFooter providers={["opencodeGo"]} sources={["auto"]} active onChange={vi.fn()} />);
     await waitFor(() => expect(screen.getByRole("button").getAttribute("aria-label")).toContain("No OpenCode Go API key is saved."));
     fireEvent.mouseEnter(screen.getByRole("button"));
     expect((await screen.findByRole("tooltip")).textContent).toContain("No OpenCode Go API key is saved.");
   });
 
-  it("chooses whose usage to show from its menu", async () => {
+  it("shows one usage after another, each with its icon and its own card", async () => {
+    const claude: Usage = { windows: [{ kind: "fiveHour", percent: 40, resetsAt: null, limited: false, group: null }] };
+    mockedInvoke.mockImplementation(async (command: string) => (command === "usage_codex" ? CODEX : command === "usage_claude" ? claude : null));
+    render(<UsageFooter providers={["claude", "codex"]} sources={["claude", "codex"]} active onChange={vi.fn()} />);
+    expect(await screen.findByText("5h 40%")).toBeTruthy();
+    expect(await screen.findByText("5h 3%")).toBeTruthy();
+    const buttons = screen.getAllByRole("button");
+    expect(buttons.map((b) => b.getAttribute("aria-label")?.split(".")[0])).toEqual(["Claude Code plan usage", "Codex plan usage"]);
+    expect(buttons[0].querySelector(".cli-icon--claude")).not.toBeNull();
+    fireEvent.mouseEnter(buttons[1]);
+    expect((await screen.findByRole("tooltip")).textContent).toContain("Codex plan usage");
+  });
+
+  it("ticks and unticks the usages to show from its menu, which stays open", async () => {
     mockedInvoke.mockImplementation(async (command: string) => (command === "usage_codex" ? CODEX : null));
-    const onChoose = vi.fn();
-    render(<UsageFooter provider="codex" choice="auto" active onChoose={onChoose} />);
+    const onChange = vi.fn();
+    const { rerender } = render(<UsageFooter providers={["codex"]} sources={["auto", "codex"]} active onChange={onChange} />);
     fireEvent.click(screen.getByRole("button"));
     const items = await screen.findAllByRole("menuitem");
     expect(items.map((item) => item.textContent)).toEqual([
       "✓ Auto (the CLI running in the terminal)",
       "Claude Code",
-      "Codex",
+      "✓ Codex",
       "Antigravity",
       "OpenCode Go",
-      "Off",
       "Refresh now",
     ]);
     fireEvent.click(screen.getByRole("menuitem", { name: "OpenCode Go" }));
-    expect(onChoose).toHaveBeenCalledWith("opencodeGo");
-    fireEvent.click(screen.getByRole("button"));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Off" }));
-    expect(onChoose).toHaveBeenLastCalledWith("off");
+    expect(onChange).toHaveBeenLastCalledWith(["auto", "codex", "opencodeGo"]);
+    rerender(<UsageFooter providers={["codex", "opencodeGo"]} sources={["auto", "codex", "opencodeGo"]} active onChange={onChange} />);
+    // Still open, with the new tick, to change another one.
+    fireEvent.click(screen.getByRole("menuitem", { name: "✓ Auto (the CLI running in the terminal)" }));
+    expect(onChange).toHaveBeenLastCalledWith(["codex", "opencodeGo"]);
   });
 
-  it("turned off, keeps an off icon that reads nothing and whose menu turns it on again", async () => {
-    const onChoose = vi.fn();
-    render(<UsageFooter provider={null} choice="off" active onChoose={onChoose} />);
+  it("refreshes every usage shown with Refresh now", async () => {
+    mockedInvoke.mockImplementation(async () => CODEX);
+    render(<UsageFooter providers={["claude", "codex"]} sources={["claude", "codex"]} active onChange={vi.fn()} />);
+    await screen.findAllByText("5h 3%");
+    mockedInvoke.mockClear();
+    fireEvent.click(screen.getAllByRole("button")[0]);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Refresh now" }));
+    await waitFor(() => expect(mockedInvoke.mock.calls.map(([command]) => command).sort()).toEqual(["usage_claude", "usage_codex"]));
+  });
+
+  it("on Auto with no AI CLI in the terminal, keeps an icon whose menu ticks more usages", async () => {
+    const onChange = vi.fn();
+    render(<UsageFooter providers={[]} sources={["auto"]} active onChange={onChange} />);
+    const button = screen.getByRole("button", { name: "No AI command-line tool runs in this terminal. Click to choose which usages to show" });
+    expect(button.className).not.toContain("usage-footer--off");
+    expect(mockedInvoke).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Codex" }));
+    expect(onChange).toHaveBeenCalledWith(["auto", "codex"]);
+  });
+
+  it("with nothing ticked, keeps an off icon that reads nothing and whose menu ticks one again", async () => {
+    const onChange = vi.fn();
+    render(<UsageFooter providers={[]} sources={[]} active onChange={onChange} />);
     const button = screen.getByRole("button", { name: "AI usage is off. Click to show it again" });
     expect(button.className).toContain("usage-footer--off");
     expect(screen.queryByText(/5h/)).toBeNull();
@@ -151,9 +187,8 @@ describe("UsageFooter", () => {
       "Codex",
       "Antigravity",
       "OpenCode Go",
-      "✓ Off",
     ]);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Auto (the CLI running in the terminal)" }));
-    expect(onChoose).toHaveBeenCalledWith("auto");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Claude Code" }));
+    expect(onChange).toHaveBeenCalledWith(["claude"]);
   });
 });

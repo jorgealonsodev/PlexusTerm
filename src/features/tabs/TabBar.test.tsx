@@ -591,6 +591,39 @@ describe("tab groups", () => {
   const blue = { name: "proyecto1", color: "#2e86de" };
   const grouped = [tab("t1", "one"), { ...tab("t2", "two"), group: blue }, { ...tab("t3", "three"), group: blue }];
   const noop = () => {};
+  const folded = [grouped[0], ...grouped.slice(1).map((t) => ({ ...t, group: { ...blue, collapsed: true } }))];
+
+  it("folds a group in the DEV column with a click on its name: its tabs hide, the name counts them", () => {
+    const toggled: string[] = [];
+    const agents = new Map([["t3", "blocked" as const]]);
+    render(<TabBar tabs={folded} activeKey="t1" column agents={agents} onToggleGroup={(name) => toggled.push(name)} onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(screen.getAllByRole("tab").map((row) => row.dataset.tabKey)).toEqual(["t1"]);
+    const name = screen.getByRole("button", { name: "Group: proyecto1" });
+    expect(name.getAttribute("aria-expanded")).toBe("false");
+    expect(name.querySelector(".tab-group__count")?.textContent).toBe("2");
+    // A folded group still says what its agents need.
+    expect(within(name).getByRole("img", { name: "Waiting for you" })).toBeTruthy();
+    fireEvent.click(name);
+    expect(toggled).toEqual(["proyecto1"]);
+  });
+
+  it("hides the active tab of a folded group too, its name marked as holding it", () => {
+    render(<TabBar tabs={folded} activeKey="t3" column onToggleGroup={noop} onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(screen.getAllByRole("tab").map((row) => row.dataset.tabKey)).toEqual(["t1"]);
+    expect(screen.getByRole("button", { name: "Group: proyecto1" }).classList.contains("tab-group--active")).toBe(true);
+    cleanup();
+    render(<TabBar tabs={folded} activeKey="t1" column onToggleGroup={noop} onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(screen.getByRole("button", { name: "Group: proyecto1" }).classList.contains("tab-group--active")).toBe(false);
+  });
+
+  it("shows every tab of an unfolded group, and of any group in the bar at the top", () => {
+    render(<TabBar tabs={grouped} activeKey="t1" column onToggleGroup={noop} onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(screen.getByRole("button", { name: "Group: proyecto1" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    cleanup();
+    render(<TabBar tabs={folded} activeKey="t1" onToggleGroup={noop} onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+  });
 
   it("shows each agent's state on its tab and the most urgent one on its group's name (S2, S3)", () => {
     const agents = new Map([

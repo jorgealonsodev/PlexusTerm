@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Diff, RotateCw, Save, X } from "lucide-react";
+import { Diff, RotateCw, Rows2, Save, X } from "lucide-react";
 import { useT } from "../../i18n/i18n";
 import { describeAttachError, fileName } from "../ai/attachments";
 import {
@@ -14,6 +14,7 @@ import {
   setLanguage,
   setLineBreak,
   showChanges,
+  showOldLines,
   type Editing,
   type LineBreak,
 } from "./codeView";
@@ -73,6 +74,12 @@ interface FileViewerProps {
   /** The changed lines are marked (the button is pressed). */
   showChanges?: boolean;
   onShowChangesChange?: (show: boolean) => void;
+  /**
+   * With the changes shown: the removed lines show on red above the new ones, on green (true, the
+   * default), or only the gutter marks them. A button next to the changes one turns it.
+   */
+  showOldLines?: boolean;
+  onShowOldLinesChange?: (show: boolean) => void;
 }
 
 /** The file is read again at most this often while its terminal prints. */
@@ -92,6 +99,7 @@ function CodeView({
   editing,
   keep,
   committed,
+  oldLines,
   lineBreak,
   language,
 }: {
@@ -101,6 +109,8 @@ function CodeView({
   keep: boolean;
   /** The file's text in its last commit, to mark the lines that differ; null marks none. */
   committed: string | null;
+  /** The removed and new lines show in the text, besides the gutter. */
+  oldLines: boolean;
   /** The line break chosen in the status bar (null: the text's own); choosing one is an edit. */
   lineBreak: LineBreak | null;
   /** The language highlighted, a name of `languageNames()`; null for plain text. */
@@ -115,6 +125,8 @@ function CodeView({
   const editable = editing !== undefined;
   const committedRef = useRef(committed);
   committedRef.current = committed;
+  const oldLinesRef = useRef(oldLines);
+  oldLinesRef.current = oldLines;
   const lineBreakRef = useRef(lineBreak);
   lineBreakRef.current = lineBreak;
   /** The language the view highlights: the file name's when it is made. */
@@ -126,6 +138,7 @@ function CodeView({
     };
     view.current = createCodeView(host.current!, textRef.current, name, relay, lineBreakRef.current ?? undefined);
     shownLanguage.current = languageOf(name);
+    showOldLines(view.current, oldLinesRef.current);
     showChanges(view.current, committedRef.current);
     return () => {
       view.current?.destroy();
@@ -140,6 +153,9 @@ function CodeView({
   useEffect(() => {
     if (view.current) showChanges(view.current, committed);
   }, [committed]);
+  useEffect(() => {
+    if (view.current) showOldLines(view.current, oldLines);
+  }, [oldLines]);
   useEffect(() => {
     const v = view.current;
     // Only a choice converts: the text read again keeps its own line breaks.
@@ -242,6 +258,8 @@ export function FileViewer({
   loadCommitted,
   showChanges: changesShown = false,
   onShowChangesChange,
+  showOldLines: oldLinesShown = true,
+  onShowOldLinesChange,
   confirmDiscard,
 }: FileViewerProps) {
   const t = useT();
@@ -533,6 +551,18 @@ export function FileViewer({
         >
           <RotateCw size={14} aria-hidden="true" />
         </button>
+        {loadCommitted && changesShown && (
+          <button
+            type="button"
+            className={`viewer__changes${oldLinesShown ? " viewer__changes--on" : ""}`}
+            aria-label={t("app.viewer.oldLines")}
+            aria-pressed={oldLinesShown}
+            title={t("app.viewer.oldLinesHint")}
+            onClick={() => onShowOldLinesChange?.(!oldLinesShown)}
+          >
+            <Rows2 size={14} aria-hidden="true" />
+          </button>
+        )}
         {loadCommitted && (
           <button
             type="button"
@@ -590,6 +620,7 @@ export function FileViewer({
               editing={editing}
               keep={dirty}
               committed={changesShown ? committed : null}
+              oldLines={oldLinesShown}
               lineBreak={lineBreak}
               language={shownLanguage}
             />

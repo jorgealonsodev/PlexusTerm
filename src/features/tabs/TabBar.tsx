@@ -2,7 +2,7 @@ import { Fragment, useEffect, useRef, useState, type CSSProperties, type Pointer
 import { useT } from "../../i18n/i18n";
 import { ContextMenu } from "../menu/ContextMenu";
 import { ColorMenu } from "../toolbar/ColorMenu";
-import { Code, Share2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Code, Share2 } from "lucide-react";
 import { CliIcon, cliName } from "../devmode/CliIcon";
 import { titleWithoutCliMark } from "../devmode/devMode";
 import { mostUrgent, type AgentState } from "../devmode/agentState";
@@ -83,6 +83,11 @@ interface TabBarProps {
   onRenameGroup?: (name: string) => void;
   onGroupColor?: (name: string, color: string | null) => void;
   onUngroup?: (name: string) => void;
+  /**
+   * In the column: a click on a group's name folds it (all its tabs out of sight; the name is
+   * marked while the active tab is among them) or unfolds it. Without it the names do not fold.
+   */
+  onToggleGroup?: (name: string) => void;
   /** Shared tabs and how many people are connected to each: the sharing mark shows it. */
   shared?: ReadonlyMap<string, number>;
   /** Opens the Share dialog of a tab (the menu's Share item and the sharing mark). */
@@ -121,6 +126,8 @@ export function TabBar(props: TabBarProps) {
     return <span className={`${place}__agent ${place}__agent--${state}`} role="img" aria-label={label} title={label} />;
   };
   const folded = column && (props.collapsed ?? false);
+  /** Groups fold only in the column, and only where the names can unfold them again. */
+  const foldsGroup = (group: TabGroup) => column && !!props.onToggleGroup && !!group.collapsed;
   const t = useT();
   const [menu, setMenu] = useState<{ key: string; x: number; y: number } | null>(null);
   const [colorMenu, setColorMenu] = useState<{ key: string; x: number; y: number } | null>(null);
@@ -318,27 +325,47 @@ export function TabBar(props: TabBarProps) {
       props.onUngroup && { label: t("app.tabs.ungroup"), onSelect: () => props.onUngroup!(name) },
     ].filter((item) => !!item);
   /** A group's name before its tabs: a label in the bar, a heading row in the column; right-click for its menu. */
-  const groupHeader = (group: TabGroup) => (
-    <div
-      key={`group:${group.name}`}
-      className={`tab-group${column ? " tab-group--row" : ""}${group.color ? " tab-group--coloured" : ""}${moving?.group !== undefined && sameGroup(moving.group, group.name) ? " tab-group--drop" : ""}`}
-      style={group.color ? ({ "--group-color": group.color } as CSSProperties) : undefined}
-      data-group-name={group.name}
-      role="presentation"
-      title={t("app.tabs.groupNamed", { name: group.name })}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        setGroupMenu({ name: group.name, x: e.clientX, y: e.clientY });
-      }}
-    >
-      {agents && agentMark(mostUrgent(tabs.flatMap((tab) => (tab.group && sameGroup(tab.group.name, group.name) && agents.get(tab.key)) || [])), "tab-group")}
-      {!folded && (
-        <span className="tab-group__name" dir="auto">
-          {group.name}
-        </span>
-      )}
-    </div>
-  );
+  const groupHeader = (group: TabGroup, count: number, holdsActive = false) => {
+    const title = t("app.tabs.groupNamed", { name: group.name });
+    const toggle = column && props.onToggleGroup ? () => props.onToggleGroup!(group.name) : null;
+    const shut = foldsGroup(group);
+    return (
+      <div
+        key={`group:${group.name}`}
+        className={`tab-group${column ? " tab-group--row" : ""}${group.color ? " tab-group--coloured" : ""}${toggle ? " tab-group--toggle" : ""}${holdsActive ? " tab-group--active" : ""}${moving?.group !== undefined && sameGroup(moving.group, group.name) ? " tab-group--drop" : ""}`}
+        style={group.color ? ({ "--group-color": group.color } as CSSProperties) : undefined}
+        data-group-name={group.name}
+        role={toggle ? "button" : "presentation"}
+        tabIndex={toggle ? 0 : undefined}
+        aria-label={toggle ? title : undefined}
+        aria-expanded={toggle ? !shut : undefined}
+        title={title}
+        onClick={toggle ?? undefined}
+        onKeyDown={
+          toggle
+            ? (e) => {
+                if (e.key !== "Enter" && e.key !== " ") return;
+                e.preventDefault();
+                toggle();
+              }
+            : undefined
+        }
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setGroupMenu({ name: group.name, x: e.clientX, y: e.clientY });
+        }}
+      >
+        {toggle && !folded && (shut ? <ChevronRight size={12} className="tab-group__chevron" aria-hidden="true" /> : <ChevronDown size={12} className="tab-group__chevron" aria-hidden="true" />)}
+        {agents && agentMark(mostUrgent(tabs.flatMap((tab) => (tab.group && sameGroup(tab.group.name, group.name) && agents.get(tab.key)) || [])), "tab-group")}
+        {!folded && (
+          <span className="tab-group__name" dir="auto">
+            {group.name}
+          </span>
+        )}
+        {shut && !folded && <span className="tab-group__count">{count}</span>}
+      </div>
+    );
+  };
   /** The rows of one tab: its row, or one per terminal when it lists them (DEV column). */
   const tabRows = (tab: Tab) => {
     const paneRows = column ? props.hiddenPanes?.get(tab.key) : undefined;
@@ -498,13 +525,14 @@ export function TabBar(props: TabBarProps) {
         style={column && !folded && shownWidth !== null ? { width: shownWidth } : undefined}
       >
         {groupRuns(tabs).map((run) => {
-          const rows = run.tabs.map((tab) => tabRows(tab));
-          if (!run.group) return rows;
+          if (!run.group) return run.tabs.map((tab) => tabRows(tab));
           const group = run.group;
+          // A folded group hides all its tabs; its name is marked when the one on screen is among them.
+          const shut = foldsGroup(group);
           return (
             <Fragment key={`group:${group.name}`}>
-              {groupHeader(group)}
-              {rows}
+              {groupHeader(group, run.tabs.length, shut && run.tabs.some((tab) => tab.key === activeKey))}
+              {!shut && run.tabs.map((tab) => tabRows(tab))}
             </Fragment>
           );
         })}
