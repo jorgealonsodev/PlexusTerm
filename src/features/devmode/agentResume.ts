@@ -11,6 +11,8 @@ const RESUME: Record<string, { byId?: string; latest: string }> = {
   codex: { latest: "codex resume --last" },
   opencode: { latest: "opencode --continue" },
   pi: { latest: "pi --continue" },
+  // gentle-shell hands the options it does not know to pi, its own agent home included.
+  "gentle-shell": { latest: "gentle-shell --continue" },
   agy: { latest: "agy --continue" },
 };
 

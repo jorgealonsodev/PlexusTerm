@@ -98,13 +98,13 @@ describe("resuming AI conversations when tabs are restored", () => {
   });
 
   it("continues the folder's latest conversation of the other CLIs, and of Claude Code without known ones", async () => {
-    await start([devTab("pane-1", "/src/app", "codex"), devTab("pane-2", "/src/web", "claude"), devTab("pane-3", "/src/web", "opencode")]);
-    expect(ran()).toEqual([["codex resume --last"], ["claude --continue"], ["opencode --continue"]]);
+    await start([devTab("pane-1", "/src/app", "codex"), devTab("pane-2", "/src/web", "claude"), devTab("pane-3", "/src/web", "opencode"), devTab("pane-4", "/src/web", "gentle-shell")]);
+    expect(ran()).toEqual([["codex resume --last"], ["claude --continue"], ["opencode --continue"], ["gentle-shell --continue"]]);
   });
 
   it("leaves a DEV tab that was not running a CLI, a CLI it cannot resume and a plain tab as shells", async () => {
     const plain = { source: { target: { type: "local" } }, layout: { kind: "pane", id: "pane-3" }, focused: "pane-3", panes: { "pane-3": { cwd: "/src/app" } } };
-    await start([devTab("pane-1", "/src/app", null), devTab("pane-2", "/src/app", "gentle-shell"), plain]);
+    await start([devTab("pane-1", "/src/app", null), devTab("pane-2", "/src/app", "aider"), plain]);
     expect(ran()).toEqual([[], [], []]);
   });
 

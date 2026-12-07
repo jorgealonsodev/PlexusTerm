@@ -14,10 +14,15 @@ describe("resumeCommand", () => {
     expect(resumeCommand("agy", null)).toBe("agy --continue");
   });
 
+  it("continues gentle-shell's latest conversation like pi's: gentle-shell hands --continue to pi", () => {
+    expect(canResume("gentle-shell")).toBe(true);
+    expect(resumeCommand("gentle-shell", null)).toBe("gentle-shell --continue");
+    expect(resumeCommand("gentle-shell", "4467fa18-e47e-4b15-8621-cb075f1c2d9b")).toBe("gentle-shell --continue");
+  });
+
   it("has nothing for a CLI it cannot resume, or an id that is not a plain one", () => {
-    expect(resumeCommand("gentle-shell", null)).toBeNull();
     expect(resumeCommand("aider", null)).toBeNull();
-    expect(canResume("gentle-shell")).toBe(false);
+    expect(canResume("aider")).toBe(false);
     expect(resumeCommand("claude", "x; rm -rf ~")).toBe("claude --continue");
   });
 });
@@ -63,6 +68,6 @@ describe("assignResumes", () => {
   });
 
   it("skips CLIs it cannot resume", () => {
-    expect(assignResumes([{ key: "a", cli: "gentle-shell", folder: "/src/app" }], new Map())).toEqual(new Map());
+    expect(assignResumes([{ key: "a", cli: "aider", folder: "/src/app" }], new Map())).toEqual(new Map());
   });
 });
