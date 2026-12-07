@@ -106,6 +106,8 @@ describe("parseSettings", () => {
       cursorBlink: true,
       toolbarIconsOnly: false,
       toolbarLayout: null,
+      uiFont: "Segoe UI",
+      editorFont: "",
       uiFontSize: 13,
       chatFontSize: 13,
       viewerFontSize: 13,
@@ -186,6 +188,23 @@ describe("parseSettings", () => {
     expect(parseSettings("{}").devResumeAgents).toBe(true);
     expect(parseSettings(JSON.stringify({ devResumeAgents: false })).devResumeAgents).toBe(false);
     expect(parseSettings(JSON.stringify({ aiUsageInFooter: false })).aiUsageInFooter).toBe(false);
+  });
+
+  it("keeps the editor font, the terminal's by default", () => {
+    const of = (editorFont: unknown) => parseSettings(JSON.stringify({ editorFont })).editorFont;
+    expect(parseSettings("{}").editorFont).toBe("");
+    expect(of('"Fira Code Variable", monospace')).toBe('"Fira Code Variable", monospace');
+    expect(of(3)).toBe("");
+    expect(of("x".repeat(500))).toBe("");
+  });
+
+  it("keeps the interface font's name, Segoe UI by default", () => {
+    const of = (uiFont: unknown) => parseSettings(JSON.stringify({ uiFont })).uiFont;
+    expect(parseSettings("{}").uiFont).toBe("Segoe UI");
+    expect(of("Ubuntu")).toBe("Ubuntu");
+    expect(of("")).toBe("");
+    expect(of('Inter"; color: red')).toBe("Segoe UI");
+    expect(of(3)).toBe("Segoe UI");
   });
 
   it("shows the AI usage in DEV mode only unless every terminal is chosen", () => {
@@ -303,6 +322,8 @@ describe("parseSettings", () => {
       cursorBlink: true,
       toolbarIconsOnly: false,
       toolbarLayout: null,
+      uiFont: "Segoe UI",
+      editorFont: "",
       uiFontSize: 13,
       chatFontSize: 13,
       viewerFontSize: 13,
@@ -555,6 +576,8 @@ describe("serializeSettings", () => {
       cursorBlink: true,
       toolbarIconsOnly: false,
       toolbarLayout: null,
+      uiFont: "Segoe UI",
+      editorFont: "",
       uiFontSize: 15,
       chatFontSize: 17,
       viewerFontSize: 13,

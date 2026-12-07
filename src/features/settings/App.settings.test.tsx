@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { DEFAULT_FONT_FAMILY } from "./settings";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -67,6 +68,34 @@ describe("App settings (S15.2, S15.6)", () => {
     } finally {
       chat.remove();
     }
+  });
+
+  it("draws the interface in Segoe UI by default, or in the font chosen in Settings", async () => {
+    render(<App />);
+    await act(() => Promise.resolve());
+    expect(document.documentElement.style.getPropertyValue("--ui-font")).toBe('"Segoe UI"');
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const font = screen.getByLabelText("Interface font") as HTMLSelectElement;
+    expect(font.value).toBe("Segoe UI");
+    fireEvent.change(font, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(document.documentElement.style.getPropertyValue("--ui-font")).toBe("system-ui");
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(saved().slice(-1)[0]).toMatchObject({ uiFont: "" });
+  });
+
+  it("draws the file viewer in the terminal's font unless Settings choose an editor font", async () => {
+    render(<App />);
+    await act(() => Promise.resolve());
+    expect(document.documentElement.style.getPropertyValue("--viewer-font")).toBe(DEFAULT_FONT_FAMILY);
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const font = screen.getByLabelText("Editor font") as HTMLSelectElement;
+    expect(font.value).toBe("");
+    fireEvent.change(font, { target: { value: '"Fira Code Variable", monospace' } });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(document.documentElement.style.getPropertyValue("--viewer-font")).toBe('"Fira Code Variable", monospace');
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    expect(saved().slice(-1)[0]).toMatchObject({ editorFont: '"Fira Code Variable", monospace' });
   });
 
   it("sets the interface and the chat text sizes from Settings, apart from the terminal's", async () => {

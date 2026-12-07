@@ -57,6 +57,7 @@ import {
   cleanShareUrl,
   cleanAiModel,
   cleanFontFamily,
+  cleanEditorFont,
   cleanTextEditor,
   cssFontFamily,
   DEFAULT_FONT_FAMILY,
@@ -89,7 +90,7 @@ import { isValidShortcut, shortcutFromEvent } from "./shortcutCapture";
 import { describeDropDownError } from "./useDropDown";
 import { devCommandsText, parseDevCommands } from "../devmode/devMode";
 import { MAX_RECENT_FOLDERS } from "../devmode/recentFolders";
-import { BUNDLED_FONTS, catalogChoice, detectInstalledFonts } from "./fontCatalog";
+import { BUNDLED_FONTS, UI_FONT_CANDIDATES, catalogChoice, detectInstalledFonts } from "./fontCatalog";
 import { SharingSettings, type SharingValues } from "../share/SharingSettings";
 import { AuditLogDialog } from "../share/AuditLogDialog";
 import { HelpTip } from "../sidebar/HelpTip";
@@ -618,6 +619,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [fontSize, setFontSize] = useState(String(settings.fontSize));
   const [toolbarIconsOnly, setToolbarIconsOnly] = useState(settings.toolbarIconsOnly);
   const [toolbarLayout, setToolbarLayout] = useState<ToolbarLayout | null>(settings.toolbarLayout);
+  const [uiFont, setUiFont] = useState(settings.uiFont);
+  const [editorFont, setEditorFont] = useState(settings.editorFont);
   const [uiFontSize, setUiFontSize] = useState(String(settings.uiFontSize));
   const [fontWeight, setFontWeight] = useState(settings.fontWeight);
   const [lineHeight, setLineHeight] = useState(settings.lineHeight);
@@ -667,6 +670,11 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [fontFamily, setFontFamily] = useState(settings.fontFamily);
   /** The well-known monospaced fonts installed here, looked for once per dialog. */
   const installedFonts = useMemo(() => detectInstalledFonts(), []);
+  // The chosen one stays listed even when it is not found here.
+  const uiFonts = useMemo(() => {
+    const found = detectInstalledFonts(undefined, UI_FONT_CANDIDATES);
+    return uiFont && !found.includes(uiFont) ? [uiFont, ...found] : found;
+  }, [uiFont]);
   const [remoteMonitor, setRemoteMonitor] = useState(settings.remoteMonitor);
   const [sshAutoReconnect, setSshAutoReconnect] = useState(settings.sshAutoReconnect);
   const [sidebarHideWhenCollapsed, setSidebarHideWhenCollapsed] = useState(settings.sidebarHideWhenCollapsed);
@@ -789,6 +797,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
     const context = Number.parseFloat(aiHistoryContext);
     return {
       fontSize: Number.isFinite(size) ? clampFontSize(size) : settings.fontSize,
+      uiFont,
+      editorFont: cleanEditorFont(editorFont),
       uiFontSize: Number.isFinite(uiSize) ? clampUiFontSize(uiSize) : settings.uiFontSize,
       toolbarIconsOnly,
       toolbarLayout,
@@ -1097,7 +1107,47 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
               </select>
             </label>
             <ThemePreview entry={themeById(theme)} fontFamily={cleanFontFamily(fontFamily)} />
-            <h3 className="settings__group">{t("settings.groups.terminalFont")}</h3>
+            <h3 className="settings__group">{t("settings.groups.fonts")}</h3>
+            <label className="field">
+              <span className="setting-title">
+                {t("settings.appearance.uiFont")} <HelpTip text={t("settings.appearance.uiFontHelp")} />
+              </span>
+              <select value={uiFont} onChange={(e) => setUiFont(e.target.value)}>
+                <option value="">{t("settings.appearance.uiFontSystem")}</option>
+                {uiFonts.map((name) => (
+                  <option key={name} value={name} style={{ fontFamily: `"${name}"` }}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span className="setting-title">
+                {t("settings.appearance.editorFont")} <HelpTip text={t("settings.appearance.editorFontHelp")} />
+              </span>
+              <select value={editorFont} onChange={(e) => setEditorFont(e.target.value)}>
+                <option value="">{t("settings.appearance.editorFontTerminal")}</option>
+                <optgroup label={t("settings.appearance.fontsBundled")}>
+                  {BUNDLED_FONTS.map((font) => (
+                    <option key={font.family} value={font.family}>
+                      {font.name}
+                    </option>
+                  ))}
+                </optgroup>
+                {installedFonts.length > 0 && (
+                  <optgroup label={t("settings.appearance.fontsInstalled")}>
+                    {installedFonts.map((name) => (
+                      <option key={name} value={name}>
+                        {name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+                {editorFont && !BUNDLED_FONTS.some((font) => font.family === editorFont) && !installedFonts.includes(editorFont) && (
+                  <option value={editorFont}>{editorFont}</option>
+                )}
+              </select>
+            </label>
             <label className="field">
               {t("settings.appearance.font")}
               <select value={catalogChoice(fontFamily, installedFonts)} onChange={(e) => e.target.value && setFontFamily(e.target.value)}>

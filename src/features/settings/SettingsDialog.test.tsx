@@ -253,13 +253,13 @@ describe("SettingsDialog", () => {
   it("picks the font from the catalogue: default, bundled, installed, or typed by hand", () => {
     const { onSave } = setup();
     fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
-    const font = screen.getByLabelText("Font") as HTMLSelectElement;
+    const font = screen.getByLabelText("Terminal font") as HTMLSelectElement;
     const family = screen.getByLabelText("Font family") as HTMLInputElement;
     expect(font.value).toBe(DEFAULT_FONT_FAMILY);
-    expect(screen.getByRole("group", { name: "Included with PlexusTerm" }).textContent).toBe(
+    expect(within(font).getByRole("group", { name: "Included with PlexusTerm" }).textContent).toBe(
       "JetBrains MonoFira CodeCascadia CodeSource Code ProHack",
     );
-    expect(screen.getByRole("group", { name: "Installed on this computer" }).textContent).toBe("Consolas");
+    expect(within(font).getByRole("group", { name: "Installed on this computer" }).textContent).toBe("Consolas");
     fireEvent.change(font, { target: { value: '"Fira Code Variable", monospace' } });
     expect(family.value).toBe('"Fira Code Variable", monospace');
     fireEvent.change(font, { target: { value: "Consolas" } });

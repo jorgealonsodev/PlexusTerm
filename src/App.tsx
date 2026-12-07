@@ -458,15 +458,19 @@ function AppContent() {
   const scheme = themeById(terminalSettings.settings.theme);
   useLayoutEffect(() => applyUiTheme(scheme), [scheme]);
   // The interface, the AI chat, the file viewer and the Explorer scale their text apart from the terminal (App.css: --ui-scale).
-  const { uiFontSize, chatFontSize, viewerFontSize, explorerFontSize, tabColumnFontSize } = terminalSettings.settings;
+  const { uiFont, editorFont, fontFamily, uiFontSize, chatFontSize, viewerFontSize, explorerFontSize, tabColumnFontSize } =
+    terminalSettings.settings;
   useLayoutEffect(() => {
     const root = document.documentElement.style;
+    root.setProperty("--ui-font", uiFont ? `"${uiFont}"` : "system-ui");
+    // The file viewer and editor: their own font, or the terminal's.
+    root.setProperty("--viewer-font", editorFont || fontFamily);
     root.setProperty("--ui-scale", String(uiFontSize / BASE_TEXT_SIZE));
     root.setProperty("--chat-scale", String(chatFontSize / BASE_TEXT_SIZE));
     root.setProperty("--viewer-scale", String(viewerFontSize / BASE_TEXT_SIZE));
     root.setProperty("--explorer-scale", String(explorerFontSize / BASE_TEXT_SIZE));
     root.setProperty("--tab-column-scale", String(tabColumnFontSize / BASE_TEXT_SIZE));
-  }, [uiFontSize, chatFontSize, viewerFontSize, explorerFontSize, tabColumnFontSize]);
+  }, [uiFont, editorFont, fontFamily, uiFontSize, chatFontSize, viewerFontSize, explorerFontSize, tabColumnFontSize]);
   // The focused pane's border, as Settings → Appearance choose it.
   const { focusBorderColor, focusBorderStrength } = terminalSettings.settings;
   useLayoutEffect(() => {

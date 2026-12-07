@@ -181,6 +181,10 @@ export interface TerminalSettings {
   toolbarIconsOnly: boolean;
   /** Where each toolbar action sits (Settings → Toolbar); null follows the default layout. */
   toolbarLayout: ToolbarLayout | null;
+  /** Font of the interface (bars, lists, dialogs): a family name, "" for the system font; the terminal has its own. */
+  uiFont: string;
+  /** Font of the file viewer and editor: a CSS font-family, "" for the terminal's. */
+  editorFont: string;
   /** Text size of the interface (bars, lists, dialogs) in pixels, 10..20; the terminal has its own. */
   uiFontSize: number;
   /** Text size of the AI chat in pixels, 10..24. */
@@ -315,6 +319,9 @@ export const MAX_AI_BASE_URL_LENGTH = 500;
 export const MAX_SHARE_URL_LENGTH = 500;
 export const DEFAULT_ASSISTANT_SHORTCUT = "Ctrl+Shift+Space";
 
+/** The interface font when Settings name none: Windows has it; elsewhere it is used when installed. */
+export const DEFAULT_UI_FONT = "Segoe UI";
+
 export const DEFAULT_SETTINGS: TerminalSettings = {
   fontSize: 14,
   copyOnSelect: true,
@@ -376,6 +383,8 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   viewerOldLines: true,
   toolbarIconsOnly: false,
   toolbarLayout: null,
+  uiFont: DEFAULT_UI_FONT,
+  editorFont: "",
   uiFontSize: 13,
   chatFontSize: 13,
   viewerFontSize: 13,
@@ -445,6 +454,19 @@ export function cleanTextEditor(value: unknown): string {
 export const MAX_LOCAL_SHELL_LENGTH = 1024;
 
 /** A trimmed text of at most 1024 characters (the local shell and its arguments), or "". */
+/** A font family name for the interface: letters, digits, spaces, dots and dashes, or "" for the system font. */
+export function cleanUiFont(value: unknown): string {
+  if (typeof value !== "string") return DEFAULT_UI_FONT;
+  const name = value.trim();
+  return name === "" || (name.length <= 64 && /^[\p{L}\p{N} ._-]+$/u.test(name)) ? name : DEFAULT_UI_FONT;
+}
+
+/** The file viewer's font family, or "" (the terminal's) when it is not a usable one. */
+export function cleanEditorFont(value: unknown): string {
+  const family = typeof value === "string" ? value.trim() : "";
+  return family.length <= MAX_FONT_FAMILY_LENGTH ? family : "";
+}
+
 export function cleanLocalShell(value: unknown): string {
   const text = typeof value === "string" ? value.trim() : "";
   return text.length <= MAX_LOCAL_SHELL_LENGTH ? text : "";
@@ -691,6 +713,8 @@ export function parseSettings(json: string | null): TerminalSettings {
     viewerOldLines: bool(value.viewerOldLines, d.viewerOldLines),
     toolbarIconsOnly: bool(value.toolbarIconsOnly, d.toolbarIconsOnly),
     toolbarLayout: cleanToolbarLayout(value.toolbarLayout),
+    uiFont: cleanUiFont(value.uiFont),
+    editorFont: cleanEditorFont(value.editorFont),
     uiFontSize: size(value.uiFontSize, clampUiFontSize, d.uiFontSize),
     chatFontSize: size(value.chatFontSize, clampChatFontSize, d.chatFontSize),
     viewerFontSize: size(value.viewerFontSize, clampViewerFontSize, d.viewerFontSize),

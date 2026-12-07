@@ -22,6 +22,24 @@ export const BUNDLED_FONTS: BundledFont[] = [
   { name: "Hack", family: '"Hack Web", monospace' },
 ];
 
+/** Interface families looked for on this computer, for Settings → Appearance → Interface font. */
+export const UI_FONT_CANDIDATES = [
+  "Segoe UI",
+  "Inter",
+  "Ubuntu",
+  "Cantarell",
+  "Noto Sans",
+  "Roboto",
+  "Open Sans",
+  "Fira Sans",
+  "Source Sans 3",
+  "IBM Plex Sans",
+  "DejaVu Sans",
+  "Liberation Sans",
+  "Arial",
+  "Helvetica",
+];
+
 /** Monospaced families looked for on this computer, beyond the bundled ones. */
 export const INSTALLED_CANDIDATES = [
   "Cascadia Mono",
@@ -62,10 +80,10 @@ const FALLBACKS = ["monospace", "serif", "sans-serif"];
  * The candidates installed here. A font is installed when text drawn with it, falling back to a
  * generic family, differs in width from the generic family alone (the usual canvas check).
  */
-export function detectInstalledFonts(measure: MeasureText = canvasMeasure()): string[] {
+export function detectInstalledFonts(measure: MeasureText = canvasMeasure(), candidates: readonly string[] = INSTALLED_CANDIDATES): string[] {
   try {
     const plain = FALLBACKS.map((fallback) => measure(`72px ${fallback}`));
-    return INSTALLED_CANDIDATES.filter((name) =>
+    return candidates.filter((name) =>
       FALLBACKS.some((fallback, i) => measure(`72px "${name}", ${fallback}`) !== plain[i]),
     );
   } catch {

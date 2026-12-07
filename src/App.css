@@ -21,8 +21,8 @@
   --syntax-comment: #7a8794;
   /* Overridden at runtime from the colour scheme (features/settings/uiTheme.ts). */
   color-scheme: dark;
-  /* Segoe UI first (Windows has it; on Linux only when installed), then the system font. */
-  font-family: "Segoe UI", "Inter", system-ui, -apple-system, sans-serif;
+  /* Settings → Appearance → Interface font (Segoe UI by default), then the system font when it is missing. */
+  font-family: var(--ui-font, "Segoe UI"), system-ui, -apple-system, sans-serif;
   font-size: calc(13px * var(--ui-scale, 1));
   color: var(--text);
   background: var(--bg);
@@ -1467,18 +1467,31 @@ body.is-moving-tab {
 .sftp__toolbar {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 8px;
-}
-
-/* One group of related actions; a thin line parts it from the group before it. */
-.sftp__tool-group {
-  display: flex;
   gap: 4px;
 }
 
-.sftp__tool-group + .sftp__tool-group {
-  padding-left: 8px;
+/* One group of related actions; a thin line parts it from the group before it. */
+/*
+ * A group's icons flow with the others, one by one, so a narrow sidebar fills each row before the
+ * next; a thin line before the group's first icon parts it from the group before it.
+ */
+.sftp__tool-group {
+  display: contents;
+}
+
+.sftp__tool-group + .sftp__tool-group > :first-child {
+  position: relative;
+  margin-left: 8px;
+}
+
+.sftp__tool-group + .sftp__tool-group > :first-child::before {
+  content: "";
+  position: absolute;
+  left: -7px;
+  top: 4px;
+  bottom: 4px;
   border-left: 1px solid var(--border);
+  pointer-events: none;
 }
 
 /* The toolbar's actions: square icons, like the path bar's ↑ ⌂ ⟳; they keep their size. */
