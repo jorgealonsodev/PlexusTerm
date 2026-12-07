@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useT } from "../../i18n/i18n";
-import { ContextMenu } from "../menu/ContextMenu";
+import { ContextMenu, type ContextMenuItem } from "../menu/ContextMenu";
 import { ColorMenu } from "../toolbar/ColorMenu";
 import { ChevronDown, ChevronRight, Code, Share2 } from "lucide-react";
 import { CliIcon, cliName } from "../devmode/CliIcon";
@@ -279,44 +279,59 @@ export function TabBar(props: TabBarProps) {
     const host = hostOf(tab);
     // A tab watching another PlexusTerm's share cannot be shared: it is left by closing it.
     const watching = tab.target.type === "shared";
-    return [
-      watching && { label: t("share.view.disconnect"), onSelect: () => onClose(key) },
-      !watching &&
-        props.onShare && {
-          label: props.shared?.has(key) ? t("share.menu.sharing") : t("share.menu.share"),
-          onSelect: () => props.onShare!(key),
+    // By purpose, the most used first, parted by lines: the tab itself, how it is grouped, where it
+    // leads, and closing.
+    const groups: (ContextMenuItem | false | "" | null | undefined)[][] = [
+      [
+        props.onDuplicate && { label: t("app.tabs.duplicate"), onSelect: () => props.onDuplicate!(key) },
+        props.onMoveToWindow &&
+          !watching && {
+            label: t("app.tabs.openInNewWindow"),
+            onSelect: () => props.onMoveToWindow!(key),
+            // A shared tab stays where its share runs.
+            disabled: props.shared?.has(key) ?? false,
+          },
+      ],
+      [
+        props.onColor && menu && { label: t("app.tabs.colour"), onSelect: () => setColorMenu({ key, x: menu.x, y: menu.y }) },
+        props.onGroup && { label: t("app.tabs.group"), onSelect: () => props.onGroup!(key) },
+        props.onLeaveGroup && tab.group && { label: t("app.tabs.leaveGroup"), onSelect: () => props.onLeaveGroup!(key) },
+      ],
+      [
+        props.onShowInExplorer &&
+          (tab.target.type === "local" || tab.target.type === "ssh") && {
+            label: t("app.tabs.showInExplorer"),
+            onSelect: () => props.onShowInExplorer!(key),
+          },
+        props.onCopyHost && host && { label: t("app.tabs.copyHost", { host }), onSelect: () => props.onCopyHost!(host) },
+        // A tab watching another PlexusTerm's share cannot be shared: it is left by closing it.
+        watching && { label: t("share.view.disconnect"), onSelect: () => onClose(key) },
+        !watching &&
+          props.onShare && {
+            label: props.shared?.has(key) ? t("share.menu.sharing") : t("share.menu.share"),
+            onSelect: () => props.onShare!(key),
+          },
+      ],
+      [
+        { label: t("app.tabs.close"), onSelect: () => onClose(key) },
+        props.onCloseOthers && {
+          label: t("app.tabs.closeOthers"),
+          onSelect: () => props.onCloseOthers!(key),
+          disabled: tabs.length < 2,
         },
-      props.onCopyHost && host && { label: t("app.tabs.copyHost", { host }), onSelect: () => props.onCopyHost!(host) },
-      props.onShowInExplorer &&
-        (tab.target.type === "local" || tab.target.type === "ssh") && {
-          label: t("app.tabs.showInExplorer"),
-          onSelect: () => props.onShowInExplorer!(key),
+        props.onCloseRight && {
+          // DEV mode lists the tabs in a column: the ones after are below, not to the right.
+          label: t(column ? "app.tabs.closeBelow" : "app.tabs.closeRight"),
+          onSelect: () => props.onCloseRight!(key),
+          disabled: menuIndex === tabs.length - 1,
         },
-      props.onMoveToWindow &&
-        !watching && {
-          label: t("app.tabs.openInNewWindow"),
-          onSelect: () => props.onMoveToWindow!(key),
-          // A shared tab stays where its share runs.
-          disabled: props.shared?.has(key) ?? false,
-        },
-      props.onDuplicate && { label: t("app.tabs.duplicate"), onSelect: () => props.onDuplicate!(key) },
-      props.onColor && menu && { label: t("app.tabs.colour"), onSelect: () => setColorMenu({ key, x: menu.x, y: menu.y }) },
-      props.onGroup && { label: t("app.tabs.group"), onSelect: () => props.onGroup!(key) },
-      props.onLeaveGroup && tab.group && { label: t("app.tabs.leaveGroup"), onSelect: () => props.onLeaveGroup!(key) },
-      { label: t("app.tabs.close"), onSelect: () => onClose(key) },
-      props.onCloseOthers && {
-        label: t("app.tabs.closeOthers"),
-        onSelect: () => props.onCloseOthers!(key),
-        disabled: tabs.length < 2,
-      },
-      props.onCloseRight && {
-        // DEV mode lists the tabs in a column: the ones after are below, not to the right.
-        label: t(column ? "app.tabs.closeBelow" : "app.tabs.closeRight"),
-        onSelect: () => props.onCloseRight!(key),
-        disabled: menuIndex === tabs.length - 1,
-      },
-      props.onCloseAll && { label: t("app.tabs.closeAll"), onSelect: props.onCloseAll },
-    ].filter((item) => !!item);
+        props.onCloseAll && { label: t("app.tabs.closeAll"), onSelect: props.onCloseAll },
+      ],
+    ];
+    return groups
+      .map((group) => group.filter((item): item is ContextMenuItem => !!item))
+      .filter((group) => group.length > 0)
+      .flatMap((group, i): ContextMenuItem[] => (i === 0 ? group : [{ separator: true }, ...group]));
   };
   const groupMenuItems = ({ name, x, y }: { name: string; x: number; y: number }) =>
     [

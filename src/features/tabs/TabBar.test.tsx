@@ -114,6 +114,47 @@ describe("TabBar", () => {
     expect(onCloseRight).toHaveBeenCalledWith("t1");
   });
 
+  it("groups the tab menu by purpose, most used first, parted by lines", () => {
+    const none = () => {};
+    render(
+      <TabBar
+        tabs={[{ ...tab("t1", "one"), target: { type: "local" } } as never, tab("t2", "two")]}
+        activeKey="t1"
+        onActivate={none}
+        onNew={none}
+        onClose={none}
+        onCloseOthers={none}
+        onCloseRight={none}
+        onCloseAll={none}
+        onDuplicate={none}
+        onMoveToWindow={none}
+        onColor={none}
+        onGroup={none}
+        onShowInExplorer={none}
+        onShare={none}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByTitle("one"), { clientX: 5, clientY: 5 });
+    const entries = [...screen.getByRole("menu").querySelectorAll('[role="menuitem"], [role="separator"]')].map((el) =>
+      el.getAttribute("role") === "separator" ? "---" : el.textContent,
+    );
+    expect(entries).toEqual([
+      "Duplicate tab",
+      "Open in new window",
+      "---",
+      "Tab colour…",
+      "Add to group…",
+      "---",
+      "Show folder in Explorer",
+      "Share…",
+      "---",
+      "Close tab",
+      "Close other tabs",
+      "Close tabs to the right",
+      "Close all tabs",
+    ]);
+  });
+
   it("offers duplicate, close, close others, close to the right and duplicate on right click", () => {
     const handlers = {
       onClose: vi.fn(),
