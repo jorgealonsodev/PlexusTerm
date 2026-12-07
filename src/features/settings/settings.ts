@@ -216,6 +216,8 @@ export interface TerminalSettings {
   devResumeAgents: boolean;
   /** The bar under each terminal shows the plan usage of an AI CLI (Claude Code, Codex, Antigravity, OpenCode Go). */
   aiUsageInFooter: boolean;
+  /** Which terminals' bars show that usage: only those in DEV mode (`dev`), or all of them (`always`). */
+  aiUsageWhere: AiUsageWhere;
   /**
    * Whose usages that bar shows, one after another: the CLI running in the terminal (`auto`) and
    * every provider ticked. None ticked, the bar keeps an "off" icon to tick one again.
@@ -403,6 +405,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   devFolderInFooter: true,
   devResumeAgents: true,
   aiUsageInFooter: true,
+  aiUsageWhere: "dev",
   aiUsageProviders: [...AI_USAGE_SOURCES],
   dropDownShortcut: "",
   dropDownHeight: 50,
@@ -551,6 +554,10 @@ export type DevTabsLayout = (typeof DEV_TABS_LAYOUTS)[number];
 export const DEV_OTHER_TAB = ["normal", "keep", "activate"] as const;
 export type DevOtherTab = (typeof DEV_OTHER_TAB)[number];
 
+/** Where the bar under the terminals shows the AI plan usage: in DEV mode only, or in every terminal. */
+export const AI_USAGE_WHERE = ["dev", "always"] as const;
+export type AiUsageWhere = (typeof AI_USAGE_WHERE)[number];
+
 export const SIDEBAR_AT_STARTUP = ["last", "expanded", "collapsed"] as const;
 export type SidebarAtStartup = (typeof SIDEBAR_AT_STARTUP)[number];
 const sidebarAtStartupOf = (value: unknown): SidebarAtStartup =>
@@ -644,6 +651,9 @@ export function parseSettings(json: string | null): TerminalSettings {
     devFolderInFooter: bool(value.devFolderInFooter, d.devFolderInFooter),
     devResumeAgents: bool(value.devResumeAgents, d.devResumeAgents),
     aiUsageInFooter: bool(value.aiUsageInFooter, d.aiUsageInFooter),
+    aiUsageWhere: (AI_USAGE_WHERE as readonly unknown[]).includes(value.aiUsageWhere)
+      ? (value.aiUsageWhere as AiUsageWhere)
+      : d.aiUsageWhere,
     aiUsageProviders: usageSourcesOf(value),
     localShell: cleanLocalShell(value.localShell),
     localShellArgs: cleanLocalShell(value.localShellArgs),

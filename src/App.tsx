@@ -3214,12 +3214,15 @@ function AppContent() {
                                 ? (paneMeta[paneId]?.cwd ?? (tabDev.pane === paneId ? tabDev.folder : null))
                                 : null;
                             // The plan usages ticked, and of the AI CLI running here, when Settings show them.
+                            // Only in DEV mode, unless Settings show it in every terminal.
+                            const usageHere =
+                              settings.aiUsageInFooter && !bare && (settings.aiUsageWhere === "always" || tabDev !== undefined);
                             const usage =
-                              settings.aiUsageInFooter && !bare
+                              usageHere
                                 ? providersFor(settings.aiUsageProviders, tabDev?.pane === paneId ? (tabDev.cli ?? null) : null)
                                 : [];
                             // None to show (all unticked, or Auto with no AI CLI here): an icon stays, to tick more.
-                            const usageOff = settings.aiUsageInFooter && !bare && usage.length === 0;
+                            const usageOff = usageHere && usage.length === 0;
                             if (!branch && !monitor && !devButton && usage.length === 0 && !usageOff) return null;
                             const devShortcut = shortcutLabel("toggleDevMode", settings.shortcuts);
                             return (

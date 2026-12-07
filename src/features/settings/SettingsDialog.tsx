@@ -82,7 +82,7 @@ import {
   cleanHexColor,
   focusBorderCss,
   type AiProvider,
-  type TerminalSettings, type CursorShape, type SidebarAtStartup, type DevTabsLayout, type DevOtherTab, type ViewerPosition, type NewTerminalFolder, AI_USAGE_SOURCES, cleanUsageSources, type AiUsageSource } from "./settings";
+  type TerminalSettings, type CursorShape, type SidebarAtStartup, type DevTabsLayout, type DevOtherTab, type ViewerPosition, type NewTerminalFolder, AI_USAGE_SOURCES, cleanUsageSources, type AiUsageSource, type AiUsageWhere } from "./settings";
 import { ShortcutsPanel } from "./ShortcutsPanel";
 import { shortcutConflict, shortcutLabel, type ShortcutOverrides } from "../panes/shortcuts";
 import { isValidShortcut, shortcutFromEvent } from "./shortcutCapture";
@@ -650,6 +650,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [devFolderInFooter, setDevFolderInFooter] = useState(settings.devFolderInFooter);
   const [devResumeAgents, setDevResumeAgents] = useState(settings.devResumeAgents);
   const [aiUsageInFooter, setAiUsageInFooter] = useState(settings.aiUsageInFooter);
+  const [aiUsageWhere, setAiUsageWhere] = useState(settings.aiUsageWhere);
   const [aiUsageProviders, setAiUsageProviders] = useState(settings.aiUsageProviders);
   const [sharing, setSharing] = useState<SharingValues>({
     shareRelayUrl: settings.shareRelayUrl,
@@ -875,6 +876,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       devFolderInFooter,
       devResumeAgents,
       aiUsageInFooter,
+      aiUsageWhere,
       aiUsageProviders,
       ...sharing,
       shareRelayUrl: cleanShareUrl(sharing.shareRelayUrl, ["wss", "ws"]),
@@ -1528,6 +1530,17 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
               <span className="setting-title">
                 {t("settings.terminal.aiUsageInFooter")} <HelpTip text={t("settings.terminal.aiUsageInFooterHelp")} />
               </span>
+            </label>
+            <label className="field">
+              {t("settings.terminal.aiUsageWhere")}
+              <select
+                value={aiUsageWhere}
+                disabled={!aiUsageInFooter}
+                onChange={(e) => setAiUsageWhere(e.target.value as AiUsageWhere)}
+              >
+                <option value="dev">{t("settings.terminal.aiUsageWhereDev")}</option>
+                <option value="always">{t("settings.terminal.aiUsageWhereAlways")}</option>
+              </select>
             </label>
             <fieldset className="settings__checks" disabled={!aiUsageInFooter}>
               <legend>{t("settings.terminal.aiUsageProvider")}</legend>

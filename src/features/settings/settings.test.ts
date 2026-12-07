@@ -122,6 +122,7 @@ describe("parseSettings", () => {
       devFolderInFooter: true,
       devResumeAgents: true,
       aiUsageInFooter: true,
+      aiUsageWhere: "dev",
       aiUsageProviders: ["auto", "claude", "codex", "agy", "opencodeGo"] as AiUsageSource[],
       shareRelayUrl: "",
       shareViewerOrigin: "",
@@ -185,6 +186,14 @@ describe("parseSettings", () => {
     expect(parseSettings("{}").devResumeAgents).toBe(true);
     expect(parseSettings(JSON.stringify({ devResumeAgents: false })).devResumeAgents).toBe(false);
     expect(parseSettings(JSON.stringify({ aiUsageInFooter: false })).aiUsageInFooter).toBe(false);
+  });
+
+  it("shows the AI usage in DEV mode only unless every terminal is chosen", () => {
+    const of = (aiUsageWhere: unknown) => parseSettings(JSON.stringify({ aiUsageWhere })).aiUsageWhere;
+    expect(parseSettings("{}").aiUsageWhere).toBe("dev");
+    expect(of("always")).toBe("always");
+    expect(of("dev")).toBe("dev");
+    expect(of("everywhere")).toBe("dev");
   });
 
   it("reads which plan usages the bar shows: every one by default, in a fixed order, unknown ones dropped", () => {
@@ -310,6 +319,7 @@ describe("parseSettings", () => {
       devFolderInFooter: true,
       devResumeAgents: true,
       aiUsageInFooter: true,
+      aiUsageWhere: "dev",
       aiUsageProviders: ["auto", "claude", "codex", "agy", "opencodeGo"] as AiUsageSource[],
       shareRelayUrl: "",
       shareViewerOrigin: "",
@@ -561,6 +571,7 @@ describe("serializeSettings", () => {
       devFolderInFooter: false,
       devResumeAgents: false,
       aiUsageInFooter: false,
+      aiUsageWhere: "always" as const,
       aiUsageProviders: ["codex"] as AiUsageSource[],
       shareRelayUrl: "wss://relay.example.com",
       shareViewerOrigin: "https://view.example.com",

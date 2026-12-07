@@ -464,10 +464,14 @@ describe("SettingsDialog", () => {
     fireEvent.click(usageField().getByRole("button", { name: "Remove key" }));
     expect(await usageField().findByText("No key saved")).toBeTruthy();
     expect(invoke).toHaveBeenCalledWith("usage_key_delete", { provider: "opencode-go" });
+    const where = screen.getByLabelText("Show it") as HTMLSelectElement;
+    expect(where.value).toBe("dev");
+    fireEvent.change(where, { target: { value: "always" } });
     fireEvent.click(screen.getByLabelText("Show AI plan usage in the bar under each terminal"));
     expect(screen.queryByLabelText("OpenCode Go API key for the usage")).toBeNull();
+    expect(where.disabled).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ aiUsageInFooter: false }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ aiUsageInFooter: false, aiUsageWhere: "always" }));
   });
 
   it("sets the height of the bar under the terminals in Appearance, within 18-48 px", () => {
