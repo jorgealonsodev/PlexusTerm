@@ -45,7 +45,7 @@ jobs:
           fi
 
       - if: steps.ready.outputs.ok == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Manual runs bypass the prerelease check, and pkgver cannot contain
       # a hyphen, so only plain v<major>.<minor>.<patch> tags are accepted.
