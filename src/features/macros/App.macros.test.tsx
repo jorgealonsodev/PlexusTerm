@@ -74,7 +74,7 @@ vi.mock("../terminal/TerminalView", () => ({
 
 const stored: Macro[] = [
   { id: "m1", name: "Login", hotkey: 2, steps: [{ kind: "send", text: "whoami\\r" }] },
-  { id: "m2", name: "Slow", steps: [{ kind: "waitFor", text: "$ ", timeoutSec: 1 }] },
+  { id: "m2", name: "Slow", steps: [{ kind: "waitFor", text: "$ ", timeoutSec: 30 }] },
   {
     id: "m3",
     name: "Logs",
@@ -158,13 +158,13 @@ describe("App macros (S16)", () => {
     try {
       fireEvent.click(screen.getByRole("button", { name: "Play Slow" }));
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(1000);
+        await vi.advanceTimersByTimeAsync(30_000);
       });
     } finally {
       vi.useRealTimers();
     }
     await waitFor(() =>
-      expect(notices).toEqual(['Macro "Slow" stopped at step 1 of 1: "$ " did not appear within 1 s.']),
+      expect(notices).toEqual(['Macro "Slow" stopped at step 1 of 1: "$ " did not appear within 30 s.']),
     );
     expect(screen.queryByText(/Running "Slow"/)).toBeNull();
   });
