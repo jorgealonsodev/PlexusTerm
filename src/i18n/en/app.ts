@@ -181,6 +181,8 @@ export const app = {
     logging: "Logging to file",
     closeNamed: "Close {title}",
     newLocal: "New local terminal",
+    newTerminal: "New terminal",
+    newInStartFolder: "New terminal in starting folder",
     attention: "Needs attention",
     working: "Working",
     agentBlocked: "Waiting for you",

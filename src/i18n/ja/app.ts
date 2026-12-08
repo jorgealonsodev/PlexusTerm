@@ -181,6 +181,8 @@ export const app: Messages<typeof en> = {
     logging: "ファイルにログを記録中",
     closeNamed: "{title} を閉じる",
     newLocal: "新しいローカルターミナル",
+    newTerminal: "新しいターミナル",
+    newInStartFolder: "開始フォルダーで新しいターミナル",
     attention: "要確認",
     working: "作業中",
     agentBlocked: "あなたを待っています",

@@ -180,6 +180,8 @@ export const app: Messages<typeof en> = {
     logging: "파일에 기록 중",
     closeNamed: "{title} 닫기",
     newLocal: "새 로컬 터미널",
+    newTerminal: "새 터미널",
+    newInStartFolder: "시작 폴더에서 새 터미널",
     attention: "확인 필요",
     working: "작업 중",
     agentBlocked: "사용자를 기다리는 중",

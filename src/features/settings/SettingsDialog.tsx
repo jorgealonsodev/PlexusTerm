@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { DRAG_THRESHOLD } from "../drop/pathDrag";
 import { USAGE_PROVIDER_NAMES as USAGE_NAMES } from "../usage/aiUsage";
 import { LicensesDialog } from "../licenses/LicensesDialog";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ChevronDown, ChevronUp, Code, FileText, Globe, Info, KeyRound, Keyboard, LayoutPanelTop, Palette, Search, Share2, SlidersHorizontal, Sparkles, SquareTerminal, type LucideIcon } from "lucide-react";
+import { ChevronDown, ChevronUp, Code, GripVertical, FileText, Globe, Info, KeyRound, Keyboard, LayoutPanelTop, Palette, Search, Share2, SlidersHorizontal, Sparkles, SquareTerminal, type LucideIcon } from "lucide-react";
 import { filterSettings } from "./settingsSearch";
 import { LOCALES, t as translate, useT, type LanguageSetting } from "../../i18n/i18n";
 import type { AppKey } from "../../i18n/catalogs";
@@ -749,6 +750,77 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [query, setQuery] = useState("");
   const searching = query.trim() !== "";
   const bodyRef = useRef<HTMLDivElement>(null);
+  /** The group colour being dragged into order, and where it would drop (a ticked row, before or after it). */
+  const [colorDrag, setColorDrag] = useState<{ color: string; target: { color: string; at: number; after: boolean } | null } | null>(null);
+  /** Ends the group-colour drag under way (its window listeners), if any. */
+  const stopColorDrag = useRef<(() => void) | null>(null);
+  /** A drag ends with a click on the row dragged: that click must not toggle its checkbox. */
+  const colorDragged = useRef(false);
+  useEffect(() => () => stopColorDrag.current?.(), []);
+  const startColorDrag = (e: ReactPointerEvent<HTMLElement>, color: string, from: number) => {
+    colorDragged.current = false;
+    if (e.button !== 0 || from === -1 || groupColorMode === "none") return;
+    if ((e.target as HTMLElement).closest("button, input")) return;
+    stopColorDrag.current?.();
+    const fieldset = e.currentTarget.closest("fieldset");
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+    let target: { color: string; at: number; after: boolean } | null = null;
+    /** The ticked row under the pointer (or the nearest), and which half of it. */
+    const locate = (y: number) => {
+      const rows = Array.from(fieldset?.querySelectorAll<HTMLElement>("[data-group-color]") ?? []).filter(
+        (row) => row.dataset.groupColorAt !== "-1",
+      );
+      if (rows.length === 0) return null;
+      const row = rows.filter((r) => r.getBoundingClientRect().top <= y).pop() ?? rows[0];
+      const rect = row.getBoundingClientRect();
+      return { color: row.dataset.groupColor!, at: Number(row.dataset.groupColorAt), after: y > rect.top + rect.height / 2 };
+    };
+    const move = (ev: PointerEvent) => {
+      if (!started && Math.hypot(ev.clientX - startX, ev.clientY - startY) < DRAG_THRESHOLD) return;
+      if (!started) {
+        started = true;
+        colorDragged.current = true;
+        document.body.classList.add("is-dragging-group-color");
+      }
+      target = locate(ev.clientY);
+      setColorDrag({ color, target });
+    };
+    const end = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", end);
+      window.removeEventListener("keydown", key, true);
+      document.body.classList.remove("is-dragging-group-color");
+      stopColorDrag.current = null;
+      setColorDrag(null);
+    };
+    const finish = () => {
+      end();
+      if (!started || !target) return;
+      const slot = target.at + (target.after ? 1 : 0);
+      const to = slot > from ? slot - 1 : slot;
+      if (to === from) return;
+      setGroupColors((now) => {
+        const next = now.filter((c) => c !== color);
+        next.splice(to, 0, color);
+        return next;
+      });
+    };
+    const key = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      // Escape drops the drag only, not the whole dialog.
+      ev.preventDefault();
+      ev.stopPropagation();
+      end();
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", end);
+    window.addEventListener("keydown", key, true);
+    stopColorDrag.current = end;
+  };
   const [found, setFound] = useState(true);
   // After every render, as options come and go with the values chosen (AI provider, ...).
   useLayoutEffect(() => {
@@ -1386,9 +1458,38 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
                     [next[at], next[at + by]] = [next[at + by], next[at]];
                     return next;
                   });
+                const draggable = at !== -1 && groupColorMode !== "none";
+                const target = colorDrag?.target?.color === color && colorDrag.color !== color ? colorDrag.target : null;
+                const classes = [
+                  "settings__group-color",
+                  colorDrag?.color === color && "settings__group-color--dragging",
+                  target && (target.after ? "settings__group-color--drop-after" : "settings__group-color--drop-before"),
+                ]
+                  .filter(Boolean)
+                  .join(" ");
                 return (
-                  <div key={color} className="settings__group-color">
-                    <label className="check">
+                  <div
+                    key={color}
+                    className={classes}
+                    data-group-color={color}
+                    data-group-color-at={at}
+                    onPointerDown={(e) => startColorDrag(e, color, at)}
+                  >
+                    <span
+                      className={`settings__group-color__grip${draggable ? "" : " settings__group-color__grip--disabled"}`}
+                      aria-hidden="true"
+                    >
+                      <GripVertical size={14} aria-hidden="true" />
+                    </span>
+                    <label
+                      className="check"
+                      onClickCapture={(e) => {
+                        if (!colorDragged.current) return;
+                        colorDragged.current = false;
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }}
+                    >
                       <input
                         type="checkbox"
                         checked={at !== -1}

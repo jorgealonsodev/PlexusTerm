@@ -57,6 +57,8 @@ interface TabBarProps {
   onActivate: (key: string) => void;
   onClose: (key: string) => void;
   onNew: () => void;
+  /** Opens a new local terminal in the Settings starting folder (the + button's right-click menu). */
+  onNewAtStart?: () => void;
   /** Right-click menu actions (the menu leaves out the ones not given). */
   /** Moves the tab, its sessions still running, to a new window. */
   onMoveToWindow?: (key: string) => void;
@@ -119,7 +121,15 @@ export function TabBar(props: TabBarProps) {
   /** The mark of an agent's state; none for idle. `place` is the tab's or the group's class. */
   const agentMark = (state: AgentState | null | undefined, place: "tab" | "tab-group") => {
     if (state === "working") {
-      return <span className={place === "tab" ? "tab__busy" : "tab-group__agent tab-group__agent--working"} role="img" aria-label={t("app.tabs.working")} title={t("app.tabs.working")} />;
+      // An SVG ring stays perfectly round while it turns, unlike a bordered box of odd pixel size.
+      return (
+        <span className={place === "tab" ? "tab__busy" : "tab-group__agent tab-group__agent--working"} role="img" aria-label={t("app.tabs.working")} title={t("app.tabs.working")}>
+          <svg className="tab__busy-ring" viewBox="0 0 16 16" aria-hidden="true">
+            <circle className="tab__busy-track" cx="8" cy="8" r="6" />
+            <circle className="tab__busy-arc" cx="8" cy="8" r="6" pathLength={100} />
+          </svg>
+        </span>
+      );
     }
     if (state !== "blocked" && state !== "done") return null;
     const label = t(state === "blocked" ? "app.tabs.agentBlocked" : "app.tabs.agentDone");
@@ -134,6 +144,8 @@ export function TabBar(props: TabBarProps) {
   /** The menu of a group's name, and the colour menu it opens. */
   const [groupMenu, setGroupMenu] = useState<{ name: string; x: number; y: number } | null>(null);
   const [groupColorMenu, setGroupColorMenu] = useState<{ name: string; x: number; y: number } | null>(null);
+  /** The + button's right-click menu: a new terminal, or one in the starting folder. */
+  const [newMenu, setNewMenu] = useState<{ x: number; y: number } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [dragged, setDragged] = useState<number | null>(null);
   const stopDrag = useRef<(() => void) | null>(null);
@@ -551,9 +563,31 @@ export function TabBar(props: TabBarProps) {
             </Fragment>
           );
         })}
-        <button className="tabbar__new" aria-label={t("app.tabs.newLocal")} onClick={onNew}>
+        <button
+          className="tabbar__new"
+          aria-label={t("app.tabs.newLocal")}
+          onClick={onNew}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            if (!props.onNewAtStart) return;
+            setMenu(null);
+            setGroupMenu(null);
+            setNewMenu({ x: e.clientX, y: e.clientY });
+          }}
+        >
           +
         </button>
+        {newMenu && props.onNewAtStart && (
+          <ContextMenu
+            x={newMenu.x}
+            y={newMenu.y}
+            items={[
+              { label: t("app.tabs.newTerminal"), onSelect: onNew },
+              { label: t("app.tabs.newInStartFolder"), onSelect: props.onNewAtStart },
+            ]}
+            onClose={() => setNewMenu(null)}
+          />
+        )}
         {colorMenu && props.onColor && (
           <ColorMenu
             x={colorMenu.x}

@@ -688,6 +688,27 @@ describe("tab groups", () => {
     expect(within(screen.getByTitle("Group: proyecto1")).queryByRole("img")).toBeNull();
   });
 
+  it("draws the working spinner as a centred SVG ring on the tab and on the group's name", () => {
+    const agents = new Map([["t2", "working" as const]]);
+    render(<TabBar tabs={grouped} activeKey="t1" agents={agents} onActivate={noop} onClose={noop} onNew={noop} />);
+    const onTab = within(screen.getByTitle("two")).getByRole("img", { name: "Working" });
+    const onGroup = within(screen.getByTitle("Group: proyecto1")).getByRole("img", { name: "Working" });
+    expect(onTab.classList.contains("tab__busy")).toBe(true);
+    expect(onGroup.classList.contains("tab-group__agent")).toBe(true);
+    expect(onGroup.classList.contains("tab-group__agent--working")).toBe(true);
+    for (const mark of [onTab, onGroup]) {
+      expect(mark.getAttribute("title")).toBe("Working");
+      const ring = mark.querySelector("svg.tab__busy-ring");
+      expect(ring?.getAttribute("aria-hidden")).toBe("true");
+      const circles = [...mark.querySelectorAll("svg > circle")];
+      expect(circles).toHaveLength(2);
+      for (const circle of circles) {
+        expect(circle.getAttribute("cx")).toBe(circle.getAttribute("cy"));
+        expect(circle.getAttribute("r")).toBe(circles[0].getAttribute("r"));
+      }
+    }
+  });
+
   it("shows the group's name, in its colour, before its tabs, in the bar and in the column", () => {
     const { container, unmount } = render(<TabBar tabs={grouped} activeKey="t1" onActivate={noop} onClose={noop} onNew={noop} />);
     const label = screen.getByTitle("Group: proyecto1");
@@ -761,5 +782,45 @@ describe("tab groups", () => {
     expect(label.classList.contains("tab-group--drop")).toBe(true);
     fireEvent.pointerUp(window, { clientX: 150, clientY: 10, pointerId: 1 });
     expect(onMove).toHaveBeenCalledWith("t1", 0, "proyecto1");
+  });
+});
+
+describe("new terminal menu", () => {
+  const plus = () => screen.getByRole("button", { name: "New local terminal" });
+
+  it("opens a menu on right-click of + with both new terminal options", () => {
+    render(<TabBar tabs={[tab("t1", "one")]} activeKey="t1" onActivate={() => {}} onClose={() => {}} onNew={() => {}} onNewAtStart={() => {}} />);
+    fireEvent.contextMenu(plus(), { clientX: 5, clientY: 5 });
+    const items = screen.getAllByRole("menuitem").map((item) => item.textContent);
+    expect(items).toEqual(["New terminal", "New terminal in starting folder"]);
+  });
+
+  it("runs onNew from its New terminal item and closes the menu", () => {
+    const onNew = vi.fn();
+    const onNewAtStart = vi.fn();
+    render(<TabBar tabs={[tab("t1", "one")]} activeKey="t1" onActivate={() => {}} onClose={() => {}} onNew={onNew} onNewAtStart={onNewAtStart} />);
+    fireEvent.contextMenu(plus(), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "New terminal" }));
+    expect(onNew).toHaveBeenCalledTimes(1);
+    expect(onNewAtStart).not.toHaveBeenCalled();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("runs onNewAtStart from its New terminal in starting folder item", () => {
+    const onNew = vi.fn();
+    const onNewAtStart = vi.fn();
+    render(<TabBar tabs={[tab("t1", "one")]} activeKey="t1" onActivate={() => {}} onClose={() => {}} onNew={onNew} onNewAtStart={onNewAtStart} />);
+    fireEvent.contextMenu(plus(), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "New terminal in starting folder" }));
+    expect(onNewAtStart).toHaveBeenCalledTimes(1);
+    expect(onNew).not.toHaveBeenCalled();
+  });
+
+  it("still opens a new terminal on a plain click of +", () => {
+    const onNew = vi.fn();
+    render(<TabBar tabs={[tab("t1", "one")]} activeKey="t1" onActivate={() => {}} onClose={() => {}} onNew={onNew} onNewAtStart={() => {}} />);
+    fireEvent.click(plus());
+    expect(onNew).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 });

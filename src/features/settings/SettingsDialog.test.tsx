@@ -287,6 +287,86 @@ describe("SettingsDialog", () => {
     );
   });
 
+  describe("dragging the group colours into order", () => {
+    /** Stacks the colour rows 30 px apart, in the order they are shown. */
+    const layOut = () => {
+      document.querySelectorAll<HTMLElement>("[data-group-color]").forEach((el, i) => {
+        const top = i * 30;
+        el.getBoundingClientRect = () =>
+          ({ left: 0, right: 300, top, bottom: top + 30, width: 300, height: 30, x: 0, y: top }) as DOMRect;
+      });
+    };
+    const row = (name: string) => screen.getByLabelText(name).closest<HTMLElement>("[data-group-color]")!;
+    const drag = (name: string, fromY: number, toY: number) => {
+      fireEvent.pointerDown(within(row(name)).getByText(name), { button: 0, clientX: 50, clientY: fromY, pointerId: 1 });
+      fireEvent.pointerMove(window, { clientX: 50, clientY: toY, pointerId: 1 });
+    };
+    const [red, orange, yellow, green, teal, blue, purple, pink] = DEFAULT_SETTINGS.groupColors;
+
+    it("moves a colour dragged down below another, marking the place, without toggling it", () => {
+      const { onSave } = setup();
+      fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+      layOut();
+      drag("Red", 10, 80);
+      expect(row("Red").classList.contains("settings__group-color--dragging")).toBe(true);
+      expect(document.body.classList.contains("is-dragging-group-color")).toBe(true);
+      expect(row("Yellow").classList.contains("settings__group-color--drop-after")).toBe(true);
+      fireEvent.pointerUp(window, { clientX: 50, clientY: 80, pointerId: 1 });
+      // The click that ends the drag on the row must not untick it.
+      fireEvent.click(within(row("Red")).getByText("Red"));
+      expect((screen.getByLabelText("Red") as HTMLInputElement).checked).toBe(true);
+      expect(document.body.classList.contains("is-dragging-group-color")).toBe(false);
+      expect(document.querySelector(".settings__group-color--dragging, .settings__group-color--drop-before, .settings__group-color--drop-after")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({ groupColors: [orange, yellow, red, green, teal, blue, purple, pink] }),
+      );
+    });
+
+    it("moves a colour dragged up above the first one to the top", () => {
+      const { onSave } = setup();
+      fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+      layOut();
+      drag("Blue", 165, 5);
+      expect(row("Red").classList.contains("settings__group-color--drop-before")).toBe(true);
+      fireEvent.pointerUp(window, { clientX: 50, clientY: 5, pointerId: 1 });
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({ groupColors: [blue, red, orange, yellow, green, teal, purple, pink] }),
+      );
+    });
+
+    it("drags no unticked colour, and a press that barely moves reorders nothing", () => {
+      const { onSave } = setup();
+      fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+      fireEvent.click(screen.getByLabelText("Pink"));
+      layOut();
+      drag("Pink", 225, 5);
+      expect(document.querySelector(".settings__group-color--dragging")).toBeNull();
+      fireEvent.pointerUp(window, { clientX: 50, clientY: 5, pointerId: 1 });
+      drag("Red", 10, 13);
+      expect(document.querySelector(".settings__group-color--dragging")).toBeNull();
+      fireEvent.pointerUp(window, { clientX: 50, clientY: 13, pointerId: 1 });
+      expect((screen.getByLabelText("Pink") as HTMLInputElement).checked).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      expect(onSave).toHaveBeenCalledWith(
+        expect.objectContaining({ groupColors: [red, orange, yellow, green, teal, blue, purple] }),
+      );
+    });
+
+    it("cancels a drag with Escape", () => {
+      setup();
+      fireEvent.click(screen.getByRole("tab", { name: "Appearance" }));
+      layOut();
+      drag("Red", 10, 80);
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(document.querySelector(".settings__group-color--dragging")).toBeNull();
+      fireEvent.pointerUp(window, { clientX: 50, clientY: 80, pointerId: 1 });
+      const order = Array.from(document.querySelectorAll<HTMLElement>("[data-group-color]"), (el) => el.dataset.groupColor);
+      expect(order).toEqual(DEFAULT_SETTINGS.groupColors);
+    });
+  });
+
   it("saves the edited settings, clamping the font size", () => {
     const { onSave } = setup();
     fireEvent.change(screen.getByLabelText("Terminal font size"), { target: { value: "40" } });

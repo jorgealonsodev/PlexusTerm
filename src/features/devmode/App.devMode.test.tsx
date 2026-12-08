@@ -490,6 +490,37 @@ describe("DEV mode (S10, S13)", () => {
     expect(devOn()).toBe(true);
   });
 
+  it("offers on right-click of + a new terminal in the Settings starting folder, besides the plain one", async () => {
+    await renderApp({ localCwd: "/srv/default", newTerminalFolder: "terminal", devNewTerminalFolder: "terminal" });
+    const plus = () => within(tabBar()).getByRole("button", { name: "New local terminal" });
+    act(() => stub.props.onCwd?.("/home/me/repo"));
+    fireEvent.contextMenu(plus(), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "New terminal" }));
+    await settle();
+    expect(within(tabBar()).getAllByRole("tab")).toHaveLength(2);
+    expect(stub.props.target.cwd).toBe("/home/me/repo");
+
+    act(() => stub.props.onCwd?.("/home/me/repo"));
+    fireEvent.contextMenu(plus(), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "New terminal in starting folder" }));
+    await settle();
+    expect(within(tabBar()).getAllByRole("tab")).toHaveLength(3);
+    expect(stub.props.target.cwd).toBe("/srv/default");
+    expect(devOn()).toBe(false);
+
+    // In DEV mode the starting-folder terminal stays a DEV tab.
+    fireEvent.click(devButton());
+    await settle();
+    act(() => stub.props.onCwd?.("/home/me/repo"));
+    fireEvent.contextMenu(plus(), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "New terminal in starting folder" }));
+    await settle();
+    const tabs = within(tabBar()).getAllByRole("tab");
+    expect(tabs).toHaveLength(4);
+    expect(stub.props.target.cwd).toBe("/srv/default");
+    expect(within(tabs[3]).getByLabelText("DEV mode")).toBeTruthy();
+  });
+
   it("marks a tab as working while its CLI prints, and only while a CLI runs there", async () => {
     await renderApp();
     const working = () => within(tabBar()).queryByRole("img", { name: "Working" });

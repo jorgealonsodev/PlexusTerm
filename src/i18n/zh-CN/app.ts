@@ -180,6 +180,8 @@ export const app: Messages<typeof en> = {
     logging: "正在记录到文件",
     closeNamed: "关闭 {title}",
     newLocal: "新建本地终端",
+    newTerminal: "新建终端",
+    newInStartFolder: "在起始文件夹中新建终端",
     attention: "需要关注",
     working: "工作中",
     agentBlocked: "正在等你",

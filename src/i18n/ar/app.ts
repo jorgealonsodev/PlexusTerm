@@ -195,6 +195,8 @@ export const app: Messages<typeof en> = {
     logging: "يجري التسجيل في ملف",
     closeNamed: "إغلاق {title}",
     newLocal: "طرفية محلية جديدة",
+    newTerminal: "طرفية جديدة",
+    newInStartFolder: "طرفية جديدة في مجلد البدء",
     attention: "يحتاج إلى انتباهك",
     working: "قيد العمل",
     agentBlocked: "ينتظرك",

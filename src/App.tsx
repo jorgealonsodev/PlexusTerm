@@ -2863,6 +2863,11 @@ function AppContent() {
                 .catch(() => null)
                 .then((here) => open(localTargetOf({ localShell, localShellArgs, localCwd: here ?? known ?? localStart })));
             }}
+            onNewAtStart={() => {
+              // Always the Settings starting folder, whatever + is set to; DEV mode carries over as with +.
+              if (activeDev) devOnStart.current = `tab-${state.nextSeq}`;
+              openLocal();
+            }}
             onDuplicate={(key) => {
               // The copy of a DEV tab is a DEV tab too.
               if (dev.state[key]) devOnStart.current = `tab-${state.nextSeq}`;

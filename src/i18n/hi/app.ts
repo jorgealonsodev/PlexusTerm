@@ -183,6 +183,8 @@ export const app: Messages<typeof en> = {
     logging: "फ़ाइल में लॉग हो रहा है",
     closeNamed: "{title} बंद करें",
     newLocal: "नया लोकल टर्मिनल",
+    newTerminal: "नया टर्मिनल",
+    newInStartFolder: "प्रारंभिक फ़ोल्डर में नया टर्मिनल",
     attention: "ध्यान चाहिए",
     working: "काम चल रहा है",
     agentBlocked: "आपकी प्रतीक्षा में",

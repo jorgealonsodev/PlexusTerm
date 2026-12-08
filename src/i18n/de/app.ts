@@ -184,6 +184,8 @@ export const app: Messages<typeof en> = {
     logging: "Protokollierung in Datei",
     closeNamed: "{title} schließen",
     newLocal: "Neues lokales Terminal",
+    newTerminal: "Neues Terminal",
+    newInStartFolder: "Neues Terminal im Startordner",
     attention: "Braucht Aufmerksamkeit",
     working: "Arbeitet",
     agentBlocked: "Wartet auf dich",
