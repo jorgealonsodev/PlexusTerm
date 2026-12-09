@@ -8,7 +8,7 @@
  */
 import { targetTitle, type JumpTarget, type SessionTarget, type SshAuth, type SshTarget } from "../sessions/types";
 import { isProxyCommand, isTmuxSessionName } from "../ssh/quickConnect";
-import { isRdpFields, rdpFields, type RdpFields } from "../rdp/rdpTarget";
+import { isRdpFields, isRemoteDesktop, rdpFields, type RdpFields } from "../rdp/rdpTarget";
 import { clampRatio, closePane, leaf, MAX_PANES, paneIds, type PaneLayout } from "../panes/paneLayout";
 import type { Tab } from "./tabs";
 import { cleanGroupName, type TabGroup } from "./tabGroups";
@@ -264,22 +264,27 @@ function parseTab(value: unknown): SavedTab | null {
     if (!target) return null;
     source = { target };
   }
-  const layout = parseLayout(value.layout);
-  if (!layout) return null;
+  const read = parseLayout(value.layout);
+  if (!read) return null;
+  const readIds = paneIds(read);
+  if (readIds.length > MAX_PANES || new Set(readIds).size !== readIds.length) return null;
+  const focused = readIds.includes(value.focused as string) ? (value.focused as string) : readIds[0];
+  // A remote desktop tab has exactly one pane (R5): its focused one, with no folder or DEV mode.
+  const desktop = "target" in source && isRemoteDesktop(source.target);
+  const layout = desktop ? leaf(focused) : read;
   const ids = paneIds(layout);
-  if (ids.length > MAX_PANES || new Set(ids).size !== ids.length) return null;
   const panes: SavedTab["panes"] = {};
-  if (isObject(value.panes)) {
+  if (!desktop && isObject(value.panes)) {
     for (const id of ids) {
       const pane = value.panes[id];
       if (isObject(pane) && isFilled(pane.cwd)) panes[id] = { cwd: pane.cwd };
     }
   }
-  const saved: SavedTab = { source, layout, focused: ids.includes(value.focused as string) ? (value.focused as string) : ids[0], panes };
+  const saved: SavedTab = { source, layout, focused, panes };
   if (isText(value.color) && COLOR.test(value.color)) saved.color = value.color;
   const group = readGroup(value.group);
   if (group) saved.group = group;
-  if (isObject(value.dev) && ids.includes(value.dev.pane as string)) {
+  if (!desktop && isObject(value.dev) && ids.includes(value.dev.pane as string)) {
     const folders = Array.isArray(value.dev.folders) ? value.dev.folders.filter(isFilled) : [];
     const cli = isText(value.dev.cli) && CLI.test(value.dev.cli) ? value.dev.cli : null;
     saved.dev = { pane: value.dev.pane as string, ...(folders.length ? { folders } : {}), ...(cli ? { cli } : {}) };
@@ -344,15 +349,21 @@ export function planRestore(
     let target = targets[index];
     if (!target) return;
     const key = `tab-${start.nextSeq + plan.tabs.length}`;
+    // A saved session that is a remote desktop now opens in one pane (R5), whatever layout its tab
+    // had: no terminal screen, folder or DEV mode comes back with it.
+    const desktop = isRemoteDesktop(target);
+    const savedLayout = desktop ? leaf(saved.focused) : saved.layout;
     const renamed = new Map<string, string>();
-    for (const id of paneIds(saved.layout)) renamed.set(id, `pane-${paneSeq++}`);
-    for (const [id, pane] of renamed) if (Object.prototype.hasOwnProperty.call(screens, id)) plan.screens[pane] = screens[id];
+    for (const id of paneIds(savedLayout)) renamed.set(id, `pane-${paneSeq++}`);
+    for (const [id, pane] of renamed) {
+      if (!desktop && Object.prototype.hasOwnProperty.call(screens, id)) plan.screens[pane] = screens[id];
+    }
     const rebuild = (node: PaneLayout): PaneLayout => {
       if (node.kind === "pane") return leaf(renamed.get(node.id)!);
       const b = rebuild(node.b);
       return { ...node, id: `split-${paneIds(b)[0]}`, a: rebuild(node.a), b };
     };
-    const layout = rebuild(saved.layout);
+    const layout = rebuild(savedLayout);
     if (target.type === "local") {
       // The shell starts in the first pane's folder; the others change to theirs once ready.
       const [first, ...others] = paneIds(saved.layout);
@@ -376,7 +387,7 @@ export function planRestore(
       ...(saved.group ? { group: saved.group } : {}),
       ...("sessionId" in saved.source ? { savedId: saved.source.sessionId } : {}),
     };
-    if (saved.dev) {
+    if (saved.dev && !desktop) {
       plan.dev.push({
         key,
         pane: renamed.get(saved.dev.pane)!,

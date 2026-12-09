@@ -1,6 +1,6 @@
 import { t } from "../../i18n/i18n";
 import { isProxyCommand, isTmuxSessionName } from "../ssh/quickConnect";
-import { isRdpFields, rdpFields, windowRdpScale, type RdpFields } from "../rdp/rdpTarget";
+import { checkRdpFields, isRdpFields, rdpFields, windowRdpScale, type RdpFields } from "../rdp/rdpTarget";
 import { MAX_COMMAND_LENGTH } from "./passwordCommand";
 import type { LocalTarget, RdpTarget, SerialSettings, SerialTarget, SshTarget, TelnetTarget } from "./types";
 
@@ -118,8 +118,9 @@ export const isSshSession = (s: LibrarySession): s is SavedSession => s.kind ===
 export const KNOWN_KINDS = ["ssh", "serial", "telnet", "mosh", "local", "rdp"] as const;
 
 /**
- * A session of a kind this version does not know (saved by a newer version, R3a). It is kept exactly
- * as read: written back on save, sync and export, but never shown, edited or opened.
+ * A session this version cannot use, saved by a newer version (R3a): one of a kind it does not know,
+ * or an RDP session with a setting value it does not know (a new performance profile…). It is kept
+ * exactly as read: written back on save, sync and export, but never shown, edited or opened.
  */
 export interface OpaqueSession {
   kind: string;
@@ -133,7 +134,7 @@ export interface SessionLibrary {
   version: 1;
   folders: string[];
   sessions: LibrarySession[];
-  /** Sessions of kinds this version does not know, kept apart so nothing else sees them; absent when none. */
+  /** Sessions this version cannot use (see OpaqueSession), kept apart so nothing else sees them; absent when none. */
   opaqueSessions?: OpaqueSession[];
 }
 
@@ -398,17 +399,17 @@ function isSavedLocalSession(s: Record<string, unknown>): boolean {
   );
 }
 
-/** A session entry of a kind this version does not know: any string kind other than the known ones. */
+/**
+ * A session entry a newer version saved: any string kind other than the known ones, or an RDP session
+ * whose fields are well formed except for a setting value this version does not know. A known kind
+ * with a malformed field is not one: it still refuses the file.
+ */
 export function isOpaqueSession(v: unknown): v is OpaqueSession {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
   const s = v as Record<string, unknown>;
-  return (
-    isString(s.kind) &&
-    !(KNOWN_KINDS as readonly string[]).includes(s.kind) &&
-    isString(s.id) &&
-    isString(s.name) &&
-    isString(s.folder)
-  );
+  if (!isString(s.kind) || !isString(s.id) || !isString(s.name) || !isString(s.folder)) return false;
+  if (s.kind === "rdp") return checkRdpFields(s) === "newer";
+  return !(KNOWN_KINDS as readonly string[]).includes(s.kind);
 }
 
 /** A deep copy, so the kept entry never shares objects with what it was read from. */
@@ -455,8 +456,9 @@ export function parseLibrary(json: string | null): ParseResult {
   if (!Array.isArray(lib.folders) || !lib.folders.every(isString)) {
     return { ok: false, error: t("sessions.library.invalidFolders") };
   }
-  // A session of an unknown kind (from a newer version) is kept apart; any other invalid entry,
-  // including a known kind with invalid fields, still refuses the file.
+  // A session saved by a newer version (an unknown kind, or an RDP setting value this version does
+  // not know) is kept apart; any other invalid entry, including a known kind with a malformed field,
+  // still refuses the file.
   const entries: unknown[] = Array.isArray(lib.sessions) ? lib.sessions : [];
   const opaque = entries.filter(isOpaqueSession);
   const known = entries.filter((s) => !isOpaqueSession(s));

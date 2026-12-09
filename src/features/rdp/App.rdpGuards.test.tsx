@@ -6,24 +6,40 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as pickFile } from "@tauri-apps/plugin-dialog";
 import App from "../../App";
 import { DEFAULT_SETTINGS } from "../settings/settings";
+import { zoomTargetOf } from "../settings/wheelZoom";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
-/** Stands in for xterm: a terminal whose session starts at once. */
+/** What multi-execution wrote into each stub terminal, as "<target type>:<data>". */
+const written: string[] = [];
+/** Stands in for xterm: a terminal whose session starts at once; a click types "ls". */
 vi.mock("../terminal/TerminalView", () => ({
-  TerminalView: function StubTerminal({ onSession }: { onSession?: (id: number | null) => void }) {
+  TerminalView: function StubTerminal({
+    target,
+    onSession,
+    onInput,
+    registerWriter,
+  }: {
+    target: { type: string };
+    onSession?: (id: number | null) => void;
+    onInput?: (data: string) => void;
+    registerWriter?: (write: (data: string) => void) => () => void;
+  }) {
     useEffect(() => {
       onSession?.(5);
+      return registerWriter?.((data) => void written.push(`${target.type}:${data}`));
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
-    return <div data-testid="terminal" />;
+    return <button type="button" data-testid="terminal" onClick={() => onInput?.("ls\r")} />;
   },
 }));
 
 afterEach(() => {
   cleanup();
+  written.length = 0;
+  localStorage.clear();
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async () => null);
   vi.mocked(pickFile).mockReset();
@@ -37,19 +53,28 @@ const settle = (ms = 20) => act(() => new Promise((resolve) => setTimeout(resolv
 const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c === cmd);
 const NOT_FOR_DESKTOPS = "Not available for remote desktops";
 
-/** Starts with one tab: the saved RDP session "build box", restored from tabs.json. */
-async function start() {
+const localTab = { source: { target: { type: "local" } }, layout: { kind: "pane", id: "pane-1" }, focused: "pane-1", panes: {} };
+const NOT_YET = "Remote desktop connections are not available in this version yet.";
+
+/** Starts with the saved RDP session "build box" and these tabs restored from tabs.json (none: no tab). */
+async function start(tabs: unknown[] = [rdpTab], active = 0) {
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true });
     if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions: [desktop] });
-    if (cmd === "tabs_state_load") return JSON.stringify({ version: 1, active: 0, tabs: [rdpTab] });
+    if (cmd === "tabs_state_load") return tabs.length ? JSON.stringify({ version: 1, active, tabs }) : null;
     if (cmd === "macros_load") return JSON.stringify(macros);
     return cmd.endsWith("_list") ? [] : null;
   });
   render(<App />);
-  await screen.findByText("Remote desktop connections are not available in this version yet.");
+  if (tabs.includes(rdpTab)) await screen.findByText(NOT_YET);
   await settle();
 }
+/** No backend call that would open a terminal, an SSH connection or a file browser. */
+const terminalCalls = () =>
+  vi
+    .mocked(invoke)
+    .mock.calls.map(([cmd]) => cmd)
+    .filter((cmd) => cmd === "pty_spawn" || cmd.startsWith("ssh_") || cmd.startsWith("sftp_"));
 const keys = (init: KeyboardEventInit) => act(() => void fireEvent.keyDown(window, init));
 const choose = async (query: string) => {
   await keys({ key: "P", ctrlKey: true, shiftKey: true });
@@ -68,6 +93,34 @@ describe("an RDP tab in the app (R5a)", () => {
     for (const cmd of ["pty_spawn", "ssh_connect", "ssh_probe", "telnet_connect", "serial_open", "mosh_connect"]) {
       expect(calls(cmd), cmd).toEqual([]);
     }
+  });
+
+  it("renders its pane with its own classes, never a terminal's, so Ctrl+wheel zooms no terminal over it", async () => {
+    await start();
+    const pane = document.querySelector(".rdp-pane")!;
+    expect(pane.classList.contains("terminal-pane")).toBe(false);
+    expect(pane.closest(".pane-stack__terminal")).toBeNull();
+    expect(pane.closest(".pane-stack__desktop")).not.toBeNull();
+    expect(zoomTargetOf(pane.querySelector("p"))).toBeNull();
+  });
+
+  it("shows no SFTP browser when the SFTP view is chosen, and lists no remote folder", async () => {
+    await start();
+    const sftpTab = screen.getByRole("tab", { name: "SFTP" }) as HTMLButtonElement;
+    fireEvent.click(sftpTab);
+    await settle();
+    expect(document.querySelector(".sidebar__panel.sftp")).toBeNull();
+    expect(terminalCalls()).toEqual([]);
+  });
+
+  it("is left out of multi-execution: typing in a local tab writes to no other pane", async () => {
+    await start([localTab, rdpTab], 0);
+    await choose("Multi-exec");
+    expect((await screen.findByText(/Multi-execution ON/)).textContent).toContain("input goes to 1 terminal");
+    fireEvent.click(screen.getByTestId("terminal"));
+    await settle();
+    expect(written).toEqual([]);
+    expect(document.querySelectorAll(".rdp-pane")).toHaveLength(1);
   });
 
   it("is never split: the split keys leave it one pane", async () => {
@@ -126,5 +179,53 @@ describe("an RDP tab in the app (R5a)", () => {
     expect(screen.queryByRole("dialog", { name: /Share/ })).toBeNull();
     expect(calls("window_open_tab")).toEqual([]);
     expect(calls("share_start")).toEqual([]);
+  });
+});
+
+describe("a saved RDP session opened from the app (R2, R5)", () => {
+  const address = "rdp CORP\\admin@10.0.0.7:3389";
+  /** The app starts with a local terminal tab; the sessions panel is chosen to show the saved session. */
+  const showSessions = async () => {
+    fireEvent.click(screen.getByRole("tab", { name: "Sessions" }));
+    return screen.findByTitle(address);
+  };
+  /** The tabs' titles, and the remote desktop panes. */
+  const tabTitles = () => [...document.querySelectorAll(".tabbar [role=tab]")].map((tab) => tab.textContent);
+
+  it("opens a remote desktop tab from the sessions panel, with no terminal, SSH connection or password prompt", async () => {
+    await start([]);
+    fireEvent.doubleClick(await showSessions());
+    expect(await screen.findByText(NOT_YET)).toBeTruthy();
+    expect(tabTitles()[tabTitles().length - 1]).toContain("rdp CORP\\admin@10.0.0.7");
+    expect(document.querySelectorAll(".rdp-pane")).toHaveLength(1);
+    // Only the startup local terminal: none was started for the desktop.
+    expect(screen.getAllByTestId("terminal")).toHaveLength(1);
+    expect(terminalCalls()).toEqual([]);
+    expect(screen.queryByLabelText(/password/i)).toBeNull();
+  });
+
+  it("opens a remote desktop tab from the palette, with no terminal, SSH connection or password prompt", async () => {
+    await start([]);
+    await choose("build box");
+    expect(await screen.findByText(NOT_YET)).toBeTruthy();
+    expect(tabTitles()[tabTitles().length - 1]).toContain("rdp CORP\\admin@10.0.0.7");
+    expect(screen.getAllByTestId("terminal")).toHaveLength(1);
+    expect(terminalCalls()).toEqual([]);
+    expect(screen.queryByLabelText(/password/i)).toBeNull();
+  });
+
+  it("duplicates it from the sessions panel as a second RDP session", async () => {
+    await start([]);
+    fireEvent.contextMenu(await showSessions(), { clientX: 5, clientY: 5 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+    await settle();
+    const saves = calls("sessions_save");
+    expect(saves.length).toBeGreaterThan(0);
+    const saved = JSON.parse((saves[saves.length - 1][1] as { contents: string }).contents).sessions;
+    expect(saved.map((s: { kind: string; name: string }) => [s.kind, s.name])).toEqual([
+      ["rdp", "build box"],
+      ["rdp", "build box (copy)"],
+    ]);
+    expect(screen.getByText("build box (copy)")).toBeTruthy();
   });
 });

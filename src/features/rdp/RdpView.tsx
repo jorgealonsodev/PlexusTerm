@@ -9,7 +9,7 @@ import { rdpAddress, type RdpTarget } from "../sessions/types";
 export function RdpView({ target, active }: { target: RdpTarget; active: boolean }) {
   const t = useT();
   return (
-    <div className="terminal-pane rdp-pane" hidden={!active} role="status" aria-label={t("rdp.view.label", { address: rdpAddress(target) })}>
+    <div className="rdp-pane" hidden={!active} role="status" aria-label={t("rdp.view.label", { address: rdpAddress(target) })}>
       <Monitor size={32} aria-hidden="true" />
       <p className="rdp-pane__address" dir="auto">{rdpAddress(target)}</p>
       <p className="muted">{t("rdp.view.notYet")}</p>

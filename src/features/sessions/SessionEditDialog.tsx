@@ -9,12 +9,12 @@ import { checkSetter, fieldSetter, SshFields } from "../ssh/SshFields";
 import { JumpHostsField } from "./JumpHostsField";
 import { isSshSession, type LibrarySession, type SavedSession } from "./library";
 import { secretDelete, secretExists } from "./secrets";
-import { formFromSession, parseSessionForm, type SessionForm } from "./sessionForm";
+import { formFromSession, parseSessionForm, type EditableSession, type SessionForm } from "./sessionForm";
 import { t, useT } from "../../i18n/i18n";
 
 interface SessionEditDialogProps {
-  /** Existing session to edit, or a draft (new id, preset folder) to create. */
-  session: LibrarySession;
+  /** Existing session to edit, or a draft (new id, preset folder) to create; never a remote desktop yet. */
+  session: EditableSession;
   isNew: boolean;
   folders: string[];
   /** Saved SSH sessions that can be used as jump hosts or as the login of a Mosh session. */

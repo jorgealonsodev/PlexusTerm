@@ -114,6 +114,9 @@ export interface SharedTarget {
   relayHost: string;
 }
 
+/** The port an RDP session connects to when it names none. */
+export const RDP_DEFAULT_PORT = 3389;
+
 /** How an RDP session opens: in a PlexusTerm tab, or in the system's RDP client. */
 export const RDP_MODES = ["embedded", "native"] as const;
 export type RdpMode = (typeof RDP_MODES)[number];
@@ -160,10 +163,10 @@ export interface RdpTarget {
 
 export type SessionTarget = LocalTarget | SshTarget | SerialTarget | TelnetTarget | MoshTarget | SharedTarget | RdpTarget;
 
-/** `[DOMAIN\]user@host[:port]` of an RDP target; the port only when asked for or not 3389. */
+/** `[DOMAIN\]user@host[:port]` of an RDP target; the port only when asked for or not the default. */
 export function rdpAddress(target: Pick<RdpTarget, "host" | "port" | "username" | "domain">, withPort = false): string {
   const user = target.username ? `${target.domain ? `${target.domain}\\` : ""}${target.username}@` : "";
-  return `${user}${target.host}${withPort || target.port !== 3389 ? `:${target.port}` : ""}`;
+  return `${user}${target.host}${withPort || target.port !== RDP_DEFAULT_PORT ? `:${target.port}` : ""}`;
 }
 
 /** The SSH login of a target: its own for SSH, the one that starts the server for Mosh. */

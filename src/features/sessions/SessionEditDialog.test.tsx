@@ -2,7 +2,8 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import type { LibrarySession, SavedSession } from "./library";
+import type { SavedSession } from "./library";
+import type { EditableSession } from "./sessionForm";
 import { PlatformContext } from "../platform/usePlatform";
 import { SessionEditDialog } from "./SessionEditDialog";
 import { ShellsContext } from "../platform/useShells";
@@ -147,7 +148,7 @@ describe("SessionEditDialog jump hosts", () => {
 });
 
 describe("SessionEditDialog Telnet and Mosh (S17.3)", () => {
-  function renderKinds(session: LibrarySession, isNew: boolean) {
+  function renderKinds(session: EditableSession, isNew: boolean) {
     const onSave = vi.fn();
     render(
       <SessionEditDialog
@@ -171,7 +172,7 @@ describe("SessionEditDialog Telnet and Mosh (S17.3)", () => {
   it("does not offer Mosh on Windows, except to keep an existing Mosh session (S18.3)", () => {
     const kinds = () =>
       Array.from(screen.getByLabelText<HTMLSelectElement>("Session type").options).map((o) => o.text);
-    const renderOn = (session: LibrarySession, isNew: boolean) =>
+    const renderOn = (session: EditableSession, isNew: boolean) =>
       render(
         <PlatformContext.Provider value="windows">
           <SessionEditDialog session={session} isNew={isNew} folders={[]} jumpCandidates={[web]} onSave={vi.fn()} onCancel={() => {}} />

@@ -18,7 +18,7 @@ import { hostKeyOf } from "../history/history";
 import { exportLibrary, planLibraryImport } from "../sessions/sessionsExport";
 import { planImport } from "../sessions/iniImport";
 import { emptySyncState, mergeSync, noteLocal, parseSyncDoc, serializeSyncDoc } from "../sessions/sessionSync";
-import { parseTabsDocument, sanitizeTarget, snapshotTabs } from "../tabs/tabsPersist";
+import { parseTabsDocument, planRestore, sanitizeTarget, snapshotTabs } from "../tabs/tabsPersist";
 import { leaf } from "../panes/paneLayout";
 import { rdpScaleFor } from "./rdpTarget";
 
@@ -92,9 +92,9 @@ describe("saved RDP sessions (R1, R2)", () => {
     ["a blank host", { ...bare, host: "  " }],
     ["a port out of range", { ...bare, port: 70000 }],
     ["a port that is not a number", { ...bare, port: "3389" }],
-    ["an unknown mode", { ...bare, mode: "remoteapp" }],
-    ["an unknown performance profile", { ...bare, performance: "wan" }],
-    ["a resolution that is not fit or a size", { ...bare, resolution: "max" }],
+    ["a mode that is not text", { ...bare, mode: 2 }],
+    ["a performance profile with a control character", { ...bare, performance: "wan\n" }],
+    ["an unknown performance profile next to a port out of range", { ...bare, performance: "wan", port: 0 }],
     ["a resolution too small", { ...bare, resolution: { width: 100, height: 600 } }],
     ["a resolution too large", { ...bare, resolution: { width: 1920, height: 9000 } }],
     ["a scale that is not one of the steps", { ...bare, scale: 133 }],
@@ -103,6 +103,44 @@ describe("saved RDP sessions (R1, R2)", () => {
     ["a gateway that is not text", { ...bare, gateway: 5 }],
   ])("refuses the library when an RDP session has %s, leaving nothing half-read", (_name, session) => {
     expect(parseLibrary(file([session]))).toEqual({ ok: false, error: "sessions file has invalid sessions" });
+  });
+
+  it.each([{ port: 1 }, { port: 65535 }, { resolution: { width: 200, height: 200 } }, { resolution: { width: 8192, height: 8192 } }, { scale: 125 }])(
+    "accepts the boundary value %j",
+    (fields) => {
+      const library = loaded([{ ...bare, ...fields }]);
+      expect(library.sessions).toEqual([{ ...bare, ...defaults, ...fields }]);
+    },
+  );
+
+  it.each([
+    { port: 0 },
+    { port: 3389.5 },
+    { resolution: { width: 199, height: 600 } },
+    { resolution: { width: 8193, height: 600 } },
+    { resolution: [800, 600] },
+    { scale: 1.25 },
+    { host: "a\tb" },
+    { domain: "C\nD" },
+    { gatewayUser: "a\u0085" },
+    { allowNonNla: null },
+  ])("refuses the boundary value %j", (fields) => {
+    expect(parseLibrary(file([{ ...bare, ...fields }]))).toEqual({ ok: false, error: "sessions file has invalid sessions" });
+  });
+
+  it("saves a host with spaces around it trimmed, and follows a 1.125 pixel ratio at 100 %", () => {
+    vi.stubGlobal("devicePixelRatio", 1.125);
+    const [session] = loaded([{ ...bare, host: "  h  " }]).sessions as SavedRdpSession[];
+    expect(session.host).toBe("h");
+    expect(JSON.parse(serializeLibrary(loaded([{ ...bare, host: "  h  " }]))).sessions[0].host).toBe("h");
+    expect(toTarget(session).scale).toBe(100);
+  });
+
+  it("duplicates an RDP session as an RDP session, which saves and loads back as one (A3)", () => {
+    const library = libraryReducer(emptyLibrary, { type: "saveSession", session: full });
+    const next = libraryReducer(library, { type: "duplicateSession", id: "r2", newId: "r3" });
+    expect(next.sessions).toEqual([full, { ...full, id: "r3", name: "build box (copy)" }]);
+    expect(loaded(JSON.parse(serializeLibrary(next)).sessions).sessions).toEqual(next.sessions);
   });
 
   it("saves RDP sessions through the reducer and finds them by host", () => {
@@ -141,6 +179,84 @@ describe("saved RDP sessions (R1, R2)", () => {
     expect([1, 1.1, 1.2, 1.25, 1.5, 1.75, 2, 3, 0.5, Number.NaN].map(rdpScaleFor)).toEqual([
       100, 100, 125, 125, 150, 175, 200, 200, 100, 100,
     ]);
+  });
+});
+
+describe("an RDP session with a setting value a newer version added (R3a, L15)", () => {
+  const ssh = { kind: "ssh", id: "s1", name: "srv", folder: "", host: "srv", port: 22, username: "bob", auth: { method: "agent" } };
+  /** A newer version's performance profile, and a field this version has never heard of. */
+  const newer = { ...bare, id: "r9", performance: "wan", future: { a: [1, "x"] } };
+
+  it.each([
+    ["an unknown mode", { ...bare, mode: "remoteapp" }],
+    ["an unknown performance profile", { ...bare, performance: "wan" }],
+    ["an unknown kind of resolution", { ...bare, resolution: "max" }],
+  ])("keeps one with %s hidden and unchanged instead of refusing the library", (_name, session) => {
+    const library = loaded([ssh, session]);
+    expect(library.sessions.map((s) => s.id)).toEqual(["s1"]);
+    expect(library.opaqueSessions).toEqual([session]);
+    expect(JSON.stringify(buildTree(library, ""))).not.toContain("win.example.com");
+  });
+
+  it("writes it back byte for byte through parseLibrary and serializeLibrary", () => {
+    const library = loaded([ssh, newer]);
+    const written = JSON.parse(serializeLibrary(library)).sessions;
+    expect(written).toHaveLength(2);
+    expect(JSON.stringify(written[1])).toBe(JSON.stringify(newer));
+    const again = loaded(written);
+    expect(again.sessions).toEqual(library.sessions);
+    expect(again.opaqueSessions).toEqual([newer]);
+  });
+
+  it("reads a sync file holding it next to an SSH session, and merges both", () => {
+    const doc = JSON.stringify({
+      format: "plexusterm-sessions",
+      version: 1,
+      sessions: { s1: { at: 1000, session: ssh }, r9: { at: 1000, session: newer } },
+      folders: {},
+    });
+    const remote = parseSyncDoc(doc);
+    expect(remote).not.toBeNull();
+    const merged = mergeSync(emptyLibrary, emptySyncState, remote, 2000);
+    expect(merged.library.sessions).toEqual([ssh]);
+    expect(merged.library.opaqueSessions).toEqual([newer]);
+    expect(JSON.parse(serializeSyncDoc(merged.state)).sessions.r9.session).toEqual(newer);
+  });
+
+  it("skips it on import, counted under its kind", () => {
+    const plan = planLibraryImport(emptyLibrary, file([newer, full]), () => "n1");
+    expect(plan.toAdd.map((s) => s.kind)).toEqual(["rdp"]);
+    expect(plan.skipped).toEqual({ '"rdp"': 1 });
+  });
+});
+
+describe("a restored RDP tab has exactly one pane (R5, A2)", () => {
+  const target = { type: "rdp", host: "h", port: 3389, adminSession: false, resolution: "fit", scale: 100, mode: "embedded", performance: "auto", clipboard: true, audio: false, allowNonNla: false } as RdpTarget;
+  const split = { kind: "split", id: "s", direction: "row", ratio: 0.5, a: { kind: "pane", id: "p1" }, b: { kind: "pane", id: "p2" } };
+  const tab = (source: unknown) => ({ source, layout: split, focused: "p2", panes: { p1: { cwd: "/x" } }, dev: { pane: "p1" } });
+  const doc = (source: unknown) => parseTabsDocument(JSON.stringify({ version: 1, active: 0, tabs: [tab(source)] }))!;
+
+  it("reads a split layout saved with its target as one pane, without DEV mode or folders", () => {
+    const saved = doc({ target }).tabs[0];
+    expect(saved).toEqual({ source: { target }, layout: leaf("p2"), focused: "p2", panes: {} });
+    const plan = planRestore(doc({ target }), [target], { nextSeq: 1, nextPaneSeq: 1 });
+    expect(plan.tabs[0]).toMatchObject({ layout: leaf("pane-1"), focusedPane: "pane-1" });
+    expect(plan.dev).toEqual([]);
+  });
+
+  it("restores a split layout saved with a session id that is now an RDP session as one pane", () => {
+    const plan = planRestore(doc({ sessionId: "r1" }), [target], { nextSeq: 1, nextPaneSeq: 1 }, { p1: "a", p2: "b" });
+    expect(plan.tabs).toHaveLength(1);
+    expect(plan.tabs[0]).toMatchObject({ layout: leaf("pane-1"), focusedPane: "pane-1", savedId: "r1" });
+    expect(plan.dev).toEqual([]);
+    expect(plan.screens).toEqual({});
+    expect(plan.cwds).toEqual({});
+  });
+
+  it("still restores a terminal tab's split", () => {
+    const plan = planRestore(doc({ sessionId: "l1" }), [{ type: "local" }], { nextSeq: 1, nextPaneSeq: 1 });
+    expect(plan.tabs[0].layout.kind).toBe("split");
+    expect(plan.dev).toHaveLength(1);
   });
 });
 

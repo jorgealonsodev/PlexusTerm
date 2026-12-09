@@ -2,9 +2,10 @@
  * The RDP session model (R1): defaults, the fields an RDP session or tab keeps, and how they are read
  * from untrusted files (sessions.json, the sync file, tabs.json).
  */
-import { RDP_MODES, RDP_PERFORMANCE, type RdpTarget, type SessionTarget } from "../sessions/types";
+import { RDP_DEFAULT_PORT, RDP_MODES, RDP_PERFORMANCE, type RdpTarget, type SessionTarget } from "../sessions/types";
 
-export const RDP_DEFAULT_PORT = 3389;
+// Declared next to the target type, which `rdpAddress` needs without importing this module back.
+export { RDP_DEFAULT_PORT };
 /** The remote scales offered, in percent. */
 export const RDP_SCALES = [100, 125, 150, 175, 200] as const;
 /** The smallest and largest remote desktop side, in pixels (R8). */
@@ -46,39 +47,66 @@ const optionalText = (v: unknown) => v === undefined || isText(v);
 const optionalFlag = (v: unknown) => v === undefined || typeof v === "boolean";
 const isSide = (v: unknown) => Number.isInteger(v) && (v as number) >= RDP_MIN_SIZE && (v as number) <= RDP_MAX_SIZE;
 const isPort = (v: unknown) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= 65535;
-const oneOf = <T>(values: readonly T[], v: unknown): v is T => values.includes(v as T);
-
-function isResolution(v: unknown): boolean {
-  if (v === "fit") return true;
-  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
-  const size = v as Record<string, unknown>;
-  return isSide(size.width) && isSide(size.height);
-}
+const isScale = (v: unknown) => (RDP_SCALES as readonly unknown[]).includes(v);
 
 /**
- * Whether `v` holds valid RDP fields: a host, and any other field either absent (its default applies)
- * or valid. Text never carries control characters (it reaches `.rdp` files and command lines).
- * `scale` must be present when `needsScale` (an open tab's target).
+ * How the fields of an RDP session or tab read: `valid`; `newer` when they have the right shape but
+ * an enumerated setting holds a value this version does not know (written by a newer version, kept
+ * as an opaque entry, R3a); `invalid` for anything malformed.
  */
-export function isRdpFields(v: Record<string, unknown>, needsScale = false): boolean {
-  return (
+export type RdpFieldsCheck = "valid" | "newer" | "invalid";
+
+/**
+ * An enumerated setting: absent or known, a value a newer version may have added (plain text), or
+ * malformed (not text, empty, or with control characters).
+ */
+function enumCheck(values: readonly string[], v: unknown): RdpFieldsCheck {
+  if (v === undefined || values.includes(v as string)) return "valid";
+  return isText(v) && v.trim() !== "" ? "newer" : "invalid";
+}
+
+/** "fit", a size within the limits, or another kind of resolution a newer version may name. */
+function resolutionCheck(v: unknown): RdpFieldsCheck {
+  if (typeof v === "string") return enumCheck(["fit"], v);
+  if (v === undefined) return "valid";
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return "invalid";
+  const size = v as Record<string, unknown>;
+  return isSide(size.width) && isSide(size.height) ? "valid" : "invalid";
+}
+
+/** The enumerated settings of an RDP session, and the values this version knows. */
+const RDP_ENUMS: readonly (readonly [keyof RdpFields, readonly string[]])[] = [
+  ["mode", RDP_MODES],
+  ["performance", RDP_PERFORMANCE],
+];
+
+/**
+ * Reads RDP fields (see RdpFieldsCheck): a host, and any other field either absent (its default
+ * applies) or valid. Text never carries control characters (it reaches `.rdp` files and command
+ * lines). `scale` must be present when `needsScale` (an open tab's target).
+ */
+export function checkRdpFields(v: Record<string, unknown>, needsScale = false): RdpFieldsCheck {
+  const shaped =
     isText(v.host) &&
     v.host.trim() !== "" &&
     (v.port === undefined || isPort(v.port)) &&
     optionalText(v.username) &&
     optionalText(v.domain) &&
     optionalFlag(v.adminSession) &&
-    (v.resolution === undefined || isResolution(v.resolution)) &&
-    (needsScale ? oneOf(RDP_SCALES, v.scale) : v.scale === undefined || oneOf(RDP_SCALES, v.scale)) &&
-    (v.mode === undefined || oneOf(RDP_MODES, v.mode)) &&
-    (v.performance === undefined || oneOf(RDP_PERFORMANCE, v.performance)) &&
+    (needsScale ? isScale(v.scale) : v.scale === undefined || isScale(v.scale)) &&
     optionalFlag(v.clipboard) &&
     optionalFlag(v.audio) &&
     optionalFlag(v.allowNonNla) &&
     optionalText(v.gateway) &&
-    optionalText(v.gatewayUser)
-  );
+    optionalText(v.gatewayUser);
+  if (!shaped) return "invalid";
+  const checks = [resolutionCheck(v.resolution), ...RDP_ENUMS.map(([field, values]) => enumCheck(values, v[field]))];
+  if (checks.includes("invalid")) return "invalid";
+  return checks.includes("newer") ? "newer" : "valid";
 }
+
+/** Whether `v` holds valid RDP fields this version can use (see checkRdpFields). */
+export const isRdpFields = (v: Record<string, unknown>, needsScale = false) => checkRdpFields(v, needsScale) === "valid";
 
 const filled = (name: keyof RdpFields, v: string | undefined) => {
   const text = v?.trim();

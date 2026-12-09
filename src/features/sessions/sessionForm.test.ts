@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { defaultSerialForm } from "../serial/serialSettings";
-import type { SavedSession } from "./library";
+import type { SavedRdpSession, SavedSession } from "./library";
 import { formFromSession, parseSessionForm, type SessionForm } from "./sessionForm";
 
 const form = (overrides: Partial<SessionForm> = {}): SessionForm => ({
@@ -207,6 +207,13 @@ describe("parseSessionForm (Telnet and Mosh)", () => {
 });
 
 describe("formFromSession", () => {
+  it("takes no remote desktop: an RDP session has no edit form until RDP slice 3, so none is ever built (A3)", () => {
+    const formOf = (session: SavedRdpSession) =>
+      // @ts-expect-error an RDP session is not an editable session
+      formFromSession(session);
+    expect(typeof formOf).toBe("function");
+  });
+
   it("round-trips a saved session", () => {
     const parsed = parseSessionForm(form({ method: "key", keyPath: "/k", port: "2222" }), "id-9");
     if (!parsed.ok) throw new Error(parsed.error);

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { SessionTarget } from "../sessions/types";
-import { MAX_PANES, paneIds } from "../panes/paneLayout";
-import { chatAction, initialTabs, isTerminalPane, tabsReducer, terminalPaneOf, type TabsState } from "./tabs";
+import { leaf, MAX_PANES, paneIds } from "../panes/paneLayout";
+import { chatAction, initialTabs, isTerminalPane, tabsReducer, terminalPaneOf, type Tab, type TabsState } from "./tabs";
 
 const open = (state: TabsState, target: SessionTarget = { type: "local" }) =>
   tabsReducer(state, { type: "open", target });
@@ -416,6 +416,33 @@ describe("file viewer panes", () => {
   it("opens the AI chat of the viewer's terminal from a focused viewer", () => {
     const state = view(open(initialTabs), "/p/a.ts");
     expect(chatAction(tab(state))).toEqual({ kind: "open", terminalPaneId: "pane-1" });
+  });
+});
+
+describe("isTerminalPane (R5a)", () => {
+  it("is true only for the terminal of a local tab with an AI chat and a file viewer", () => {
+    const tab: Tab = {
+      key: "t1",
+      title: "Local shell",
+      target: { type: "local" },
+      layout: { kind: "split", id: "s", direction: "row", ratio: 0.5, a: leaf("a"), b: { kind: "split", id: "s2", direction: "column", ratio: 0.5, a: leaf("c"), b: leaf("v") } },
+      focusedPane: "a",
+      chats: { c: { terminalPaneId: "a", selection: "" } },
+      viewers: { v: { terminalPaneId: "a", path: "/p/a.ts", origin: { kind: "local" }, opened: 1 } },
+    };
+    expect(["a", "c", "v"].map((id) => isTerminalPane(tab, id))).toEqual([true, false, false]);
+  });
+
+  it("still counts the pane of a shared tab as a terminal", () => {
+    const shared: Tab = {
+      key: "t2",
+      title: "shared",
+      target: { type: "shared", url: "https://relay.example.com/s/x", relayUrl: "wss://relay.example.com", relayHost: "relay.example.com" },
+      layout: leaf("p"),
+      focusedPane: "p",
+      chats: {},
+    };
+    expect(isTerminalPane(shared, "p")).toBe(true);
   });
 });
 

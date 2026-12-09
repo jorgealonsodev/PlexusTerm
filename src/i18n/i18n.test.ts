@@ -80,4 +80,10 @@ describe("the app locale", () => {
   it("translates app keys in the current language", () => {
     expect(t("settings.language.system")).toBe("System");
   });
+
+  it("shows the English-only rdp namespace in English under another language, which keeps its own text", () => {
+    setLocale("es");
+    expect(t("rdp.terminalOnly")).toBe("Not available for remote desktops");
+    expect(t("common.delete")).toBe("Eliminar");
+  });
 });

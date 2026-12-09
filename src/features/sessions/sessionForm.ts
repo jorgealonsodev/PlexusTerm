@@ -7,7 +7,6 @@ import { joinArgs, shellNameOf, splitArgs } from "../terminal/localShell";
 import {
   isLocalSession,
   isMoshSession,
-  isRdpSession,
   isSerialSession,
   isSshSession,
   isTelnetSession,
@@ -16,9 +15,16 @@ import {
   resolveChain,
   type LibrarySession,
   type SavedAuth,
+  type SavedRdpSession,
   type SavedSession,
   type SessionLibrary,
 } from "./library";
+
+/**
+ * A session the edit dialog can show. Remote desktops have no edit form until RDP slice 3 (read as
+ * SSH, they would be saved back as SSH), so no form is ever built for one.
+ */
+export type EditableSession = Exclude<LibrarySession, SavedRdpSession>;
 
 export type SessionKind = "ssh" | "serial" | "telnet" | "mosh" | "local";
 
@@ -43,7 +49,7 @@ export interface SessionForm extends QuickConnectForm {
   jumpIds?: string[];
 }
 
-export type SessionFormResult = { ok: true; session: LibrarySession } | { ok: false; error: string };
+export type SessionFormResult = { ok: true; session: EditableSession } | { ok: false; error: string };
 
 /** Validates the edit form; secrets (password, passphrase) are never kept. */
 /** `library`, when given, lets the whole jump chain be checked (cycles through other sessions). */
@@ -163,13 +169,13 @@ const emptySsh: QuickConnectForm = {
  * The edit form of a saved session. A name that was made from the address (left empty, such as
  * `user@host`) stays empty, so it follows a changed host instead of keeping the old address.
  */
-export function formFromSession(session: LibrarySession, library?: Pick<SessionLibrary, "sessions">): SessionForm {
+export function formFromSession(session: EditableSession, library?: Pick<SessionLibrary, "sessions">): SessionForm {
   const form = formWithName(session);
   const automatic = parseSessionForm({ ...form, name: "" }, session.id, library);
   return automatic.ok && automatic.session.name === session.name ? { ...form, name: "" } : form;
 }
 
-function formWithName(session: LibrarySession): SessionForm {
+function formWithName(session: EditableSession): SessionForm {
   const common = {
     name: session.name,
     folder: session.folder,
@@ -192,8 +198,6 @@ function formWithName(session: LibrarySession): SessionForm {
     const mosh = { sshSessionId: session.sshSessionId, serverCommand: session.serverCommand ?? "" };
     return { ...emptySsh, ...common, kind: "mosh", serial: defaultSerialForm, mosh };
   }
-  // The sessions panel offers no edit for these yet: read as SSH, they would be saved back as SSH.
-  if (isRdpSession(session)) throw new Error("RDP sessions have no edit form yet");
   return {
     ...common,
     kind: "ssh",
