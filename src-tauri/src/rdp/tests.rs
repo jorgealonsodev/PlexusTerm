@@ -608,7 +608,7 @@ fn assert_no_secret_in_argv(plan: &LaunchPlan) {
 fn freerdp_gets_values_as_separate_argv_and_the_password_on_stdin() {
     let conn = full_target().validate().unwrap();
     let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
-    let plan = plan_launch(&freerdp, &conn, None, password()).unwrap();
+    let plan = plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V3).unwrap();
     assert_eq!(plan.command().get_program(), "/usr/bin/xfreerdp3");
     assert_eq!(
         args(&plan),
@@ -617,6 +617,7 @@ fn freerdp_gets_values_as_separate_argv_and_the_password_on_stdin() {
             "/u:alice",
             "/d:CORP",
             "/from-stdin:force",
+            "/cert:tofu",
             "/admin",
             "/size:1920x1080",
             "/scale-desktop:150",
@@ -626,9 +627,11 @@ fn freerdp_gets_values_as_separate_argv_and_the_password_on_stdin() {
             r"/gateway:g:gw.example:443,u:CORP\gw",
         ]
     );
+    // FreeRDP reads a gateway password after the password when a gateway user is set: it is
+    // left empty (the session's password is never handed to the gateway).
     assert_eq!(
         plan.stdin().map(|s| s.to_vec()),
-        Some(format!("{PASSWORD}\n").into_bytes())
+        Some(format!("{PASSWORD}\n\n").into_bytes())
     );
     assert!(plan.windows_credential().is_none());
     assert!(!plan.needs_file());
@@ -637,35 +640,168 @@ fn freerdp_gets_values_as_separate_argv_and_the_password_on_stdin() {
 }
 
 #[test]
-fn freerdp_defaults_and_no_password_means_no_stdin() {
-    let conn = host_only().validate().unwrap();
+fn freerdp_2_gets_its_own_gateway_and_certificate_options() {
+    let conn = full_target().validate().unwrap();
     let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp"));
-    let plan = plan_launch(&freerdp, &conn, None, None).unwrap();
+    let plan = plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V2).unwrap();
     assert_eq!(
         args(&plan),
         [
-            "/v:h.example:3389",
-            "/dynamic-resolution",
-            "/network:auto",
-            "+clipboard",
-            "/audio-mode:2",
+            "/v:desk.example:3390",
+            "/u:alice",
+            "/d:CORP",
+            "/from-stdin:force",
+            "/cert-tofu",
+            "/admin",
+            "/size:1920x1080",
+            "/scale-desktop:150",
+            "/network:lan",
+            "-clipboard",
+            "/sound",
+            "/g:gw.example:443",
+            r"/gu:CORP\gw",
         ]
     );
-    assert!(plan.stdin().is_none());
-    assert!(!plan.passes_password());
-    // A password without a user name is never sent (FreeRDP would prompt for the name).
-    let plan = plan_launch(&freerdp, &conn, None, password()).unwrap();
-    assert!(plan.stdin().is_none());
-    assert!(!args(&plan).iter().any(|a| a.starts_with("/from-stdin")));
+    assert_eq!(
+        plan.stdin().map(|s| s.to_vec()),
+        Some(format!("{PASSWORD}\n\n").into_bytes())
+    );
     assert_no_secret_in_argv(&plan);
+
+    // A gateway without a user: no `/gu:`, and no gateway password line.
+    let mut json =
+        serde_json::json!({"host": "h.example", "username": "u", "gateway": "[fe80::1]:443"});
+    let conn: NativeTarget = serde_json::from_value(json.take()).unwrap();
+    let conn = conn.validate().unwrap();
+    for (major, gateway) in [
+        (FreeRdpMajor::V2, "/g:[fe80::1]:443"),
+        (FreeRdpMajor::V3, "/gateway:g:[fe80::1]:443"),
+    ] {
+        let plan = plan_launch(&freerdp, &conn, None, password(), major).unwrap();
+        let got = args(&plan);
+        assert_eq!(got.last().map(String::as_str), Some(gateway), "{major:?}");
+        assert!(!got.iter().any(|a| a.starts_with("/gu:")), "{major:?}");
+        assert_eq!(
+            plan.stdin().map(|s| s.to_vec()),
+            Some(format!("{PASSWORD}\n").into_bytes())
+        );
+    }
+}
+
+#[test]
+fn freerdp_always_names_the_domain_so_stdin_is_only_the_password() {
+    // No domain: an explicit empty `/d:` keeps FreeRDP from asking for one on stdin.
+    let conn = target_with("port", 3389.into()).validate().unwrap();
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp"));
+    for (major, cert) in [
+        (FreeRdpMajor::V2, "/cert-tofu"),
+        (FreeRdpMajor::V3, "/cert:tofu"),
+    ] {
+        let plan = plan_launch(&freerdp, &conn, None, password(), major).unwrap();
+        assert_eq!(
+            args(&plan),
+            [
+                "/v:h.example:3389",
+                "/u:u",
+                "/d:",
+                "/from-stdin:force",
+                cert,
+                "/dynamic-resolution",
+                "/network:auto",
+                "+clipboard",
+                "/audio-mode:2",
+            ]
+        );
+        assert_eq!(
+            plan.stdin().map(|s| s.to_vec()),
+            Some(format!("{PASSWORD}\n").into_bytes())
+        );
+        assert_no_secret_in_argv(&plan);
+    }
+}
+
+#[test]
+fn freerdp_without_a_user_name_or_password_is_refused() {
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
+    let conn = target_with("port", 3389.into()).validate().unwrap();
+    for missing in [None, Some(Password::from(String::new()))] {
+        let err = plan_launch(&freerdp, &conn, None, missing, FreeRdpMajor::V3)
+            .err()
+            .unwrap();
+        assert!(matches!(err, NativeError::PasswordRequired), "{err:?}");
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            serde_json::json!({"kind": "passwordRequired"})
+        );
+    }
+    // No user name: the password cannot be used, and FreeRDP cannot ask for the name.
+    let conn = host_only().validate().unwrap();
+    for pw in [None, password()] {
+        let err = plan_launch(&freerdp, &conn, None, pw, FreeRdpMajor::V3)
+            .err()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            serde_json::json!({"kind": "usernameRequired"})
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_freerdp_launch_without_a_password_starts_nothing() {
+    let bin = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let launch_dir = tempfile::tempdir().unwrap();
+    let fake = fake_freerdp(bin.path(), "xfreerdp3", "3.5.1", out.path());
+    let freerdp = client(ClientKind::FreeRdp, Launcher::Program(fake));
+    let conn = target_with("port", 3389.into()).validate().unwrap();
+    let err = launch(&freerdp, &conn, None, launch_dir.path())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, NativeError::PasswordRequired), "{err:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!out.path().join("argv").exists(), "the client was started");
 }
 
 #[test]
 fn freerdp_brackets_ipv6_hosts() {
     let conn = target_with("host", "fe80::1".into()).validate().unwrap();
     let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
-    let plan = plan_launch(&freerdp, &conn, None, None).unwrap();
+    let plan = plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V3).unwrap();
     assert_eq!(args(&plan)[0], "/v:[fe80::1]:3389");
+}
+
+#[test]
+fn a_bare_ipv6_gateway_is_accepted_like_the_host() {
+    let cases = [
+        ("fe80::1", "[fe80::1]"),
+        ("[fe80::1]", "[fe80::1]"),
+        ("[fe80::1]:443", "[fe80::1]:443"),
+        ("2001:db8::443", "[2001:db8::443]"),
+    ];
+    for (gateway, expected) in cases {
+        let conn = target_with("gateway", gateway.into()).validate().unwrap();
+        let file = rdp_file(&conn);
+        assert!(
+            file.contains(&format!("\r\ngatewayhostname:s:{expected}\r\n")),
+            "{gateway}: {file}"
+        );
+    }
+    for bad in [
+        "fe80::zz",
+        "[fe80::1",
+        "fe80::1]",
+        "[fe80::1]443",
+        "[gw.example]:443",
+    ] {
+        assert_eq!(
+            invalid_field(target_with("gateway", bad.into())),
+            "gateway",
+            "{bad}"
+        );
+    }
 }
 
 #[test]
@@ -677,6 +813,7 @@ fn a_password_with_a_line_break_is_refused_without_echoing_it() {
         &conn,
         None,
         Some(Password::from("abc\ndef".to_string())),
+        FreeRdpMajor::V3,
     )
     .err()
     .unwrap();
@@ -701,7 +838,7 @@ fn flatpak_freerdp_runs_through_flatpak_with_the_same_arguments() {
             app: "com.freerdp.FreeRDP".into(),
         },
     );
-    let plan = plan_launch(&flatpak, &conn, None, password()).unwrap();
+    let plan = plan_launch(&flatpak, &conn, None, password(), FreeRdpMajor::V3).unwrap();
     assert_eq!(plan.command().get_program(), "/usr/bin/flatpak");
     let got = args(&plan);
     assert_eq!(
@@ -718,7 +855,7 @@ fn mstsc_gets_the_rdp_file_and_a_session_credential() {
     let conn = full_target().validate().unwrap();
     let mstsc = client(ClientKind::Mstsc, program(r"C:\Windows\System32\mstsc.exe"));
     let file = Path::new(r"C:\Users\a\AppData\Local\dev.plexusterm.app\rdp-launch\x.rdp");
-    let plan = plan_launch(&mstsc, &conn, Some(file), password()).unwrap();
+    let plan = plan_launch(&mstsc, &conn, Some(file), password(), FreeRdpMajor::V3).unwrap();
     assert_eq!(args(&plan), [file.to_str().unwrap(), "/admin"]);
     assert!(plan.needs_file());
     assert!(plan.stdin().is_none());
@@ -734,10 +871,10 @@ fn mstsc_gets_the_rdp_file_and_a_session_credential() {
 
     // Without a domain the user name stands alone; without a password nothing is written.
     let conn = target_with("port", 3389.into()).validate().unwrap();
-    let plan = plan_launch(&mstsc, &conn, Some(file), password()).unwrap();
+    let plan = plan_launch(&mstsc, &conn, Some(file), password(), FreeRdpMajor::V3).unwrap();
     assert_eq!(plan.windows_credential().unwrap().username(), "u");
     assert_eq!(args(&plan), [file.to_str().unwrap()]);
-    let plan = plan_launch(&mstsc, &conn, Some(file), None).unwrap();
+    let plan = plan_launch(&mstsc, &conn, Some(file), None, FreeRdpMajor::V3).unwrap();
     assert!(plan.windows_credential().is_none());
     assert!(!plan.passes_password());
 }
@@ -789,7 +926,7 @@ fn remmina_mac_and_unknown_clients_never_receive_the_password() {
         ),
     ];
     for (client, program, expected) in cases {
-        let plan = plan_launch(&client, &conn, Some(file), password()).unwrap();
+        let plan = plan_launch(&client, &conn, Some(file), password(), FreeRdpMajor::V3).unwrap();
         assert_eq!(plan.command().get_program(), program);
         assert_eq!(args(&plan), expected, "{program}");
         assert!(plan.needs_file());
@@ -804,7 +941,7 @@ fn remmina_mac_and_unknown_clients_never_receive_the_password() {
 fn clients_that_need_a_file_refuse_to_plan_without_one() {
     let conn = host_only().validate().unwrap();
     let remmina = client(ClientKind::Remmina, program("/usr/bin/remmina"));
-    assert!(plan_launch(&remmina, &conn, None, None).is_err());
+    assert!(plan_launch(&remmina, &conn, None, None, FreeRdpMajor::V3).is_err());
 }
 
 #[test]
@@ -987,6 +1124,7 @@ async fn the_file_is_deleted_after_the_deadline_while_the_client_runs() {
         child,
         Leftovers::new(Some(file.clone()), None),
         Duration::from_millis(100),
+        "FreeRDP".into(),
     ));
     while file.exists() && started.elapsed() < Duration::from_secs(3) {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1003,54 +1141,328 @@ async fn the_file_is_deleted_when_the_client_exits_first() {
     let file = dir.path().join("plexusterm-y.rdp");
     std::fs::write(&file, "").unwrap();
     let child = tokio::process::Command::new("true").spawn().unwrap();
-    tokio::time::timeout(
+    let note = tokio::time::timeout(
         Duration::from_secs(5),
         supervise(
             child,
             Leftovers::new(Some(file.clone()), None),
             CLEANUP_AFTER,
+            "FreeRDP".into(),
         ),
     )
     .await
     .expect("cleanup waits for the exit, not the 60 s deadline");
     assert!(!file.exists());
     assert_eq!(CLEANUP_AFTER, Duration::from_secs(60));
+    assert_eq!(note, None, "a clean exit is not logged");
 }
 
-/// A fake FreeRDP that records its argv and stdin, end to end through `launch`.
+#[cfg(unix)]
+fn exit_status(script: &str) -> std::process::ExitStatus {
+    std::process::Command::new("sh")
+        .args(["-c", script])
+        .status()
+        .unwrap()
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn launch_hands_the_password_to_freerdp_on_stdin_only() {
-    let bin = tempfile::tempdir().unwrap();
-    let out = tempfile::tempdir().unwrap();
-    let launch_dir = tempfile::tempdir().unwrap();
-    let script = format!(
-        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{0}/argv'\ncat > '{0}/stdin.tmp'\nmv '{0}/stdin.tmp' '{0}/stdin'\n",
-        out.path().display()
-    );
-    let fake = executable(bin.path(), "xfreerdp3", &script);
-    let freerdp = client(ClientKind::FreeRdp, Launcher::Program(fake));
-    let conn = full_target().validate().unwrap();
-    let launched = launch(&freerdp, &conn, password(), launch_dir.path())
-        .await
+async fn an_early_failed_exit_is_logged_with_its_exit_code() {
+    let child = tokio::process::Command::new("sh")
+        .args(["-c", "exit 3"])
+        .spawn()
         .unwrap();
-    assert!(launched.credentials);
-    let stdin_path = out.path().join("stdin");
+    let note = tokio::time::timeout(
+        Duration::from_secs(5),
+        supervise(
+            child,
+            Leftovers::new(None, None),
+            CLEANUP_AFTER,
+            "FreeRDP".into(),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect("an early failure is logged");
+    assert!(note.starts_with("rdp: FreeRDP exited after "), "{note}");
+    assert!(note.ends_with(" with exit code 3"), "{note}");
+
+    let note = early_exit_note(
+        "Thincast",
+        exit_status("kill -9 $$"),
+        Duration::from_secs(1),
+    )
+    .expect("a client killed early is logged");
+    assert!(
+        note.contains("Thincast") && note.contains("signal"),
+        "{note}"
+    );
+    // A clean exit, or a failure once the session has been running a while, is not.
+    assert_eq!(
+        early_exit_note("FreeRDP", exit_status("exit 0"), Duration::ZERO),
+        None
+    );
+    assert_eq!(
+        early_exit_note(
+            "FreeRDP",
+            exit_status("exit 1"),
+            EARLY_EXIT + Duration::from_secs(1)
+        ),
+        None
+    );
+}
+
+/// Waits (up to 5 s) for a file a fake client writes last.
+#[cfg(unix)]
+async fn wait_for(path: &Path) -> bool {
     for _ in 0..250 {
-        if stdin_path.exists() {
-            break;
+        if path.exists() {
+            return true;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(
-        std::fs::read_to_string(&stdin_path).unwrap(),
-        format!("{PASSWORD}\n")
+    false
+}
+
+/// A fake FreeRDP: answers `--version` (counting the runs in `version-runs`), records its argv,
+/// then reads stdin the way FreeRDP prompts for what it lacks — the user name without `/u:`,
+/// the domain without `/d:`, the password, the gateway password with a gateway user — and
+/// records what each prompt got (and any line left unread) in `prompts`.
+#[cfg(unix)]
+fn fake_freerdp(bin: &Path, name: &str, version: &str, out: &Path) -> PathBuf {
+    let script = format!(
+        r#"#!/bin/sh
+out='{out}'
+if [ "$1" = "--version" ]; then
+  echo run >> "$out/version-runs"
+  echo "This is FreeRDP version {version} ({version})"
+  exit 0
+fi
+hasu=0; hasd=0; gwu=0
+for a in "$@"; do
+  printf '%s\n' "$a"
+  case "$a" in
+    /u:*) hasu=1 ;;
+    /d:*) hasd=1 ;;
+    /gu:*|/gateway:*,u:*) gwu=1 ;;
+  esac
+done > "$out/argv.tmp"
+{{
+  if [ $hasu = 0 ]; then IFS= read -r v; printf 'username=%s\n' "$v"; fi
+  if [ $hasd = 0 ]; then IFS= read -r v; printf 'domain=%s\n' "$v"; fi
+  IFS= read -r v; printf 'password=%s\n' "$v"
+  if [ $gwu = 1 ]; then IFS= read -r v; printf 'gateway password=%s\n' "$v"; fi
+  if IFS= read -r v; then printf 'unread=%s\n' "$v"; fi
+}} > "$out/prompts.tmp"
+mv "$out/argv.tmp" "$out/argv"
+mv "$out/prompts.tmp" "$out/prompts"
+"#,
+        out = out.display()
     );
-    let argv = std::fs::read_to_string(out.path().join("argv")).unwrap();
-    assert!(argv.contains("/from-stdin:force"));
-    assert!(!argv.contains(PASSWORD));
-    // FreeRDP needs no file: nothing was written.
-    assert_eq!(std::fs::read_dir(launch_dir.path()).unwrap().count(), 0);
+    executable(bin, name, &script)
+}
+
+/// FreeRDP 2 and 3, with and without a domain, end to end through `launch`: the password goes
+/// only to stdin, is the only thing read from it (FreeRDP never takes it as the domain), and
+/// each version gets its own gateway and certificate options.
+#[cfg(unix)]
+#[tokio::test]
+async fn launch_hands_the_password_to_freerdp_on_stdin_only() {
+    let with_domain = || full_target().validate().unwrap();
+    let without_domain = || target_with("port", 3389.into()).validate().unwrap();
+    let cases: [(&str, &str, Connection, &str, &[&str]); 4] = [
+        (
+            "xfreerdp3",
+            "3.5.1",
+            with_domain(),
+            "password=PW\ngateway password=\n",
+            &[
+                "/d:CORP",
+                "/cert:tofu",
+                r"/gateway:g:gw.example:443,u:CORP\gw",
+            ],
+        ),
+        (
+            "xfreerdp",
+            "2.11.5",
+            with_domain(),
+            "password=PW\ngateway password=\n",
+            &["/d:CORP", "/cert-tofu", "/g:gw.example:443", r"/gu:CORP\gw"],
+        ),
+        (
+            "xfreerdp3",
+            "3.5.1",
+            without_domain(),
+            "password=PW\n",
+            &["/u:u", "/d:", "/cert:tofu"],
+        ),
+        (
+            "xfreerdp",
+            "2.11.5",
+            without_domain(),
+            "password=PW\n",
+            &["/u:u", "/d:", "/cert-tofu"],
+        ),
+    ];
+    for (name, version, conn, prompts, expected_args) in cases {
+        let bin = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let launch_dir = tempfile::tempdir().unwrap();
+        let fake = fake_freerdp(bin.path(), name, version, out.path());
+        let freerdp = client(ClientKind::FreeRdp, Launcher::Program(fake));
+        let launched = launch(&freerdp, &conn, password(), launch_dir.path())
+            .await
+            .unwrap();
+        assert_eq!(launched.credentials, CredentialUse::Passed);
+        assert!(wait_for(&out.path().join("prompts")).await, "{name}");
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("prompts")).unwrap(),
+            prompts.replace("PW", PASSWORD),
+            "{name} {version}"
+        );
+        let argv = std::fs::read_to_string(out.path().join("argv")).unwrap();
+        let argv: Vec<&str> = argv.lines().collect();
+        assert!(argv.contains(&"/from-stdin:force"), "{argv:?}");
+        for arg in expected_args {
+            assert!(argv.contains(arg), "{name} {version}: {arg} in {argv:?}");
+        }
+        assert!(!argv.iter().any(|a| a.contains(PASSWORD)));
+        let other_gateway = if version.starts_with('2') {
+            "/gateway:"
+        } else {
+            "/g:"
+        };
+        assert!(
+            !argv.iter().any(|a| a.starts_with(other_gateway)),
+            "{argv:?}"
+        );
+        // FreeRDP needs no file: nothing was written.
+        assert_eq!(std::fs::read_dir(launch_dir.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn freerdp_versions_are_read_from_the_name_or_the_version_output() {
+    for (name, major) in [
+        ("/usr/bin/xfreerdp3", Some(FreeRdpMajor::V3)),
+        ("/usr/bin/sdl-freerdp3", Some(FreeRdpMajor::V3)),
+        ("/usr/bin/wlfreerdp3", Some(FreeRdpMajor::V3)),
+        ("/usr/bin/xfreerdp", None),
+        ("/usr/bin/sdl-freerdp", None),
+        ("/opt/thincast/thincast-client", None),
+        ("/usr/bin/remmina3", None),
+    ] {
+        assert_eq!(
+            FreeRdpMajor::from_program_name(Path::new(name)),
+            major,
+            "{name}"
+        );
+    }
+    for (text, major) in [
+        (
+            "This is FreeRDP version 2.11.5 (2.11.5)\n",
+            Some(FreeRdpMajor::V2),
+        ),
+        (
+            "This is FreeRDP version 3.34.2 (3.34.2)\n",
+            Some(FreeRdpMajor::V3),
+        ),
+        ("This is FreeRDP version 10.0.0 (x)", Some(FreeRdpMajor::V3)),
+        ("This is FreeRDP version 1.2.0", None),
+        ("This is FreeRDP version x", None),
+        ("Thincast Client 1.1.500", None),
+        ("", None),
+    ] {
+        assert_eq!(FreeRdpMajor::from_version_output(text), major, "{text:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_freerdp_version_is_detected_with_fakes_and_cached() {
+    let bin = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let runs = || {
+        std::fs::read_to_string(out.path().join("version-runs"))
+            .map(|r| r.lines().count())
+            .unwrap_or(0)
+    };
+    let timeout = Duration::from_secs(5);
+
+    // The version is asked once per program, then cached.
+    let v2 = Launcher::Program(fake_freerdp(bin.path(), "xfreerdp", "2.11.5", out.path()));
+    assert_eq!(freerdp_major(&v2, timeout).await, FreeRdpMajor::V2);
+    assert_eq!(freerdp_major(&v2, timeout).await, FreeRdpMajor::V2);
+    assert_eq!(runs(), 1);
+
+    // The name says 3.x: the program is not run.
+    let named = Launcher::Program(fake_freerdp(bin.path(), "xfreerdp3", "2.11.5", out.path()));
+    assert_eq!(freerdp_major(&named, timeout).await, FreeRdpMajor::V3);
+    assert_eq!(runs(), 1);
+
+    let v3_dir = tempfile::tempdir().unwrap();
+    let v3 = Launcher::Program(fake_freerdp(
+        v3_dir.path(),
+        "sdl-freerdp",
+        "3.34.2",
+        out.path(),
+    ));
+    assert_eq!(freerdp_major(&v3, timeout).await, FreeRdpMajor::V3);
+    assert_eq!(runs(), 2);
+
+    // A Flatpak is asked through `flatpak run <app> --version`.
+    let flatpak = executable(
+        bin.path(),
+        "flatpak",
+        "#!/bin/sh\n[ \"$1 $2 $3\" = 'run com.freerdp.FreeRDP --version' ] && echo 'This is FreeRDP version 2.9.0 (2.9.0)'\n",
+    );
+    let launcher = Launcher::Flatpak {
+        flatpak,
+        app: "com.freerdp.FreeRDP".into(),
+    };
+    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V2);
+
+    // Unknown output, a failing program or one that hangs: FreeRDP 3 options, which a FreeRDP
+    // 2 refuses at start (no connection with weaker settings), and quickly.
+    let unknown = executable(bin.path(), "thincast-client", "#!/bin/sh\necho hello\n");
+    let hangs = executable(bin.path(), "wlfreerdp", "#!/bin/sh\nexec sleep 5\n");
+    let started = std::time::Instant::now();
+    for program in [unknown, hangs, bin.path().join("missing")] {
+        let launcher = Launcher::Program(program.clone());
+        assert_eq!(
+            freerdp_major(&launcher, Duration::from_millis(300)).await,
+            FreeRdpMajor::V3,
+            "{program:?}"
+        );
+    }
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// A program that another writer still holds open fails `exec` with ETXTBSY for a moment (a
+/// fake script just written, or a client being updated); the launch waits it out.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_client_still_open_for_writing_is_retried_not_failed() {
+    let bin = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let launch_dir = tempfile::tempdir().unwrap();
+    let ran = out.path().join("ran");
+    let fake = executable(
+        bin.path(),
+        "remmina",
+        &format!("#!/bin/sh\ntouch '{}'\n", ran.display()),
+    );
+    let writer = std::fs::OpenOptions::new().write(true).open(&fake).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(writer);
+    });
+    let remmina = client(ClientKind::Remmina, Launcher::Program(fake));
+    let conn = host_only().validate().unwrap();
+    let launched = launch(&remmina, &conn, None, launch_dir.path()).await;
+    release.join().unwrap();
+    assert!(launched.is_ok(), "{:?}", launched.err());
+    assert!(wait_for(&ran).await);
 }
 
 /// Remmina gets a private file, which is gone once the client exits.
@@ -1061,9 +1473,9 @@ async fn launch_writes_and_then_removes_the_file_for_remmina() {
     let out = tempfile::tempdir().unwrap();
     let launch_root = tempfile::tempdir().unwrap();
     let launch_dir = launch_root.path().join("plexusterm-rdp");
-    // Copies the file it was given, with its mode, before exiting.
+    // Copies the file it was given, keeping its mode (POSIX `cp -p`), before exiting.
     let script = format!(
-        "#!/bin/sh\ncp -p \"$2\" '{0}/copy.rdp'\nstat -c %a \"$2\" > '{0}/mode'\n",
+        "#!/bin/sh\ncp -p \"$2\" '{0}/copy.tmp'\nmv '{0}/copy.tmp' '{0}/copy.rdp'\n",
         out.path().display()
     );
     let fake = executable(bin.path(), "remmina", &script);
@@ -1072,24 +1484,19 @@ async fn launch_writes_and_then_removes_the_file_for_remmina() {
     let launched = launch(&remmina, &conn, password(), &launch_dir)
         .await
         .unwrap();
-    assert!(!launched.credentials);
+    assert_eq!(launched.credentials, CredentialUse::Prompt);
+    let copy_path = out.path().join("copy.rdp");
     let mut empty = false;
     for _ in 0..250 {
-        if out.path().join("mode").exists() && std::fs::read_dir(&launch_dir).unwrap().count() == 0
-        {
+        if copy_path.exists() && std::fs::read_dir(&launch_dir).unwrap().count() == 0 {
             empty = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(empty, "the file is removed once Remmina exits");
-    assert_eq!(
-        std::fs::read_to_string(out.path().join("mode"))
-            .unwrap()
-            .trim(),
-        "600"
-    );
-    let copy = std::fs::read_to_string(out.path().join("copy.rdp")).unwrap();
+    assert_eq!(mode(&copy_path), 0o600);
+    let copy = std::fs::read_to_string(&copy_path).unwrap();
     assert_eq!(copy, rdp_file(&conn));
     assert!(!copy.contains(PASSWORD));
     assert_eq!(mode(&launch_dir), 0o700);
@@ -1111,4 +1518,261 @@ async fn a_client_that_cannot_start_leaves_no_file_behind() {
         .unwrap();
     assert!(matches!(err, NativeError::Launch { .. }), "{err:?}");
     assert_eq!(std::fs::read_dir(launch_dir.path()).unwrap().count(), 0);
+}
+
+// ---------------------------------------------------------------- Windows credentials (R17)
+
+/// The Windows credential store, faked: records writes and deletes; `existing` plays a
+/// credential the user saved for the host, `fails` a store that refuses the write.
+#[derive(Default, Clone)]
+struct FakeStore {
+    existing: bool,
+    fails: bool,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakeStore {
+    fn log(&self) -> Vec<String> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl CredentialStore for FakeStore {
+    fn write(&self, credential: &WindowsCredential) -> std::io::Result<Written> {
+        if self.fails {
+            return Err(std::io::Error::other("the credential store is locked"));
+        }
+        if self.existing {
+            return Ok(Written::KeptExisting);
+        }
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("write {}", credential.target()));
+        Ok(Written::Ours)
+    }
+
+    fn delete(&self, target: &str) {
+        self.log.lock().unwrap().push(format!("delete {target}"));
+    }
+}
+
+fn mstsc_credential(host: &str) -> WindowsCredential {
+    let conn = target_with("host", host.into()).validate().unwrap();
+    let mstsc = client(ClientKind::Mstsc, program("/usr/bin/mstsc"));
+    plan_launch(
+        &mstsc,
+        &conn,
+        Some(Path::new("/tmp/x.rdp")),
+        password(),
+        FreeRdpMajor::V3,
+    )
+    .unwrap()
+    .into_windows_credential()
+    .unwrap()
+}
+
+#[test]
+fn two_mstsc_launches_to_one_host_keep_the_credential_until_both_end() {
+    let store = FakeStore::default();
+    let leases = CredentialLeases::new(Box::new(store.clone()));
+    let first = leases.acquire(&mstsc_credential("h.example")).unwrap();
+    let second = leases.acquire(&mstsc_credential("h.example")).unwrap();
+    let other = leases.acquire(&mstsc_credential("o.example")).unwrap();
+    assert!(first.is_some() && second.is_some() && other.is_some());
+    drop(first);
+    assert!(
+        !store.log().iter().any(|l| l.starts_with("delete")),
+        "{:?}",
+        store.log()
+    );
+    drop(other);
+    drop(second);
+    assert_eq!(
+        store.log(),
+        [
+            "write TERMSRV/h.example",
+            "write TERMSRV/h.example",
+            "write TERMSRV/o.example",
+            "delete TERMSRV/o.example",
+            "delete TERMSRV/h.example",
+        ]
+    );
+    // A later launch starts a new lease.
+    drop(leases.acquire(&mstsc_credential("h.example")).unwrap());
+    assert_eq!(store.log().last().unwrap(), "delete TERMSRV/h.example");
+}
+
+/// `mstsc` end to end (a fake one): the user's own credential is never overwritten and the
+/// result says it is used; PlexusTerm's own one is deleted once the client exits.
+#[cfg(unix)]
+#[tokio::test]
+async fn mstsc_reports_an_existing_user_credential_and_cleans_up_its_own() {
+    let bin = tempfile::tempdir().unwrap();
+    let launch_dir = tempfile::tempdir().unwrap();
+    let fake = executable(bin.path(), "mstsc", "#!/bin/sh\n");
+    let mstsc = client(ClientKind::Mstsc, Launcher::Program(fake));
+    let conn = full_target().validate().unwrap();
+
+    let existing = FakeStore {
+        existing: true,
+        ..FakeStore::default()
+    };
+    let leases = CredentialLeases::new(Box::new(existing.clone()));
+    let launched = launch_with(&mstsc, &conn, password(), launch_dir.path(), Some(&leases))
+        .await
+        .unwrap();
+    assert_eq!(launched.credentials, CredentialUse::Existing);
+    assert_eq!(
+        serde_json::to_value(launched.credentials).unwrap(),
+        serde_json::json!("existing")
+    );
+    assert!(existing.log().is_empty());
+
+    let ours = FakeStore::default();
+    let leases = CredentialLeases::new(Box::new(ours.clone()));
+    let launched = launch_with(&mstsc, &conn, password(), launch_dir.path(), Some(&leases))
+        .await
+        .unwrap();
+    assert_eq!(launched.credentials, CredentialUse::Passed);
+    let mut deleted = false;
+    for _ in 0..250 {
+        if ours.log().len() == 2 {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(deleted, "{:?}", ours.log());
+    assert_eq!(
+        ours.log(),
+        ["write TERMSRV/desk.example", "delete TERMSRV/desk.example"]
+    );
+
+    // No password: nothing is written and the client asks.
+    let launched = launch_with(&mstsc, &conn, None, launch_dir.path(), Some(&leases))
+        .await
+        .unwrap();
+    assert_eq!(launched.credentials, CredentialUse::Prompt);
+    assert_eq!(ours.log().len(), 2);
+}
+
+// ---------------------------------------------------------------- regression tests (verifier)
+
+#[test]
+fn injected_rdp_keys_stay_inside_their_value() {
+    let injected = "bob:s:x password 51:b:AA";
+    let conn = target_with("username", injected.into()).validate().unwrap();
+    let file = rdp_file(&conn);
+    let lines: Vec<&str> = file.split_terminator("\r\n").collect();
+    assert!(lines.contains(&format!("username:s:{injected}").as_str()));
+    for line in &lines {
+        let key = line.split(':').next().unwrap();
+        assert!(RDP_KEYS.contains(&key), "{line}");
+        assert!(!line.starts_with("password"), "{line}");
+    }
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
+    let plan = plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V3).unwrap();
+    assert!(args(&plan).contains(&format!("/u:{injected}")));
+}
+
+#[test]
+fn unicode_line_breaks_are_rejected_in_every_text_field() {
+    for field in ["host", "username", "domain", "gateway", "gatewayUser"] {
+        for value in ["a\r\npassword 51:b:00", "a\u{85}b", "a\u{2028}b"] {
+            assert_eq!(
+                invalid_field(target_with(field, value.into())),
+                field,
+                "{field} {value:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn errors_never_carry_the_password() {
+    let freerdp = client(ClientKind::FreeRdp, program("/nonexistent/xfreerdp3"));
+    let with_user = target_with("port", 3389.into()).validate().unwrap();
+    let mut errors = vec![
+        plan_launch(
+            &freerdp,
+            &with_user,
+            None,
+            Some(Password::from(format!("{PASSWORD}\nmore"))),
+            FreeRdpMajor::V3,
+        )
+        .err()
+        .unwrap(),
+        plan_launch(&freerdp, &with_user, None, None, FreeRdpMajor::V3)
+            .err()
+            .unwrap(),
+        plan_launch(
+            &freerdp,
+            &host_only().validate().unwrap(),
+            None,
+            password(),
+            FreeRdpMajor::V3,
+        )
+        .err()
+        .unwrap(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    errors.push(
+        launch(&freerdp, &with_user, password(), dir.path())
+            .await
+            .err()
+            .unwrap(),
+    );
+    let failing = CredentialLeases::new(Box::new(FakeStore {
+        fails: true,
+        ..FakeStore::default()
+    }));
+    let mstsc = client(ClientKind::Mstsc, program("/nonexistent/mstsc"));
+    errors.push(
+        launch_with(&mstsc, &with_user, password(), dir.path(), Some(&failing))
+            .await
+            .err()
+            .unwrap(),
+    );
+    let kinds: Vec<String> = errors
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap()["kind"].to_string())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "\"invalidField\"",
+            "\"passwordRequired\"",
+            "\"usernameRequired\"",
+            "\"launch\"",
+            "\"credential\""
+        ]
+    );
+    for err in &errors {
+        let shown = format!("{err} {err:?} {}", serde_json::to_string(err).unwrap());
+        assert!(!shown.contains(PASSWORD), "{shown}");
+    }
+}
+
+#[test]
+fn gateway_sub_options_cannot_be_smuggled() {
+    for value in [
+        "gw.example,p:x",
+        "gw.example:443,u:x",
+        "-gw",
+        "/gw",
+        "gw example",
+        "gw:0",
+        "gw:65536",
+    ] {
+        assert_eq!(
+            invalid_field(target_with("gateway", value.into())),
+            "gateway",
+            "{value:?}"
+        );
+    }
+    assert_eq!(
+        invalid_field(target_with("gatewayUser", "gw,p:x".into())),
+        "gatewayUser"
+    );
 }

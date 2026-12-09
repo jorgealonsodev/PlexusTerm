@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{FILETIME, HLOCAL, LocalFree};
@@ -21,7 +22,7 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 
-use super::native::WindowsCredential;
+use super::native::{CredentialLeases, CredentialStore, WindowsCredential, Written};
 
 /// The comment that tags credentials PlexusTerm wrote, so only those are ever deleted.
 const COMMENT: &str = "PlexusTerm: temporary credential for one Remote Desktop launch";
@@ -87,15 +88,28 @@ fn read(target: &str) -> Option<ReadCredential> {
     let mut found: *mut CREDENTIALW = null_mut();
     // SAFETY: `name` is NUL-terminated and outlives the call; `found` is written by the call.
     let ok = unsafe { CredReadW(name.as_ptr(), CRED_TYPE_DOMAIN_PASSWORD, 0, &mut found) };
-    (ok != 0 && !found.is_null()).then_some(ReadCredential(found))
+    // Lazily: a ReadCredential frees its pointer on drop, so one must exist only for a real
+    // credential.
+    (ok != 0 && !found.is_null()).then(|| ReadCredential(found))
 }
 
-/// The outcome of [`write_credential`].
-pub enum Written {
-    /// PlexusTerm's tagged credential was written; it must be deleted again.
-    Ours,
-    /// The user already saved a credential for this host; it is kept and `mstsc` uses it.
-    KeptExisting,
+/// Windows' credential manager, as the launcher's [`CredentialStore`].
+struct SystemCredentials;
+
+impl CredentialStore for SystemCredentials {
+    fn write(&self, credential: &WindowsCredential) -> std::io::Result<Written> {
+        write_credential(credential)
+    }
+
+    fn delete(&self, target: &str) {
+        delete_credential(target);
+    }
+}
+
+/// This process's leases on the credentials it writes (see [`CredentialLeases`]).
+pub fn leases() -> &'static Arc<CredentialLeases> {
+    static LEASES: OnceLock<Arc<CredentialLeases>> = OnceLock::new();
+    LEASES.get_or_init(|| CredentialLeases::new(Box::new(SystemCredentials)))
 }
 
 /// Writes the session-only (`CRED_PERSIST_SESSION`) credential `mstsc` reads for the host.

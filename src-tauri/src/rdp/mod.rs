@@ -14,7 +14,8 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::secrets::SharedSecrets;
 use native::{
-    CLEANUP_AFTER, ClientOs, NativeClientInfo, NativeError, NativeLaunchRequest, SystemProbe,
+    CLEANUP_AFTER, ClientOs, CredentialUse, NativeClientInfo, NativeError, NativeLaunchRequest,
+    SystemProbe,
 };
 
 /// The folder connection files are written to on this machine.
@@ -56,13 +57,19 @@ pub async fn rdp_native_client(
     }
 }
 
-/// What `rdp_launch_native` reports: the client that was opened, and whether it was handed a
-/// password (else it asks for one itself).
+/// What `rdp_launch_native` reports: the client that was opened, and what became of the
+/// password (see [`CredentialUse`]): `"passed"` (FreeRDP/Thincast on stdin, `mstsc` through
+/// PlexusTerm's temporary credential), `"existing"` (`mstsc` signs in with the credential the
+/// user saved for this host, which is never overwritten; the password given here was not
+/// used, and the UI should say so) or `"prompt"` (nothing was handed over: Remmina, the macOS
+/// apps, other clients and `mstsc` without a password ask for it themselves). FreeRDP and
+/// Thincast are never `"prompt"`: without a user name and password the launch fails with
+/// `usernameRequired` / `passwordRequired` instead, as they have no prompt of their own.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeLaunched {
     pub client: NativeClientInfo,
-    pub credentials: bool,
+    pub credentials: CredentialUse,
 }
 
 /// Opens an RDP session in the native client (R15–R17). The password is the typed one, else

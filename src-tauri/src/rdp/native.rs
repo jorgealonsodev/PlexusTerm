@@ -7,13 +7,19 @@
 //! Passwords never reach a file or an argument: FreeRDP and Thincast read theirs from stdin
 //! (`/from-stdin:force`), `mstsc` gets a session-only Windows credential that is deleted again,
 //! and every other client prompts for it itself.
+//!
+//! FreeRDP trusts a server's certificate the first time and refuses it if it later changes
+//! (`/cert:tofu` on 3.x, `/cert-tofu` on 2.x): the question it would ask reads the closed
+//! stdin, so a changed certificate is never accepted.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
 
 use crate::secrets::{self, SharedSecrets};
@@ -98,11 +104,163 @@ pub enum NativeError {
     #[error("The RDP client could not be started: {message}")]
     Launch { message: String },
     #[error("The password could not be handed to Remote Desktop Connection: {message}")]
-    #[cfg_attr(
-        not(windows),
-        allow(dead_code, reason = "only Windows writes a credential")
-    )]
     Credential { message: String },
+    /// FreeRDP and Thincast have no password prompt of their own (only a terminal one, and
+    /// their stdin is a closed pipe): without a password the launch is refused, not started.
+    #[error("FreeRDP cannot ask for the password: type it, or save it for this session.")]
+    PasswordRequired,
+    /// FreeRDP and Thincast cannot ask for a user name either.
+    #[error("FreeRDP cannot ask for the user name: set one in the session.")]
+    UsernameRequired,
+}
+
+/// FreeRDP's major version: the gateway and certificate options are spelled differently in
+/// 2.x and 3.x, and each refuses the other's spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FreeRdpMajor {
+    V2,
+    V3,
+}
+
+/// How long `--version` may take before the client's version counts as unknown.
+pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most `--version` output read.
+const VERSION_OUTPUT_LIMIT: u64 = 4096;
+
+impl FreeRdpMajor {
+    /// What the program's file name says: `xfreerdp3`, `sdl-freerdp3` and `wlfreerdp3` are
+    /// 3.x. Other names (`xfreerdp` is 2.x or 3.x depending on the distribution) say nothing.
+    pub fn from_program_name(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?.to_lowercase();
+        let stem = name.strip_suffix(".exe").unwrap_or(&name);
+        (stem.contains("freerdp") && stem.ends_with('3')).then_some(Self::V3)
+    }
+
+    /// What `--version` printed: `This is FreeRDP version 3.5.1 (...)`.
+    pub fn from_version_output(text: &str) -> Option<Self> {
+        let (_, rest) = text.split_once("FreeRDP version ")?;
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        match digits.parse::<u32>().ok()? {
+            2 => Some(Self::V2),
+            major if major >= 3 => Some(Self::V3),
+            _ => None,
+        }
+    }
+}
+
+/// Detected versions, per program (and its modification time, so an upgrade is noticed) and
+/// Flatpak application.
+type VersionKey = (PathBuf, String, Option<SystemTime>);
+
+fn version_cache() -> &'static Mutex<HashMap<VersionKey, FreeRdpMajor>> {
+    static CACHE: OnceLock<Mutex<HashMap<VersionKey, FreeRdpMajor>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// The FreeRDP (or Thincast) major version `launcher` runs: from the program's name when it
+/// says, else from its `--version` output (at most `timeout`, then cached per program). When
+/// it cannot be told, 3.x: the version PlexusTerm recommends, and a 2.x given 3.x options
+/// refuses to start rather than connecting with other settings.
+pub async fn freerdp_major(launcher: &Launcher, timeout: Duration) -> FreeRdpMajor {
+    let (program, mut args) = match launcher {
+        Launcher::Program(path) => {
+            if let Some(major) = FreeRdpMajor::from_program_name(path) {
+                return major;
+            }
+            (path.clone(), Vec::new())
+        }
+        Launcher::Flatpak { flatpak, app } => (flatpak.clone(), vec!["run".into(), app.clone()]),
+        Launcher::Open { .. } => return FreeRdpMajor::V3,
+    };
+    let modified = std::fs::metadata(&program)
+        .and_then(|meta| meta.modified())
+        .ok();
+    let key = (program.clone(), args.join(" "), modified);
+    let cached = version_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied();
+    if let Some(major) = cached {
+        return major;
+    }
+    args.push("--version".into());
+    let output = version_output(&program, &args, timeout).await;
+    match output
+        .as_deref()
+        .and_then(FreeRdpMajor::from_version_output)
+    {
+        Some(major) => {
+            version_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, major);
+            major
+        }
+        None => {
+            crate::diaglog::warn(&format!(
+                "rdp: the FreeRDP version of {} is unknown; using FreeRDP 3 options",
+                program.display()
+            ));
+            FreeRdpMajor::V3
+        }
+    }
+}
+
+/// The first [`VERSION_OUTPUT_LIMIT`] bytes `program args` prints within `timeout`; the
+/// process is killed if it is still running.
+async fn version_output(program: &Path, args: &[String], timeout: Duration) -> Option<String> {
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = spawn_retrying(&mut command).await.ok()?;
+    let stdout = child.stdout.take()?;
+    let mut text = Vec::new();
+    let mut limited = stdout.take(VERSION_OUTPUT_LIMIT);
+    let read = tokio::time::timeout(timeout, limited.read_to_end(&mut text)).await;
+    // Ends a program still running (kill_on_drop); one that exited is reaped by tokio.
+    drop(child);
+    read.ok()?.ok()?;
+    Some(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// How often, and how far apart, starting a program is retried while it is "busy".
+const SPAWN_RETRIES: u32 = 20;
+const SPAWN_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Whether `exec` failed because the program is still open for writing somewhere (ETXTBSY):
+/// a file just written whose descriptor a concurrently forked process still holds, or a
+/// client being updated. It clears by itself.
+fn is_text_busy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// Spawns `command`, retrying for a moment while its program is busy (nothing has run then).
+async fn spawn_retrying(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    let mut attempt = 0;
+    loop {
+        match command.spawn() {
+            Err(err) if is_text_busy(&err) && attempt < SPAWN_RETRIES => {
+                attempt += 1;
+                tokio::time::sleep(SPAWN_RETRY_DELAY).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn invalid(field: &'static str, reason: &'static str) -> NativeError {
@@ -556,11 +714,15 @@ fn parse_port(field: &'static str, port: i64) -> Result<u16, NativeError> {
         .ok_or_else(|| invalid(field, "the port must be between 1 and 65535"))
 }
 
-/// A gateway `host[:port]`, with IPv6 hosts in brackets.
+/// A gateway `host[:port]`, with IPv6 hosts in brackets. A bare IPv6 address is taken whole,
+/// as the host field does (so `2001:db8::443` is an address, not a port).
 fn parse_gateway(value: &str) -> Result<String, NativeError> {
     const FIELD: &str = "gateway";
     if value.chars().any(is_control) {
         return Err(invalid(FIELD, "it contains a control character"));
+    }
+    if value.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Ok(Host::V6(value.to_string()).display());
     }
     let (host, port) = if let Some(rest) = value.strip_prefix('[') {
         let (addr, after) = rest
@@ -896,6 +1058,11 @@ impl LaunchPlan {
     }
 
     #[cfg(test)]
+    pub fn into_windows_credential(self) -> Option<WindowsCredential> {
+        self.credential
+    }
+
+    #[cfg(test)]
     pub fn passes_password(&self) -> bool {
         self.stdin.is_some() || self.credential.is_some()
     }
@@ -913,18 +1080,27 @@ enum Arg {
 }
 
 /// FreeRDP / Thincast options. User values go only into `/v:`, `/u:`, `/d:` and the gateway's
-/// `g:`/`u:`, all validated; `/p:` is never emitted.
-fn freerdp_args(conn: &Connection, password_on_stdin: bool) -> Vec<Arg> {
+/// host and user, all validated; `/p:` is never emitted.
+///
+/// The domain is always given, empty when the session has none: FreeRDP asks on stdin for
+/// what it lacks (user name, domain, then password), so a missing `/d:` could make it read the
+/// password as the domain. With `/u:` and `/d:` set, stdin is read only for the password (and
+/// the gateway password, see [`freerdp_stdin`]). FreeRDP 2.11 and 3.x accept an empty `/d:`.
+fn freerdp_args(conn: &Connection, major: FreeRdpMajor) -> Vec<Arg> {
     let mut args = vec![format!("/v:{}", conn.address())];
     if let Some(user) = &conn.username {
         args.push(format!("/u:{user}"));
     }
-    if let Some(domain) = &conn.domain {
-        args.push(format!("/d:{domain}"));
-    }
-    if password_on_stdin {
-        args.push("/from-stdin:force".into());
-    }
+    args.push(format!("/d:{}", conn.domain.as_deref().unwrap_or_default()));
+    args.push("/from-stdin:force".into());
+    // Trust on first use; a changed certificate is refused (its question reads closed stdin).
+    args.push(
+        match major {
+            FreeRdpMajor::V2 => "/cert-tofu",
+            FreeRdpMajor::V3 => "/cert:tofu",
+        }
+        .into(),
+    );
     if conn.admin {
         args.push("/admin".into());
     }
@@ -953,24 +1129,63 @@ fn freerdp_args(conn: &Connection, password_on_stdin: bool) -> Vec<Arg> {
         .into(),
     );
     if let Some(gateway) = &conn.gateway {
-        let user = conn
-            .gateway_user
-            .as_deref()
-            .map(|u| format!(",u:{u}"))
-            .unwrap_or_default();
-        args.push(format!("/gateway:g:{gateway}{user}"));
+        match major {
+            // 2.x has no `/gateway:`; its `/g:` and `/gu:` are gone from 3.x.
+            FreeRdpMajor::V2 => {
+                args.push(format!("/g:{gateway}"));
+                if let Some(user) = &conn.gateway_user {
+                    args.push(format!("/gu:{user}"));
+                }
+            }
+            FreeRdpMajor::V3 => {
+                let user = conn
+                    .gateway_user
+                    .as_deref()
+                    .map(|u| format!(",u:{u}"))
+                    .unwrap_or_default();
+                args.push(format!("/gateway:g:{gateway}{user}"));
+            }
+        }
     }
     args.into_iter().map(Arg::Text).collect()
 }
 
+/// What FreeRDP reads from stdin with `/from-stdin:force`: the password, then, when a gateway
+/// user is set, the gateway password, which is left empty (the session's password is never
+/// handed to another server; FreeRDP 3 refuses to start when that line is missing). FreeRDP
+/// has no prompt of its own, so a user name and a password are required.
+fn freerdp_stdin(
+    conn: &Connection,
+    password: Option<&Password>,
+) -> Result<Zeroizing<Vec<u8>>, NativeError> {
+    if conn.username.is_none() {
+        return Err(NativeError::UsernameRequired);
+    }
+    let password = password
+        .map(Password::expose)
+        .filter(|p| !p.is_empty())
+        .ok_or(NativeError::PasswordRequired)?;
+    if password.contains(['\r', '\n', '\0']) {
+        return Err(invalid("password", "it contains a line break"));
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(password.len() + 2));
+    bytes.extend_from_slice(password.as_bytes());
+    bytes.push(b'\n');
+    if conn.gateway.is_some() && conn.gateway_user.is_some() {
+        bytes.push(b'\n');
+    }
+    Ok(bytes)
+}
+
 /// How `client` is started for `conn`. `file` is the connection file, which every client but
-/// FreeRDP needs; `password` is passed only to FreeRDP (stdin) and `mstsc` (a Windows
-/// credential), and only with a user name.
+/// FreeRDP needs; `password` is passed only to FreeRDP (stdin, required) and `mstsc` (a Windows
+/// credential), and only with a user name. `freerdp` picks FreeRDP's option spelling.
 pub fn plan_launch(
     client: &NativeClient,
     conn: &Connection,
     file: Option<&Path>,
     password: Option<Password>,
+    freerdp: FreeRdpMajor,
 ) -> Result<LaunchPlan, NativeError> {
     let needs_file = needs_file(client.kind);
     if needs_file && file.is_none() {
@@ -983,16 +1198,8 @@ pub fn plan_launch(
     let mut credential = None;
     let client_args = match client.kind {
         ClientKind::FreeRdp => {
-            if let Some(password) = &password {
-                if password.expose().contains(['\r', '\n', '\0']) {
-                    return Err(invalid("password", "it contains a line break"));
-                }
-                let mut bytes = Zeroizing::new(Vec::with_capacity(password.expose().len() + 1));
-                bytes.extend_from_slice(password.expose().as_bytes());
-                bytes.push(b'\n');
-                stdin = Some(bytes);
-            }
-            freerdp_args(conn, stdin.is_some())
+            stdin = Some(freerdp_stdin(conn, password.as_ref())?);
+            freerdp_args(conn, freerdp)
         }
         ClientKind::Mstsc => {
             if let (Some(password), Some(user)) = (password, &conn.username) {
@@ -1182,15 +1389,125 @@ pub fn sweep_stale(dir: &Path, older_than: Duration) {
     }
 }
 
+/// The outcome of writing `mstsc`'s credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "written by the Windows credential store (and tests)"
+    )
+)]
+pub enum Written {
+    /// PlexusTerm's tagged credential was written; it must be deleted again.
+    Ours,
+    /// The user already saved a credential for this host: it is left untouched (never
+    /// overwritten) and `mstsc` signs in with it.
+    KeptExisting,
+}
+
+/// Where `mstsc` reads its `TERMSRV/<host>` credential: Windows' credential manager (a fake in
+/// tests).
+pub trait CredentialStore: Send + Sync {
+    /// Writes PlexusTerm's tagged, session-only credential, unless the user has their own.
+    fn write(&self, credential: &WindowsCredential) -> std::io::Result<Written>;
+    /// Deletes the credential for `target` if it is still PlexusTerm's.
+    fn delete(&self, target: &str);
+}
+
+/// PlexusTerm's credentials per target, counted, so two launches to the same host never
+/// delete each other's: the credential is deleted when the last launch using it is done.
+/// A later launch to the host rewrites it with its own user and password.
+pub struct CredentialLeases {
+    store: Box<dyn CredentialStore>,
+    held: Mutex<HashMap<String, usize>>,
+}
+
+impl CredentialLeases {
+    #[cfg_attr(
+        not(windows),
+        allow(
+            dead_code,
+            reason = "created for the Windows credential store (and tests)"
+        )
+    )]
+    pub fn new(store: Box<dyn CredentialStore>) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            held: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Writes `credential` and holds it until the returned lease is dropped. `None` when the
+    /// user's own credential for the host was kept (nothing to delete then).
+    pub fn acquire(
+        self: &Arc<Self>,
+        credential: &WindowsCredential,
+    ) -> std::io::Result<Option<CredentialLease>> {
+        // Held across the write so a release cannot delete what this launch just wrote.
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        match self.store.write(credential)? {
+            Written::KeptExisting => Ok(None),
+            Written::Ours => {
+                let target = credential.target().to_string();
+                let count = held.entry(target.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+                Ok(Some(CredentialLease {
+                    target,
+                    leases: Arc::clone(self),
+                }))
+            }
+        }
+    }
+
+    fn release(&self, target: &str) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let left = held
+            .get(target)
+            .and_then(|count| count.checked_sub(1))
+            .unwrap_or(0);
+        if left > 0 {
+            held.insert(target.to_string(), left);
+        } else {
+            held.remove(target);
+            self.store.delete(target);
+        }
+    }
+}
+
+/// One launch's hold on PlexusTerm's credential for a host; released when dropped.
+pub struct CredentialLease {
+    target: String,
+    leases: Arc<CredentialLeases>,
+}
+
+impl Drop for CredentialLease {
+    fn drop(&mut self) {
+        self.leases.release(&self.target);
+    }
+}
+
+/// The credential leases of this machine's credential manager (Windows only).
+fn platform_leases() -> Option<&'static Arc<CredentialLeases>> {
+    #[cfg(windows)]
+    {
+        Some(super::windows::leases())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// What a launch leaves behind; removed when dropped (also on every error path).
 pub struct Leftovers {
     file: Option<PathBuf>,
-    /// The `TERMSRV/<host>` Windows credential PlexusTerm wrote.
-    credential: Option<String>,
+    /// This launch's hold on PlexusTerm's `TERMSRV/<host>` Windows credential.
+    credential: Option<CredentialLease>,
 }
 
 impl Leftovers {
-    pub fn new(file: Option<PathBuf>, credential: Option<String>) -> Self {
+    pub fn new(file: Option<PathBuf>, credential: Option<CredentialLease>) -> Self {
         Self { file, credential }
     }
 }
@@ -1203,29 +1520,78 @@ impl Drop for Leftovers {
         {
             crate::diaglog::warn(&format!("rdp: a connection file was not removed: {err}"));
         }
-        if let Some(target) = self.credential.take() {
-            #[cfg(windows)]
-            super::windows::delete_credential(&target);
-            #[cfg(not(windows))]
-            drop(target);
-        }
+        drop(self.credential.take());
     }
 }
 
+/// A client that fails within this long after starting most likely never connected: its exit
+/// is logged, so an "Opened in …" that showed nothing can be diagnosed.
+pub const EARLY_EXIT: Duration = Duration::from_secs(10);
+
+/// The log line for a client that exited `elapsed` after starting with `status`, when that
+/// was an early failure. It names the client and the exit code (or signal), nothing else.
+pub fn early_exit_note(
+    label: &str,
+    status: std::process::ExitStatus,
+    elapsed: Duration,
+) -> Option<String> {
+    if status.success() || elapsed > EARLY_EXIT {
+        return None;
+    }
+    let how = match status.code() {
+        Some(code) => format!("exit code {code}"),
+        None => status.to_string(),
+    };
+    Some(format!(
+        "rdp: {label} exited after {:.1} s with {how}",
+        elapsed.as_secs_f64()
+    ))
+}
+
 /// Removes `leftovers` when the client exits or after `after`, whichever comes first, then
-/// keeps waiting so the client's process is reaped.
-pub async fn supervise(mut child: tokio::process::Child, leftovers: Leftovers, after: Duration) {
+/// keeps waiting so the client's process is reaped. An early failed exit is logged (see
+/// [`early_exit_note`]) and returned.
+pub async fn supervise(
+    mut child: tokio::process::Child,
+    leftovers: Leftovers,
+    after: Duration,
+    label: String,
+) -> Option<String> {
+    let started = Instant::now();
     let exited = tokio::time::timeout(after, child.wait()).await;
     drop(leftovers);
-    if exited.is_err() {
-        let _ = child.wait().await;
+    let status = match exited {
+        Ok(status) => status.ok(),
+        Err(_) => child.wait().await.ok(),
+    };
+    let note = status.and_then(|status| early_exit_note(&label, status, started.elapsed()));
+    if let Some(note) = &note {
+        crate::diaglog::warn(note);
     }
+    note
+}
+
+/// What became of the password, as `rdp_launch_native` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CredentialUse {
+    /// The client was handed the password: FreeRDP and Thincast on stdin, `mstsc` through
+    /// PlexusTerm's temporary credential.
+    Passed,
+    /// `mstsc` only: the user's own saved credential for `TERMSRV/<host>` was kept (it is
+    /// never overwritten) and `mstsc` signs in with it; the password given to PlexusTerm was
+    /// not used. The UI tells the user.
+    Existing,
+    /// Nothing was handed over and the client asks for the password itself: Remmina, the macOS
+    /// apps, unknown clients, and `mstsc` without a password (which may also use a credential
+    /// the user saved). Never FreeRDP, which has no prompt (see
+    /// [`NativeError::PasswordRequired`]).
+    Prompt,
 }
 
 /// The outcome of a launch.
 pub struct Launched {
-    /// Whether the client was handed a password (else it asks for one).
-    pub credentials: bool,
+    pub credentials: CredentialUse,
 }
 
 /// Starts `client` for `conn`, writing its connection file in `dir` when it needs one, and
@@ -1237,6 +1603,24 @@ pub async fn launch(
     password: Option<Password>,
     dir: &Path,
 ) -> Result<Launched, NativeError> {
+    launch_with(client, conn, password, dir, platform_leases()).await
+}
+
+/// [`launch`] with the credential store `mstsc`'s password goes to (none: it is not passed).
+pub async fn launch_with(
+    client: &NativeClient,
+    conn: &Connection,
+    password: Option<Password>,
+    dir: &Path,
+    leases: Option<&Arc<CredentialLeases>>,
+) -> Result<Launched, NativeError> {
+    let freerdp = if client.kind == ClientKind::FreeRdp {
+        // Refused before anything runs: FreeRDP cannot ask for what is missing.
+        freerdp_stdin(conn, password.as_ref())?;
+        freerdp_major(&client.launcher, VERSION_TIMEOUT).await
+    } else {
+        FreeRdpMajor::V3
+    };
     let file = if !needs_file(client.kind) {
         None
     } else {
@@ -1244,32 +1628,26 @@ pub async fn launch(
         let bytes = encode_rdp_file(&rdp_file(conn), client.kind);
         Some(write_rdp_file(dir, &bytes).map_err(file_error)?)
     };
-    #[cfg_attr(
-        not(windows),
-        allow(unused_mut, reason = "only Windows records a credential to remove")
-    )]
     let mut leftovers = Leftovers::new(file.clone(), None);
-    let plan = plan_launch(client, conn, file.as_deref(), password)?;
-    let mut credentials = plan.stdin().is_some();
-    if let Some(credential) = plan.windows_credential() {
-        #[cfg(windows)]
-        {
-            match super::windows::write_credential(credential) {
-                Ok(super::windows::Written::Ours) => {
-                    leftovers.credential = Some(credential.target().to_string());
-                    credentials = true;
-                }
-                // The user's own saved credential for this host is kept and used.
-                Ok(super::windows::Written::KeptExisting) => {}
-                Err(err) => {
-                    return Err(NativeError::Credential {
-                        message: err.to_string(),
-                    });
-                }
+    let plan = plan_launch(client, conn, file.as_deref(), password, freerdp)?;
+    let mut credentials = if plan.stdin().is_some() {
+        CredentialUse::Passed
+    } else {
+        CredentialUse::Prompt
+    };
+    if let (Some(credential), Some(leases)) = (plan.windows_credential(), leases) {
+        match leases.acquire(credential) {
+            Ok(Some(lease)) => {
+                leftovers.credential = Some(lease);
+                credentials = CredentialUse::Passed;
+            }
+            Ok(None) => credentials = CredentialUse::Existing,
+            Err(err) => {
+                return Err(NativeError::Credential {
+                    message: err.to_string(),
+                });
             }
         }
-        #[cfg(not(windows))]
-        let _ = credential;
     }
     let mut command = tokio::process::Command::from(plan.command());
     command
@@ -1280,19 +1658,25 @@ pub async fn launch(
         })
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    let mut child = command.spawn().map_err(|err| NativeError::Launch {
-        message: err.to_string(),
-    })?;
+    let mut child = spawn_retrying(&mut command)
+        .await
+        .map_err(|err| NativeError::Launch {
+            message: err.to_string(),
+        })?;
+    let label = client.label.clone();
     if let (Some(bytes), Some(mut pipe)) = (plan.stdin(), child.stdin.take()) {
         let written = async {
             pipe.write_all(bytes).await?;
             pipe.shutdown().await
         };
         if let Err(err) = written.await {
-            credentials = false;
-            crate::diaglog::warn(&format!("rdp: the client did not read its password: {err}"));
+            // The client exited before reading it: it did not connect.
+            tokio::spawn(supervise(child, leftovers, CLEANUP_AFTER, label));
+            return Err(NativeError::Launch {
+                message: format!("the client did not read its password: {err}"),
+            });
         }
     }
-    tokio::spawn(supervise(child, leftovers, CLEANUP_AFTER));
+    tokio::spawn(supervise(child, leftovers, CLEANUP_AFTER, label));
     Ok(Launched { credentials })
 }
