@@ -38,8 +38,10 @@ const fishTab = {
   focused: "pane-1",
   panes: { "pane-1": { cwd: "/home/me/repo" } },
 };
-const OLD = Date.UTC(2026, 0, 2, 9, 30);
-const NEW = Date.UTC(2026, 0, 3, 18, 45);
+// The newest snapshot is a minute old, younger than LAYOUT_SNAPSHOT_INTERVAL_MS: saving tabs.json at
+// startup then takes no snapshot of its own, so the history holds only what each test loads.
+const NEW = Date.now() - 60_000;
+const OLD = NEW - 33 * 60 * 60_000;
 const snapshot = (at: number, tabs: object[]) => ({ at, tabs: { version: 1, active: 0, tabs } });
 const historyFile = (...snapshots: object[]) => JSON.stringify({ version: 1, snapshots });
 const when = (at: number) => new Date(at).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
@@ -61,6 +63,8 @@ const start = async (history: string | null | Error = null) => {
   await settle();
   // Under load the history may be read after the first renders: wait for it before going on.
   await waitFor(() => expect(vi.mocked(invoke).mock.calls.some(([cmd]) => cmd === "layout_history_load")).toBe(true));
+  // And for the startup save of tabs.json, so it cannot land in the middle of a test (after Clear history, say).
+  await waitFor(() => expect(written("tabs_state_save")).toHaveLength(1), { timeout: 3000 });
   await settle();
 };
 
