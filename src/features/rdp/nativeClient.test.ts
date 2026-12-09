@@ -63,18 +63,46 @@ describe("the native client commands", () => {
 describe("what the user is told after a launch (R15, R17)", () => {
   const client = { label: "Remote Desktop Connection", path: "C:\\Windows\\System32\\mstsc.exe" };
   it("names the client, and says which password it uses", () => {
-    expect(nativeLaunchedText({ client, credentials: "passed" })).toBe("Opened in Remote Desktop Connection");
-    expect(nativeLaunchedText({ client, credentials: "existing" })).toBe(
+    expect(nativeLaunchedText({ client, credentials: "passed" }, false)).toBe("Opened in Remote Desktop Connection");
+    expect(nativeLaunchedText({ client, credentials: "existing" }, false)).toBe(
       "Opened in Remote Desktop Connection. It signs in with the credential already saved in Windows for this host, not the password given here.",
     );
-    expect(nativeLaunchedText({ client, credentials: "prompt" })).toBe(
+    expect(nativeLaunchedText({ client, credentials: "prompt" }, false)).toBe(
       "Opened in Remote Desktop Connection. It asks for the password itself.",
     );
   });
 
   it("is translated", () => {
     setLocale("es");
-    expect(nativeLaunchedText({ client, credentials: "passed" })).toBe("Abierto en Remote Desktop Connection");
+    expect(nativeLaunchedText({ client, credentials: "passed" }, false)).toBe("Abierto en Remote Desktop Connection");
+  });
+});
+
+describe("FreeRDP is restricted to NLA unless the session allows logins without it (4497a9f)", () => {
+  const NLA_ONLY =
+    "It only connects to servers that use NLA: for one without it (xrdp by default, or Windows with NLA turned off), turn on “Allow logins without Network Level Authentication” in the session.";
+  const freerdp = (label: string) => ({ client: { label, path: "/usr/bin/x" }, credentials: "passed" as const });
+
+  it.each(["FreeRDP", "FreeRDP (Flatpak)", "Thincast"])("says so after opening in %s when the session requires NLA", (label) => {
+    expect(nativeLaunchedText(freerdp(label), false)).toBe(`Opened in ${label}. ${NLA_ONLY}`);
+  });
+
+  it("adds it after what the client does with the password", () => {
+    const thincast = { client: { label: "Thincast", path: "/opt/thincast/thincast-client" }, credentials: "prompt" as const };
+    expect(nativeLaunchedText(thincast, false)).toBe(`Opened in Thincast. It asks for the password itself. ${NLA_ONLY}`);
+  });
+
+  it("says nothing of NLA when the session allows logins without it, or for other clients", () => {
+    expect(nativeLaunchedText(freerdp("FreeRDP"), true)).toBe("Opened in FreeRDP");
+    expect(nativeLaunchedText(freerdp("Remmina"), false)).toBe("Opened in Remmina");
+    expect(nativeLaunchedText(freerdp("Remote Desktop Connection"), false)).toBe("Opened in Remote Desktop Connection");
+  });
+
+  it("is translated, naming the session setting as the form shows it", () => {
+    setLocale("es");
+    const text = nativeLaunchedText(freerdp("FreeRDP"), false);
+    expect(text).toContain("Permitir inicios de sesión sin autenticación a nivel de red");
+    expect(text).not.toContain("NLA turned off");
   });
 });
 
@@ -109,6 +137,10 @@ describe("the backend's errors, translated (never a raw kind)", () => {
     ],
     [{ kind: "passwordRequired" }, "FreeRDP cannot ask for the password: type it when PlexusTerm asks for it."],
     [{ kind: "usernameRequired" }, "FreeRDP cannot ask for the user name: set one in the session."],
+    [
+      { kind: "gatewayPasswordRequired" },
+      "FreeRDP cannot ask for the gateway password: leave the gateway user name empty to sign in to the gateway as the session's user, or use another RDP client.",
+    ],
     [{ kind: "brandNewKind", message: "x" }, "The session could not be opened in the RDP client."],
     ["plain failure", "The session could not be opened in the RDP client."],
     [null, "The session could not be opened in the RDP client."],
@@ -118,6 +150,31 @@ describe("the backend's errors, translated (never a raw kind)", () => {
       expect(nativeErrorText(err)).toBe(text);
     });
   }
+
+  // Verifier regression (L31): unknown or malformed errors never show a raw kind or reach a prototype key.
+  it.each([[{ kind: "brandNew" }], ["plain string error"], [null], [{ kind: 5 }], [{ kind: "toString" }]])(
+    "%j gets the generic text",
+    (err) => {
+      expect(nativeErrorText(err)).toBe("The session could not be opened in the RDP client.");
+    },
+  );
+
+  it("an invalid field named __proto__ gets the invalid-setting text", () => {
+    expect(nativeErrorText({ kind: "invalidField", field: "__proto__" })).toBe(
+      "A setting of this session cannot be given to the RDP client: edit the session to correct it.",
+    );
+  });
+
+  it("gives gatewayPasswordRequired its own text in every language", () => {
+    const english = nativeErrorText({ kind: "gatewayPasswordRequired" });
+    for (const locale of ["es", "de", "fr", "pt-BR", "ja", "ko", "zh-CN", "hi", "ar"] as const) {
+      setLocale(locale);
+      const text = nativeErrorText({ kind: "gatewayPasswordRequired" });
+      expect(text, locale).not.toBe(english);
+      expect(text, locale).not.toBe(nativeErrorText({ kind: "brandNew" }));
+      expect(text, locale).not.toBe(nativeErrorText({ kind: "passwordRequired" }));
+    }
+  });
 
   it("is translated", () => {
     setLocale("de");

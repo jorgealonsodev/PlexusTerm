@@ -5,9 +5,12 @@ import { HelpTip } from "../sidebar/HelpTip";
 import { programsDir } from "../platform/programsDir";
 import { usePlatform } from "../platform/usePlatform";
 import { isAbsoluteClientPath, isNativeError, nativeClientFor, NATIVE_ERROR, type NativeClientInfo } from "../rdp/nativeClient";
+import { fitsRdpClientPath, MAX_RDP_CLIENT_PATH_LENGTH } from "./settings";
 
 type Check =
   | { state: "unknown" }
+  | { state: "checking" }
+  | { state: "tooLong" }
   | { state: "found"; client: NativeClientInfo }
   | { state: "none" }
   | { state: "relative" }
@@ -33,10 +36,16 @@ export function RdpClientField({ value, onChange, active }: RdpClientFieldProps)
 
   useEffect(() => {
     if (!active) return;
+    if (!fitsRdpClientPath(path)) {
+      setCheck({ state: "tooLong" });
+      return;
+    }
     if (path && !isAbsoluteClientPath(path)) {
       setCheck({ state: "relative" });
       return;
     }
+    // Until the backend answers, the previous path's result no longer applies.
+    setCheck({ state: "checking" });
     let live = true;
     nativeClientFor(path)
       .then((client) => live && setCheck(client ? { state: "found", client } : { state: "none" }))
@@ -63,6 +72,10 @@ export function RdpClientField({ value, onChange, active }: RdpClientFieldProps)
         return path
           ? { text: t("settings.ssh.rdpClientUses", { client: check.client.label }), error: false }
           : { text: t("settings.ssh.rdpClientFound", { client: check.client.label, path: check.client.path }), error: false };
+      case "checking":
+        return { text: t("settings.ssh.rdpClientChecking"), error: false };
+      case "tooLong":
+        return { text: t("settings.ssh.rdpClientTooLong", { max: MAX_RDP_CLIENT_PATH_LENGTH }), error: true };
       case "none":
         return { text: t("rdp.native.error.noClient"), error: true };
       case "relative":

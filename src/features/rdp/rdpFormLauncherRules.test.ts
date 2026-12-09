@@ -111,6 +111,30 @@ describe("the RD Gateway is host[:port] as the launcher reads it (L24)", () => {
   }
 });
 
+describe("the RD Gateway table of the T5 UI verifier (L31), as the launcher's parse_gateway reads it", () => {
+  it.each(["::1", "1:2:3:4:5:6:7::", "[::1]:443", "2001:db8::443", "gw:0005", "gw:65535"])("accepts %j", (gateway) => {
+    expect(formError({ host: "win", gateway })).toBeNull();
+  });
+  it.each([
+    "[::1]:",
+    "[::1]x",
+    "[gw]:443",
+    "[]:443",
+    "gw:0",
+    "gw:65536",
+    "gw:",
+    "gw:-1",
+    "gw: 443",
+    "gw:443:1",
+    ":443",
+    "::ffff:01.2.3.4",
+    "fe80::1%eth0",
+    "1:2:3:4:5:6:7:1.2.3.4",
+  ])("refuses %j", (gateway) => {
+    expect(formError({ host: "win", gateway })).toBe(GATEWAY_INVALID);
+  });
+});
+
 describe("the gateway user name has no comma (L24: FreeRDP separates /gateway: options with commas)", () => {
   it("refuses a comma and accepts the same name without it", () => {
     expect(formError({ host: "win", gateway: "gw", gatewayUser: "CORP\\a,b" })).toBe(GATEWAY_USER_COMMA);

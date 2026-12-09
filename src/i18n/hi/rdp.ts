@@ -49,10 +49,12 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "नेटिव क्लाइंट में खोलें",
     opened: "{client} में खोला गया",
+    openedSentence: "{client} में खोला गया।",
     existingCredential: "{client} में खोला गया। यह यहाँ दिए गए पासवर्ड से नहीं, बल्कि इस होस्ट के लिए Windows में पहले से सहेजे गए क्रेडेंशियल से साइन इन करता है।",
     clientPrompts: "{client} में खोला गया। क्लाइंट खुद पासवर्ड पूछता है।",
     openedEmbedded: "{name} एक PlexusTerm टैब में खोला गया। {reason}",
     usernameRequiredEdit: "FreeRDP उपयोगकर्ता नाम नहीं पूछ सकता: इसे यहाँ सेट करें, फिर सत्र दोबारा खोलें।",
+    nlaOnly: "यह केवल NLA इस्तेमाल करने वाले सर्वरों से जुड़ता है: बिना NLA वाले सर्वर (डिफ़ॉल्ट xrdp, या NLA बंद वाला Windows) के लिए सत्र में \"{setting}\" चालू करें।",
     fields: {
       host: "होस्ट",
       port: "पोर्ट",
@@ -75,6 +77,8 @@ export const rdp: Messages<typeof en> = {
       credential: "पासवर्ड रिमोट डेस्कटॉप कनेक्शन को नहीं दिया जा सका: {message}",
       passwordRequired: "FreeRDP पासवर्ड नहीं पूछ सकता: जब PlexusTerm पूछे तब इसे टाइप करें।",
       usernameRequired: "FreeRDP उपयोगकर्ता नाम नहीं पूछ सकता: सत्र में एक सेट करें।",
+      passwordStillRequired: "FreeRDP के पास अब भी इस सत्र का पासवर्ड नहीं है। इसे टाइप करने के लिए सत्र दोबारा खोलें।",
+      gatewayPasswordRequired: "FreeRDP गेटवे पासवर्ड नहीं पूछ सकता: सत्र के उपयोगकर्ता के रूप में गेटवे में साइन इन करने के लिए गेटवे उपयोगकर्ता नाम खाली छोड़ें, या कोई अन्य RDP क्लाइंट इस्तेमाल करें।",
       generic: "सत्र RDP क्लाइंट में नहीं खोला जा सका।",
     },
   },

@@ -49,10 +49,12 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "Abrir no cliente nativo",
     opened: "Aberto em {client}",
+    openedSentence: "Aberto em {client}.",
     existingCredential: "Aberto em {client}. Ele entra com a credencial já salva no Windows para este host, não com a senha informada aqui.",
     clientPrompts: "Aberto em {client}. O próprio cliente pede a senha.",
     openedEmbedded: "{name} foi aberto em uma aba do PlexusTerm. {reason}",
     usernameRequiredEdit: "O FreeRDP não consegue pedir o nome de usuário: informe-o aqui e abra a sessão de novo.",
+    nlaOnly: "Ele só se conecta a servidores que usam NLA: para um sem NLA (o xrdp por padrão, ou o Windows com NLA desativada), ative “{setting}” na sessão.",
     fields: {
       host: "host",
       port: "porta",
@@ -75,6 +77,8 @@ export const rdp: Messages<typeof en> = {
       credential: "Não foi possível passar a senha à Conexão de Área de Trabalho Remota: {message}",
       passwordRequired: "O FreeRDP não consegue pedir a senha: digite-a quando o PlexusTerm pedir.",
       usernameRequired: "O FreeRDP não consegue pedir o nome de usuário: defina um na sessão.",
+      passwordStillRequired: "O FreeRDP continua sem senha para esta sessão. Abra a sessão de novo para digitá-la.",
+      gatewayPasswordRequired: "O FreeRDP não consegue pedir a senha do gateway: deixe o usuário do gateway vazio para entrar nele com o usuário da sessão, ou use outro cliente RDP.",
       generic: "Não foi possível abrir a sessão no cliente RDP.",
     },
   },

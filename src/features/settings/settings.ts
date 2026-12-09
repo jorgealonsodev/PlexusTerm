@@ -495,6 +495,21 @@ export function cleanLocalShell(value: unknown): string {
   return text.length <= MAX_LOCAL_SHELL_LENGTH ? text : "";
 }
 
+/** The longest RDP client path kept (Linux's PATH_MAX; Windows long paths stay well under it). */
+export const MAX_RDP_CLIENT_PATH_LENGTH = 4096;
+
+/** Whether `path` (trimmed) fits the RDP client path's length limit. */
+export const fitsRdpClientPath = (path: string) => path.trim().length <= MAX_RDP_CLIENT_PATH_LENGTH;
+
+/**
+ * The RDP client path (R16), trimmed; `fallback` when it is not text or longer than 4096 characters.
+ * Its own rule: a client path is not a shell command line, so the local shell's 1024 limit does not apply.
+ */
+export function cleanRdpClientPath(value: unknown, fallback = ""): string {
+  if (typeof value !== "string" || !fitsRdpClientPath(value)) return fallback;
+  return value.trim();
+}
+
 export const isAiProvider = (value: unknown): value is AiProvider =>
   typeof value === "string" && (AI_PROVIDERS as readonly string[]).includes(value);
 
@@ -657,7 +672,7 @@ export function parseSettings(json: string | null): TerminalSettings {
     syncFolder: typeof value.syncFolder === "string" ? value.syncFolder.trim() : d.syncFolder,
     settingsSyncFolder:
       typeof value.settingsSyncFolder === "string" ? value.settingsSyncFolder.trim() : d.settingsSyncFolder,
-    rdpClientPath: cleanLocalShell(value.rdpClientPath),
+    rdpClientPath: cleanRdpClientPath(value.rdpClientPath),
     textEditor: cleanTextEditor(value.textEditor),
     fileDetails: bool(value.fileDetails, d.fileDetails),
     fileListRefreshSeconds: FILE_LIST_REFRESH_SECONDS.includes(value.fileListRefreshSeconds as number)

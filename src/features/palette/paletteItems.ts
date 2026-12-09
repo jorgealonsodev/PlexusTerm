@@ -14,6 +14,8 @@ export interface PaletteItem {
   detail?: string;
   /** The keys that run it without the palette. */
   shortcut?: string;
+  /** Listed but not runnable (greyed out); `detail` says why. */
+  disabled?: boolean;
   run: () => void;
 }
 

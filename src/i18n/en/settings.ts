@@ -269,6 +269,8 @@ export const settings = {
     rdpClientNotFound: "No program was found at this path.",
     rdpClientRelative: "Enter the program's full path, such as /usr/bin/xfreerdp3.",
     rdpClientCheckFailed: "Could not check the RDP client.",
+    rdpClientChecking: "Checking the RDP client…",
+    rdpClientTooLong: "The path can have at most {max} characters.",
     remoteMonitorHelp:
       "A bar under each SSH pane with the server's CPU, memory, disk, network and users, read over the same connection. Also in Tools.",
   },

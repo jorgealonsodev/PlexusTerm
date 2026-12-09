@@ -271,6 +271,8 @@ export const settings: Messages<typeof en> = {
     rdpClientNotFound: "No hay ningún programa en esta ruta.",
     rdpClientRelative: "Escribe la ruta completa del programa, como /usr/bin/xfreerdp3.",
     rdpClientCheckFailed: "No se ha podido comprobar el cliente RDP.",
+    rdpClientChecking: "Comprobando el cliente RDP…",
+    rdpClientTooLong: "La ruta puede tener como máximo {max} caracteres.",
     remoteMonitorHelp:
       "Una barra bajo cada panel SSH con la CPU, la memoria, el disco, la red y los usuarios del servidor, leídos por la misma conexión. También en Herramientas.",
   },

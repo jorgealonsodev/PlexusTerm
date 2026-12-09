@@ -33,6 +33,7 @@ import { UpdateActions } from "../updates/UpdateActions";
 import { TERMINAL_THEMES, themeById, type TerminalThemeEntry } from "../terminal/themes";
 import {
   cleanLocalShell,
+  cleanRdpClientPath,
   clampAiHistoryContext,
   clampFontSize,
   clampChatFontSize,
@@ -903,7 +904,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       logTimestamps,
       syncFolder: syncFolder.trim(),
       settingsSyncFolder: settingsSyncFolder.trim(),
-      rdpClientPath: cleanLocalShell(rdpClientPath),
+      // A path the field refuses (too long) keeps the saved one; the field says why.
+      rdpClientPath: cleanRdpClientPath(rdpClientPath, settings.rdpClientPath),
       theme,
       fontFamily: cleanFontFamily(fontFamily),
       remoteMonitor,

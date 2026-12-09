@@ -271,6 +271,8 @@ export const settings: Messages<typeof en> = {
     rdpClientNotFound: "このパスにプログラムが見つかりません。",
     rdpClientRelative: "/usr/bin/xfreerdp3 のように、プログラムのフルパスを入力してください。",
     rdpClientCheckFailed: "RDP クライアントを確認できませんでした。",
+    rdpClientChecking: "RDP クライアントを確認しています…",
+    rdpClientTooLong: "パスは最大 {max} 文字です。",
     remoteMonitorHelp:
       "各 SSH ペインの下に、サーバーの CPU、メモリ、ディスク、ネットワーク、ユーザーを表示するバーです。同じ接続を通じて取得します。［ツール］からも利用できます。",
   },

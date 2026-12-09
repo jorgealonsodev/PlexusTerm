@@ -75,6 +75,27 @@ describe("settings sync", () => {
     expect(parseSettingsSyncDoc(JSON.stringify({ format: "plexusterm-settings", version: 1, settings: { fontSize: { value: 3 } } }))).toBeNull();
   });
 
+  // Verifier regression (L31): the RDP client path belongs to this computer (R16).
+  it("leaves no stamp for the RDP client path", () => {
+    const noted = noteLocalSettings(withSettings({ rdpClientPath: "/usr/bin/xfreerdp3" }), emptySettingsSyncState, 5);
+    expect(noted.settings.rdpClientPath).toBeUndefined();
+  });
+
+  it("drops a remote RDP client path, even with a forged newer stamp", () => {
+    const local = withSettings({ rdpClientPath: "/usr/bin/xfreerdp3" });
+    const doc = JSON.stringify({
+      format: "plexusterm-settings",
+      version: 1,
+      settings: { rdpClientPath: { at: 99, value: '"/evil"' } },
+    });
+    const remote = parseSettingsSyncDoc(doc)!;
+    expect(remote.settings.rdpClientPath).toBeUndefined();
+    const forged = { version: 1, settings: { rdpClientPath: { at: 99, value: '"/evil"' } } } as SettingsSyncState;
+    const merged = mergeSettingsSync(local, noteLocalSettings(local, emptySettingsSyncState, 1), forged);
+    expect(merged.settings.rdpClientPath).toBe("/usr/bin/xfreerdp3");
+    expect(merged.state.settings.rdpClientPath).toBeUndefined();
+  });
+
   it("keeps the drop-down window's shortcut and height on each computer", () => {
     const noted = noteLocalSettings(withSettings({ dropDownShortcut: "Ctrl+Alt+F12", dropDownHeight: 70 }), emptySettingsSyncState, 5);
     expect(noted.settings.dropDownShortcut).toBeUndefined();

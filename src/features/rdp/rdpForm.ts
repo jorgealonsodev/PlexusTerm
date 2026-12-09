@@ -144,14 +144,16 @@ const isLauncherHost = (host: string) => (host.includes(":") ? isIpv6(host) : HO
 /** Whether `gateway` is `host[:port]` as the launcher reads it (`parse_gateway`): a bare IPv6 address whole. */
 function isLauncherGateway(gateway: string): boolean {
   if (isIpv6(gateway)) return true;
+  const portOk = (portText: string | undefined) => portText === undefined || parsePort(portText) !== null;
+  // `[IPv6]` or `[IPv6]:port`: brackets hold an IPv6 address only.
   const bracketed = /^\[([^\]]*)\](?::(.*))?$/.exec(gateway);
-  const [host, portText] = bracketed
-    ? [bracketed[1], bracketed[2]]
-    : gateway.includes(":")
-      ? [gateway.slice(0, gateway.indexOf(":")), gateway.slice(gateway.indexOf(":") + 1)]
-      : [gateway, undefined];
-  if (bracketed ? !isIpv6(host) : host.includes(":") || !HOST_NAME.test(host) || length(host) > MAX_HOST) return false;
-  return portText === undefined || parsePort(portText) !== null;
+  if (bracketed) return isIpv6(bracketed[1]) && portOk(bracketed[2]);
+  // `host` or `host:port`, the port after the first colon (so a second colon makes it invalid).
+  const colon = gateway.indexOf(":");
+  const host = colon === -1 ? gateway : gateway.slice(0, colon);
+  const portText = colon === -1 ? undefined : gateway.slice(colon + 1);
+  if (length(host) > MAX_HOST || !HOST_NAME.test(host)) return false;
+  return portOk(portText);
 }
 
 /**
@@ -160,11 +162,12 @@ function isLauncherGateway(gateway: string): boolean {
  * comma in the gateway user name. Form and quick connect only: saved sessions keep loading.
  */
 function launcherCheck(fields: RdpFields): { ok: false; error: string } | null {
-  if (!isLauncherHost(fields.host) && length(fields.host) <= MAX_HOST) return fail(t("rdp.form.hostInvalid"));
+  // Lengths first: an overlong host is "too long", whatever its characters.
   const texts = [fields.username, fields.domain, fields.gateway, fields.gatewayUser];
   if (length(fields.host) > MAX_HOST || texts.some((v) => v !== undefined && length(v) > MAX_TEXT)) {
     return fail(t("rdp.form.tooLong"));
   }
+  if (!isLauncherHost(fields.host)) return fail(t("rdp.form.hostInvalid"));
   if (fields.gateway !== undefined && !isLauncherGateway(fields.gateway)) return fail(t("rdp.form.gatewayInvalid"));
   if (fields.gatewayUser?.includes(",")) return fail(t("rdp.form.gatewayUserComma"));
   return null;

@@ -40,7 +40,7 @@ export function CommandPalette({ items, title, placeholder, onClose }: CommandPa
     } else if (e.key === "Enter") {
       e.preventDefault();
       const item = shown[current];
-      if (item) onClose(item.run);
+      if (item && !item.disabled) onClose(item.run);
     }
   };
 
@@ -74,9 +74,11 @@ export function CommandPalette({ items, title, placeholder, onClose }: CommandPa
               data-index={index}
               role="option"
               aria-selected={index === current}
+              aria-disabled={item.disabled || undefined}
+              style={item.disabled ? { opacity: 0.55, cursor: "default" } : undefined}
               className={index === current ? "palette__item palette__item--selected" : "palette__item"}
               onMouseMove={() => index !== current && setSelected(index)}
-              onClick={() => onClose(item.run)}
+              onClick={() => !item.disabled && onClose(item.run)}
             >
               <span className="palette__label" dir="auto">
                 {item.label}

@@ -271,6 +271,8 @@ export const settings: Messages<typeof en> = {
     rdpClientNotFound: "इस पथ पर कोई प्रोग्राम नहीं मिला।",
     rdpClientRelative: "प्रोग्राम का पूरा पथ लिखें, जैसे /usr/bin/xfreerdp3।",
     rdpClientCheckFailed: "RDP क्लाइंट की जाँच नहीं की जा सकी।",
+    rdpClientChecking: "RDP क्लाइंट की जाँच हो रही है…",
+    rdpClientTooLong: "पथ में अधिकतम {max} वर्ण हो सकते हैं।",
     remoteMonitorHelp:
       "हर SSH पेन के नीचे एक बार, जिसमें सर्वर का CPU, मेमोरी, डिस्क, नेटवर्क और उपयोगकर्ता उसी कनेक्शन से पढ़कर दिखाए जाते हैं। टूल में भी उपलब्ध।",
   },

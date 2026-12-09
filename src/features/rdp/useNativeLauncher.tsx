@@ -18,11 +18,16 @@ import {
 export interface NativeLaunchHandlers {
   /** No client was found (R16); without it the R16 message is shown. */
   onNoClient?: () => void;
-  /** The client needs a user name the session lacks; without it the error is shown. */
-  onUsernameRequired?: (message: string) => void;
+  /**
+   * The client needs a user name the session lacks: given the text for a dialog that asks for it,
+   * answers whether one opened. When none did (or without it), the error is shown as a notice.
+   */
+  onUsernameRequired?: (editNotice: string) => boolean;
 }
 
 interface PendingPrompt {
+  /** Tells prompts apart, so each one starts empty. */
+  id: number;
   label: string;
   resolve: (password: string | null) => void;
 }
@@ -31,27 +36,57 @@ interface PendingPrompt {
  * Opens RDP sessions in the system's client (R15–R17) and says where it opened. When the client
  * cannot ask for the password itself (`passwordRequired`), the password prompt asks for it once and
  * the launch is retried with it; it is never saved (the native launch request carries no storage).
+ * Launches waiting for a password (Connect all on a folder) are asked for one after another, in the
+ * order they asked: none replaces another, and each one's promise settles.
  */
 export function useNativeLauncher(clientPath: string, onNotice: (text: string) => void) {
-  const [prompt, setPrompt] = useState<PendingPrompt | null>(null);
+  /** The launches waiting for a password, first on screen; state mirrors it for rendering. */
+  const pending = useRef<readonly PendingPrompt[]>([]);
+  const [prompts, setPrompts] = useState<readonly PendingPrompt[]>([]);
+  const nextId = useRef(0);
   const noticeRef = useRef(onNotice);
   noticeRef.current = onNotice;
 
+  const setPending = (queue: readonly PendingPrompt[]) => {
+    pending.current = queue;
+    setPrompts(queue);
+  };
+
   const askPassword = (label: string) =>
-    new Promise<string | null>((resolve) => setPrompt({ label, resolve }));
+    new Promise<string | null>((resolve) => {
+      nextId.current += 1;
+      setPending([...pending.current, { id: nextId.current, label, resolve }]);
+    });
+
+  /** Answers the prompt on screen (null: cancelled) and shows the next one. */
+  const answer = (prompt: PendingPrompt, password: string | null) => {
+    setPending(pending.current.filter((p) => p.id !== prompt.id));
+    prompt.resolve(password);
+  };
+
+  // Launches still waiting when the app goes away end as cancelled: no promise stays pending.
+  useEffect(
+    () => () => {
+      const left = pending.current;
+      pending.current = [];
+      for (const prompt of left) prompt.resolve(null);
+    },
+    [],
+  );
 
   const launch = async (target: RdpTarget, sessionId: string | undefined, handlers: NativeLaunchHandlers = {}) => {
     const notice = (text: string) => noticeRef.current(text);
     const attempt = (password?: string) => launchNative({ target, sessionId, password, clientPath });
+    const launched = async (password?: string) => notice(nativeLaunchedText(await attempt(password), target.allowNonNla));
     const failed = (err: unknown) => {
       if (isNativeError(err, NATIVE_ERROR.NO_CLIENT) && handlers.onNoClient) return handlers.onNoClient();
-      if (isNativeError(err, NATIVE_ERROR.USERNAME_REQUIRED) && handlers.onUsernameRequired) {
-        return handlers.onUsernameRequired(t("rdp.native.usernameRequiredEdit"));
+      if (isNativeError(err, NATIVE_ERROR.USERNAME_REQUIRED) && handlers.onUsernameRequired?.(t("rdp.native.usernameRequiredEdit"))) {
+        return;
       }
       notice(nativeErrorText(err));
     };
     try {
-      notice(nativeLaunchedText(await attempt()));
+      await launched();
       return;
     } catch (err) {
       // Only a missing password is asked for, and only once: a second refusal is shown.
@@ -60,23 +95,21 @@ export function useNativeLauncher(clientPath: string, onNotice: (text: string) =
     const password = await askPassword(rdpAddress(target));
     if (password === null) return;
     try {
-      notice(nativeLaunchedText(await attempt(password)));
+      await launched(password);
     } catch (err) {
-      failed(err);
+      // PlexusTerm does not ask again, so this refusal does not say "type it when asked".
+      if (nativePasswordFailure(err) === SAVED_PASSWORD_FAILURE.MISSING) notice(t("rdp.native.error.passwordStillRequired"));
+      else failed(err);
     }
   };
 
+  const prompt = prompts[0];
   const element: ReactNode = prompt && (
     <PasswordPrompt
+      key={prompt.id}
       label={prompt.label}
-      onSubmit={(password) => {
-        setPrompt(null);
-        prompt.resolve(password);
-      }}
-      onCancel={() => {
-        setPrompt(null);
-        prompt.resolve(null);
-      }}
+      onSubmit={(password) => answer(prompt, password)}
+      onCancel={() => answer(prompt, null)}
     />
   );
 

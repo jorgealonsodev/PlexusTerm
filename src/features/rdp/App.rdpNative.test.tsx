@@ -36,6 +36,9 @@ afterEach(() => {
 const FREERDP = { label: "FreeRDP", path: "/usr/bin/xfreerdp3" };
 const NOT_YET = "Remote desktop connections are not available in this version yet.";
 const NO_CLIENT = "No RDP client found. Install FreeRDP 3 (xfreerdp3) or set a client in Settings → Connections.";
+/** FreeRDP is restricted to NLA unless the session allows logins without it (4497a9f), so the notice says so. */
+const OPENED_FREERDP =
+  "Opened in FreeRDP. It only connects to servers that use NLA: for one without it (xrdp by default, or Windows with NLA turned off), turn on “Allow logins without Network Level Authentication” in the session.";
 
 const saved = (mode: "embedded" | "native") => ({
   kind: "rdp",
@@ -71,12 +74,12 @@ type Launch = (request: Record<string, unknown>) => unknown;
 async function start(
   mode: "embedded" | "native",
   launch: Launch,
-  options: { client?: unknown; clientPath?: string; tabs?: unknown[] } = {},
+  options: { client?: unknown; clientPath?: string; tabs?: unknown[]; sessions?: unknown[]; folders?: string[] } = {},
 ) {
-  const { client = FREERDP, clientPath = "", tabs = [] } = options;
+  const { client = FREERDP, clientPath = "", tabs = [], sessions = [saved(mode)], folders = [] } = options;
   vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true, rdpClientPath: clientPath });
-    if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions: [saved(mode)] });
+    if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders, sessions });
     if (cmd === "tabs_state_load") return tabs.length ? JSON.stringify({ version: 1, active: 0, tabs }) : null;
     if (cmd === "rdp_native_client") return client;
     if (cmd === "rdp_launch_native") return launch((args as { request: Record<string, unknown> }).request);
@@ -105,6 +108,14 @@ describe("a native-mode RDP session (R15)", () => {
     await settle();
     expect(launches()).toEqual([{ request: { target: target("native"), sessionId: "r1" } }]);
     expect(rdpPanes()).toBe(0);
+    expect(notice()).toBe(OPENED_FREERDP);
+  });
+
+  it("says nothing of NLA when the session allows logins without it", async () => {
+    await start("native", passed(), { sessions: [{ ...saved("native"), allowNonNla: true }] });
+    fireEvent.doubleClick(await showSessions());
+    await settle();
+    expect(launches()).toHaveLength(1);
     expect(notice()).toBe("Opened in FreeRDP");
   });
 
@@ -174,7 +185,7 @@ describe("a client that cannot ask for the password (passwordRequired)", () => {
       { request: { target: target("native"), sessionId: "r1", password: "s3cret" } },
     ]);
     expect(screen.queryByLabelText("Password")).toBeNull();
-    expect(notice()).toBe("Opened in FreeRDP");
+    expect(notice()).toBe(OPENED_FREERDP);
     // The password went to the backend once, in that launch, and nowhere else (no keyring, no storage).
     const withPassword = vi.mocked(invoke).mock.calls.filter(([, args]) => JSON.stringify(args ?? null).includes("s3cret"));
     expect(withPassword).toEqual([calls("rdp_launch_native")[1]]);
@@ -190,7 +201,8 @@ describe("a client that cannot ask for the password (passwordRequired)", () => {
     await settle();
     expect(launches()).toHaveLength(2);
     expect(screen.queryByLabelText("Password")).toBeNull();
-    expect(notice()).toBe("FreeRDP cannot ask for the password: type it when PlexusTerm asks for it.");
+    // PlexusTerm does not ask again, so the message does not tell the user to type it when asked.
+    expect(notice()).toBe("FreeRDP still has no password for this session. Open the session again to type it.");
   });
 
   it("does nothing more when the prompt is cancelled", async () => {
@@ -204,6 +216,62 @@ describe("a client that cannot ask for the password (passwordRequired)", () => {
     expect(launches()).toHaveLength(1);
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(notice()).toBeNull();
+  });
+});
+
+describe("Connect all on a folder of native sessions that each need a password (B1)", () => {
+  const lab = [
+    { ...saved("native"), id: "r1", name: "build box", folder: "lab" },
+    { ...saved("native"), id: "r2", name: "test box", folder: "lab", host: "10.0.0.8" },
+  ];
+  const connectAll = async () => {
+    fireEvent.click(screen.getByRole("tab", { name: "Sessions" }));
+    fireEvent.contextMenu(await screen.findByText("lab"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Connect all (2)" }));
+    await settle();
+  };
+  const answer = async (password: string) => {
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: password } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    await settle();
+  };
+  const needsPassword: Launch = (request) => {
+    if (!request.password) throw { kind: "passwordRequired" };
+    return { client: FREERDP, credentials: "passed" };
+  };
+  const hostOf = (args: unknown) => (args as { request: { target: { host: string } } }).request.target.host;
+  const typed = () =>
+    launches()
+      .filter((args) => (args as { request: { password?: string } }).request.password)
+      .map((args) => [hostOf(args), (args as { request: { password: string } }).request.password]);
+
+  it("asks for each password in turn and launches each session with its own", async () => {
+    await start("native", needsPassword, { sessions: lab, folders: ["lab"] });
+    await connectAll();
+    expect(screen.getByRole("heading", { name: "Password for CORP\\admin@10.0.0.7" })).toBeTruthy();
+    await answer("one");
+    expect(screen.getByRole("heading", { name: "Password for CORP\\admin@10.0.0.8" })).toBeTruthy();
+    // The second prompt starts empty: the first password is not carried over.
+    expect(screen.getByLabelText<HTMLInputElement>("Password").value).toBe("");
+    await answer("two");
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(typed()).toEqual([
+      ["10.0.0.7", "one"],
+      ["10.0.0.8", "two"],
+    ]);
+    expect(launches()).toHaveLength(4);
+    expect(notice()).toBe(OPENED_FREERDP);
+  });
+
+  it("still asks for the next one when one prompt is cancelled", async () => {
+    await start("native", needsPassword, { sessions: lab, folders: ["lab"] });
+    await connectAll();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await settle();
+    expect(screen.getByRole("heading", { name: "Password for CORP\\admin@10.0.0.8" })).toBeTruthy();
+    await answer("two");
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(typed()).toEqual([["10.0.0.8", "two"]]);
   });
 });
 
@@ -228,7 +296,7 @@ describe("Open in native client from the menus (R15)", () => {
     await settle();
     expect(launches()).toEqual([{ request: { target: target("embedded"), sessionId: "r1" } }]);
     expect(rdpPanes()).toBe(0);
-    expect(notice()).toBe("Opened in FreeRDP");
+    expect(notice()).toBe(OPENED_FREERDP);
   });
 
   it("is greyed out with the R16 message when no client is found", async () => {
@@ -245,6 +313,6 @@ describe("Open in native client from the menus (R15)", () => {
     await settle();
     expect(launches()).toEqual([{ request: { target: target("embedded"), sessionId: "r1" } }]);
     expect(rdpPanes()).toBe(1);
-    expect(notice()).toBe("Opened in FreeRDP");
+    expect(notice()).toBe(OPENED_FREERDP);
   });
 });

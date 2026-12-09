@@ -50,6 +50,8 @@ export const NATIVE_ERROR = {
   CREDENTIAL: "credential",
   PASSWORD_REQUIRED: "passwordRequired",
   USERNAME_REQUIRED: "usernameRequired",
+  /** FreeRDP without a dialog, with a gateway user other than the session's: it cannot ask for that password. */
+  GATEWAY_PASSWORD_REQUIRED: "gatewayPasswordRequired",
 } as const;
 
 /** A tagged backend error; `kind` may be one a newer backend added. */
@@ -93,11 +95,27 @@ export function launchNative({ target, sessionId, password, clientPath }: Native
   return invoke<NativeLaunched>("rdp_launch_native", { request });
 }
 
-/** What the user is told after a launch: where it opened, and whose password the client uses. */
-export function nativeLaunchedText({ client, credentials }: NativeLaunched): string {
+/** Where the session opened, and whose password the client uses; `sentence` when a note follows it. */
+function openedText({ client, credentials }: NativeLaunched, sentence: boolean): string {
   if (credentials === NATIVE_CREDENTIALS.EXISTING) return t("rdp.native.existingCredential", { client: client.label });
   if (credentials === NATIVE_CREDENTIALS.PROMPT) return t("rdp.native.clientPrompts", { client: client.label });
-  return t("rdp.native.opened", { client: client.label });
+  return t(sentence ? "rdp.native.openedSentence" : "rdp.native.opened", { client: client.label });
+}
+
+/**
+ * Whether `client` is FreeRDP or built on it (Thincast), as the backend labels them: those are
+ * restricted to NLA unless the session allows logins without it (src-tauri/src/rdp/native.rs).
+ */
+const isFreeRdpBased = (client: NativeClientInfo) => /^(?:FreeRDP|Thincast)\b/.test(client.label);
+
+/**
+ * What the user is told after a launch: where it opened, and whose password the client uses. A
+ * FreeRDP-based client of a session that does not allow logins without NLA (`allowNonNla` false)
+ * refuses servers without NLA, and its window just closes: the notice says so and names the fix.
+ */
+export function nativeLaunchedText(launched: NativeLaunched, allowNonNla: boolean): string {
+  if (allowNonNla || !isFreeRdpBased(launched.client)) return openedText(launched, false);
+  return `${openedText(launched, true)} ${t("rdp.native.nlaOnly", { setting: t("rdp.form.allowNonNla") })}`;
 }
 
 const FIELDS = ["host", "port", "username", "domain", "resolution", "scale", "performance", "gateway", "gatewayUser"] as const;
@@ -129,6 +147,8 @@ export function nativeErrorText(err: unknown): string {
       return t("rdp.native.error.passwordRequired");
     case NATIVE_ERROR.USERNAME_REQUIRED:
       return t("rdp.native.error.usernameRequired");
+    case NATIVE_ERROR.GATEWAY_PASSWORD_REQUIRED:
+      return t("rdp.native.error.gatewayPasswordRequired");
     default:
       return t("rdp.native.error.generic");
   }

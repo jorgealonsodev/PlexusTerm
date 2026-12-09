@@ -114,6 +114,43 @@ describe("Settings → Connections → RDP client (R16)", () => {
     expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ rdpClientPath: "" }));
   });
 
+  it("says it is checking while a changed path is checked, not the previous result", async () => {
+    clients.answer = async (path) => (path ? new Promise(() => {}) : { label: "FreeRDP", path: "/usr/bin/xfreerdp3" });
+    open();
+    await settle();
+    expect(status()).toBe("Found: FreeRDP (/usr/bin/xfreerdp3)");
+    fireEvent.change(field(), { target: { value: "/opt/thincast/thincast-client" } });
+    await settle();
+    expect(status()).toBe("Checking the RDP client…");
+  });
+
+  it("keeps a long valid path (over 1024 characters)", async () => {
+    const long = `/opt/${"d/".repeat(700)}xfreerdp3`;
+    clients.answer = async (path) => ({ label: "FreeRDP", path });
+    const onSave = open();
+    await settle();
+    fireEvent.change(field(), { target: { value: long } });
+    await settle();
+    expect(probes().slice(-1)[0]).toEqual(["rdp_native_client", { clientPath: long }]);
+    expect(status()).toBe("Uses FreeRDP");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ rdpClientPath: long }));
+  });
+
+  it("refuses a path over 4096 characters with a visible status, keeping the saved one", async () => {
+    clients.answer = async (path) => ({ label: "FreeRDP", path: path || "/usr/bin/xfreerdp3" });
+    const onSave = open("/usr/bin/xfreerdp");
+    await settle();
+    const before = probes().length;
+    fireEvent.change(field(), { target: { value: `/${"x".repeat(4096)}` } });
+    await settle();
+    expect(probes()).toHaveLength(before);
+    expect(status()).toBe("The path can have at most 4096 characters.");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    // Never saved emptied or cut: the saved path stays.
+    expect(onSave.mock.calls.map(([saved]) => saved.rdpClientPath).filter((path) => path !== "/usr/bin/xfreerdp")).toEqual([]);
+  });
+
   it("asks nothing while Connections is not the open section", async () => {
     open("", "general");
     await settle();
@@ -127,5 +164,12 @@ describe("the RDP client path setting", () => {
     expect(parseSettings(JSON.stringify({ rdpClientPath: "  /usr/bin/xfreerdp  " })).rdpClientPath).toBe("/usr/bin/xfreerdp");
     expect(parseSettings(JSON.stringify({ rdpClientPath: 5 })).rdpClientPath).toBe("");
     expect(LOCAL_SETTINGS.has("rdpClientPath")).toBe(true);
+  });
+
+  it("keeps a path of up to 4096 characters and drops a longer one (its own rule, not the local shell's 1024)", () => {
+    const long = `/${"x".repeat(4095)}`;
+    expect(parseSettings(JSON.stringify({ rdpClientPath: `/${"x".repeat(1500)}` })).rdpClientPath).toBe(`/${"x".repeat(1500)}`);
+    expect(parseSettings(JSON.stringify({ rdpClientPath: long })).rdpClientPath).toBe(long);
+    expect(parseSettings(JSON.stringify({ rdpClientPath: `${long}x` })).rdpClientPath).toBe("");
   });
 });

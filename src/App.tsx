@@ -1307,9 +1307,11 @@ function AppContent() {
    */
   const openNativeSession = (session: SavedRdpSession, orEmbedded = false) =>
     nativeLauncher.launch(toTarget(session), session.id, {
+      // Without the edit dialog (the library is not ready), the launcher shows its own text.
       onUsernameRequired: (notice) => {
-        if (sessions.status.state === "ready") setModal({ kind: "editSession", session, isNew: false, notice });
-        else setNotice(notice);
+        if (sessions.status.state !== "ready") return false;
+        setModal({ kind: "editSession", session, isNew: false, notice });
+        return true;
       },
       ...(orEmbedded
         ? {
@@ -1322,7 +1324,7 @@ function AppContent() {
     });
   /** Opens an RDP tab's desktop in the system's RDP client, the saved session as it is saved now (R15). */
   const openTabNative = (key: string) => {
-    const tab = state.tabs.find((t) => t.key === key);
+    const tab = state.tabs.find((candidate) => candidate.key === key);
     if (!tab || !isRemoteDesktop(tab.target)) return;
     const saved = sessions.library.sessions.find((s) => s.id === tab.savedId);
     if (saved && isRdpSession(saved)) return void openNativeSession(saved);
@@ -2480,6 +2482,18 @@ function AppContent() {
       label: t("rdp.palette.newConnection"),
       run: () => setModal({ kind: "quickConnect", protocol: "rdp" }),
     },
+    // Only on a remote desktop tab (R3b); greyed out with the R16 message when no client is found.
+    ...(activeTab && isRemoteDesktop(activeTab.target)
+      ? [
+          {
+            id: "openInNativeClient",
+            group: "actions" as const,
+            label: t("rdp.native.open"),
+            ...(nativeClient === null ? { detail: t("rdp.native.error.noClient"), disabled: true } : {}),
+            run: () => openTabNative(activeTab.key),
+          },
+        ]
+      : []),
     { id: "playRecording", group: "actions" as const, label: t("terminal.player.open"), run: () => void playRecording() },
     { id: "saveTabSet", group: "actions" as const, label: t("app.tabSets.saveAs"), run: () => void saveTabSet() },
     { id: "tabSets", group: "actions" as const, label: t("app.tabSets.menu"), run: () => setModal({ kind: "tabSets" }) },

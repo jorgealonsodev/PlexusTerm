@@ -271,6 +271,8 @@ export const settings: Messages<typeof en> = {
     rdpClientNotFound: "이 경로에서 프로그램을 찾을 수 없습니다.",
     rdpClientRelative: "/usr/bin/xfreerdp3처럼 프로그램의 전체 경로를 입력하십시오.",
     rdpClientCheckFailed: "RDP 클라이언트를 확인할 수 없습니다.",
+    rdpClientChecking: "RDP 클라이언트를 확인하는 중…",
+    rdpClientTooLong: "경로는 최대 {max}자까지 쓸 수 있습니다.",
     remoteMonitorHelp:
       "각 SSH 창 아래에 서버의 CPU, 메모리, 디스크, 네트워크, 사용자를 같은 연결로 읽어 표시하는 막대입니다. 도구 메뉴에도 있습니다.",
   },

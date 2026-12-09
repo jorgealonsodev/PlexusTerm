@@ -57,8 +57,10 @@ const localTab = { source: { target: { type: "local" } }, layout: { kind: "pane"
 const NOT_YET = "Remote desktop connections are not available in this version yet.";
 
 /** Starts with the saved RDP session "build box" and these tabs restored from tabs.json (none: no tab). */
-async function start(tabs: unknown[] = [rdpTab], active = 0) {
+async function start(tabs: unknown[] = [rdpTab], active = 0, client: unknown = null) {
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+    if (cmd === "rdp_native_client") return client;
+    if (cmd === "rdp_launch_native") return { client, credentials: "passed" };
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true });
     if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions: [desktop] });
     if (cmd === "tabs_state_load") return tabs.length ? JSON.stringify({ version: 1, active, tabs }) : null;
@@ -283,11 +285,51 @@ describe("quick connect and the palette for RDP (R3b)", () => {
     await start();
     await keys({ key: "P", ctrlKey: true, shiftKey: true });
     const input = screen.getByRole("combobox");
-    for (const name of ["Send Ctrl+Alt+Del", "Release keyboard", "Open in native client", "Toggle RDP HUD"]) {
+    for (const name of ["Send Ctrl+Alt+Del", "Release keyboard", "Toggle RDP HUD"]) {
       fireEvent.change(input, { target: { value: name } });
       expect(screen.queryAllByRole("option").map((o) => o.textContent), name).not.toContainEqual(
         expect.stringContaining(name),
       );
     }
+  });
+});
+
+describe("Open in native client in the palette (R3b, R15, R16)", () => {
+  const FREERDP = { label: "FreeRDP", path: "/usr/bin/xfreerdp3" };
+  const NO_CLIENT = "No RDP client found. Install FreeRDP 3 (xfreerdp3) or set a client in Settings → Connections.";
+  const options = async (query: string) => {
+    await keys({ key: "P", ctrlKey: true, shiftKey: true });
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: query } });
+    return screen.queryAllByRole("option").filter((o) => o.textContent?.includes(query));
+  };
+
+  it("opens the active RDP tab's saved session in the native client, keeping the tab", async () => {
+    await start([rdpTab], 0, FREERDP);
+    const [item, ...more] = await options("Open in native client");
+    expect(more).toEqual([]);
+    expect(item.getAttribute("aria-disabled")).toBeNull();
+    fireEvent.click(item);
+    await settle();
+    const launched = calls("rdp_launch_native").map(([, args]) => args as { request: { sessionId?: string; target: { host: string } } });
+    expect(launched.map(({ request }) => [request.sessionId, request.target.host])).toEqual([["r1", "10.0.0.7"]]);
+    expect(document.querySelectorAll(".rdp-pane")).toHaveLength(1);
+  });
+
+  it("is not offered when the active tab is not a remote desktop", async () => {
+    await start([localTab, rdpTab], 0, FREERDP);
+    expect(await options("Open in native client")).toEqual([]);
+  });
+
+  it("is greyed out with the R16 message when no client is found, and launches nothing", async () => {
+    await start([rdpTab], 0, null);
+    const [item] = await options("Open in native client");
+    expect(item.getAttribute("aria-disabled")).toBe("true");
+    expect(item.textContent).toContain(NO_CLIENT);
+    fireEvent.click(item);
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    await settle();
+    expect(calls("rdp_launch_native")).toEqual([]);
+    // The palette stays open: nothing was run.
+    expect(screen.getByRole("combobox")).toBeTruthy();
   });
 });

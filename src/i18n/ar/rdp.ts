@@ -49,10 +49,12 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "فتح في العميل الأصلي",
     opened: "فُتحت في {client}",
+    openedSentence: "فُتحت في {client}.",
     existingCredential: "فُتحت في {client}. يسجّل الدخول ببيانات الاعتماد المحفوظة مسبقًا في Windows لهذا المضيف، لا بكلمة المرور المعطاة هنا.",
     clientPrompts: "فُتحت في {client}. يطلب العميل كلمة المرور بنفسه.",
     openedEmbedded: "فُتحت {name} في علامة تبويب في PlexusTerm. {reason}",
     usernameRequiredEdit: "لا يستطيع FreeRDP طلب اسم المستخدم: حدّده هنا ثم افتح الجلسة مجددًا.",
+    nlaOnly: "لا يتصل إلا بالخوادم التي تستخدم NLA: لخادم بدونها (xrdp افتراضيًا، أو Windows مع إيقاف NLA)، فعّل «{setting}» في الجلسة.",
     fields: {
       host: "المضيف",
       port: "المنفذ",
@@ -75,6 +77,8 @@ export const rdp: Messages<typeof en> = {
       credential: "تعذر تمرير كلمة المرور إلى «اتصال سطح المكتب البعيد»: {message}",
       passwordRequired: "لا يستطيع FreeRDP طلب كلمة المرور: اكتبها عندما يطلبها PlexusTerm.",
       usernameRequired: "لا يستطيع FreeRDP طلب اسم المستخدم: حدّد واحدًا في الجلسة.",
+      passwordStillRequired: "لا يزال FreeRDP بلا كلمة مرور لهذه الجلسة. افتح الجلسة مجددًا لكتابتها.",
+      gatewayPasswordRequired: "لا يستطيع FreeRDP طلب كلمة مرور البوابة: اترك اسم مستخدم البوابة فارغًا لتسجيل الدخول إليها بمستخدم الجلسة، أو استخدم عميل RDP آخر.",
       generic: "تعذر فتح الجلسة في عميل RDP.",
     },
   },

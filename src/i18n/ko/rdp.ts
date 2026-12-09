@@ -49,10 +49,12 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "네이티브 클라이언트에서 열기",
     opened: "{client}에서 열었습니다",
+    openedSentence: "{client}에서 열었습니다.",
     existingCredential: "{client}에서 열었습니다. 여기서 입력한 암호가 아니라 이 호스트에 대해 Windows에 이미 저장된 자격 증명으로 로그인합니다.",
     clientPrompts: "{client}에서 열었습니다. 클라이언트가 직접 암호를 묻습니다.",
     openedEmbedded: "{name}을(를) PlexusTerm 탭에서 열었습니다. {reason}",
     usernameRequiredEdit: "FreeRDP는 사용자 이름을 물을 수 없습니다. 여기서 지정한 다음 세션을 다시 여십시오.",
+    nlaOnly: "NLA를 사용하는 서버에만 연결합니다. NLA가 없는 서버(기본 설정의 xrdp 또는 NLA를 끈 Windows)에는 세션에서 \"{setting}\"을(를) 켜십시오.",
     fields: {
       host: "호스트",
       port: "포트",
@@ -75,6 +77,8 @@ export const rdp: Messages<typeof en> = {
       credential: "원격 데스크톱 연결에 암호를 전달할 수 없습니다: {message}",
       passwordRequired: "FreeRDP는 암호를 물을 수 없습니다. PlexusTerm이 물을 때 입력하십시오.",
       usernameRequired: "FreeRDP는 사용자 이름을 물을 수 없습니다. 세션에서 지정하십시오.",
+      passwordStillRequired: "FreeRDP에 이 세션의 암호가 여전히 없습니다. 세션을 다시 열어 입력하십시오.",
+      gatewayPasswordRequired: "FreeRDP는 게이트웨이 암호를 물을 수 없습니다. 게이트웨이 사용자 이름을 비워 세션 사용자로 게이트웨이에 로그인하거나 다른 RDP 클라이언트를 사용하십시오.",
       generic: "RDP 클라이언트에서 세션을 열 수 없습니다.",
     },
   },

@@ -50,11 +50,15 @@ export const rdp = {
   native: {
     open: "Open in native client",
     opened: "Opened in {client}",
+    /** "Opened in …" as a sentence, when a note follows it. */
+    openedSentence: "Opened in {client}.",
     existingCredential:
       "Opened in {client}. It signs in with the credential already saved in Windows for this host, not the password given here.",
     clientPrompts: "Opened in {client}. It asks for the password itself.",
     openedEmbedded: "{name} opened in a PlexusTerm tab. {reason}",
     usernameRequiredEdit: "FreeRDP cannot ask for the user name: set one here, then open the session again.",
+    /** After "Opened in …" for FreeRDP and Thincast when the session requires NLA; {setting} is the form's checkbox. */
+    nlaOnly: "It only connects to servers that use NLA: for one without it (xrdp by default, or Windows with NLA turned off), turn on “{setting}” in the session.",
     /** The session field named by an `invalidField` error. */
     fields: {
       host: "host",
@@ -78,6 +82,8 @@ export const rdp = {
       credential: "The password could not be handed to Remote Desktop Connection: {message}",
       passwordRequired: "FreeRDP cannot ask for the password: type it when PlexusTerm asks for it.",
       usernameRequired: "FreeRDP cannot ask for the user name: set one in the session.",
+      passwordStillRequired: "FreeRDP still has no password for this session. Open the session again to type it.",
+      gatewayPasswordRequired: "FreeRDP cannot ask for the gateway password: leave the gateway user name empty to sign in to the gateway as the session's user, or use another RDP client.",
       generic: "The session could not be opened in the RDP client.",
     },
   },

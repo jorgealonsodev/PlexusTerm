@@ -271,6 +271,8 @@ export const settings: Messages<typeof en> = {
     rdpClientNotFound: "لم يُعثر على أي برنامج في هذا المسار.",
     rdpClientRelative: "اكتب المسار الكامل للبرنامج، مثل /usr/bin/xfreerdp3.",
     rdpClientCheckFailed: "تعذر التحقق من عميل RDP.",
+    rdpClientChecking: "جارٍ التحقق من عميل RDP…",
+    rdpClientTooLong: "يمكن أن يتكون المسار من {max} حرفًا على الأكثر.",
     remoteMonitorHelp:
       "شريط أسفل كل جزء SSH يعرض CPU الخادم والذاكرة والقرص والشبكة والمستخدمين، ويُقرأ عبر الاتصال نفسه. متاح أيضًا في الأدوات.",
   },

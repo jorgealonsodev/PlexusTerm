@@ -118,6 +118,8 @@ export function mergeSettingsSync(
   const theirs = remote?.settings ?? {};
   const stamps: Record<string, SettingStamp> = {};
   for (const key of new Set([...Object.keys(state.settings), ...Object.keys(theirs)])) {
+    // This computer's own settings are never stamped, even from a state that holds one.
+    if (LOCAL_SETTINGS.has(key)) continue;
     const a = state.settings[key];
     const b = theirs[key];
     stamps[key] = !b ? a : !a ? b : a.at !== b.at ? (a.at > b.at ? a : b) : a.value >= b.value ? a : b;

@@ -271,6 +271,8 @@ export const settings: Messages<typeof en> = {
     rdpClientNotFound: "Unter diesem Pfad wurde kein Programm gefunden.",
     rdpClientRelative: "Gib den vollständigen Pfad des Programms an, z. B. /usr/bin/xfreerdp3.",
     rdpClientCheckFailed: "Der RDP-Client konnte nicht geprüft werden.",
+    rdpClientChecking: "RDP-Client wird geprüft …",
+    rdpClientTooLong: "Der Pfad darf höchstens {max} Zeichen lang sein.",
     remoteMonitorHelp:
       "Eine Leiste unter jedem SSH-Bereich mit CPU, Arbeitsspeicher, Datenträger, Netzwerk und Benutzern des Servers, über dieselbe Verbindung gelesen. Auch unter Werkzeuge.",
   },

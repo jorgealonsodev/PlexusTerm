@@ -271,6 +271,8 @@ export const settings: Messages<typeof en> = {
     rdpClientNotFound: "Nenhum programa foi encontrado neste caminho.",
     rdpClientRelative: "Informe o caminho completo do programa, como /usr/bin/xfreerdp3.",
     rdpClientCheckFailed: "Não foi possível verificar o cliente RDP.",
+    rdpClientChecking: "Verificando o cliente RDP…",
+    rdpClientTooLong: "O caminho pode ter no máximo {max} caracteres.",
     remoteMonitorHelp:
       "Uma barra abaixo de cada painel SSH com a CPU, a memória, o disco, a rede e os usuários do servidor, lidos pela mesma conexão. Também em Ferramentas.",
   },

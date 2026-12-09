@@ -271,6 +271,8 @@ export const settings: Messages<typeof en> = {
     rdpClientNotFound: "此路径下没有找到程序。",
     rdpClientRelative: "请输入程序的完整路径，例如 /usr/bin/xfreerdp3。",
     rdpClientCheckFailed: "无法检查 RDP 客户端。",
+    rdpClientChecking: "正在检查 RDP 客户端…",
+    rdpClientTooLong: "路径最多可以有 {max} 个字符。",
     remoteMonitorHelp:
       "在每个 SSH 窗格下方显示服务器的 CPU、内存、磁盘、网络和用户信息，通过同一连接读取。也可在“工具”中打开。",
   },
