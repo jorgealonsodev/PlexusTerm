@@ -101,6 +101,26 @@ describe("several launches that need a password (B1)", () => {
     expect(notices).toEqual([]);
   });
 
+  it("settles a refusal that arrives after the app went away, without asking for a password", async () => {
+    let refuse!: () => void;
+    const slow = new Promise<unknown>((_resolve, reject) => {
+      refuse = () => reject({ kind: "passwordRequired" });
+    });
+    const { notices, launch } = mount(() => slow);
+    let done = false;
+    const started = launch("a").then(() => void (done = true));
+    await settle();
+    cleanup();
+    await act(async () => {
+      refuse();
+      await started;
+    });
+    // No prompt is enqueued for a hook that is gone, and the launch's promise still settles.
+    expect(done).toBe(true);
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(notices).toEqual([]);
+  });
+
   it("does not tell the user to type the password when asked after the retry was refused too", async () => {
     const { notices, launch } = mount(() => {
       throw { kind: "passwordRequired" };

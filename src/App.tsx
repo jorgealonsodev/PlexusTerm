@@ -142,6 +142,8 @@ import { SharedView } from "./features/share/SharedView";
 import { RdpView } from "./features/rdp/RdpView";
 import { isRemoteDesktop } from "./features/rdp/rdpTarget";
 import { useNativeClient, useNativeLauncher } from "./features/rdp/useNativeLauncher";
+import { NATIVE_EXITED_EVENT, nativeExitNotice, nativeExitOf, type NativeExitNotice } from "./features/rdp/nativeExit";
+import { NativeExitToast } from "./features/rdp/NativeExitToast";
 import { OpenSharedDialog } from "./features/share/OpenSharedDialog";
 import { TerminalView, type Adoption, type AiSuggestContext, type AssistTarget, type PaneDetach, type PathSource } from "./features/terminal/TerminalView";
 import { parseMovedTab, type MovedTab } from "./features/tabs/movedTab";
@@ -574,6 +576,8 @@ function AppContent() {
   const [notice, setNotice] = useState<string | null>(null);
   /** Opens RDP sessions in the system's RDP client (R15–R17), with the client set in Settings → Connections. */
   const nativeLauncher = useNativeLauncher(terminalSettings.settings.rdpClientPath, setNotice);
+  /** The native client of a session that closed right away (T5), and why. */
+  const [nativeExit, setNativeExit] = useState<NativeExitNotice | null>(null);
   /** The client found (R16), asked only while an RDP session is saved or open; null greys out "Open in native client". */
   const nativeClient = useNativeClient(
     terminalSettings.settings.rdpClientPath,
@@ -1256,6 +1260,38 @@ function AppContent() {
       unlistenFolder?.();
     };
   }, []);
+
+  // A native client that fails at once (FreeRDP refusing a server without NLA, above all) is
+  // reported to the window that launched it: the notice says why, and offers the session's edit
+  // dialog when its own settings are what needs changing (T5).
+  const onNativeExitRef = useRef<(payload: unknown) => void>(() => {});
+  onNativeExitRef.current = (payload) => {
+    const exit = nativeExitOf(payload);
+    if (!exit) return;
+    const saved = exit.sessionId ? sessions.library.sessions.find((session) => session.id === exit.sessionId) : undefined;
+    setNativeExit(
+      nativeExitNotice(exit, {
+        session: saved && isRdpSession(saved) ? { id: saved.id, allowNonNla: saved.allowNonNla } : null,
+        editable: sessions.status.state === "ready",
+      }),
+    );
+  };
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listenHere(NATIVE_EXITED_EVENT, ({ payload }) => onNativeExitRef.current(payload))
+      .then((stop) => (disposed ? stop() : (unlisten = stop)))
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+  /** The session the early-exit notice offers to edit, as it is saved now (it may be gone since). */
+  const nativeExitSession = nativeExit?.sessionId
+    ? sessions.library.sessions.find((session) => session.id === nativeExit.sessionId)
+    : undefined;
+  const editNativeExitSession = nativeExitSession && isRdpSession(nativeExitSession) ? nativeExitSession : undefined;
 
   /**
    * The login of a saved SSH session, through its jump hosts (S14). Password hops connect
@@ -2757,10 +2793,25 @@ function AppContent() {
       )}
       {/* The password of a native RDP launch whose client cannot ask for it (R17). */}
       {nativeLauncher.prompt}
-      {(update || notice) && (
+      {(update || notice || nativeExit) && (
         <div className="toast-stack">
           {notice && <NoticeToast text={notice} onClose={() => setNotice(null)} />}
           {update && <UpdateNotice release={update} onClose={() => setUpdate(null)} />}
+          {nativeExit && (
+            <NativeExitToast
+              text={nativeExit.text}
+              {...(editNativeExitSession
+                ? {
+                    onEdit: () => {
+                      // The notice has done its work: the session's edit dialog says what to change.
+                      setNativeExit(null);
+                      setModal({ kind: "editSession", session: editNativeExitSession, isNew: false });
+                    },
+                  }
+                : {})}
+              onClose={() => setNativeExit(null)}
+            />
+          )}
         </div>
       )}
       {recording && <RecordingIndicator onStop={toggleRecording} />}

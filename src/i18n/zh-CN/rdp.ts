@@ -49,12 +49,16 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "在本机客户端中打开",
     opened: "已在 {client} 中打开",
-    openedSentence: "已在 {client} 中打开。",
     existingCredential: "已在 {client} 中打开。它使用 Windows 中已为此主机保存的凭据登录，而不是此处提供的密码。",
     clientPrompts: "已在 {client} 中打开。客户端会自行询问密码。",
     openedEmbedded: "{name} 已在 PlexusTerm 标签页中打开。{reason}",
     usernameRequiredEdit: "FreeRDP 无法询问用户名：请在此处填写，然后重新打开会话。",
-    nlaOnly: "它只连接使用 NLA 的服务器：对于不使用 NLA 的服务器（默认设置的 xrdp，或关闭了 NLA 的 Windows），请在会话中开启“{setting}”。",
+    exit: {
+      closedCode: "{client} 立即关闭了（退出码 {code}）。",
+      closedSignal: "{client} 立即关闭了（信号 {signal}）。",
+      nlaRefused: "服务器可能不支持网络级别身份验证：如果您信任它，请在此会话中开启“{setting}”。",
+      securityRefused: "服务器拒绝了 RDP 客户端提供的安全选项。",
+    },
     fields: {
       host: "主机",
       port: "端口",

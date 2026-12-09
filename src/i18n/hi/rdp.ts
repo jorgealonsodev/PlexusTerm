@@ -49,12 +49,16 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "नेटिव क्लाइंट में खोलें",
     opened: "{client} में खोला गया",
-    openedSentence: "{client} में खोला गया।",
     existingCredential: "{client} में खोला गया। यह यहाँ दिए गए पासवर्ड से नहीं, बल्कि इस होस्ट के लिए Windows में पहले से सहेजे गए क्रेडेंशियल से साइन इन करता है।",
     clientPrompts: "{client} में खोला गया। क्लाइंट खुद पासवर्ड पूछता है।",
     openedEmbedded: "{name} एक PlexusTerm टैब में खोला गया। {reason}",
     usernameRequiredEdit: "FreeRDP उपयोगकर्ता नाम नहीं पूछ सकता: इसे यहाँ सेट करें, फिर सत्र दोबारा खोलें।",
-    nlaOnly: "यह केवल NLA इस्तेमाल करने वाले सर्वरों से जुड़ता है: बिना NLA वाले सर्वर (डिफ़ॉल्ट xrdp, या NLA बंद वाला Windows) के लिए सत्र में \"{setting}\" चालू करें।",
+    exit: {
+      closedCode: "{client} तुरंत बंद हो गया (एग्ज़िट कोड {code})।",
+      closedSignal: "{client} तुरंत बंद हो गया (सिग्नल {signal})।",
+      nlaRefused: "हो सकता है कि सर्वर नेटवर्क स्तर प्रमाणीकरण का समर्थन न करे: यदि आप उस पर भरोसा करते हैं, तो इस सत्र में \"{setting}\" चालू करें।",
+      securityRefused: "सर्वर ने RDP क्लाइंट द्वारा दिए गए सुरक्षा विकल्पों को अस्वीकार कर दिया।",
+    },
     fields: {
       host: "होस्ट",
       port: "पोर्ट",

@@ -49,12 +49,16 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "ネイティブ クライアントで開く",
     opened: "{client} で開きました",
-    openedSentence: "{client} で開きました。",
     existingCredential: "{client} で開きました。ここで指定したパスワードではなく、このホスト用に Windows に保存済みの資格情報でサインインします。",
     clientPrompts: "{client} で開きました。パスワードはクライアント自身が尋ねます。",
     openedEmbedded: "{name} を PlexusTerm のタブで開きました。{reason}",
     usernameRequiredEdit: "FreeRDP はユーザー名を尋ねられません。ここで設定してから、セッションをもう一度開いてください。",
-    nlaOnly: "NLA を使うサーバーにのみ接続します。NLA のないサーバー (既定の xrdp や、NLA をオフにした Windows) には、セッションで「{setting}」をオンにしてください。",
+    exit: {
+      closedCode: "{client} はすぐに終了しました (終了コード {code})。",
+      closedSignal: "{client} はすぐに終了しました (シグナル {signal})。",
+      nlaRefused: "サーバーが Network Level Authentication に対応していない可能性があります。信頼できる場合は、このセッションで「{setting}」をオンにしてください。",
+      securityRefused: "サーバーは RDP クライアントが提示したセキュリティ オプションを拒否しました。",
+    },
     fields: {
       host: "ホスト",
       port: "ポート",

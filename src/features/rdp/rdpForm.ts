@@ -141,7 +141,13 @@ const length = (text: string) => [...text].length;
 /** Whether `host` is a name or address the launcher takes: a bare IPv6 address, or HOST_NAME. */
 const isLauncherHost = (host: string) => (host.includes(":") ? isIpv6(host) : HOST_NAME.test(host));
 
-/** Whether `gateway` is `host[:port]` as the launcher reads it (`parse_gateway`): a bare IPv6 address whole. */
+/**
+ * Whether `gateway` is `host[:port]` as the launcher reads it (`parse_gateway`): a bare IPv6
+ * address, taken whole as the host and so with no port (`2001:db8::443`); `[IPv6]` or `[IPv6]:port`,
+ * the brackets holding an IPv6 address only; or a named `host` with its port after the first colon
+ * (`gw:443`). A second colon, an empty host, brackets around a name, and a port outside 1–65535 are
+ * refused.
+ */
 function isLauncherGateway(gateway: string): boolean {
   if (isIpv6(gateway)) return true;
   const portOk = (portText: string | undefined) => portText === undefined || parsePort(portText) !== null;

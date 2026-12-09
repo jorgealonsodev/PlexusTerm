@@ -49,12 +49,16 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "네이티브 클라이언트에서 열기",
     opened: "{client}에서 열었습니다",
-    openedSentence: "{client}에서 열었습니다.",
     existingCredential: "{client}에서 열었습니다. 여기서 입력한 암호가 아니라 이 호스트에 대해 Windows에 이미 저장된 자격 증명으로 로그인합니다.",
     clientPrompts: "{client}에서 열었습니다. 클라이언트가 직접 암호를 묻습니다.",
     openedEmbedded: "{name}을(를) PlexusTerm 탭에서 열었습니다. {reason}",
     usernameRequiredEdit: "FreeRDP는 사용자 이름을 물을 수 없습니다. 여기서 지정한 다음 세션을 다시 여십시오.",
-    nlaOnly: "NLA를 사용하는 서버에만 연결합니다. NLA가 없는 서버(기본 설정의 xrdp 또는 NLA를 끈 Windows)에는 세션에서 \"{setting}\"을(를) 켜십시오.",
+    exit: {
+      closedCode: "{client}이(가) 곧바로 종료되었습니다(종료 코드 {code}).",
+      closedSignal: "{client}이(가) 곧바로 종료되었습니다(시그널 {signal}).",
+      nlaRefused: "서버가 네트워크 수준 인증을 지원하지 않을 수 있습니다. 신뢰한다면 이 세션에서 \"{setting}\"을(를) 켜십시오.",
+      securityRefused: "서버가 RDP 클라이언트가 제시한 보안 옵션을 거부했습니다.",
+    },
     fields: {
       host: "호스트",
       port: "포트",

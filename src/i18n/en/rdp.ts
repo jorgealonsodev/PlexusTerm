@@ -50,15 +50,19 @@ export const rdp = {
   native: {
     open: "Open in native client",
     opened: "Opened in {client}",
-    /** "Opened in …" as a sentence, when a note follows it. */
-    openedSentence: "Opened in {client}.",
     existingCredential:
       "Opened in {client}. It signs in with the credential already saved in Windows for this host, not the password given here.",
     clientPrompts: "Opened in {client}. It asks for the password itself.",
     openedEmbedded: "{name} opened in a PlexusTerm tab. {reason}",
     usernameRequiredEdit: "FreeRDP cannot ask for the user name: set one here, then open the session again.",
-    /** After "Opened in …" for FreeRDP and Thincast when the session requires NLA; {setting} is the form's checkbox. */
-    nlaOnly: "It only connects to servers that use NLA: for one without it (xrdp by default, or Windows with NLA turned off), turn on “{setting}” in the session.",
+    /** The client failed at once and its window closed (`rdp-native-exited`); {setting} is the form's checkbox. */
+    exit: {
+      closedCode: "{client} closed right away (exit {code}).",
+      closedSignal: "{client} closed right away (signal {signal}).",
+      nlaRefused:
+        "The server may not support Network Level Authentication: if you trust it, turn on “{setting}” in this session.",
+      securityRefused: "The server refused the security options the RDP client offered.",
+    },
     /** The session field named by an `invalidField` error. */
     fields: {
       host: "host",

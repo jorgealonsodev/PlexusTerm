@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useReducer, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n/i18n";
 import { SAVED_PASSWORD_FAILURE } from "../sessions/passwordFlow";
 import { PasswordPrompt } from "../sessions/PasswordPrompt";
@@ -40,44 +40,53 @@ interface PendingPrompt {
  * order they asked: none replaces another, and each one's promise settles.
  */
 export function useNativeLauncher(clientPath: string, onNotice: (text: string) => void) {
-  /** The launches waiting for a password, first on screen; state mirrors it for rendering. */
+  /**
+   * The launches waiting for a password, first on screen: the queue's only copy. It lives in a ref
+   * because answering a prompt settles its launch at once, and unmounting settles the rest, which
+   * render state cannot give; `revise` re-renders the prompt on screen when the queue changes.
+   */
   const pending = useRef<readonly PendingPrompt[]>([]);
-  const [prompts, setPrompts] = useState<readonly PendingPrompt[]>([]);
+  const [, revise] = useReducer((count: number) => count + 1, 0);
+  /** Whether the app is still there: a prompt asked for after it goes away is never enqueued. */
+  const mounted = useRef(false);
   const nextId = useRef(0);
   const noticeRef = useRef(onNotice);
   noticeRef.current = onNotice;
 
   const setPending = (queue: readonly PendingPrompt[]) => {
     pending.current = queue;
-    setPrompts(queue);
+    revise();
   };
 
   const askPassword = (label: string) =>
     new Promise<string | null>((resolve) => {
+      // A refusal that arrives after the app went away settles as cancelled: no prompt stays pending.
+      if (!mounted.current) return resolve(null);
       nextId.current += 1;
       setPending([...pending.current, { id: nextId.current, label, resolve }]);
     });
 
   /** Answers the prompt on screen (null: cancelled) and shows the next one. */
   const answer = (prompt: PendingPrompt, password: string | null) => {
-    setPending(pending.current.filter((p) => p.id !== prompt.id));
+    setPending(pending.current.filter((queued) => queued.id !== prompt.id));
     prompt.resolve(password);
   };
 
   // Launches still waiting when the app goes away end as cancelled: no promise stays pending.
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
       const left = pending.current;
       pending.current = [];
       for (const prompt of left) prompt.resolve(null);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const launch = async (target: RdpTarget, sessionId: string | undefined, handlers: NativeLaunchHandlers = {}) => {
     const notice = (text: string) => noticeRef.current(text);
     const attempt = (password?: string) => launchNative({ target, sessionId, password, clientPath });
-    const launched = async (password?: string) => notice(nativeLaunchedText(await attempt(password), target.allowNonNla));
+    const launched = async (password?: string) => notice(nativeLaunchedText(await attempt(password)));
     const failed = (err: unknown) => {
       if (isNativeError(err, NATIVE_ERROR.NO_CLIENT) && handlers.onNoClient) return handlers.onNoClient();
       if (isNativeError(err, NATIVE_ERROR.USERNAME_REQUIRED) && handlers.onUsernameRequired?.(t("rdp.native.usernameRequiredEdit"))) {
@@ -103,7 +112,7 @@ export function useNativeLauncher(clientPath: string, onNotice: (text: string) =
     }
   };
 
-  const prompt = prompts[0];
+  const prompt = pending.current[0];
   const element: ReactNode = prompt && (
     <PasswordPrompt
       key={prompt.id}

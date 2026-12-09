@@ -49,12 +49,17 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "Abrir en el cliente nativo",
     opened: "Abierto en {client}",
-    openedSentence: "Abierto en {client}.",
     existingCredential: "Abierto en {client}. Inicia sesión con la credencial ya guardada en Windows para este host, no con la contraseña indicada aquí.",
     clientPrompts: "Abierto en {client}. El propio cliente pide la contraseña.",
     openedEmbedded: "{name} se ha abierto en una pestaña de PlexusTerm. {reason}",
     usernameRequiredEdit: "FreeRDP no puede pedir el nombre de usuario: indícalo aquí y vuelve a abrir la sesión.",
-    nlaOnly: "Solo se conecta a servidores que usan NLA: para uno sin NLA (xrdp de forma predeterminada, o Windows con NLA desactivada), activa «{setting}» en la sesión.",
+    exit: {
+      closedCode: "{client} se ha cerrado enseguida (código de salida {code}).",
+      closedSignal: "{client} se ha cerrado enseguida (señal {signal}).",
+      nlaRefused:
+        "Es posible que el servidor no admita la autenticación a nivel de red: si confías en él, activa «{setting}» en esta sesión.",
+      securityRefused: "El servidor ha rechazado las opciones de seguridad que ofrecía el cliente RDP.",
+    },
     fields: {
       host: "host",
       port: "puerto",

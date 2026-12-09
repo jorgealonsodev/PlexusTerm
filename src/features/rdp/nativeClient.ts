@@ -95,27 +95,15 @@ export function launchNative({ target, sessionId, password, clientPath }: Native
   return invoke<NativeLaunched>("rdp_launch_native", { request });
 }
 
-/** Where the session opened, and whose password the client uses; `sentence` when a note follows it. */
-function openedText({ client, credentials }: NativeLaunched, sentence: boolean): string {
+/**
+ * What the user is told after a launch: where it opened, and whose password the client uses (R15,
+ * R17). A client that refuses the server and closes right away is reported by `rdp-native-exited`
+ * afterwards, with the reason (`nativeExit`), so this notice carries no note about NLA.
+ */
+export function nativeLaunchedText({ client, credentials }: NativeLaunched): string {
   if (credentials === NATIVE_CREDENTIALS.EXISTING) return t("rdp.native.existingCredential", { client: client.label });
   if (credentials === NATIVE_CREDENTIALS.PROMPT) return t("rdp.native.clientPrompts", { client: client.label });
-  return t(sentence ? "rdp.native.openedSentence" : "rdp.native.opened", { client: client.label });
-}
-
-/**
- * Whether `client` is FreeRDP or built on it (Thincast), as the backend labels them: those are
- * restricted to NLA unless the session allows logins without it (src-tauri/src/rdp/native.rs).
- */
-const isFreeRdpBased = (client: NativeClientInfo) => /^(?:FreeRDP|Thincast)\b/.test(client.label);
-
-/**
- * What the user is told after a launch: where it opened, and whose password the client uses. A
- * FreeRDP-based client of a session that does not allow logins without NLA (`allowNonNla` false)
- * refuses servers without NLA, and its window just closes: the notice says so and names the fix.
- */
-export function nativeLaunchedText(launched: NativeLaunched, allowNonNla: boolean): string {
-  if (allowNonNla || !isFreeRdpBased(launched.client)) return openedText(launched, false);
-  return `${openedText(launched, true)} ${t("rdp.native.nlaOnly", { setting: t("rdp.form.allowNonNla") })}`;
+  return t("rdp.native.opened", { client: client.label });
 }
 
 const FIELDS = ["host", "port", "username", "domain", "resolution", "scale", "performance", "gateway", "gatewayUser"] as const;

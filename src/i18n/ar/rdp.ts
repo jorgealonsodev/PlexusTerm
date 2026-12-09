@@ -49,12 +49,16 @@ export const rdp: Messages<typeof en> = {
   native: {
     open: "فتح في العميل الأصلي",
     opened: "فُتحت في {client}",
-    openedSentence: "فُتحت في {client}.",
     existingCredential: "فُتحت في {client}. يسجّل الدخول ببيانات الاعتماد المحفوظة مسبقًا في Windows لهذا المضيف، لا بكلمة المرور المعطاة هنا.",
     clientPrompts: "فُتحت في {client}. يطلب العميل كلمة المرور بنفسه.",
     openedEmbedded: "فُتحت {name} في علامة تبويب في PlexusTerm. {reason}",
     usernameRequiredEdit: "لا يستطيع FreeRDP طلب اسم المستخدم: حدّده هنا ثم افتح الجلسة مجددًا.",
-    nlaOnly: "لا يتصل إلا بالخوادم التي تستخدم NLA: لخادم بدونها (xrdp افتراضيًا، أو Windows مع إيقاف NLA)، فعّل «{setting}» في الجلسة.",
+    exit: {
+      closedCode: "{client} أُغلق فورًا (رمز الخروج {code}).",
+      closedSignal: "{client} أُغلق فورًا (الإشارة {signal}).",
+      nlaRefused: "قد لا يدعم الخادم المصادقة على مستوى الشبكة: إذا كنت تثق به، فعّل «{setting}» في الجلسة.",
+      securityRefused: "رفض الخادم خيارات الأمان التي قدّمها عميل RDP.",
+    },
     fields: {
       host: "المضيف",
       port: "المنفذ",

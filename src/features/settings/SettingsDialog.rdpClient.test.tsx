@@ -151,6 +151,24 @@ describe("Settings → Connections → RDP client (R16)", () => {
     expect(onSave.mock.calls.map(([saved]) => saved.rdpClientPath).filter((path) => path !== "/usr/bin/xfreerdp")).toEqual([]);
   });
 
+  it("ignores the answer for a path that is no longer the one in the field", async () => {
+    let answerSlow!: (client: unknown) => void;
+    clients.answer = async (path) =>
+      path === "/opt/slow/xfreerdp3" ? new Promise((resolve) => (answerSlow = resolve)) : { label: "Thincast", path };
+    open();
+    await settle();
+    fireEvent.change(field(), { target: { value: "/opt/slow/xfreerdp3" } });
+    await settle();
+    expect(status()).toBe("Checking the RDP client…");
+    fireEvent.change(field(), { target: { value: "/opt/thincast/thincast-client" } });
+    await settle();
+    expect(status()).toBe("Uses Thincast");
+    // The older check's answer arrives late: the `live` guard keeps it from replacing the newer one.
+    await act(async () => answerSlow({ label: "FreeRDP", path: "/opt/slow/xfreerdp3" }));
+    await settle();
+    expect(status()).toBe("Uses Thincast");
+  });
+
   it("asks nothing while Connections is not the open section", async () => {
     open("", "general");
     await settle();

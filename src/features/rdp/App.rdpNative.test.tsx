@@ -13,7 +13,17 @@ import App from "../../App";
 import { DEFAULT_SETTINGS } from "../settings/settings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+/** The listeners the app registers: a test sends an event through its handler and checks the cleanup. */
+const listeners = vi.hoisted(() => ({
+  registered: [] as { event: string; handler: (event: { payload: unknown }) => void; target?: string; stop: () => void }[],
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (event: string, handler: (event: { payload: unknown }) => void, options?: { target?: string }) => {
+    const stop = vi.fn();
+    listeners.registered.push({ event, handler, target: options?.target, stop });
+    return stop;
+  }),
+}));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
 vi.mock("../terminal/TerminalView", () => ({
@@ -29,6 +39,7 @@ vi.mock("../terminal/TerminalView", () => ({
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  listeners.registered.length = 0;
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async () => null);
 });
@@ -36,9 +47,8 @@ afterEach(() => {
 const FREERDP = { label: "FreeRDP", path: "/usr/bin/xfreerdp3" };
 const NOT_YET = "Remote desktop connections are not available in this version yet.";
 const NO_CLIENT = "No RDP client found. Install FreeRDP 3 (xfreerdp3) or set a client in Settings → Connections.";
-/** FreeRDP is restricted to NLA unless the session allows logins without it (4497a9f), so the notice says so. */
-const OPENED_FREERDP =
-  "Opened in FreeRDP. It only connects to servers that use NLA: for one without it (xrdp by default, or Windows with NLA turned off), turn on “Allow logins without Network Level Authentication” in the session.";
+/** R15's notice; the NLA explanation belongs to the early-exit notice now (T5). */
+const OPENED_FREERDP = "Opened in FreeRDP";
 
 const saved = (mode: "embedded" | "native") => ({
   kind: "rdp",
@@ -100,6 +110,15 @@ const showSessions = async () => {
 };
 const notice = () => document.querySelector(".notice-toast__text")?.textContent ?? null;
 const passed = (client = FREERDP) => async () => ({ client, credentials: "passed" });
+/** The early-exit notice's text (its own card: an opened notice may show beside it). */
+const exitNotice = () => document.querySelector("[data-rdp-native-exit] .notice-toast__text")?.textContent ?? null;
+/** The handler the app registered for `event`, as this window receives it. */
+const listenerFor = (event: string) => listeners.registered.filter((entry) => entry.event === event).slice(-1)[0];
+const emitExit = async (payload: unknown) => {
+  const entry = listenerFor("rdp-native-exited");
+  await act(async () => entry.handler({ payload }));
+  await settle();
+};
 
 describe("a native-mode RDP session (R15)", () => {
   it("opens in the native client with no tab and says where it opened", async () => {
@@ -109,14 +128,6 @@ describe("a native-mode RDP session (R15)", () => {
     expect(launches()).toEqual([{ request: { target: target("native"), sessionId: "r1" } }]);
     expect(rdpPanes()).toBe(0);
     expect(notice()).toBe(OPENED_FREERDP);
-  });
-
-  it("says nothing of NLA when the session allows logins without it", async () => {
-    await start("native", passed(), { sessions: [{ ...saved("native"), allowNonNla: true }] });
-    fireEvent.doubleClick(await showSessions());
-    await settle();
-    expect(launches()).toHaveLength(1);
-    expect(notice()).toBe("Opened in FreeRDP");
   });
 
   it("says when Windows uses the credential already saved for the host, or when the client asks", async () => {
@@ -272,6 +283,77 @@ describe("Connect all on a folder of native sessions that each need a password (
     await answer("two");
     expect(screen.queryByLabelText("Password")).toBeNull();
     expect(typed()).toEqual([["10.0.0.8", "two"]]);
+  });
+});
+
+describe("a native client that closes right away (T5, rdp-native-exited)", () => {
+  const SETTING = "Allow logins without Network Level Authentication";
+  const NLA = `The server may not support Network Level Authentication: if you trust it, turn on “${SETTING}” in this session.`;
+  /** The backend's payload (native::EarlyExit), with `overrides`. */
+  const sent = (overrides: Record<string, unknown> = {}) => ({
+    client: "FreeRDP",
+    code: 133,
+    signal: null,
+    seconds: 0.4,
+    sessionId: "r1",
+    ...overrides,
+  });
+
+  it("is heard in this window only, and no longer when the app goes away", async () => {
+    await start("native", passed());
+    const entry = listenerFor("rdp-native-exited");
+    expect(entry.target).toBe("main");
+    cleanup();
+    expect(entry.stop).toHaveBeenCalled();
+  });
+
+  it("says which client closed, why, and points at the session's NLA setting, with an Edit action", async () => {
+    await start("native", passed());
+    fireEvent.doubleClick(await showSessions());
+    await settle();
+    // R15 keeps its own notice: the opened one no longer carries the NLA explanation.
+    expect(notice()).toBe("Opened in FreeRDP");
+    await emitExit(sent());
+    expect(exitNotice()).toBe(`FreeRDP closed right away (exit 133). ${NLA}`);
+    expect(notice()).toBe("Opened in FreeRDP");
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    await settle();
+    expect(screen.getByRole("heading", { name: "Edit session" })).toBeTruthy();
+    // The dialog now says what to change: the notice is gone.
+    expect(exitNotice()).toBeNull();
+  });
+
+  it("says the server refused the security options when logins without NLA are allowed", async () => {
+    await start("native", passed(), { sessions: [{ ...saved("native"), allowNonNla: true }] });
+    fireEvent.doubleClick(await showSessions());
+    await settle();
+    await emitExit(sent());
+    expect(exitNotice()).toBe(
+      "FreeRDP closed right away (exit 133). The server refused the security options the RDP client offered.",
+    );
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
+  it("names a signal, and guesses nothing for another exit code", async () => {
+    await start("native", passed());
+    await emitExit(sent({ code: null, signal: "SIGKILL" }));
+    expect(exitNotice()).toBe("FreeRDP closed right away (signal SIGKILL).");
+    await emitExit(sent({ code: 1 }));
+    expect(exitNotice()).toBe("FreeRDP closed right away (exit 1).");
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
+  it("offers no Edit action when the launch had no saved session", async () => {
+    await start("native", passed());
+    await emitExit(sent({ sessionId: undefined }));
+    expect(exitNotice()).toBe("FreeRDP closed right away (exit 133).");
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  });
+
+  it("shows nothing for a payload it cannot read", async () => {
+    await start("native", passed());
+    await emitExit({ client: 5 });
+    expect(exitNotice()).toBeNull();
   });
 });
 
