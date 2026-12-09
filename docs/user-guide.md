@@ -215,8 +215,9 @@ Settings → Connections → **Synced folder** keeps the saved sessions in step 
 - Passwords never go to the folder (saved ones stay in each computer's keyring), nor do private keys, only their paths: the file is exactly as private as the folder it is in.
 - A file in that folder that is not a PlexusTerm sync file is never changed; Settings says so under the folder. The last sync time, or why it failed, shows there too.
 - Leave the field empty to stop syncing; the sessions stay as they are.
+- A computer on an older version keeps the sessions of kinds it does not know yet (made on a computer with a newer version) without showing them: it saves, syncs and exports them unchanged, so they are never lost. A change or deletion of them made on the newer computer still reaches it.
 
-**Import sessions → From a PlexusTerm export (.json)** reads such a file and shows the same preview. Its sessions go under **Imported**, keeping their own folders below it, and their jump hosts and Mosh logins point to the imported sessions; sessions already imported the same way are skipped, so importing the file again adds nothing.
+**Import sessions → From a PlexusTerm export (.json)** reads such a file and shows the same preview. Its sessions go under **Imported**, keeping their own folders below it, and their jump hosts and Mosh logins point to the imported sessions; sessions already imported the same way are skipped, so importing the file again adds nothing. Sessions of a kind this version does not know (from a newer version) are not imported; the preview lists them as skipped by kind.
 
 ### Sync settings between computers
 

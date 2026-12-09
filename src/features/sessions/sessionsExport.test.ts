@@ -83,3 +83,21 @@ describe("session export", () => {
     expect(() => planLibraryImport(emptyLibrary, JSON.stringify({ version: 9 }), counter())).toThrow();
   });
 });
+
+describe("session export: sessions of a kind this version does not know (R3a)", () => {
+  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900 };
+  const withVnc = JSON.stringify({ version: 1, folders: ["Empty", "Lab"], sessions: [...sessions, vnc] });
+
+  it("exports them unchanged with the rest of the library", () => {
+    const parsed = parseLibrary(withVnc);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(JSON.parse(exportLibrary(parsed.library)).sessions).toEqual([...JSON.parse(exportLibrary(library)).sessions, vnc]);
+  });
+
+  it("imports the known sessions and reports the others as skipped, by kind", () => {
+    const plan = planLibraryImport(emptyLibrary, withVnc, counter());
+    expect(plan.toAdd.map((s) => s.name)).toEqual(["bastion", "app", "switch", "router", "fish", "app (mosh)"]);
+    expect(plan.skipped).toEqual({ vnc: 1 });
+    expect(plan.duplicates).toBe(0);
+  });
+});

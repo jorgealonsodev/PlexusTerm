@@ -94,10 +94,27 @@ export const isLocalSession = (s: LibrarySession): s is SavedLocalSession => s.k
 /** Sessions without `kind` were written before other kinds existed and are SSH. */
 export const isSshSession = (s: LibrarySession): s is SavedSession => s.kind === undefined || s.kind === "ssh";
 
+/** The kinds this version knows; a session of any other kind was saved by a newer version. */
+export const KNOWN_KINDS = ["ssh", "serial", "telnet", "mosh", "local"] as const;
+
+/**
+ * A session of a kind this version does not know (saved by a newer version, R3a). It is kept exactly
+ * as read: written back on save, sync and export, but never shown, edited or opened.
+ */
+export interface OpaqueSession {
+  kind: string;
+  id: string;
+  name: string;
+  folder: string;
+  [field: string]: unknown;
+}
+
 export interface SessionLibrary {
   version: 1;
   folders: string[];
   sessions: LibrarySession[];
+  /** Sessions of kinds this version does not know, kept apart so nothing else sees them; absent when none. */
+  opaqueSessions?: OpaqueSession[];
 }
 
 export type LibraryAction =
@@ -350,6 +367,22 @@ function isSavedLocalSession(s: Record<string, unknown>): boolean {
   );
 }
 
+/** A session entry of a kind this version does not know: any string kind other than the known ones. */
+export function isOpaqueSession(v: unknown): v is OpaqueSession {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const s = v as Record<string, unknown>;
+  return (
+    isString(s.kind) &&
+    !(KNOWN_KINDS as readonly string[]).includes(s.kind) &&
+    isString(s.id) &&
+    isString(s.name) &&
+    isString(s.folder)
+  );
+}
+
+/** A deep copy, so the kept entry never shares objects with what it was read from. */
+const copyOpaque = (s: OpaqueSession): OpaqueSession => JSON.parse(JSON.stringify(s)) as OpaqueSession;
+
 /** Sessions without `kind` come from files written before serial sessions and are SSH. */
 function isLibrarySession(v: unknown): v is LibrarySession {
   if (typeof v !== "object" || v === null) return false;
@@ -390,15 +423,24 @@ export function parseLibrary(json: string | null): ParseResult {
   if (!Array.isArray(lib.folders) || !lib.folders.every(isString)) {
     return { ok: false, error: t("sessions.library.invalidFolders") };
   }
-  if (!Array.isArray(lib.sessions) || !lib.sessions.every(isLibrarySession)) {
+  // A session of an unknown kind (from a newer version) is kept apart; any other invalid entry,
+  // including a known kind with invalid fields, still refuses the file.
+  const entries: unknown[] = Array.isArray(lib.sessions) ? lib.sessions : [];
+  const opaque = entries.filter(isOpaqueSession);
+  const known = entries.filter((s) => !isOpaqueSession(s));
+  if (!Array.isArray(lib.sessions) || !known.every(isLibrarySession)) {
     return { ok: false, error: t("sessions.library.invalidSessions") };
   }
-  const sessions = lib.sessions.map(sanitizeSession);
-  return { ok: true, library: { version: 1, folders: lib.folders, sessions } };
+  const sessions = known.map(sanitizeSession);
+  return {
+    ok: true,
+    library: { version: 1, folders: lib.folders, sessions, ...(opaque.length ? { opaqueSessions: opaque.map(copyOpaque) } : {}) },
+  };
 }
 
+/** Known sessions sanitized, then the sessions of unknown kinds exactly as they were read. */
 export function serializeLibrary(lib: SessionLibrary): string {
-  const sessions = lib.sessions.map(sanitizeSession);
+  const sessions = [...lib.sessions.map(sanitizeSession), ...(lib.opaqueSessions ?? [])];
   return JSON.stringify({ version: 1, folders: lib.folders, sessions }, null, 2);
 }
 

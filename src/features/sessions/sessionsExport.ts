@@ -46,6 +46,9 @@ const identities = (sessions: LibrarySession[]) => {
 export function planLibraryImport(library: SessionLibrary, json: string, newId: () => string): ImportPlan {
   const parsed = parseLibrary(json);
   if (!parsed.ok) throw new Error(parsed.error);
+  // Sessions of kinds this version does not know cannot be imported: they are counted by kind.
+  const skipped: Record<string, number> = {};
+  for (const { kind } of parsed.library.opaqueSessions ?? []) skipped[kind] = (skipped[kind] ?? 0) + 1;
   // A file may come from someone else: it never turns agent forwarding on; the user ticks it here.
   const placed = parsed.library.sessions.map((s) => {
     const { forwardAgent: _agent, ...rest } = s as LibrarySession & { forwardAgent?: boolean };
@@ -74,7 +77,6 @@ export function planLibraryImport(library: SessionLibrary, json: string, newId: 
     toAdd.push({ ...session, id });
   }
 
-  const skipped: Record<string, number> = {};
   const linked = toAdd.flatMap((session): LibrarySession[] => {
     if (isMoshSession(session)) {
       const sshSessionId = newIds.get(session.sshSessionId);

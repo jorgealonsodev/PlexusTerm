@@ -8,11 +8,13 @@
  */
 import {
   emptyLibrary,
+  isOpaqueSession,
   isSshSession,
   normalizeFolder,
   parseLibrary,
   sanitizeSession,
   type LibrarySession,
+  type OpaqueSession,
   type SessionLibrary,
 } from "./library";
 
@@ -38,7 +40,15 @@ export interface SyncState {
 
 export const emptySyncState: SyncState = { version: 1, sessions: {}, folders: {} };
 
-const valueOf = (session: LibrarySession) => JSON.stringify(sanitizeSession(session));
+/** A session's saved form: sanitized, or as read for a kind this version does not know (R3a). */
+const valueOf = (session: LibrarySession | OpaqueSession) =>
+  JSON.stringify(isOpaqueSession(session) ? session : sanitizeSession(session));
+
+/** Every session of the library, those of unknown kinds included. */
+const allSessions = (library: SessionLibrary): (LibrarySession | OpaqueSession)[] => [
+  ...library.sessions,
+  ...(library.opaqueSessions ?? []),
+];
 
 /**
  * The state after local edits: a session or folder whose saved form is new or changed gets `now`,
@@ -47,7 +57,7 @@ const valueOf = (session: LibrarySession) => JSON.stringify(sanitizeSession(sess
 export function noteLocal(library: SessionLibrary, state: SyncState, now: number): SyncState {
   const sessions = { ...state.sessions };
   const present = new Set<string>();
-  for (const session of library.sessions) {
+  for (const session of allSessions(library)) {
     present.add(session.id);
     const value = valueOf(session);
     if (sessions[session.id]?.value !== value) sessions[session.id] = { at: now, value };
@@ -100,7 +110,7 @@ export function parseSyncDoc(text: string): SyncState | null {
   // The same checks and sanitizing as sessions.json.
   const parsed = parseLibrary(JSON.stringify({ version: 1, folders: [], sessions: live }));
   if (!parsed.ok) return null;
-  for (const session of parsed.library.sessions) {
+  for (const session of allSessions(parsed.library)) {
     const entry = (doc.sessions as Record<string, { at: number }>)[session.id];
     sessions[session.id] = { at: entry.at, value: valueOf(session) };
   }
@@ -195,8 +205,10 @@ export function mergeSync(
     const local = { ...state.sessions };
     for (const id of copies.keys()) delete local[id];
     state = { ...state, sessions: local };
+    const opaque = library.opaqueSessions?.filter((s) => !copies.has(s.id));
     library = {
       ...library,
+      ...(opaque ? { opaqueSessions: opaque } : {}),
       sessions: library.sessions
         .filter((s) => !copies.has(s.id))
         .map((s) =>
@@ -209,14 +221,19 @@ export function mergeSync(
   const sessions = newer(state.sessions, remote?.sessions ?? {}, now);
   const folders = newer(state.folders, remote?.folders ?? {}, now);
 
-  const ids = [...library.sessions.map((s) => s.id), ...Object.keys(sessions)];
+  const ids = [...allSessions(library).map((s) => s.id), ...Object.keys(sessions)];
   const seen = new Set<string>();
   const merged: LibrarySession[] = [];
+  // Sessions of kinds this version does not know go on unchanged, apart from the others (R3a).
+  const opaque: OpaqueSession[] = [];
   for (const id of ids) {
     if (seen.has(id)) continue;
     seen.add(id);
     const value = sessions[id]?.value;
-    if (value) merged.push(JSON.parse(value) as LibrarySession);
+    if (!value) continue;
+    const session: unknown = JSON.parse(value);
+    if (isOpaqueSession(session)) opaque.push(session);
+    else merged.push(session as LibrarySession);
   }
 
   const order = [...library.folders, ...Object.keys(folders)];
@@ -226,7 +243,7 @@ export function mergeSync(
   }
   // A jump host deleted on another computer leaves the sessions that went through it, as a local
   // deletion does (the changed sessions go out with the next sync).
-  const live = new Set(merged.map((s) => s.id));
+  const live = new Set([...merged, ...opaque].map((s) => s.id));
   for (let i = 0; i < merged.length; i++) {
     const session = merged[i];
     if (isSshSession(session) && session.jumpIds?.some((id) => !live.has(id))) {
@@ -237,5 +254,8 @@ export function mergeSync(
   for (const session of merged) {
     for (const folder of withAncestors(session.folder)) if (!kept.includes(folder)) kept.push(folder);
   }
-  return { library: { ...emptyLibrary, folders: kept, sessions: merged }, state: { version: 1, sessions, folders } };
+  return {
+    library: { ...emptyLibrary, folders: kept, sessions: merged, ...(opaque.length ? { opaqueSessions: opaque } : {}) },
+    state: { version: 1, sessions, folders },
+  };
 }

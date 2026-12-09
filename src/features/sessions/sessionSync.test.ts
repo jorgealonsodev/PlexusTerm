@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { emptyLibrary, libraryReducer, type LibrarySession, type SessionLibrary } from "./library";
+import { emptyLibrary, libraryReducer, parseLibrary, serializeLibrary, type LibrarySession, type SessionLibrary } from "./library";
 import { emptySyncState, mergeSync, noteLocal, parseSyncDoc, serializeSyncDoc, TOMBSTONE_DAYS, type SyncState } from "./sessionSync";
 
 const DAY = 24 * 3600 * 1000;
@@ -229,5 +229,77 @@ describe("session sync", () => {
     a.sync(file, 1000);
     b.sync(file, 2000);
     expect(b.library.sessions[0]).toMatchObject({ forwardAgent: true, tmuxSession: "work" });
+  });
+});
+
+describe("sessions of a kind this version does not know (R3a)", () => {
+  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
+  /** The shared file of a newer computer: an SSH session and a VNC one. */
+  const newerDoc = (vncAt = 500, vncSession: object | null = vnc) =>
+    JSON.stringify({
+      format: "plexusterm-sessions",
+      version: 1,
+      sessions: {
+        n1: { at: 500, session: ssh("n1", "newer") },
+        v1: vncSession ? { at: vncAt, session: vncSession } : { at: vncAt },
+      },
+      folders: { Lab: { at: 500 } },
+    });
+  /** What sessions.json holds after saving and loading `library`. */
+  const reload = (library: SessionLibrary): SessionLibrary => {
+    const parsed = parseLibrary(serializeLibrary(library));
+    if (!parsed.ok) throw new Error(parsed.error);
+    return parsed.library;
+  };
+
+  it("merges a newer computer's file without dropping or changing its unknown session", () => {
+    const file = { text: newerDoc() as string | null };
+    const old = new Computer(lib([ssh("o1", "older")]));
+    old.sync(file, 1000);
+    expect(names(old.library)).toEqual(["older", "newer"]);
+    expect(old.library.opaqueSessions).toEqual([vnc]);
+    expect(old.library.folders).toEqual(["Lab"]);
+    const shared = JSON.parse(file.text!);
+    expect(shared.sessions.v1).toEqual({ at: 500, session: vnc });
+    expect(shared.sessions.o1.session).toMatchObject({ name: "older" });
+    expect(shared.sessions.n1).toEqual({ at: 500, session: ssh("n1", "newer") });
+  });
+
+  it("keeps it through saving, loading, local edits and later syncs, without restamping it", () => {
+    const file = { text: newerDoc() as string | null };
+    const old = new Computer(lib([ssh("o1", "older")]));
+    old.sync(file, 1000);
+    old.library = reload(old.library);
+    old.edit({ type: "saveSession", session: ssh("o2", "another") }, 2000);
+    old.library = reload(old.library);
+    old.sync(file, 3000);
+    expect(old.library.opaqueSessions).toEqual([vnc]);
+    expect(JSON.parse(file.text!).sessions.v1).toEqual({ at: 500, session: vnc });
+    expect(JSON.parse(serializeLibrary(old.library)).sessions).toContainEqual(vnc);
+  });
+
+  it("takes the newer computer's later edit and deletion of it", () => {
+    const file = { text: newerDoc() as string | null };
+    const old = new Computer(lib([ssh("o1", "older")]));
+    old.sync(file, 1000);
+    const edited = { ...vnc, name: "desk 2" };
+    const shared = JSON.parse(file.text!);
+    shared.sessions.v1 = { at: 4000, session: edited };
+    file.text = JSON.stringify(shared);
+    old.sync(file, 5000);
+    expect(old.library.opaqueSessions).toEqual([edited]);
+    const deleted = JSON.parse(file.text!);
+    deleted.sessions.v1 = { at: 6000 };
+    file.text = JSON.stringify(deleted);
+    old.sync(file, 7000);
+    expect(old.library.opaqueSessions ?? []).toEqual([]);
+    expect(JSON.parse(file.text!).sessions.v1).toEqual({ at: 6000 });
+    expect(names(old.library)).toEqual(["older", "newer"]);
+  });
+
+  it("still refuses a shared file whose known sessions are invalid or whose unknown entry has no id", () => {
+    expect(parseSyncDoc(newerDoc(500, { kind: "telnet", id: "v1", name: "sw", folder: "", host: "h", port: "x" }))).toBeNull();
+    expect(parseSyncDoc(newerDoc(500, { kind: "vnc", name: "desk", folder: "" }))).toBeNull();
+    expect(parseSyncDoc(newerDoc(500, { ...vnc, id: "other" }))).toBeNull();
   });
 });

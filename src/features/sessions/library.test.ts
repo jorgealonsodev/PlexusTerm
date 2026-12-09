@@ -418,3 +418,55 @@ describe("SSH options of saved sessions", () => {
     expect(parseLibrary(file({ tmuxSession: 3 })).ok).toBe(false);
   });
 });
+
+describe("sessions of a kind this version does not know (R3a)", () => {
+  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
+  const file = (sessions: unknown[], folders: string[] = ["Lab"]) => JSON.stringify({ version: 1, folders, sessions });
+
+  it("loads the library, keeps the known sessions and the unknown one as is", () => {
+    const parsed = parseLibrary(file([session(), vnc]));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.library.sessions).toEqual([{ kind: "ssh", ...session() }]);
+    expect(parsed.library.folders).toEqual(["Lab"]);
+    expect(parsed.library.opaqueSessions).toEqual([vnc]);
+  });
+
+  it("writes the unknown session back unchanged, and reads it back the same", () => {
+    const parsed = parseLibrary(file([session(), vnc]));
+    if (!parsed.ok) throw new Error(parsed.error);
+    const json = serializeLibrary(parsed.library);
+    expect(JSON.parse(json).sessions).toEqual([{ kind: "ssh", ...session() }, vnc]);
+    expect(parseLibrary(json)).toEqual(parsed);
+  });
+
+  it("keeps it through every edit of the library", () => {
+    const parsed = parseLibrary(file([session(), vnc]));
+    if (!parsed.ok) throw new Error(parsed.error);
+    let lib = parsed.library;
+    lib = libraryReducer(lib, { type: "saveSession", session: session({ id: "s2", name: "db" }) });
+    lib = libraryReducer(lib, { type: "duplicateSession", id: "s2", newId: "s3" });
+    lib = libraryReducer(lib, { type: "deleteSession", id: "s1" });
+    lib = libraryReducer(lib, { type: "deleteSession", id: "v1" });
+    lib = libraryReducer(lib, { type: "addFolder", path: "New" });
+    lib = libraryReducer(lib, { type: "deleteFolder", path: "Lab" });
+    expect(lib.sessions.map((s) => s.id)).toEqual(["s2", "s3"]);
+    expect(JSON.parse(serializeLibrary(lib)).sessions.at(-1)).toEqual(vnc);
+  });
+
+  it("hides it in the sessions panel", () => {
+    const parsed = parseLibrary(file([session(), vnc], []));
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(buildTree(parsed.library, "").map((n) => n.name)).toEqual(["web"]);
+    expect(buildTree(parsed.library, "desk")).toEqual([]);
+  });
+
+  it("still refuses an entry that is not a session, and known kinds with invalid fields", () => {
+    expect(parseLibrary(file([session(), { kind: "vnc", name: "desk", folder: "" }])).ok).toBe(false);
+    expect(parseLibrary(file([session(), { kind: "vnc", id: "v", name: 3, folder: "" }])).ok).toBe(false);
+    expect(parseLibrary(file([session(), { kind: 7, id: "v", name: "x", folder: "" }])).ok).toBe(false);
+    expect(parseLibrary(file([vnc, { kind: "telnet", id: "t", name: "sw", folder: "", host: "h", port: "23" }])).ok).toBe(false);
+    expect(parseLibrary(file([vnc, { ...session(), auth: { method: "magic" } }])).ok).toBe(false);
+    expect(parseLibrary(file([vnc, "not a session"])).ok).toBe(false);
+  });
+});
