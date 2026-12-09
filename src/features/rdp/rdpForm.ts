@@ -127,7 +127,47 @@ function checked(fields: Partial<RdpFields>): Parsed<{ fields: RdpFields }> {
   if (full.username?.includes("\\")) return fail(t("rdp.form.usernameBackslash"));
   if (full.domain !== undefined && /[\\@]/.test(full.domain)) return fail(t("rdp.form.domainInvalid"));
   if (full.domain !== undefined && full.username === undefined) return addressInvalid();
-  return { ok: true, fields: full };
+  return launcherCheck(full) ?? { ok: true, fields: full };
+}
+
+/** The longest host (a DNS name) and the longest other text the native launcher takes. */
+const MAX_HOST = 253;
+const MAX_TEXT = 256;
+/** A host name or IPv4 address as the native launcher takes it. */
+const HOST_NAME = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
+/** Length in characters (code points), as Rust's `chars().count()`. */
+const length = (text: string) => [...text].length;
+
+/** Whether `host` is a name or address the launcher takes: a bare IPv6 address, or HOST_NAME. */
+const isLauncherHost = (host: string) => (host.includes(":") ? isIpv6(host) : HOST_NAME.test(host));
+
+/** Whether `gateway` is `host[:port]` as the launcher reads it (`parse_gateway`): a bare IPv6 address whole. */
+function isLauncherGateway(gateway: string): boolean {
+  if (isIpv6(gateway)) return true;
+  const bracketed = /^\[([^\]]*)\](?::(.*))?$/.exec(gateway);
+  const [host, portText] = bracketed
+    ? [bracketed[1], bracketed[2]]
+    : gateway.includes(":")
+      ? [gateway.slice(0, gateway.indexOf(":")), gateway.slice(gateway.indexOf(":") + 1)]
+      : [gateway, undefined];
+  if (bracketed ? !isIpv6(host) : host.includes(":") || !HOST_NAME.test(host) || length(host) > MAX_HOST) return false;
+  return portText === undefined || parsePort(portText) !== null;
+}
+
+/**
+ * The native launcher's rules the library does not enforce (L24; src-tauri/src/rdp/native.rs
+ * `NativeTarget::validate`): the host's characters, the texts' lengths, the gateway's form and no
+ * comma in the gateway user name. Form and quick connect only: saved sessions keep loading.
+ */
+function launcherCheck(fields: RdpFields): { ok: false; error: string } | null {
+  if (!isLauncherHost(fields.host) && length(fields.host) <= MAX_HOST) return fail(t("rdp.form.hostInvalid"));
+  const texts = [fields.username, fields.domain, fields.gateway, fields.gatewayUser];
+  if (length(fields.host) > MAX_HOST || texts.some((v) => v !== undefined && length(v) > MAX_TEXT)) {
+    return fail(t("rdp.form.tooLong"));
+  }
+  if (fields.gateway !== undefined && !isLauncherGateway(fields.gateway)) return fail(t("rdp.form.gatewayInvalid"));
+  if (fields.gatewayUser?.includes(",")) return fail(t("rdp.form.gatewayUserComma"));
+  return null;
 }
 
 /** An address typed in quick connect, opened with the R1 defaults and this window's scale. */
@@ -158,7 +198,7 @@ export interface RdpForm {
   height: string;
   /** Blank: follows the window's pixel ratio; else a percentage of RDP_SCALES. */
   scale: string;
-  /** Not shown yet (the native client comes with RDP slice 5): kept as saved. */
+  /** Opens in a PlexusTerm tab or in the system's RDP client (R15). */
   mode: RdpMode;
   performance: RdpPerformance;
   clipboard: boolean;

@@ -101,6 +101,7 @@ import type { ToolbarLayout } from "../toolbar/toolbarLayout";
 import { ICON_PACKS, isIconPack } from "../files/iconPacks";
 import { diagnosticLogDefaultDir } from "../diagnostics/useDiagnosticLog";
 import { HighlightRulesEditor } from "./HighlightRulesEditor";
+import { RdpClientField } from "./RdpClientField";
 import { PopupCommandsEditor } from "../popup/PopupCommandsEditor";
 import { cleanPopupCommands } from "../popup/popupCommands";
 import type { Macro } from "../macros/macros";
@@ -651,6 +652,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [highlightRules, setHighlightRules] = useState(settings.highlightRules);
   const [syncFolder, setSyncFolder] = useState(settings.syncFolder);
   const [settingsSyncFolder, setSettingsSyncFolder] = useState(settings.settingsSyncFolder);
+  const [rdpClientPath, setRdpClientPath] = useState(settings.rdpClientPath);
   const [gpuAcceleration, setGpuAcceleration] = useState(settings.gpuAcceleration);
   const [devCommands, setDevCommands] = useState(() => devCommandsText(settings.devCommands));
   const [recentFolderLimit, setRecentFolderLimit] = useState(String(settings.recentFolderLimit));
@@ -901,6 +903,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       logTimestamps,
       syncFolder: syncFolder.trim(),
       settingsSyncFolder: settingsSyncFolder.trim(),
+      rdpClientPath: cleanLocalShell(rdpClientPath),
       theme,
       fontFamily: cleanFontFamily(fontFamily),
       remoteMonitor,
@@ -1878,6 +1881,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
                   </span>
                 )}
             </div>
+            <h3 className="settings__group">{t("settings.groups.rdpClient")}</h3>
+            <RdpClientField value={rdpClientPath} onChange={setRdpClientPath} active={section === "ssh"} />
           </div>
 
           <div {...panel("files")}>

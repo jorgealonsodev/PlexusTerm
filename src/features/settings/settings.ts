@@ -79,6 +79,11 @@ export interface TerminalSettings {
   /** The folder the settings are synced through, apart from the ones of each computer; "" when they are not. */
   settingsSyncFolder: string;
   /**
+   * The RDP client "Open in native client" starts, by its absolute path (Settings → Connections,
+   * R16); "" uses the first one found. Belongs to this computer: never synced.
+   */
+  rdpClientPath: string;
+  /**
    * Program that "Open with default text editor" uses: a program path, or a command line
    * with arguments; empty uses the system's default text editor.
    */
@@ -345,6 +350,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   sshAutoReconnect: true,
   syncFolder: "",
   settingsSyncFolder: "",
+  rdpClientPath: "",
   textEditor: "",
   fileDetails: false,
   fileListRefreshSeconds: 3,
@@ -651,6 +657,7 @@ export function parseSettings(json: string | null): TerminalSettings {
     syncFolder: typeof value.syncFolder === "string" ? value.syncFolder.trim() : d.syncFolder,
     settingsSyncFolder:
       typeof value.settingsSyncFolder === "string" ? value.settingsSyncFolder.trim() : d.settingsSyncFolder,
+    rdpClientPath: cleanLocalShell(value.rdpClientPath),
     textEditor: cleanTextEditor(value.textEditor),
     fileDetails: bool(value.fileDetails, d.fileDetails),
     fileListRefreshSeconds: FILE_LIST_REFRESH_SECONDS.includes(value.fileListRefreshSeconds as number)

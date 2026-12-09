@@ -15,6 +15,7 @@ import {
   sshCommandOf,
   isTelnetSession,
   type LibrarySession,
+  type SavedRdpSession,
   type SessionLibrary,
   type TreeNode,
 } from "./library";
@@ -45,6 +46,10 @@ interface SessionsPanelProps {
   onDuplicate: (session: LibrarySession) => void;
   /** Moves a session to another folder ("" is the root), dragged onto it. */
   onMove: (session: LibrarySession, folder: string) => void;
+  /** Opens an RDP session in the system's RDP client (R15); without it the menu has no such item. */
+  onOpenNative?: (session: SavedRdpSession) => void;
+  /** No RDP client was found (R16): "Open in native client" is greyed out, saying why. */
+  nativeClientMissing?: boolean;
 }
 
 /** The folder (`data-session-folder`, "" for the root) under a point while a session is dragged. */
@@ -129,9 +134,21 @@ export function SessionsPanel(props: SessionsPanelProps) {
       const copy = isSshSession(session)
         ? [{ label: t("sessions.menu.copySshCommand"), onSelect: () => void writeText(sshCommandOf(session)).catch(() => {}) }]
         : [];
-      if (!editable) return [connect, ...copy];
+      const onOpenNative = props.onOpenNative;
+      const native: ContextMenuItem[] =
+        onOpenNative && isRdpSession(session)
+          ? [
+              {
+                label: t("rdp.native.open"),
+                onSelect: () => onOpenNative(session),
+                ...(props.nativeClientMissing ? { disabled: true, title: t("rdp.native.error.noClient") } : {}),
+              },
+            ]
+          : [];
+      if (!editable) return [connect, ...native, ...copy];
       return [
         connect,
+        ...native,
         ...copy,
         { label: t("sessions.menu.edit"), onSelect: () => props.onEdit(session) },
         { label: t("sessions.menu.duplicate"), onSelect: () => props.onDuplicate(session) },

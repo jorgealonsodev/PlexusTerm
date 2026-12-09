@@ -69,6 +69,10 @@ interface TabBarProps {
   onCloseAll?: () => void;
   /** Shows the folder of a tab's terminal in the sidebar's Explorer (local and SSH tabs). */
   onShowInExplorer?: (key: string) => void;
+  /** Opens a remote desktop tab's desktop in the system's RDP client (R15); only RDP tabs offer it. */
+  onOpenNative?: (key: string) => void;
+  /** No RDP client was found (R16): "Open in native client" is greyed out, saying why. */
+  nativeClientMissing?: boolean;
   /** Copies a tab's host address (SSH, Telnet and Mosh tabs). */
   onCopyHost?: (host: string) => void;
   /** Gives a tab a colour (null: none); without it the menu has no colour item. */
@@ -424,6 +428,12 @@ export function TabBar(props: TabBarProps) {
           (tab.target.type === "local" || tab.target.type === "ssh") && {
             label: t("app.tabs.showInExplorer"),
             onSelect: () => props.onShowInExplorer!(key),
+          },
+        props.onOpenNative &&
+          desktop && {
+            label: t("rdp.native.open"),
+            onSelect: () => props.onOpenNative!(key),
+            ...(props.nativeClientMissing ? { disabled: true, title: t("rdp.native.error.noClient") } : {}),
           },
         props.onCopyHost && host && { label: t("app.tabs.copyHost", { host }), onSelect: () => props.onCopyHost!(host) },
         // A tab watching another PlexusTerm's share cannot be shared: it is left by closing it.

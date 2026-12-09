@@ -22,6 +22,8 @@ interface SessionEditDialogProps {
   jumpCandidates?: SavedSession[];
   onSave: (session: LibrarySession) => void;
   onCancel: () => void;
+  /** Shown at the top, e.g. why the dialog opened (a native RDP launch that needs a user name). */
+  notice?: string;
 }
 
 const namePlaceholder = (kind: SessionForm["kind"]): string =>
@@ -41,6 +43,7 @@ export function SessionEditDialog({
   jumpCandidates = [],
   onSave,
   onCancel,
+  notice,
 }: SessionEditDialogProps) {
   const t = useT();
   const [form, setForm] = useState<SessionForm>(() => formFromSession(session));
@@ -95,6 +98,11 @@ export function SessionEditDialog({
     <div className="overlay" onKeyDown={(e) => e.key === "Escape" && onCancel()}>
       <form className="dialog" onSubmit={submit} aria-labelledby="se-title">
         <h2 id="se-title">{isNew ? t("sessions.edit.newTitle") : t("sessions.edit.editTitle")}</h2>
+        {notice && (
+          <p className="form-warning" role="status">
+            {notice}
+          </p>
+        )}
         <label className="field">
           {t("sessions.edit.type")}
           <select value={form.kind} onChange={set("kind")}>

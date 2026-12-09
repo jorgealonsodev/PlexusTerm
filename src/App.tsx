@@ -67,12 +67,14 @@ import { useDiagnosticLog } from "./features/diagnostics/useDiagnosticLog";
 import { chainTarget, collectLogins } from "./features/sessions/jumpHosts";
 import {
   isMoshSession,
+  isRdpSession,
   isSshSession,
   jumpUsers,
   resolveChain,
   toTarget,
   type LibraryAction,
   type LibrarySession,
+  type SavedRdpSession,
   type SavedSession,
 } from "./features/sessions/library";
 import { removedSshSessions, secretToForgetOnEdit } from "./features/sessions/passwordFlow";
@@ -139,6 +141,7 @@ import { noticeText } from "./features/share/labels";
 import { SharedView } from "./features/share/SharedView";
 import { RdpView } from "./features/rdp/RdpView";
 import { isRemoteDesktop } from "./features/rdp/rdpTarget";
+import { useNativeClient, useNativeLauncher } from "./features/rdp/useNativeLauncher";
 import { OpenSharedDialog } from "./features/share/OpenSharedDialog";
 import { TerminalView, type Adoption, type AiSuggestContext, type AssistTarget, type PaneDetach, type PathSource } from "./features/terminal/TerminalView";
 import { parseMovedTab, type MovedTab } from "./features/tabs/movedTab";
@@ -220,7 +223,8 @@ type Modal =
   | { kind: "serial" }
   | { kind: "telnet" }
   | { kind: "mosh" }
-  | { kind: "editSession"; session: LibrarySession; isNew: boolean }
+  /** `notice`: why the dialog opened, shown at its top (a native RDP launch that needs a user name). */
+  | { kind: "editSession"; session: LibrarySession; isNew: boolean; notice?: string }
   | { kind: "editTunnel"; tunnel: Tunnel; isNew: boolean }
   | { kind: "settings"; section?: SettingsSection }
   | { kind: "wakeOnLan" }
@@ -568,6 +572,14 @@ function AppContent() {
   const [writers] = useState(createWriterRegistry);
   /** Non-blocking message, e.g. a saved password the keyring refused to delete. */
   const [notice, setNotice] = useState<string | null>(null);
+  /** Opens RDP sessions in the system's RDP client (R15–R17), with the client set in Settings → Connections. */
+  const nativeLauncher = useNativeLauncher(terminalSettings.settings.rdpClientPath, setNotice);
+  /** The client found (R16), asked only while an RDP session is saved or open; null greys out "Open in native client". */
+  const nativeClient = useNativeClient(
+    terminalSettings.settings.rdpClientPath,
+    terminalSettings.loaded &&
+      (sessions.library.sessions.some(isRdpSession) || state.tabs.some((tab) => isRemoteDesktop(tab.target))),
+  );
   const shares = useShares((shareNotice: ShareNotice) => {
     const text = noticeText(shareNotice);
     setNotice(text);
@@ -1288,8 +1300,39 @@ function AppContent() {
     return sshLoginFor(session);
   };
 
+  /**
+   * Opens a saved RDP session in the system's RDP client, as it is saved now (R15): no tab. A client
+   * that needs a user name opens the session's edit dialog; `orEmbedded` (a native-mode session)
+   * opens it in a tab instead when no client is found (R16).
+   */
+  const openNativeSession = (session: SavedRdpSession, orEmbedded = false) =>
+    nativeLauncher.launch(toTarget(session), session.id, {
+      onUsernameRequired: (notice) => {
+        if (sessions.status.state === "ready") setModal({ kind: "editSession", session, isNew: false, notice });
+        else setNotice(notice);
+      },
+      ...(orEmbedded
+        ? {
+            onNoClient: () => {
+              open(toTarget(session), session.id);
+              setNotice(t("rdp.native.openedEmbedded", { name: session.name, reason: t("rdp.native.error.noClient") }));
+            },
+          }
+        : {}),
+    });
+  /** Opens an RDP tab's desktop in the system's RDP client, the saved session as it is saved now (R15). */
+  const openTabNative = (key: string) => {
+    const tab = state.tabs.find((t) => t.key === key);
+    if (!tab || !isRemoteDesktop(tab.target)) return;
+    const saved = sessions.library.sessions.find((s) => s.id === tab.savedId);
+    if (saved && isRdpSession(saved)) return void openNativeSession(saved);
+    void nativeLauncher.launch(tab.target, undefined);
+  };
+
   /** The tab remembers its saved session, so tabs.json refers to it instead of saving its login (S2.2). */
   const openSaved = async (session: LibrarySession) => {
+    // A native-mode RDP session opens in the system's client, with no tab (R15).
+    if (isRdpSession(session) && session.mode === "native") return openNativeSession(session, true);
     // Opened at once when there is no login to look up.
     if (!isSshSession(session) && !isMoshSession(session)) return open(toTarget(session), session.id);
     const target = await savedTarget(session);
@@ -2698,6 +2741,8 @@ function AppContent() {
           onClose={() => setRecentMenu(null)}
         />
       )}
+      {/* The password of a native RDP launch whose client cannot ask for it (R17). */}
+      {nativeLauncher.prompt}
       {(update || notice) && (
         <div className="toast-stack">
           {notice && <NoticeToast text={notice} onClose={() => setNotice(null)} />}
@@ -2858,6 +2903,8 @@ function AppContent() {
                 onOpen={(session) => void openSaved(session)}
                 onNewSession={(folder) => setModal({ kind: "editSession", session: draftSession(folder), isNew: true })}
                 onEdit={(session) => setModal({ kind: "editSession", session, isNew: false })}
+                onOpenNative={(session) => void openNativeSession(session)}
+                nativeClientMissing={nativeClient === null}
                 onDelete={(session) =>
                   void confirmDelete(t("app.confirm.deleteSession", { name: session.name }), { type: "deleteSession", id: session.id })
                 }
@@ -2940,6 +2987,8 @@ function AppContent() {
             onCopyHost={(host) =>
               void writeText(host).catch(() => setNotice(t("app.notice.copyFailed")))
             }
+            onOpenNative={openTabNative}
+            nativeClientMissing={nativeClient === null}
             shared={sharedTabs}
             onShare={openShare}
           />
@@ -3428,6 +3477,7 @@ function AppContent() {
         <SessionEditDialog
           session={modal.session}
           isNew={modal.isNew}
+          notice={modal.notice}
           folders={sessions.library.folders}
           jumpCandidates={sshSessions}
           onCancel={() => setModal(null)}

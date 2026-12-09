@@ -15,6 +15,8 @@ const FORMAT = "plexusterm-settings";
 export const LOCAL_SETTINGS: ReadonlySet<string> = new Set<keyof TerminalSettings>([
   "syncFolder",
   "settingsSyncFolder",
+  // The RDP client's path is this computer's (R16).
+  "rdpClientPath",
   "textEditor",
   "localShell",
   "localShellArgs",

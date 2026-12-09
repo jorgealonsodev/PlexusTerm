@@ -2,7 +2,7 @@ import type { ChangeEvent } from "react";
 import { useT } from "../../i18n/i18n";
 import { RDP_SCALES } from "./rdpTarget";
 import type { RdpForm } from "./rdpForm";
-import type { RdpPerformance } from "../sessions/types";
+import type { RdpMode, RdpPerformance } from "../sessions/types";
 
 interface RdpFieldsProps {
   form: RdpForm;
@@ -19,7 +19,12 @@ const PERFORMANCE_LABELS = {
   low: "rdp.form.performanceLow",
 } as const satisfies Record<RdpPerformance, string>;
 
-/** The settings of a saved RDP session (R1); the connection mode and audio are kept but not shown yet. */
+const MODE_LABELS = {
+  embedded: "rdp.form.modeEmbedded",
+  native: "rdp.form.modeNative",
+} as const satisfies Record<RdpMode, string>;
+
+/** The settings of a saved RDP session (R1); audio is kept but not shown yet. */
 export function RdpFields({ form, onChange }: RdpFieldsProps) {
   const t = useT();
   const text = (field: TextField) => ({
@@ -86,6 +91,16 @@ export function RdpFields({ form, onChange }: RdpFieldsProps) {
           </label>
         </div>
       )}
+      <label className="field">
+        {t("rdp.form.mode")}
+        <select value={form.mode} onChange={(e) => onChange({ ...form, mode: e.target.value as RdpMode })}>
+          {(Object.keys(MODE_LABELS) as RdpMode[]).map((value) => (
+            <option key={value} value={value}>
+              {t(MODE_LABELS[value])}
+            </option>
+          ))}
+        </select>
+      </label>
       <label className="field">
         {t("rdp.form.performance")}
         <select
