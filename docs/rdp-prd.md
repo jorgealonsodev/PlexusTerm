@@ -28,7 +28,7 @@ PlexusTerm users manage SSH, Telnet, Serial and Mosh hosts in one library, but W
 
 ## 4. Non-goals (first release)
 
-- VNC (separate PRD).
+- VNC: see [vnc-prd.md](vnc-prd.md), which reuses this PRD's transport, rendering, capture and credentials.
 - Embedded RD Gateway, RemoteApp, smart cards, USB, printer or drive redirection. Gateway fields are passed to the native client only (§13 Q1).
 - An RDP desktop and a terminal in split panes of the same tab. A tab has one target today (`src/features/tabs/tabs.ts:66-70`), and per-pane targets are a separate project.
 - Multi-monitor spanning in embedded mode (the native client covers it).
