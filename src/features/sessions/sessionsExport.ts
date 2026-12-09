@@ -46,9 +46,13 @@ const identities = (sessions: LibrarySession[]) => {
 export function planLibraryImport(library: SessionLibrary, json: string, newId: () => string): ImportPlan {
   const parsed = parseLibrary(json);
   if (!parsed.ok) throw new Error(parsed.error);
-  // Sessions of kinds this version does not know cannot be imported: they are counted by kind.
+  // Sessions of kinds this version does not know cannot be imported: they are counted by kind, quoted
+  // so a kind never collides with a skip reason ("invalid") or a prototype key ("__proto__").
   const skipped: Record<string, number> = {};
-  for (const { kind } of parsed.library.opaqueSessions ?? []) skipped[kind] = (skipped[kind] ?? 0) + 1;
+  for (const { kind } of parsed.library.opaqueSessions ?? []) {
+    const key = JSON.stringify(kind);
+    skipped[key] = (Object.prototype.hasOwnProperty.call(skipped, key) ? skipped[key] : 0) + 1;
+  }
   // A file may come from someone else: it never turns agent forwarding on; the user ticks it here.
   const placed = parsed.library.sessions.map((s) => {
     const { forwardAgent: _agent, ...rest } = s as LibrarySession & { forwardAgent?: boolean };

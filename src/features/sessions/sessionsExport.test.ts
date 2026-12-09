@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { emptyLibrary, parseLibrary, type LibrarySession, type SessionLibrary } from "./library";
+import { skippedLabel } from "./iniImport";
 import { exportLibrary, planLibraryImport } from "./sessionsExport";
 
 const sessions: LibrarySession[] = [
@@ -97,7 +98,32 @@ describe("session export: sessions of a kind this version does not know (R3a)", 
   it("imports the known sessions and reports the others as skipped, by kind", () => {
     const plan = planLibraryImport(emptyLibrary, withVnc, counter());
     expect(plan.toAdd.map((s) => s.name)).toEqual(["bastion", "app", "switch", "router", "fish", "app (mosh)"]);
-    expect(plan.skipped).toEqual({ vnc: 1 });
+    expect(plan.skipped).toEqual({ '"vnc"': 1 });
     expect(plan.duplicates).toBe(0);
+  });
+});
+
+describe("session export: skipped unknown kinds never collide (R3a)", () => {
+  const entry = (kind: string, id: string) => ({ kind, id, name: id, folder: "" });
+  const file = (...entries: object[]) => JSON.stringify({ version: 1, folders: [], sessions: [...sessions, ...entries] });
+
+  it("counts kinds named like prototype keys as kinds", () => {
+    const plan = planLibraryImport(emptyLibrary, file(entry("constructor", "c"), entry("__proto__", "p"), entry("__proto__", "p2")), counter());
+    expect(Object.entries(plan.skipped)).toEqual([
+      ['"constructor"', 1],
+      ['"__proto__"', 2],
+    ]);
+    expect(Object.getPrototypeOf(plan.skipped)).toBe(Object.prototype);
+  });
+
+  it("counts kinds named like a skip reason apart from that reason", () => {
+    const broken = { kind: "mosh", id: "m2", name: "lost", folder: "", sshSessionId: "nowhere" };
+    const plan = planLibraryImport(emptyLibrary, file(entry("invalid", "i"), entry("jump", "j"), broken), counter());
+    expect(plan.skipped).toEqual({ '"invalid"': 1, '"jump"': 1, invalid: 1 });
+  });
+
+  it("labels them by their kind", () => {
+    const plan = planLibraryImport(emptyLibrary, file(entry("vnc", "v")), counter());
+    expect(Object.keys(plan.skipped).map(skippedLabel)).toEqual(['"vnc" sessions']);
   });
 });

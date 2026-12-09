@@ -298,9 +298,18 @@ export function libraryReducer(lib: SessionLibrary, action: LibraryAction): Sess
     case "deleteFolder": {
       const path = normalizeFolder(action.path);
       if (!path) return lib;
+      // Hidden sessions (kinds this version does not know, R3a) are never deleted, and the folders
+      // holding them stay, so they never point to a missing folder.
+      const held = new Set(
+        (lib.opaqueSessions ?? [])
+          .map((s) => normalizeFolder(s.folder))
+          .filter((f) => isInside(f, path))
+          .flatMap(withAncestors),
+      );
+      const kept = lib.folders.filter((f) => !isInside(f, path) || held.has(f));
       return {
         ...lib,
-        folders: lib.folders.filter((f) => !isInside(f, path)),
+        folders: [...held].reduce(addFolders, kept),
         sessions: removeSessions(lib.sessions, (s) => isInside(s.folder, path)),
       };
     }

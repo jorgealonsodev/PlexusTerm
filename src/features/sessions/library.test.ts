@@ -470,3 +470,92 @@ describe("sessions of a kind this version does not know (R3a)", () => {
     expect(parseLibrary(file([vnc, "not a session"])).ok).toBe(false);
   });
 });
+
+describe("sessions of a kind this version does not know: edits and round trips (R3a)", () => {
+  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab/Sub", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
+  const load = (sessions: unknown[], folders: string[]) => {
+    const parsed = parseLibrary(JSON.stringify({ version: 1, folders, sessions }));
+    if (!parsed.ok) throw new Error(parsed.error);
+    return parsed.library;
+  };
+  const opaqueOf = (lib: SessionLibrary) => JSON.parse(serializeLibrary(lib)).sessions.filter((s: { kind: string }) => s.kind === "vnc");
+
+  it("writes the same text again after save, load and save, even when the unknown entry came first", () => {
+    const first = serializeLibrary(load([vnc, session()], ["Lab", "Lab/Sub"]));
+    const parsed = parseLibrary(first);
+    expect(parsed.ok && serializeLibrary(parsed.library)).toBe(first);
+  });
+
+  it("never shares the loaded entry with a later load", () => {
+    const text = JSON.stringify({ version: 1, folders: [], sessions: [vnc] });
+    const one = parseLibrary(text);
+    if (!one.ok) throw new Error(one.error);
+    (one.library.opaqueSessions![0].extra as { nested: unknown[] }).nested.push("changed");
+    one.library.opaqueSessions![0].name = "changed";
+    const two = parseLibrary(text);
+    expect(two.ok && two.library.opaqueSessions).toEqual([vnc]);
+  });
+
+  it("keeps it unchanged when a known session is moved to another folder", () => {
+    let lib = load([session({ folder: "Lab/Sub" }), vnc], ["Lab", "Lab/Sub", "Other"]);
+    lib = libraryReducer(lib, { type: "saveSession", session: { ...lib.sessions[0], folder: "Other" } });
+    expect(lib.sessions[0].folder).toBe("Other");
+    expect(opaqueOf(lib)).toEqual([vnc]);
+  });
+
+  it("keeps it unchanged through an import (saveSessions)", () => {
+    let lib = load([vnc], ["Lab", "Lab/Sub"]);
+    lib = libraryReducer(lib, { type: "saveSessions", sessions: [session({ id: "i1", folder: "Imported/Lab/Sub" })] });
+    expect(lib.sessions.map((s) => s.folder)).toEqual(["Imported/Lab/Sub"]);
+    expect(opaqueOf(lib)).toEqual([vnc]);
+  });
+
+  it("deleting a folder deletes its known sessions and keeps the hidden ones with their folders", () => {
+    let lib = load([session({ folder: "Lab/Sub" }), session({ id: "s2", folder: "Lab/Other" }), session({ id: "s3", folder: "Keep" }), vnc], ["Lab", "Lab/Sub", "Lab/Other", "Keep"]);
+    lib = libraryReducer(lib, { type: "deleteFolder", path: "Lab" });
+    expect(lib.sessions.map((s) => s.id)).toEqual(["s3"]);
+    expect(opaqueOf(lib)).toEqual([vnc]);
+    expect(lib.folders).toEqual(["Lab", "Lab/Sub", "Keep"]);
+  });
+
+  it("deleting a folder without hidden sessions works as before", () => {
+    let lib = load([session({ folder: "Lab/Sub" }), { ...vnc, folder: "Elsewhere" }], ["Lab", "Lab/Sub", "Elsewhere"]);
+    lib = libraryReducer(lib, { type: "deleteFolder", path: "Lab" });
+    expect(lib.sessions).toEqual([]);
+    expect(lib.folders).toEqual(["Elsewhere"]);
+  });
+
+  it("refuses every malformed entry with the invalid-sessions error", () => {
+    const corpus: unknown[] = [
+      null,
+      7,
+      "session",
+      [],
+      { id: "x" },
+      { ...session(), kind: undefined, port: "22" },
+      { ...session(), kind: "ssh", auth: { method: "magic" } },
+      { ...session(), kind: "ssh", auth: { method: "passwordCommand", command: " " } },
+      { ...session(), kind: "ssh", jumpIds: [1] },
+      { ...session(), kind: "ssh", username: 3 },
+      { kind: "serial", id: "x", name: "r", folder: "", path: "/dev/ttyS0", baud: 0, dataBits: 8, parity: "none", stopBits: 1, flow: "none" },
+      { kind: "serial", id: "x", name: "r", folder: "", path: "/dev/ttyS0", baud: 9600, dataBits: 9, parity: "none", stopBits: 1, flow: "none" },
+      { kind: "telnet", id: "x", name: "t", folder: "", host: "h", port: 70000 },
+      { kind: "telnet", id: "x", name: "t", folder: "", port: 23 },
+      { kind: "mosh", id: "x", name: "m", folder: "" },
+      { kind: "mosh", id: "x", name: "m", folder: "", sshSessionId: "a", serverCommand: 1 },
+      { kind: "local", id: "x", name: "l", folder: "", args: ["a", 1] },
+      { kind: "local", id: "x", name: "l", folder: 3 },
+      { kind: 7, id: "x", name: "n", folder: "" },
+      { kind: null, id: "x", name: "n", folder: "" },
+      { kind: true, id: "x", name: "n", folder: "" },
+      { kind: "vnc", name: "n", folder: "" },
+      { kind: "vnc", id: 1, name: "n", folder: "" },
+      { kind: "vnc", id: "x", folder: "" },
+      { kind: "vnc", id: "x", name: "n" },
+    ];
+    for (const entry of corpus) {
+      const file = JSON.stringify({ version: 1, folders: [], sessions: [session(), entry] });
+      expect(parseLibrary(file), JSON.stringify(entry)).toEqual({ ok: false, error: "sessions file has invalid sessions" });
+    }
+  });
+});

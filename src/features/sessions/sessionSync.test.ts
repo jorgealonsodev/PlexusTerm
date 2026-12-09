@@ -303,3 +303,121 @@ describe("sessions of a kind this version does not know (R3a)", () => {
     expect(parseSyncDoc(newerDoc(500, { ...vnc, id: "other" }))).toBeNull();
   });
 });
+
+describe("sessions of a kind this version does not know: sync regressions (R3a)", () => {
+  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900 };
+  const doc = (sessions: Record<string, unknown>, folders: Record<string, unknown> = { Lab: { at: 500 } }) =>
+    JSON.stringify({ format: "plexusterm-sessions", version: 1, sessions, folders });
+  const reload = (library: SessionLibrary): SessionLibrary => {
+    const parsed = parseLibrary(serializeLibrary(library));
+    if (!parsed.ok) throw new Error(parsed.error);
+    return parsed.library;
+  };
+  const shared = (file: { text: string | null }) => JSON.parse(file.text!);
+
+  it("leaves the shared file's text unchanged by repeated syncs with saves and loads between", () => {
+    const file = { text: doc({ n1: { at: 500, session: ssh("n1", "newer", "Lab") }, v1: { at: 500, session: vnc } }) as string | null };
+    const old = new Computer(lib([ssh("o1", "older")]));
+    old.sync(file, 1000);
+    const settled = file.text;
+    for (const at of [2000, 3000, 4000]) {
+      old.library = reload(old.library);
+      old.sync(file, at);
+      expect(file.text).toBe(settled);
+    }
+    expect(old.library.opaqueSessions).toEqual([vnc]);
+  });
+
+  it("keeps both a newer computer's edit of it and this computer's own edit made meanwhile", () => {
+    const file = { text: doc({ v1: { at: 500, session: vnc } }) as string | null };
+    const old = new Computer(lib([ssh("o1", "older")]));
+    old.sync(file, 1000);
+    const edited = { ...vnc, name: "desk 2" };
+    const next = shared(file);
+    next.sessions.v1 = { at: 4000, session: edited };
+    file.text = JSON.stringify(next);
+    old.edit({ type: "saveSession", session: ssh("o1", "older renamed") }, 4500);
+    old.sync(file, 5000);
+    expect(old.library.opaqueSessions).toEqual([edited]);
+    expect(names(old.library)).toEqual(["older renamed"]);
+    expect(shared(file).sessions.v1).toEqual({ at: 4000, session: edited });
+    expect(shared(file).sessions.o1).toMatchObject({ at: 4500, session: { name: "older renamed" } });
+  });
+
+  it("drops it when the newer computer deletes it, and it stays deleted", () => {
+    const file = { text: doc({ v1: { at: 500, session: vnc } }) as string | null };
+    const old = new Computer(lib([ssh("o1", "older")]));
+    old.sync(file, 1000);
+    const next = shared(file);
+    next.sessions.v1 = { at: 2000 };
+    file.text = JSON.stringify(next);
+    for (const at of [3000, 4000, 5000]) {
+      old.library = reload(old.library);
+      old.sync(file, at);
+      expect(old.library.opaqueSessions ?? []).toEqual([]);
+      expect(shared(file).sessions.v1).toEqual({ at: 2000 });
+    }
+    expect(JSON.parse(serializeLibrary(old.library)).sessions.map((s: { id: string }) => s.id)).toEqual(["o1"]);
+  });
+
+  it("on a first sync, keeps only the shared id of a hidden session this computer has under another id", () => {
+    const local = reload({ ...emptyLibrary, folders: ["Lab"], opaqueSessions: [{ ...vnc, id: "local-v" }] });
+    const remote = parseSyncDoc(doc({ v1: { at: 500, session: vnc } }))!;
+    const noted = noteLocal(local, emptySyncState, 0);
+    const merged = mergeSync(local, noted, remote, 1000);
+    expect(merged.library.opaqueSessions).toEqual([vnc]);
+    expect(Object.keys(merged.state.sessions)).toEqual(["v1"]);
+  });
+
+  it("a folder deleted on the older computer: known sessions in it go everywhere, hidden ones and their folder stay", () => {
+    const file = {
+      text: doc({ n1: { at: 500, session: ssh("n1", "newer", "Lab") }, v1: { at: 500, session: vnc } }) as string | null,
+    };
+    const old = new Computer();
+    const newer = new Computer();
+    old.sync(file, 1000);
+    newer.sync(file, 1100);
+    old.edit({ type: "deleteFolder", path: "Lab" }, 2000);
+    expect(old.library.folders).toEqual(["Lab"]);
+    old.sync(file, 2100);
+    newer.sync(file, 2200);
+    old.sync(file, 2300);
+    for (const c of [old, newer]) {
+      expect(names(c.library)).toEqual([]);
+      expect(c.library.folders).toEqual(["Lab"]);
+    }
+    expect(old.library.opaqueSessions).toEqual([vnc]);
+    expect(newer.library.opaqueSessions).toEqual([vnc]);
+    expect(shared(file).sessions.n1).toEqual({ at: 2000 });
+    expect(shared(file).sessions.v1).toEqual({ at: 500, session: vnc });
+    expect(shared(file).folders.Lab).toEqual({ at: 500 });
+  });
+
+  it("shows the folder of a hidden session even when only it is in that folder", () => {
+    const file = { text: doc({ v1: { at: 500, session: { ...vnc, folder: "A/B" } } }, {}) as string | null };
+    const old = new Computer();
+    old.sync(file, 1000);
+    expect(old.library.folders).toEqual(["A", "A/B"]);
+  });
+
+  it("refuses a shared file with any malformed entry", () => {
+    const corpus: unknown[] = [
+      { id: "x", kind: "ssh" },
+      { ...ssh("x", "web"), port: "22" },
+      { ...ssh("x", "web"), auth: { method: "magic" } },
+      { kind: "telnet", id: "x", name: "t", folder: "", host: "h", port: 0 },
+      { kind: "serial", id: "x", name: "r", folder: "", path: "/dev/ttyS0", baud: 9600, dataBits: 8, parity: "?", stopBits: 1, flow: "none" },
+      { kind: "mosh", id: "x", name: "m", folder: "" },
+      { kind: "local", id: "x", name: "l", folder: "", cwd: 1 },
+      { kind: 7, id: "x", name: "n", folder: "" },
+      { kind: null, id: "x", name: "n", folder: "" },
+      { kind: "vnc", name: "n", folder: "" },
+      { kind: "vnc", id: "x", name: 1, folder: "" },
+      "x",
+      7,
+    ];
+    for (const entry of corpus) {
+      expect(parseSyncDoc(doc({ x: { at: 1, session: entry } })), JSON.stringify(entry)).toBeNull();
+    }
+  });
+});

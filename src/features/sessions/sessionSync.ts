@@ -251,8 +251,8 @@ export function mergeSync(
     }
   }
   // A session's folder (and the folders above it) shows even if another computer deleted it.
-  for (const session of merged) {
-    for (const folder of withAncestors(session.folder)) if (!kept.includes(folder)) kept.push(folder);
+  for (const session of [...merged, ...opaque]) {
+    for (const folder of withAncestors(normalizeFolder(session.folder))) if (!kept.includes(folder)) kept.push(folder);
   }
   return {
     library: { ...emptyLibrary, folders: kept, sessions: merged, ...(opaque.length ? { opaqueSessions: opaque } : {}) },
