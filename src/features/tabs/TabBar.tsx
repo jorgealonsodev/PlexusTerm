@@ -9,6 +9,7 @@ import { mostUrgent, type AgentState } from "../devmode/agentState";
 import { clampTabColumnWidth, TAB_COLUMN_MAX_WIDTH, TAB_COLUMN_MIN_WIDTH } from "../settings/settings";
 import { DRAG_THRESHOLD } from "../drop/pathDrag";
 import { tabTitle, type Tab } from "./tabs";
+import { isRemoteDesktop } from "../rdp/rdpTarget";
 import { groupRuns, sameGroup, type TabGroup } from "./tabGroups";
 
 /** A terminal of a DEV tab that hides some, as the column lists it; `shown`: the one on screen. */
@@ -118,10 +119,10 @@ function rowTitle(title: string, cli: string | null, hasFolder: boolean): string
   return hasFolder ? null : cliName(cli);
 }
 
-/** The host a tab connects to, or null for local and serial terminals. */
+/** The host a tab connects to (a remote desktop's too), or null for local and serial terminals. */
 function hostOf(tab: Tab): string | null {
   const t = tab.target;
-  if (t.type === "ssh" || t.type === "telnet") return t.host;
+  if (t.type === "ssh" || t.type === "telnet" || t.type === "rdp") return t.host;
   if (t.type === "mosh") return t.ssh.host;
   return null;
 }
@@ -396,6 +397,9 @@ export function TabBar(props: TabBarProps) {
     const host = hostOf(tab);
     // A tab watching another PlexusTerm's share cannot be shared: it is left by closing it.
     const watching = tab.target.type === "shared";
+    // A remote desktop is not a terminal: it is never shared, nor moved yet (R5a).
+    const desktop = isRemoteDesktop(tab.target);
+    const notForDesktops = desktop ? { disabled: true, title: t("rdp.terminalOnly") } : {};
     // By purpose, the most used first, parted by lines: the tab itself, how it is grouped, where it
     // leads, and closing.
     const groups: (ContextMenuItem | false | "" | null | undefined)[][] = [
@@ -407,6 +411,7 @@ export function TabBar(props: TabBarProps) {
             onSelect: () => props.onMoveToWindow!(key),
             // A shared tab stays where its share runs.
             disabled: props.shared?.has(key) ?? false,
+            ...notForDesktops,
           },
       ],
       [
@@ -427,6 +432,7 @@ export function TabBar(props: TabBarProps) {
           props.onShare && {
             label: props.shared?.has(key) ? t("share.menu.sharing") : t("share.menu.share"),
             onSelect: () => props.onShare!(key),
+            ...notForDesktops,
           },
       ],
       [

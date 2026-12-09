@@ -1,6 +1,14 @@
 import { useSyncExternalStore } from "react";
 import { catalogs, type AppKey } from "./catalogs";
-import type { CatalogTree, PluralForms, Vars } from "./types";
+import { rdp } from "./en/rdp";
+import type { CatalogTree, KeyOf, PluralForms, Vars } from "./types";
+
+/**
+ * Namespaces still in English only: every language shows the English text until its translation
+ * ships, then the namespace moves into each language's catalogue (`rdp`: RDP slice 3).
+ */
+const englishOnly = { rdp };
+type MessageKey = AppKey | KeyOf<typeof englishOnly>;
 
 export type LocaleCode = "en" | "es" | "de" | "fr" | "ja" | "pt-BR" | "zh-CN" | "ko" | "ar" | "hi";
 
@@ -71,7 +79,10 @@ export function createTranslator(trees: Record<string, CatalogTree>) {
   };
 }
 
-const translate = createTranslator(catalogs as unknown as Record<string, CatalogTree>);
+const translate = createTranslator({
+  ...(catalogs as unknown as Record<string, CatalogTree>),
+  en: { ...englishOnly, ...(catalogs.en as CatalogTree) },
+});
 
 let current: LocaleCode = "en";
 const listeners = new Set<() => void>();
@@ -96,7 +107,7 @@ const subscribe = (listener: () => void) => {
 };
 
 /** The text of `key` in the current language. Components use `useT()` so they re-render on a change. */
-export const t = (key: AppKey, vars?: Vars) => translate(current, key, vars);
+export const t = (key: MessageKey, vars?: Vars) => translate(current, key, vars);
 
 /** `t` for components: re-renders them when the language changes. */
 export function useT() {

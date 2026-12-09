@@ -25,7 +25,7 @@ export const MAX_COMMAND_LENGTH = 1000;
 
 const DAY = 24 * 60 * 60 * 1000;
 
-/** The history a session's commands go to: `user@host:port`, `telnet:host:port`, `serial:path` or `local`. */
+/** The history a session's commands go to: `user@host:port`, `telnet:host:port`, `serial:path`, `local`, or `rdp:host:port` (never recorded). */
 export function hostKeyOf(target: SessionTarget): string {
   switch (target.type) {
     case "local":
@@ -41,6 +41,9 @@ export function hostKeyOf(target: SessionTarget): string {
     case "shared":
       // A shared pane records nothing; the key only names it.
       return `shared:${target.relayHost}`;
+    case "rdp":
+      // A remote desktop records nothing either: it has no command line.
+      return `rdp:${target.host}:${target.port}`;
   }
 }
 

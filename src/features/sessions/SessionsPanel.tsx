@@ -1,4 +1,4 @@
-import { Download, Folder, FolderOpen, FolderPlus, Globe, KeyRound, Plus, SquareTerminal, Upload, Usb, Waypoints } from "lucide-react";
+import { Download, Folder, FolderOpen, FolderPlus, Globe, KeyRound, Monitor, Plus, SquareTerminal, Upload, Usb, Waypoints } from "lucide-react";
 import { ToolButton } from "../files/ToolButton";
 import { startPointerDrag } from "../drop/pathDrag";
 import { loadFoldedSessionFolders, saveFoldedSessionFolders } from "../sidebar/uiMemory";
@@ -9,6 +9,7 @@ import {
   buildTree,
   isLocalSession,
   isMoshSession,
+  isRdpSession,
   isSerialSession,
   isSshSession,
   sshCommandOf,
@@ -26,6 +27,7 @@ import type { LibraryStatus } from "./useSessionLibrary";
 import { t, useT } from "../../i18n/i18n";
 import { HelpTip } from "../sidebar/HelpTip";
 import { writeText } from "../terminal/clipboard";
+import { rdpAddress } from "./types";
 
 interface SessionsPanelProps {
   library: SessionLibrary;
@@ -62,6 +64,8 @@ function sessionsUnder(node: TreeNode): LibrarySession[] {
 
 /** Tooltip of a session row: where it connects. */
 function sessionTooltip(session: LibrarySession, library: SessionLibrary): string {
+  // Before SSH, which every session with a host would otherwise be taken for.
+  if (isRdpSession(session)) return `rdp ${rdpAddress(session, true)}`;
   if (isSerialSession(session)) return `${session.path} @ ${session.baud}`;
   if (isTelnetSession(session)) return `telnet ${session.host}:${session.port}`;
   if (isLocalSession(session)) {
@@ -75,9 +79,15 @@ function sessionTooltip(session: LibrarySession, library: SessionLibrary): strin
   return `${session.username}@${session.host}:${session.port}`;
 }
 
-const KIND_ICONS = { ssh: KeyRound, serial: Usb, telnet: Globe, mosh: Waypoints, local: SquareTerminal } as const;
+const KIND_ICONS = { ssh: KeyRound, serial: Usb, telnet: Globe, mosh: Waypoints, local: SquareTerminal, rdp: Monitor } as const;
 
-/** The session's type as an icon coloured by type (SSH, serial, Telnet, Mosh or local). */
+/**
+ * Whether the edit dialog can edit the session. RDP sessions have no form yet (RDP slice 3): edited as
+ * SSH, they would be saved back as SSH sessions.
+ */
+const canEdit = (session: LibrarySession) => !isRdpSession(session);
+
+/** The session's type as an icon coloured by type (SSH, serial, Telnet, Mosh, local or remote desktop). */
 function SessionIcon({ session }: { session: LibrarySession }) {
   const kind = session.kind ?? "ssh";
   const Icon = KIND_ICONS[kind];
@@ -129,7 +139,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
       return [
         connect,
         ...copy,
-        { label: t("sessions.menu.edit"), onSelect: () => props.onEdit(session) },
+        ...(canEdit(session) ? [{ label: t("sessions.menu.edit"), onSelect: () => props.onEdit(session) }] : []),
         { label: t("sessions.menu.duplicate"), onSelect: () => props.onDuplicate(session) },
         { separator: true },
         { label: t("common.delete"), onSelect: () => props.onDelete(session), danger: true },
@@ -282,7 +292,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
           <span className="tree-row__label" dir="auto">{session.name}</span>
           {editable && (
             <span className="tree-row__actions">
-              <button title={t("common.edit")} onClick={() => props.onEdit(session)}>✎</button>
+              {canEdit(session) && <button title={t("common.edit")} onClick={() => props.onEdit(session)}>✎</button>}
               <button title={t("common.delete")} onClick={() => props.onDelete(session)}>🗑</button>
             </span>
           )}

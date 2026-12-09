@@ -114,7 +114,57 @@ export interface SharedTarget {
   relayHost: string;
 }
 
-export type SessionTarget = LocalTarget | SshTarget | SerialTarget | TelnetTarget | MoshTarget | SharedTarget;
+/** How an RDP session opens: in a PlexusTerm tab, or in the system's RDP client. */
+export const RDP_MODES = ["embedded", "native"] as const;
+export type RdpMode = (typeof RDP_MODES)[number];
+
+/** The connection profile the remote desktop tunes its graphics for; "auto" measures the link. */
+export const RDP_PERFORMANCE = ["auto", "lan", "broadband", "low"] as const;
+export type RdpPerformance = (typeof RDP_PERFORMANCE)[number];
+
+/** A fixed size of the remote desktop, in pixels. */
+export interface RdpSize {
+  width: number;
+  height: number;
+}
+
+/** "fit": the remote desktop follows the pane's size. */
+export type RdpResolution = "fit" | RdpSize;
+
+/**
+ * A remote desktop (RDP, R1). Never holds a password: it is typed at connect time or read by the
+ * backend from the keyring.
+ */
+export interface RdpTarget {
+  type: "rdp";
+  host: string;
+  port: number;
+  username?: string;
+  domain?: string;
+  /** Connects to the server's console (admin) session. */
+  adminSession: boolean;
+  resolution: RdpResolution;
+  /** Remote scale in percent: 100, 125, 150, 175 or 200. */
+  scale: number;
+  mode: RdpMode;
+  performance: RdpPerformance;
+  /** Shares the clipboard with the remote desktop. */
+  clipboard: boolean;
+  audio: boolean;
+  /** Allows TLS without Network Level Authentication (the password is typed on the remote login screen). */
+  allowNonNla: boolean;
+  /** RD Gateway, passed to the native client only. */
+  gateway?: string;
+  gatewayUser?: string;
+}
+
+export type SessionTarget = LocalTarget | SshTarget | SerialTarget | TelnetTarget | MoshTarget | SharedTarget | RdpTarget;
+
+/** `[DOMAIN\]user@host[:port]` of an RDP target; the port only when asked for or not 3389. */
+export function rdpAddress(target: Pick<RdpTarget, "host" | "port" | "username" | "domain">, withPort = false): string {
+  const user = target.username ? `${target.domain ? `${target.domain}\\` : ""}${target.username}@` : "";
+  return `${user}${target.host}${withPort || target.port !== 3389 ? `:${target.port}` : ""}`;
+}
 
 /** The SSH login of a target: its own for SSH, the one that starts the server for Mosh. */
 export function sshLoginOf(target: SessionTarget): SshTarget | null {
@@ -137,5 +187,7 @@ export function targetTitle(target: SessionTarget): string {
       return `${target.username}@${target.host}${target.port === 22 ? "" : `:${target.port}`}`;
     case "shared":
       return t("share.view.tabTitle", { host: target.relayHost });
+    case "rdp":
+      return `rdp ${rdpAddress(target)}`;
   }
 }

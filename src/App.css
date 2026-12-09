@@ -1254,6 +1254,31 @@ textarea::placeholder {
   color: var(--text);
 }
 
+.tree-row__icon--rdp {
+  color: var(--syntax-keyword);
+}
+
+.rdp-pane {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 100%;
+  color: var(--muted);
+  text-align: center;
+}
+
+.rdp-pane[hidden] {
+  display: none;
+}
+
+.rdp-pane__address {
+  margin: 0;
+  color: var(--text);
+  font-weight: 600;
+}
+
 .tree-row__label {
   flex: 1;
   overflow: hidden;

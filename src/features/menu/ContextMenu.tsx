@@ -4,12 +4,13 @@ export type ContextMenuItem =
   /**
    * `swatch`: a colour shown before the label. `keepOpen`: choosing it does not close the menu's
    * owner (it shows something in the menu's place, such as a dialog). `shortcut`: the keys that do
-   * the same, shown at the right.
+   * the same, shown at the right. `title`: a tooltip (e.g. why the item is disabled).
    */
   | {
       label: string;
       onSelect: () => void;
       disabled?: boolean;
+      title?: string;
       danger?: boolean;
       swatch?: string;
       keepOpen?: boolean;
@@ -82,6 +83,7 @@ export function ContextMenu({ x, y, items, onClose, keepFocus = false, children 
             role="menuitem"
             className={`context-menu__item${item.danger ? " context-menu__item--danger" : ""}`}
             disabled={item.disabled}
+            title={item.title}
             // Named by its label; its keys are announced apart.
             aria-label={item.shortcut ? item.label : undefined}
             aria-keyshortcuts={item.shortcut}

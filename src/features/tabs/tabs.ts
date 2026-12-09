@@ -1,5 +1,6 @@
 import type { PathOrigin } from "../drop/pathDrag";
 import { targetTitle, type SessionTarget } from "../sessions/types";
+import { isRemoteDesktop } from "../rdp/rdpTarget";
 import type { ViewerPosition } from "../settings/settings";
 import {
   closePane,
@@ -87,8 +88,9 @@ export interface Tab {
   zoomedPane?: string;
 }
 
-/** A pane that runs a terminal (not an AI chat or a file viewer). */
-export const isTerminalPane = (tab: Tab, paneId: string) => !tab.chats[paneId] && !tab.viewers?.[paneId];
+/** A pane that runs a terminal (not an AI chat, a file viewer or a remote desktop). */
+export const isTerminalPane = (tab: Tab, paneId: string) =>
+  !isRemoteDesktop(tab.target) && !tab.chats[paneId] && !tab.viewers?.[paneId];
 
 /** The terminal of a pane: itself, or the terminal an AI chat or a file viewer belongs to. */
 export const terminalOf = (tab: Tab, paneId: string) =>
@@ -97,14 +99,19 @@ export const terminalOf = (tab: Tab, paneId: string) =>
 /** The terminal of the focused pane. */
 export const terminalPaneOf = (tab: Tab) => terminalOf(tab, tab.focusedPane);
 
-/** What opening the AI chat does in a tab: open one, focus one, go back to the terminal, or nothing (full tab). */
+/**
+ * What opening the AI chat does in a tab: open one, focus one, go back to the terminal, or nothing
+ * (full tab, or a remote desktop, which has no terminal to talk about).
+ */
 export type ChatAction =
   | { kind: "open"; terminalPaneId: string }
   | { kind: "focus"; paneId: string }
   | { kind: "terminal"; paneId: string }
-  | { kind: "full" };
+  | { kind: "full" }
+  | { kind: "unavailable" };
 
 export function chatAction(tab: Tab): ChatAction {
+  if (isRemoteDesktop(tab.target)) return { kind: "unavailable" };
   // From a file viewer, the chat is its terminal's.
   const focused = tab.viewers?.[tab.focusedPane]?.terminalPaneId ?? tab.focusedPane;
   const link = tab.chats[focused];
@@ -229,7 +236,8 @@ function openLinked(
   tabs = false,
 ): TabsState {
   const tab = state.tabs.find((t) => t.key === key);
-  if (!tab) return state;
+  // A remote desktop has no terminal to view files or recordings next to.
+  if (!tab || isRemoteDesktop(tab.target)) return state;
   const terminalPaneId = terminalPaneOf(tab);
   const viewers = tab.viewers ?? {};
   const existing = Object.keys(viewers).find(
@@ -453,6 +461,8 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       };
     }
     case "split": {
+      // A remote desktop tab has exactly one pane (R5).
+      if (state.tabs.some((t) => t.key === action.key && isRemoteDesktop(t.target))) return state;
       const pane = `pane-${state.nextPaneSeq}`;
       const next = updateTab(state, action.key, (tab) => {
         const layout = splitPane(tab.layout, tab.focusedPane, action.direction, pane);
@@ -464,7 +474,7 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       const tab = state.tabs.find((t) => t.key === action.key);
       if (!tab) return state;
       const next = chatAction(tab);
-      if (next.kind === "full") return state;
+      if (next.kind === "full" || next.kind === "unavailable") return state;
       if (next.kind !== "open") return tabsReducer(state, { type: "focusPane", key: tab.key, paneId: next.paneId });
       const pane = `pane-${state.nextPaneSeq}`;
       const layout = splitPane(tab.layout, next.terminalPaneId, "column", pane);

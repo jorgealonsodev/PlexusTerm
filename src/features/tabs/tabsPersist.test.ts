@@ -257,7 +257,7 @@ describe("tabs.json", () => {
       JSON.stringify({
         version: 1,
         active: 0,
-        tabs: [{ source: { target: { type: "rdp", host: "x" } }, layout: { kind: "pane", id: "p" }, focused: "p", panes: {} }],
+        tabs: [{ source: { target: { type: "vnc", host: "x" } }, layout: { kind: "pane", id: "p" }, focused: "p", panes: {} }],
       }),
     ],
   ])("restores nothing from %s", (_name, json) => {

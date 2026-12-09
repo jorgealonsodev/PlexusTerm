@@ -1,7 +1,8 @@
 import { t } from "../../i18n/i18n";
 import { isProxyCommand, isTmuxSessionName } from "../ssh/quickConnect";
+import { isRdpFields, rdpFields, windowRdpScale, type RdpFields } from "../rdp/rdpTarget";
 import { MAX_COMMAND_LENGTH } from "./passwordCommand";
-import type { LocalTarget, SerialSettings, SerialTarget, SshTarget, TelnetTarget } from "./types";
+import type { LocalTarget, RdpTarget, SerialSettings, SerialTarget, SshTarget, TelnetTarget } from "./types";
 
 /**
  * Saved auth never contains secrets: passwords are asked at connect time, or printed at connect
@@ -84,18 +85,37 @@ export interface SavedLocalSession {
   cwd?: string;
 }
 
+/**
+ * A saved remote desktop (R1): its connection settings, never a password (a saved one is in the
+ * keyring under the session's id). Absent `scale` follows the window's pixel ratio.
+ */
+export interface SavedRdpSession extends RdpFields {
+  kind: "rdp";
+  id: string;
+  name: string;
+  /** Slash-separated folder path; "" is the root. */
+  folder: string;
+}
+
 /** Any entry of the session library. */
-export type LibrarySession = SavedSession | SavedSerialSession | SavedTelnetSession | SavedMoshSession | SavedLocalSession;
+export type LibrarySession =
+  | SavedSession
+  | SavedSerialSession
+  | SavedTelnetSession
+  | SavedMoshSession
+  | SavedLocalSession
+  | SavedRdpSession;
 
 export const isSerialSession = (s: LibrarySession): s is SavedSerialSession => s.kind === "serial";
 export const isTelnetSession = (s: LibrarySession): s is SavedTelnetSession => s.kind === "telnet";
 export const isMoshSession = (s: LibrarySession): s is SavedMoshSession => s.kind === "mosh";
 export const isLocalSession = (s: LibrarySession): s is SavedLocalSession => s.kind === "local";
+export const isRdpSession = (s: LibrarySession): s is SavedRdpSession => s.kind === "rdp";
 /** Sessions without `kind` were written before other kinds existed and are SSH. */
 export const isSshSession = (s: LibrarySession): s is SavedSession => s.kind === undefined || s.kind === "ssh";
 
 /** The kinds this version knows; a session of any other kind was saved by a newer version. */
-export const KNOWN_KINDS = ["ssh", "serial", "telnet", "mosh", "local"] as const;
+export const KNOWN_KINDS = ["ssh", "serial", "telnet", "mosh", "local", "rdp"] as const;
 
 /**
  * A session of a kind this version does not know (saved by a newer version, R3a). It is kept exactly
@@ -172,6 +192,8 @@ function sanitizeAuth(auth: SavedAuth): SavedAuth {
 /** Keeps only the saved shape of a session (no secrets, no stray fields), with its `kind`. */
 export function sanitizeSession(s: LibrarySession): LibrarySession {
   const base = { id: s.id, name: s.name, folder: normalizeFolder(s.folder) };
+  // Before the others: an RDP session has a host too, and would otherwise be read as SSH.
+  if (isRdpSession(s)) return { kind: "rdp", ...base, ...rdpFields(s) };
   if (isSerialSession(s)) {
     const { path, baud, dataBits, parity, stopBits, flow } = s;
     return { kind: "serial", ...base, path, baud, dataBits, parity, stopBits, flow };
@@ -400,6 +422,7 @@ function isLibrarySession(v: unknown): v is LibrarySession {
   if (s.kind === "telnet") return isSavedTelnetSession(s);
   if (s.kind === "mosh") return isSavedMoshSession(s);
   if (s.kind === "local") return isSavedLocalSession(s);
+  if (s.kind === "rdp") return isString(s.id) && isString(s.name) && isString(s.folder) && isRdpFields(s);
   if (s.kind !== undefined && s.kind !== "ssh") return false;
   return (
     isString(s.id) &&
@@ -484,15 +507,21 @@ export function buildTree(lib: SessionLibrary, filter: string): TreeNode[] {
 }
 
 /** Mosh sessions need their SSH login resolved first, so they have no direct target. */
-type DirectSession = SavedSession | SavedSerialSession | SavedTelnetSession | SavedLocalSession;
-type DirectTarget = SshTarget | SerialTarget | TelnetTarget | LocalTarget;
+type DirectSession = SavedSession | SavedSerialSession | SavedTelnetSession | SavedLocalSession | SavedRdpSession;
+type DirectTarget = SshTarget | SerialTarget | TelnetTarget | LocalTarget | RdpTarget;
 
 export function toTarget(saved: SavedSession, password?: string): SshTarget;
 export function toTarget(saved: SavedSerialSession): SerialTarget;
 export function toTarget(saved: SavedTelnetSession): TelnetTarget;
 export function toTarget(saved: SavedLocalSession): LocalTarget;
+export function toTarget(saved: SavedRdpSession): RdpTarget;
 export function toTarget(saved: DirectSession, password?: string): DirectTarget;
 export function toTarget(saved: DirectSession, password?: string): DirectTarget {
+  // Before the others: an RDP session has a host too, and would otherwise be read as SSH.
+  if (isRdpSession(saved)) {
+    const { kind: _kind, id: _id, name: _name, folder: _folder, scale, ...fields } = sanitizeSession(saved) as SavedRdpSession;
+    return { type: "rdp", ...fields, scale: scale ?? windowRdpScale() };
+  }
   if (isLocalSession(saved)) {
     const { program, args, cwd } = saved;
     return { type: "local", ...(program ? { program } : {}), ...(args?.length ? { args } : {}), ...(cwd ? { cwd } : {}) };

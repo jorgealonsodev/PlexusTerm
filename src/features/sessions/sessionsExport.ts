@@ -1,6 +1,7 @@
 import {
   isLocalSession,
   isMoshSession,
+  isRdpSession,
   isSerialSession,
   normalizeFolder,
   parseLibrary,
@@ -22,6 +23,10 @@ export const exportLibrary = (library: SessionLibrary): string => serializeLibra
 /** Two sessions that would connect the same way under the same folder and name are the same one. */
 function identity(session: LibrarySession, sshIdentity: (id: string) => string | undefined): string {
   const folder = normalizeFolder(session.folder);
+  // Before SSH, which every session with a host would otherwise be taken for.
+  if (isRdpSession(session)) {
+    return JSON.stringify(["rdp", folder, session.name, session.host, session.port, session.domain ?? "", session.username ?? ""]);
+  }
   if (isSerialSession(session)) return JSON.stringify(["serial", folder, session.name, session.path]);
   if (isLocalSession(session)) return JSON.stringify(["local", folder, session.name, session.program ?? "", session.cwd ?? ""]);
   if (isMoshSession(session)) return JSON.stringify(["mosh", folder, session.name, sshIdentity(session.sshSessionId) ?? ""]);
@@ -53,10 +58,12 @@ export function planLibraryImport(library: SessionLibrary, json: string, newId: 
     const key = JSON.stringify(kind);
     skipped[key] = (Object.prototype.hasOwnProperty.call(skipped, key) ? skipped[key] : 0) + 1;
   }
-  // A file may come from someone else: it never turns agent forwarding on; the user ticks it here.
+  // A file may come from someone else: it never turns agent forwarding on, nor lets a remote desktop
+  // log in without Network Level Authentication; the user ticks them here.
   const placed = parsed.library.sessions.map((s) => {
     const { forwardAgent: _agent, ...rest } = s as LibrarySession & { forwardAgent?: boolean };
-    return { ...rest, folder: normalizeFolder(`${IMPORT_ROOT}/${s.folder}`) } as LibrarySession;
+    const safe = isRdpSession(s) ? { allowNonNla: false } : {};
+    return { ...rest, ...safe, folder: normalizeFolder(`${IMPORT_ROOT}/${s.folder}`) } as LibrarySession;
   });
 
   const savedIdentity = identities(library.sessions);

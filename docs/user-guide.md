@@ -111,10 +111,20 @@ The icons at the top of the Sessions panel are, in order, **New session** (+), *
 Right-click a session for **Connect**, **Copy SSH command** (SSH sessions: `ssh -p <port> [-i <key>] user@host`, quoted for a shell, without jump hosts), **Edit…**, **Duplicate** (a copy named "<name> (copy)" next to it; a saved keyring password is not copied) and **Delete**. Right-click a folder for **New session here…**, **New folder here…**, **Connect all** (every session in it and its subfolders, each in its own tab) and **Delete folder**. While the sessions file cannot be read, the menus only offer connecting and copying the SSH command.
 The edit dialog has a **Session type** selector (SSH, Serial, Telnet, Mosh or Local terminal) that shows the matching fields. Serial sessions keep the device path and line settings and Telnet sessions the host and port; both open directly, without any password. Mosh sessions name the saved SSH session they log in with and an optional server command. Local terminal sessions keep a shell (the system default, a detected one or any program, as in [Terminal settings](#terminal-settings)), its arguments and a **Starting directory** (`~` is your home directory; empty starts there too), so a PowerShell, a WSL distribution or a project folder is one double-click away; their tabs are titled with the shell's name.
 
-Sessions are stored in `~/.config/dev.plexusterm.app/sessions.json` (written atomically, mode `0600`); each entry has a `kind` (`ssh`, `serial`, `telnet`, `mosh` or `local`), and entries written by earlier versions without it load as SSH sessions.
+Sessions are stored in `~/.config/dev.plexusterm.app/sessions.json` (written atomically, mode `0600`); each entry has a `kind` (`ssh`, `serial`, `telnet`, `mosh`, `local` or `rdp`), and entries written by earlier versions without it load as SSH sessions.
 The file never contains passwords or key passphrases (see [Saved passwords](#saved-passwords)).
 Versions before local terminal sessions cannot read a file that holds one, so they show the error below instead of the sessions.
 If the file cannot be read, the panel shows the error and disables editing so the file is never overwritten.
+
+### Remote desktop sessions (RDP)
+
+Remote desktop (RDP) sessions are on their way; this version already keeps them in the library. They come from a sessions file, an export or a sync made with a version that creates them.
+
+- The Sessions panel shows them with a monitor icon; hover one for its address (`rdp DOMAIN\user@host:port`). **Connect**, **Duplicate**, **Delete**, moving and syncing work as for other sessions. They cannot be edited in this version (they have no **Edit…**), so they are never turned into SSH sessions by mistake.
+- Each one keeps its host, port (3389 by default), user name and domain, and its display and connection settings: whether to use the admin (console) session (off), the resolution (fit to the pane), the scale (follows the screen's: 100, 125, 150, 175 or 200 %), whether it opens in PlexusTerm or the system's RDP client (PlexusTerm), the performance profile (automatic), clipboard sharing (on), audio (off), logins without Network Level Authentication (off) and an RD Gateway (none). Passwords are never stored in the file.
+- A session from a file with a value this version cannot read (a port out of range, an unknown setting, control characters in a name) makes the whole file unreadable, as for other session types, so nothing is overwritten.
+- Importing an export turns off **logins without Network Level Authentication** on the imported RDP sessions: a file may come from someone else.
+- Connecting opens a remote desktop tab, which in this version only names the desktop and says that remote desktop connections are not available yet. Terminal features stay out of these tabs: they are never split, searched by Find in all tabs, typed into by multi-execution, macros or the AI, recorded, logged, shared or moved to a new window, and they get no AI chat, file viewer, recording player, SFTP browser or DEV mode. **Share…** and **Open in new window** in their tab menu are greyed out with "Not available for remote desktops", and the other actions show that message. **Copy host address** copies the desktop's host.
 
 ### Saved passwords
 

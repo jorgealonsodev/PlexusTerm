@@ -8,6 +8,7 @@
  */
 import { targetTitle, type JumpTarget, type SessionTarget, type SshAuth, type SshTarget } from "../sessions/types";
 import { isProxyCommand, isTmuxSessionName } from "../ssh/quickConnect";
+import { isRdpFields, rdpFields, type RdpFields } from "../rdp/rdpTarget";
 import { clampRatio, closePane, leaf, MAX_PANES, paneIds, type PaneLayout } from "../panes/paneLayout";
 import type { Tab } from "./tabs";
 import { cleanGroupName, type TabGroup } from "./tabGroups";
@@ -166,6 +167,12 @@ export function sanitizeTarget(value: unknown): SessionTarget | null {
       if (stopBits !== 1 && stopBits !== 2) return null;
       if (flow !== "none" && flow !== "software" && flow !== "hardware") return null;
       return { type: "serial", path, baud, dataBits, parity, stopBits, flow };
+    }
+    case "rdp": {
+      // The connection settings only: a password is never part of a target.
+      if (!isRdpFields(value, true)) return null;
+      const fields = rdpFields(value as Partial<RdpFields>);
+      return { type: "rdp", ...fields, scale: value.scale as number };
     }
     default:
       return null;

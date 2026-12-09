@@ -4,6 +4,7 @@
  */
 import { paneIds } from "../panes/paneLayout";
 import { isTerminalPane, tabTitle, type Tab } from "../tabs/tabs";
+import { isRemoteDesktop } from "../rdp/rdpTarget";
 
 
 /** One row of a terminal buffer as xterm holds it: untrimmed, and whether it continues the row above. */
@@ -148,7 +149,7 @@ export function findInPanes(
 
 /**
  * The panes Find in all tabs searches, tab by tab in visual order: the terminals only, never a file
- * viewer, an AI chat or a shared terminal someone else runs, and only those that handed out a target.
+ * viewer, an AI chat, a remote desktop or a shared terminal someone else runs, and only those that handed out a target.
  */
 export function searchablePanes(
   tabs: readonly Tab[],
@@ -156,7 +157,7 @@ export function searchablePanes(
   paneTitleOf: (paneId: string) => string,
 ): SearchablePane[] {
   return tabs.flatMap((tab) => {
-    if (tab.target.type === "shared") return [];
+    if (tab.target.type === "shared" || isRemoteDesktop(tab.target)) return [];
     return paneIds(tab.layout).flatMap((paneId) => {
       const target = isTerminalPane(tab, paneId) ? targetOf(paneId) : undefined;
       if (!target) return [];

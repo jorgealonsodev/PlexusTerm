@@ -7,6 +7,7 @@ import { joinArgs, shellNameOf, splitArgs } from "../terminal/localShell";
 import {
   isLocalSession,
   isMoshSession,
+  isRdpSession,
   isSerialSession,
   isSshSession,
   isTelnetSession,
@@ -191,6 +192,8 @@ function formWithName(session: LibrarySession): SessionForm {
     const mosh = { sshSessionId: session.sshSessionId, serverCommand: session.serverCommand ?? "" };
     return { ...emptySsh, ...common, kind: "mosh", serial: defaultSerialForm, mosh };
   }
+  // The sessions panel offers no edit for these yet: read as SSH, they would be saved back as SSH.
+  if (isRdpSession(session)) throw new Error("RDP sessions have no edit form yet");
   return {
     ...common,
     kind: "ssh",

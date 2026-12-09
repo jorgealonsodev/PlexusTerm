@@ -150,5 +150,8 @@ export function backendFor(target: SessionTarget): TerminalBackend {
     case "shared":
       // A shared pane is drawn by SharedView, never by TerminalView.
       throw new Error("a shared pane has no terminal backend");
+    case "rdp":
+      // An RDP pane is a remote desktop, never a TerminalView.
+      throw new Error("an RDP pane has no terminal backend");
   }
 }

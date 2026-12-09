@@ -137,6 +137,8 @@ import { ShareToasts } from "./features/share/ShareToasts";
 import { AuditLogDialog } from "./features/share/AuditLogDialog";
 import { noticeText } from "./features/share/labels";
 import { SharedView } from "./features/share/SharedView";
+import { RdpView } from "./features/rdp/RdpView";
+import { isRemoteDesktop } from "./features/rdp/rdpTarget";
 import { OpenSharedDialog } from "./features/share/OpenSharedDialog";
 import { TerminalView, type Adoption, type AiSuggestContext, type AssistTarget, type PaneDetach, type PathSource } from "./features/terminal/TerminalView";
 import { parseMovedTab, type MovedTab } from "./features/tabs/movedTab";
@@ -729,7 +731,11 @@ function AppContent() {
    * terminal (and its viewer and chat): its other panes are hidden until DEV mode is turned off.
    */
   const toggleDev = useCallback(
-    (tab: Tab, pane: string) => devToggle(tab.key, pane, othersOf(tab, pane)),
+    (tab: Tab, pane: string) => {
+      // A remote desktop runs no AI CLI (R5a).
+      if (isRemoteDesktop(tab.target)) return setNotice(t("rdp.terminalOnly"));
+      devToggle(tab.key, pane, othersOf(tab, pane));
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [devToggle],
   );
@@ -869,7 +875,10 @@ function AppContent() {
     [explorerPane, explorerSessionId, macroTargets],
   );
   const canSplit =
-    activeTab !== null && activeTab.target.type !== "shared" && paneIds(activeTab.layout).length < MAX_PANES;
+    activeTab !== null &&
+    activeTab.target.type !== "shared" &&
+    !isRemoteDesktop(activeTab.target) &&
+    paneIds(activeTab.layout).length < MAX_PANES;
   const loggingTabs = new Set(
     state.tabs.filter((t) => paneIds(t.layout).some((id) => paneMeta[id]?.logging)).map((t) => t.key),
   );
@@ -886,6 +895,8 @@ function AppContent() {
   const openShare = (key: string) => {
     const tab = state.tabs.find((t) => t.key === key);
     if (!tab) return;
+    // A remote desktop has no terminal to share (R5a).
+    if (isRemoteDesktop(tab.target)) return setNotice(t("rdp.terminalOnly"));
     const sharedPane = paneIds(tab.layout).find((id) => shares.byPane[id]);
     const paneId = sharedPane ?? (isTerminalPane(tab, tab.focusedPane) ? tab.focusedPane : terminalPaneOf(tab));
     if (paneId) setModal({ kind: "share", tabKey: key, paneId });
@@ -1022,6 +1033,8 @@ function AppContent() {
   const toggleRecording = () => {
     if (!recordingRef.current) {
       if (macros.status.state !== "ready") return setNotice(t("app.notice.macrosUnreadable"));
+      // Keys typed into a remote desktop are not recorded (R5a).
+      if (activeTab && isRemoteDesktop(activeTab.target)) return setNotice(t("rdp.terminalOnly"));
       recorded.current = [];
       recordingRef.current = true;
       setRecording(true);
@@ -1041,6 +1054,8 @@ function AppContent() {
    */
   const startMacro = async (macro: Macro) => {
     if (runRef.current) return setNotice(t("app.notice.macroRunning"));
+    // Macros type into terminals only (R5a).
+    if (activeTab && isRemoteDesktop(activeTab.target)) return setNotice(t("rdp.terminalOnly"));
     const paneId = activeTab?.focusedPane;
     if (!paneId || !macroTargets.get(paneId)) return setNotice(t("app.notice.noMacroTarget"));
     const variables = macroVariables(macro);
@@ -1406,7 +1421,8 @@ function AppContent() {
    */
   const moveToWindow = async (key: string) => {
     const tab = state.tabs.find((t) => t.key === key);
-    if (!tab || tab.target.type === "shared" || sharedTabs.has(key)) return;
+    // A remote desktop stays in its window until moving its connection is built (R5a, PRD §13 Q2).
+    if (!tab || tab.target.type === "shared" || isRemoteDesktop(tab.target) || sharedTabs.has(key)) return;
     const doc = snapshotTabs({
       tabs: [tab],
       activeKey: key,
@@ -1676,6 +1692,7 @@ function AppContent() {
   /** Opens (or focuses) the AI chat of `tab`'s focused pane, with that pane's selection attached. */
   const openAssistantFor = (tab: Tab) => {
     const next = chatAction(tab);
+    if (next.kind === "unavailable") return setNotice(t("rdp.terminalOnly"));
     if (next.kind === "full") {
       return setNotice(t("app.notice.tabFull", { max: MAX_PANES }));
     }
@@ -1712,7 +1729,9 @@ function AppContent() {
       chatDrops.get(open)?.attachSelection(text, question);
       return;
     }
-    if (chatAction({ ...tab, focusedPane: paneId }).kind === "full") return setNotice(t("app.notice.tabFull", { max: MAX_PANES }));
+    const next = chatAction({ ...tab, focusedPane: paneId }).kind;
+    if (next === "unavailable") return setNotice(t("rdp.terminalOnly"));
+    if (next === "full") return setNotice(t("app.notice.tabFull", { max: MAX_PANES }));
     void commandHistory.ready();
     dispatch({ type: "focusPane", key: tab.key, paneId });
     dispatch({ type: "openChat", key: tab.key, selection: truncateSelection(text), question });
@@ -1961,6 +1980,7 @@ function AppContent() {
   /** Shows a file of the file lists in the viewer of the active tab's terminal, on the side Settings choose. */
   const viewInTab = (origin: PathOrigin, path: string) => {
     if (!activeTab) return;
+    if (isRemoteDesktop(activeTab.target)) return setNotice(t("rdp.terminalOnly"));
     const terminal = terminalPaneOf(activeTab);
     const hasViewer = Object.values(activeTab.viewers ?? {}).some((v) => v.terminalPaneId === terminal && !v.kind);
     if (!hasViewer && paneIds(activeTab.layout).length >= MAX_PANES) return setNotice(t("app.viewer.full"));
@@ -1970,6 +1990,7 @@ function AppContent() {
   /** "Play recording…" (S6): a `.cast` file picked here plays in a player next to the active tab's terminal. */
   const playRecording = async () => {
     if (!activeTab) return setNotice(t("terminal.player.noTerminal"));
+    if (isRemoteDesktop(activeTab.target)) return setNotice(t("rdp.terminalOnly"));
     const path = await pickFile({
       multiple: false,
       directory: false,
@@ -3038,6 +3059,16 @@ function AppContent() {
                         );
                       }
                       const excluded = paneMeta[paneId]?.excluded ?? false;
+                      if (isRemoteDesktop(tab.target)) {
+                        // A remote desktop, never a terminal: no terminal-only feature reaches it (R5a).
+                        return (
+                          <div className="pane-stack">
+                            <div className="pane-stack__terminal">
+                              <RdpView target={tab.target} active={active} />
+                            </div>
+                          </div>
+                        );
+                      }
                       if (tab.target.type === "shared") {
                         return (
                           <div className="pane-stack">
