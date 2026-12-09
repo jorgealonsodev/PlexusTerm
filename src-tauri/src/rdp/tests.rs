@@ -1148,6 +1148,7 @@ async fn the_file_is_deleted_after_the_deadline_while_the_client_runs() {
         Leftovers::new(Some(file.clone()), None),
         Duration::from_millis(100),
         "FreeRDP".into(),
+        None,
     ));
     while file.exists() && started.elapsed() < Duration::from_secs(3) {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1171,6 +1172,7 @@ async fn the_file_is_deleted_when_the_client_exits_first() {
             Leftovers::new(Some(file.clone()), None),
             CLEANUP_AFTER,
             "FreeRDP".into(),
+            None,
         ),
     )
     .await
@@ -1202,6 +1204,7 @@ async fn an_early_failed_exit_is_logged_with_its_exit_code() {
             Leftovers::new(None, None),
             CLEANUP_AFTER,
             "FreeRDP".into(),
+            None,
         ),
     )
     .await
@@ -1446,8 +1449,8 @@ async fn the_freerdp_version_is_detected_with_fakes_and_cached() {
     };
     assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V2);
 
-    // Unknown output, a failing program or one that hangs: FreeRDP 3 options, which a FreeRDP
-    // 2 refuses at start (no connection with weaker settings), and quickly.
+    // Unknown output, a failing program or one that hangs: an unknown version (FreeRDP 3
+    // options, which a FreeRDP 2 refuses at start or reads the same way), and quickly.
     let unknown = executable(bin.path(), "thincast-client", "#!/bin/sh\necho hello\n");
     let hangs = executable(bin.path(), "wlfreerdp", "#!/bin/sh\nexec sleep 5\n");
     let started = std::time::Instant::now();
@@ -1455,7 +1458,7 @@ async fn the_freerdp_version_is_detected_with_fakes_and_cached() {
         let launcher = Launcher::Program(program.clone());
         assert_eq!(
             freerdp_major(&launcher, Duration::from_millis(300)).await,
-            FreeRdpMajor::V3,
+            FreeRdpMajor::Unknown,
             "{program:?}"
         );
     }
@@ -1859,6 +1862,7 @@ fn freerdp_stdin_and_cert_options_for_every_case() {
     for (major, cert) in [
         (FreeRdpMajor::V2, "/cert-tofu"),
         (FreeRdpMajor::V3, "/cert:tofu"),
+        (FreeRdpMajor::Unknown, "/cert:tofu"),
     ] {
         for domain in [None, Some("CORP")] {
             // (gateway user, whether it is the session's user)
@@ -1919,9 +1923,11 @@ fn freerdp_stdin_and_cert_options_for_every_case() {
                         );
                         assert_eq!(count(&|a| a.starts_with("/cert")), 1, "{case}: {got:?}");
                         assert!(got.contains(&cert.to_string()), "{case}: {got:?}");
-                        let nla = usize::from(!allow_non_nla);
-                        assert_eq!(count(&|a| a == "/sec:nla"), nla, "{case}: {got:?}");
-                        assert_eq!(count(&|a| a.starts_with("/sec")), nla, "{case}: {got:?}");
+                        assert_eq!(
+                            security_options(&got),
+                            [security_option(major, allow_non_nla)],
+                            "{case}"
+                        );
                         assert_eq!(count(&|a| a == "/from-stdin:force"), 1, "{case}");
                         for arg in &got {
                             let lower = arg.to_lowercase();
@@ -1946,7 +1952,7 @@ fn freerdp_stdin_and_cert_options_for_every_case() {
             }
         }
     }
-    assert_eq!(checked, 2 * 2 * 6 * 2 * 2);
+    assert_eq!(checked, 3 * 2 * 6 * 2 * 2);
 }
 
 #[test]
@@ -2013,17 +2019,30 @@ async fn a_refused_freerdp_launch_runs_no_version_check() {
     }
 }
 
-/// With `allowNonNla` the session accepts TLS without NLA, so FreeRDP is not restricted; the
-/// `.rdp` file is the same either way (`mstsc` has no key that requires NLA).
+/// With `allowNonNla` the session accepts TLS without NLA, never standard RDP security: FreeRDP
+/// 2 gets `-sec-rdp` (it ignores 3.x's `/sec:rdp:off` and would negotiate standard RDP
+/// security), FreeRDP 3 `/sec:rdp:off` (3.x has no `-sec-rdp`), and an unknown version stays
+/// restricted to NLA (`/sec:nla` means the same in both). Always exactly one security option.
+/// The `.rdp` file is the same either way (`mstsc` has no key that requires NLA).
 #[test]
-fn allow_non_nla_lifts_only_the_freerdp_nla_restriction() {
-    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
+fn allow_non_nla_allows_tls_but_never_standard_rdp_security() {
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp"));
     let strict = target_with("allowNonNla", false.into()).validate().unwrap();
     let default = target_with("port", 3389.into()).validate().unwrap();
     let relaxed = target_with("allowNonNla", true.into()).validate().unwrap();
-    for (conn, nla) in [(&strict, true), (&default, true), (&relaxed, false)] {
-        let plan = plan_launch(&freerdp, conn, None, password(), FreeRdpMajor::V3).unwrap();
-        assert_eq!(args(&plan).contains(&"/sec:nla".to_string()), nla);
+    for (major, relaxed_option) in [
+        (FreeRdpMajor::V2, "-sec-rdp"),
+        (FreeRdpMajor::V3, "/sec:rdp:off"),
+        (FreeRdpMajor::Unknown, "/sec:nla"),
+    ] {
+        for (conn, expected) in [
+            (&strict, "/sec:nla"),
+            (&default, "/sec:nla"),
+            (&relaxed, relaxed_option),
+        ] {
+            let plan = plan_launch(&freerdp, conn, None, password(), major).unwrap();
+            assert_eq!(security_options(&args(&plan)), [expected], "{major:?}");
+        }
     }
     assert_eq!(rdp_file(&strict), rdp_file(&relaxed));
     let file = rdp_file(&strict);
@@ -2039,6 +2058,8 @@ fn freerdp_clients_that_can_prompt_start_without_credentials() {
         "/usr/bin/sdl-freerdp3",
         "/usr/bin/sdl-freerdp",
         "/opt/thincast/thincast-client",
+        "/opt/freerdp/wfreerdp.exe",
+        "/Applications/MacFreeRDP.app/Contents/MacOS/MacFreeRDP",
     ];
     for path in gui {
         let gui = client(ClientKind::FreeRdp, program(path));
@@ -2073,12 +2094,15 @@ fn freerdp_clients_that_can_prompt_start_without_credentials() {
         );
         assert!(args(&plan).contains(&"/from-stdin:force".to_string()));
     }
-    // Clients without a dialog of their own still refuse.
+    // Every other FreeRDP build is taken to have no dialog of its own, and refuses.
     let no_prompt = [
         program("/usr/bin/xfreerdp"),
         program("/usr/bin/xfreerdp3"),
         program("/usr/bin/wlfreerdp"),
         program("/usr/bin/wlfreerdp3"),
+        program("/usr/local/bin/freerdp"),
+        program("/opt/custom/my-freerdp-build"),
+        program("/usr/bin/freerdp-shadow-cli"),
         Launcher::Flatpak {
             flatpak: PathBuf::from("/usr/bin/flatpak"),
             app: "com.freerdp.FreeRDP".into(),
@@ -2168,30 +2192,48 @@ async fn a_failed_version_detection_is_cached() {
     touch_other_mtime(&path, 1_000_000);
     let launcher = Launcher::Program(path.clone());
     let timeout = Duration::from_millis(300);
-    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V3);
+    assert_eq!(
+        freerdp_major(&launcher, timeout).await,
+        FreeRdpMajor::Unknown
+    );
     let started = std::time::Instant::now();
-    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V3);
+    assert_eq!(
+        freerdp_major(&launcher, timeout).await,
+        FreeRdpMajor::Unknown
+    );
     assert!(
         started.elapsed() < Duration::from_millis(200),
         "waited again"
     );
     assert_eq!(runs_in(&runs), 1);
     touch_other_mtime(&path, 2_000_000);
-    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V3);
+    assert_eq!(
+        freerdp_major(&launcher, timeout).await,
+        FreeRdpMajor::Unknown
+    );
     assert_eq!(runs_in(&runs), 2);
 }
 
+/// A check with no answer (timed out, could not start) is trusted for 30 s only, so a burst of
+/// launches waits once but a slow start never pins the fallback options for long; a definite
+/// answer (a version, or output that ended without one) is kept.
 #[test]
-fn a_failed_detection_is_trusted_for_ten_minutes_only() {
-    assert_eq!(FAILED_VERSION_TTL, Duration::from_secs(600));
+fn a_failed_detection_is_trusted_for_thirty_seconds_only() {
+    assert_eq!(FAILED_VERSION_TTL, Duration::from_secs(30));
     let at = std::time::Instant::now();
     let later = |secs| at.checked_add(Duration::from_secs(secs)).unwrap();
     let failed = Some(Detected::Failed(at));
-    assert_eq!(cached_major(failed, later(0)), Some(FreeRdpMajor::V3));
-    assert_eq!(cached_major(failed, later(599)), Some(FreeRdpMajor::V3));
+    assert_eq!(cached_major(failed, later(0)), Some(FreeRdpMajor::Unknown));
+    assert_eq!(cached_major(failed, later(29)), Some(FreeRdpMajor::Unknown));
+    assert_eq!(cached_major(failed, later(30)), None);
     assert_eq!(cached_major(failed, later(600)), None);
     let known = Some(Detected::Major(FreeRdpMajor::V2));
     assert_eq!(cached_major(known, later(100_000)), Some(FreeRdpMajor::V2));
+    let no_version = Some(Detected::Major(FreeRdpMajor::Unknown));
+    assert_eq!(
+        cached_major(no_version, later(100_000)),
+        Some(FreeRdpMajor::Unknown)
+    );
     assert_eq!(cached_major(None, at), None);
 }
 
@@ -2282,4 +2324,402 @@ fn a_failed_write_keeps_the_other_lease() {
         store.log(),
         ["write TERMSRV/h.example", "delete TERMSRV/h.example"]
     );
+}
+
+// ---------------------------------------------------------------- third follow-up (L32)
+
+/// The security options among FreeRDP's `args` (`/sec:…`, `-sec-…`, `+sec-…`).
+fn security_options(args: &[String]) -> Vec<&str> {
+    args.iter()
+        .map(String::as_str)
+        .filter(|a| a.starts_with("/sec") || a.starts_with("-sec") || a.starts_with("+sec"))
+        .collect()
+}
+
+/// The one security option FreeRDP `major` gets: NLA only, or with `allowNonNla` anything but
+/// standard RDP security (an unknown version stays on NLA only).
+fn security_option(major: FreeRdpMajor, allow_non_nla: bool) -> &'static str {
+    match (allow_non_nla, major) {
+        (false, _) | (true, FreeRdpMajor::Unknown) => "/sec:nla",
+        (true, FreeRdpMajor::V2) => "-sec-rdp",
+        (true, FreeRdpMajor::V3) => "/sec:rdp:off",
+    }
+}
+
+/// Only clients known to have a credential dialog of their own can prompt: Thincast, the SDL
+/// client, the Windows GUI client and the macOS app. Every other FreeRDP name cannot; every
+/// client of another kind asks itself.
+#[test]
+fn only_freerdp_clients_known_to_have_a_dialog_can_prompt() {
+    let flatpak = Launcher::Flatpak {
+        flatpak: PathBuf::from("/usr/bin/flatpak"),
+        app: "com.freerdp.FreeRDP".into(),
+    };
+    let cases = [
+        (
+            ClientKind::FreeRdp,
+            program("/usr/bin/thincast-client"),
+            true,
+        ),
+        (
+            ClientKind::FreeRdp,
+            program("/opt/Thincast/Thincast-Client.exe"),
+            true,
+        ),
+        (ClientKind::FreeRdp, program("/usr/bin/sdl-freerdp"), true),
+        (ClientKind::FreeRdp, program("/usr/bin/sdl-freerdp3"), true),
+        (
+            ClientKind::FreeRdp,
+            program("/opt/freerdp/wfreerdp.exe"),
+            true,
+        ),
+        (
+            ClientKind::FreeRdp,
+            program("/Applications/MacFreeRDP.app/Contents/MacOS/MacFreeRDP"),
+            true,
+        ),
+        (ClientKind::FreeRdp, program("/usr/bin/xfreerdp"), false),
+        (ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"), false),
+        (ClientKind::FreeRdp, program("/usr/bin/wlfreerdp"), false),
+        (ClientKind::FreeRdp, program("/usr/bin/wlfreerdp3"), false),
+        (
+            ClientKind::FreeRdp,
+            program("/usr/local/bin/freerdp"),
+            false,
+        ),
+        (
+            ClientKind::FreeRdp,
+            program("/opt/custom/my-freerdp-build"),
+            false,
+        ),
+        (
+            ClientKind::FreeRdp,
+            program("/usr/bin/freerdp-proxy"),
+            false,
+        ),
+        (ClientKind::FreeRdp, flatpak, false),
+        (
+            ClientKind::Mstsc,
+            program("C:/Windows/System32/mstsc.exe"),
+            true,
+        ),
+        (ClientKind::Remmina, program("/usr/bin/remmina"), true),
+        (ClientKind::Generic, program("/usr/bin/other"), true),
+        (
+            ClientKind::MacApp,
+            Launcher::Open {
+                app: PathBuf::from("/Applications/Windows App.app"),
+            },
+            true,
+        ),
+    ];
+    for (kind, launcher, prompts) in cases {
+        let c = client(kind, launcher.clone());
+        assert_eq!(
+            c.prompts_for_credentials(),
+            prompts,
+            "{kind:?} {launcher:?}"
+        );
+    }
+    // Discovery's FreeRDP clients on Linux: Thincast prompts, xfreerdp3 / xfreerdp do not.
+    for (name, prompts) in [
+        ("thincast-client", true),
+        ("xfreerdp3", false),
+        ("xfreerdp", false),
+    ] {
+        let found = discover(ClientOs::Linux, &FakeProbe::with_programs(&[name])).unwrap();
+        assert_eq!(found.prompts_for_credentials(), prompts, "{name}");
+    }
+}
+
+/// "version 2" followed later by "0.0" is FreeRDP 20 (3.x options), not 2; "version 2" and
+/// then the end of the output is 2.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_major_version_split_across_writes_is_not_misread() {
+    let bin = tempfile::tempdir().unwrap();
+    let split = executable(
+        bin.path(),
+        "xfreerdp",
+        "#!/bin/sh\nprintf 'This is FreeRDP version 2'\nsleep 0.3\nprintf '0.0 (x)\\n'\n",
+    );
+    assert_eq!(
+        freerdp_major(&Launcher::Program(split), Duration::from_secs(4)).await,
+        FreeRdpMajor::V3
+    );
+    let other = tempfile::tempdir().unwrap();
+    let closed = executable(
+        other.path(),
+        "xfreerdp",
+        "#!/bin/sh\nprintf 'This is FreeRDP version 2'\n",
+    );
+    assert_eq!(
+        freerdp_major(&Launcher::Program(closed), Duration::from_secs(4)).await,
+        FreeRdpMajor::V2
+    );
+}
+
+/// Output that ends without a FreeRDP version is a definite answer and is kept: the client is
+/// not asked again (unlike a check that timed out, kept for [`FAILED_VERSION_TTL`] only).
+#[cfg(unix)]
+#[tokio::test]
+async fn output_without_a_version_is_a_definite_answer() {
+    let bin = tempfile::tempdir().unwrap();
+    let runs = bin.path().join("runs");
+    let script = format!(
+        "#!/bin/sh\necho run >> '{}'\necho 'Thincast Client 1.1.500'\n",
+        runs.display()
+    );
+    let path = executable(bin.path(), "thincast-client", &script);
+    touch_other_mtime(&path, 1_000_000);
+    let launcher = Launcher::Program(path);
+    let timeout = Duration::from_secs(4);
+    assert_eq!(
+        freerdp_major(&launcher, timeout).await,
+        FreeRdpMajor::Unknown
+    );
+    assert_eq!(
+        freerdp_major(&launcher, timeout).await,
+        FreeRdpMajor::Unknown
+    );
+    assert_eq!(runs_in(&runs), 1);
+}
+
+/// A program that cannot be started is an unknown version for this launch.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_client_that_cannot_answer_gets_the_fallback_for_this_launch() {
+    let bin = tempfile::tempdir().unwrap();
+    let missing = Launcher::Program(bin.path().join("xfreerdp"));
+    assert_eq!(
+        freerdp_major(&missing, Duration::from_secs(1)).await,
+        FreeRdpMajor::Unknown
+    );
+}
+
+#[cfg(unix)]
+fn early_exit_channel() -> (OnEarlyExit, std::sync::mpsc::Receiver<EarlyExit>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let notify: OnEarlyExit = Box::new(move |exit| {
+        let _ = tx.send(exit);
+    });
+    (notify, rx)
+}
+
+/// An early failed exit is reported to the app as well as logged: the client, the exit code
+/// (FreeRDP 2.11 exits with 133 when the security negotiation fails, e.g. `/sec:nla` against
+/// a server without NLA) or signal, and the seconds it ran; nothing else.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_early_failed_exit_is_reported_to_the_app() {
+    let child = tokio::process::Command::new("sh")
+        .args(["-c", "exit 133"])
+        .spawn()
+        .unwrap();
+    let (notify, rx) = early_exit_channel();
+    let note = tokio::time::timeout(
+        Duration::from_secs(5),
+        supervise(
+            child,
+            Leftovers::new(None, None),
+            CLEANUP_AFTER,
+            "FreeRDP".into(),
+            Some(notify),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(note.is_some_and(|n| n.ends_with(" with exit code 133")));
+    let exit = rx.try_recv().expect("the app is told");
+    assert_eq!(exit.client, "FreeRDP");
+    assert_eq!(exit.code, Some(133));
+    assert_eq!(exit.signal, None);
+    assert!(
+        exit.seconds >= 0.0 && exit.seconds < 5.0,
+        "{}",
+        exit.seconds
+    );
+    assert_eq!(exit.session_id, None);
+    let json = serde_json::to_value(&exit).unwrap();
+    assert_eq!(
+        json.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["client", "code", "seconds", "signal"]
+    );
+    assert_eq!(json["code"], 133);
+    assert_eq!(json["signal"], serde_json::Value::Null);
+
+    // With the launching session's id.
+    let with_id = EarlyExit {
+        session_id: Some("s1".into()),
+        ..exit
+    };
+    assert_eq!(serde_json::to_value(&with_id).unwrap()["sessionId"], "s1");
+
+    // Killed by a signal: no code, the signal's name.
+    let exit = early_exit(
+        "Thincast",
+        exit_status("kill -9 $$"),
+        Duration::from_millis(1500),
+    )
+    .expect("an early kill is reported");
+    assert_eq!(exit.code, None);
+    assert_eq!(exit.signal.as_deref(), Some("SIGKILL"));
+    assert_eq!(exit.seconds, 1.5);
+
+    // A clean exit, or a failure after EARLY_EXIT, is not reported.
+    assert_eq!(
+        early_exit("FreeRDP", exit_status("exit 0"), Duration::ZERO),
+        None
+    );
+    assert_eq!(
+        early_exit(
+            "FreeRDP",
+            exit_status("exit 133"),
+            EARLY_EXIT + Duration::from_secs(1)
+        ),
+        None
+    );
+    let child = tokio::process::Command::new("true").spawn().unwrap();
+    let (notify, rx) = early_exit_channel();
+    supervise(
+        child,
+        Leftovers::new(None, None),
+        CLEANUP_AFTER,
+        "FreeRDP".into(),
+        Some(notify),
+    )
+    .await;
+    assert!(rx.try_recv().is_err(), "a clean exit is not reported");
+}
+
+/// End to end: a FreeRDP that fails at once (as 2.11 does with exit 133 when NLA cannot be
+/// negotiated) is reported through the launch's notifier; the payload never holds the password.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_launch_reports_a_client_that_exits_at_once() {
+    let bin = tempfile::tempdir().unwrap();
+    let launch_dir = tempfile::tempdir().unwrap();
+    let fake = executable(
+        bin.path(),
+        "xfreerdp3",
+        "#!/bin/sh\ncat > /dev/null\nexit 133\n",
+    );
+    let freerdp = NativeClient {
+        kind: ClientKind::FreeRdp,
+        label: "FreeRDP".into(),
+        launcher: Launcher::Program(fake),
+    };
+    let conn = target_with("port", 3389.into()).validate().unwrap();
+    let (notify, rx) = early_exit_channel();
+    let launched = launch_notifying(&freerdp, &conn, password(), launch_dir.path(), Some(notify))
+        .await
+        .unwrap();
+    assert_eq!(launched.credentials, CredentialUse::Passed);
+    let exit = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+        .await
+        .unwrap()
+        .expect("the early exit is reported");
+    assert_eq!((exit.client.as_str(), exit.code), ("FreeRDP", Some(133)));
+    assert!(!serde_json::to_string(&exit).unwrap().contains(PASSWORD));
+}
+
+/// A store that counts reads, so a test can tell whether the keyring was touched.
+#[derive(Default)]
+struct CountingStore {
+    inner: MemoryStore,
+    gets: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::secrets::SecretStore for CountingStore {
+    fn available(&self) -> bool {
+        true
+    }
+    fn get(&self, id: &str) -> Result<Option<String>, crate::secrets::SecretError> {
+        self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(id)
+    }
+    fn set(&self, id: &str, label: &str, value: &str) -> Result<(), crate::secrets::SecretError> {
+        self.inner.set(id, label, value)
+    }
+    fn delete(&self, id: &str) -> Result<(), crate::secrets::SecretError> {
+        self.inner.delete(id)
+    }
+}
+
+/// A launch that will be refused whatever the password (no user name, another gateway user,
+/// for a client that cannot ask) never reads the keyring, which may show an unlock prompt.
+#[tokio::test]
+async fn the_keyring_is_not_read_for_a_launch_that_will_be_refused() {
+    use crate::secrets::SecretStore;
+    let counting = Arc::new(CountingStore::default());
+    let endpoint = r"rdp:CORP\alice@h.example:3389";
+    let value = serde_json::json!({"v": 1, "endpoint": endpoint, "password": "pw"}).to_string();
+    counting.set("s1", "label", &value).unwrap();
+    let store: SharedSecrets = counting.clone();
+    let gets = || counting.gets.load(std::sync::atomic::Ordering::SeqCst);
+    let xfreerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp"));
+
+    let other_gateway = case_target(Some("CORP"), Some("gw.example"), Some("bob"), false);
+    let err = launch_password(&xfreerdp, &other_gateway, None, Some("s1"), &store)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, NativeError::GatewayPasswordRequired),
+        "{err:?}"
+    );
+    let no_user = host_only().validate().unwrap();
+    let err = launch_password(&xfreerdp, &no_user, None, Some("s1"), &store)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, NativeError::UsernameRequired), "{err:?}");
+    assert_eq!(gets(), 0, "the keyring was read for a refused launch");
+
+    // A launch that can go ahead reads it, once.
+    let conn = case_target(Some("CORP"), None, None, false);
+    let got = launch_password(&xfreerdp, &conn, None, Some("s1"), &store)
+        .await
+        .unwrap();
+    assert_eq!(got.as_ref().map(Password::expose), Some("pw"));
+    assert_eq!(gets(), 1);
+    // A typed password wins and the keyring is not read.
+    let got = launch_password(&xfreerdp, &conn, password(), Some("s1"), &store)
+        .await
+        .unwrap();
+    assert_eq!(got.as_ref().map(Password::expose), Some(PASSWORD));
+    assert_eq!(gets(), 1);
+}
+
+/// The forms a gateway user can take, against the session user `alice`: the same user (any
+/// case, `DOMAIN\user` or `user@domain` with the session's domain) reuses the session's
+/// credentials; anything else is another user, refused by a client that cannot ask.
+#[test]
+fn gateway_user_forms_of_the_session_user() {
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
+    let cases = [
+        (None, "ALICE", true),
+        (None, "alice@", false),
+        (Some("CORP"), "alice@corp", true),
+        (Some("CORP"), r"Corp\Alice", true),
+        (Some("CORP"), "alice@corp.example", false),
+        (None, "alice@corp", false),
+    ];
+    for (domain, gateway_user, same) in cases {
+        let conn = case_target(domain, Some("gw.example"), Some(gateway_user), false);
+        let planned = plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V3);
+        let case = format!("domain={domain:?} gatewayUser={gateway_user:?}");
+        if same {
+            let plan = planned.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(
+                args(&plan).contains(&"/gateway:g:gw.example".to_string()),
+                "{case}"
+            );
+        } else {
+            assert!(
+                matches!(planned, Err(NativeError::GatewayPasswordRequired)),
+                "{case}"
+            );
+        }
+    }
 }

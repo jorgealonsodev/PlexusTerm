@@ -6,8 +6,9 @@
 //!
 //! Passwords never reach a file or an argument: FreeRDP and Thincast read theirs from stdin
 //! (`/from-stdin:force`), `mstsc` gets a session-only Windows credential that is deleted again,
-//! and every other client prompts for it itself. FreeRDP clients with a credential dialog of
-//! their own (Thincast, `sdl-freerdp`) also start without one and ask.
+//! and every other client prompts for it itself. FreeRDP clients known to have a credential
+//! dialog of their own (Thincast, `sdl-freerdp`, `wfreerdp`, MacFreeRDP; see
+//! [`NativeClient::prompts_for_credentials`]) also start without one and ask.
 //!
 //! FreeRDP trusts a server's certificate the first time and refuses it if it later changes
 //! (`/cert:tofu` on 3.x, `/cert-tofu` on 2.x): the question it would ask reads the closed
@@ -17,8 +18,11 @@
 //! server has proven it knows it: unless the session allows it (`allowNonNla`), FreeRDP is
 //! restricted to NLA (`/sec:nla`, the same spelling in 2.x and 3.x), so a first-connection
 //! attacker who answers "TLS only" makes FreeRDP abort the negotiation instead of sending the
-//! password inside TLS. With `allowNonNla` no security option is given and FreeRDP negotiates
-//! what the server offers (NLA, TLS or standard RDP security), as the session's warning says.
+//! password inside TLS. With `allowNonNla` TLS without NLA is allowed too, never standard RDP
+//! security (PRD §9): FreeRDP 2 gets `-sec-rdp`, FreeRDP 3 `/sec:rdp:off` (3.x has no
+//! `-sec-rdp`; 2.11 ignores `/sec:rdp:off` and would still negotiate standard RDP security),
+//! and a FreeRDP whose version is unknown stays on `/sec:nla`. There is exactly one security
+//! option in every case.
 //! `mstsc` has no `.rdp` key that requires NLA (servers enforce it): its file enables CredSSP
 //! (`enablecredsspsupport:i:1`), so NLA is used whenever the server offers it, and sets
 //! `authentication level:i:2`, so `mstsc` warns and waits for the user before it goes on with a
@@ -123,9 +127,10 @@ pub enum NativeError {
     Launch { message: String },
     #[error("The password could not be handed to Remote Desktop Connection: {message}")]
     Credential { message: String },
-    /// FreeRDP clients without a dialog of their own (`xfreerdp`, `wlfreerdp`, the Flatpak;
-    /// see [`NativeClient::prompts_for_credentials`]) only have a terminal prompt, and their
-    /// stdin is a closed pipe: without a password the launch is refused, not started.
+    /// FreeRDP clients not known to have a dialog of their own (`xfreerdp`, `wlfreerdp`, the
+    /// Flatpak, any other build; see [`NativeClient::prompts_for_credentials`]) only have a
+    /// terminal prompt, and their stdin is a closed pipe: without a password the launch is
+    /// refused, not started.
     #[error("FreeRDP cannot ask for the password: type it, or save it for this session.")]
     PasswordRequired,
     /// Those clients cannot ask for a user name either.
@@ -142,18 +147,26 @@ pub enum NativeError {
 /// FreeRDP's major version: the gateway options are spelled differently in 2.x and 3.x, and
 /// each refuses the other's spelling. The certificate option also differs: 3.x dropped 2.x's
 /// `/cert-tofu`, while 2.x before 2.11 does not know 3.x's `/cert:tofu` (2.11 takes both).
-/// `/sec:nla` is the same in both.
+/// `/sec:nla` is the same in both; turning standard RDP security off is not (`-sec-rdp` on
+/// 2.x, `/sec:rdp:off` on 3.x).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FreeRdpMajor {
     V2,
     V3,
+    /// The version could not be told: 3.x options (the version PlexusTerm recommends; a 2.x
+    /// either understands them or refuses to start), except that an `allowNonNla` session
+    /// stays restricted to NLA, since a 2.x would ignore 3.x's `/sec:rdp:off`.
+    Unknown,
 }
 
 /// How long `--version` may take before the client's version counts as unknown.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a failed detection is remembered, so a client that does not answer `--version`
-/// delays one launch in this period, not every one.
-pub const FAILED_VERSION_TTL: Duration = Duration::from_secs(600);
+/// How long a check that got no answer (timed out, or the program could not be started) is
+/// remembered. Short: long enough that a burst of launches ("Connect all") waits for a client
+/// that does not answer `--version` once, not once per session; short enough that a slow
+/// start (a cold disk, a busy machine) does not pin the fallback options for long. A definite
+/// answer (a version, or output that ended without one) is kept until the client changes.
+pub const FAILED_VERSION_TTL: Duration = Duration::from_secs(30);
 /// The most `--version` output read.
 const VERSION_OUTPUT_LIMIT: usize = 4096;
 
@@ -200,21 +213,23 @@ enum Installed {
 /// Detected versions, per program, its arguments (the Flatpak app) and installation.
 type VersionKey = (PathBuf, Vec<String>, Installed);
 
-/// A detection's result: the version, or when it could not be told.
+/// A detection's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Detected {
+    /// A definite answer: the version read, or [`FreeRdpMajor::Unknown`] when the output ended
+    /// without one. Kept until the client changes.
     Major(FreeRdpMajor),
+    /// No answer, at this instant: the check timed out or the program could not be started.
     Failed(Instant),
 }
 
-/// The version a cached detection gives at `now`: a known one for good, a failed one (FreeRDP
-/// 3 options) for [`FAILED_VERSION_TTL`]; `None` when the client must be asked.
+/// The version a cached detection gives at `now`: a definite one for good, a failed one
+/// ([`FreeRdpMajor::Unknown`]) for [`FAILED_VERSION_TTL`]; `None` when the client must be asked.
 pub fn cached_major(entry: Option<Detected>, now: Instant) -> Option<FreeRdpMajor> {
     match entry? {
         Detected::Major(major) => Some(major),
-        Detected::Failed(at) => {
-            (now.saturating_duration_since(at) < FAILED_VERSION_TTL).then_some(FreeRdpMajor::V3)
-        }
+        Detected::Failed(at) => (now.saturating_duration_since(at) < FAILED_VERSION_TTL)
+            .then_some(FreeRdpMajor::Unknown),
     }
 }
 
@@ -234,9 +249,9 @@ fn flatpak_deployments(app: &str, roots: &[PathBuf]) -> Vec<Option<PathBuf>> {
 
 /// The FreeRDP (or Thincast) major version `launcher` runs: from the program's name when it
 /// says, else from its `--version` output (at most `timeout`), cached per installation (see
-/// [`cached_major`]). When it cannot be told, 3.x: the version PlexusTerm recommends, and a
-/// 2.x given 3.x options either understands them (2.11 takes `/cert:tofu`) or refuses to
-/// start, never connecting with weaker checks.
+/// [`cached_major`]). When it cannot be told, [`FreeRdpMajor::Unknown`]: 3.x options, and a
+/// 2.x given them either understands them (2.11 takes `/cert:tofu`) or refuses to start,
+/// never connecting with weaker checks.
 pub async fn freerdp_major(launcher: &Launcher, timeout: Duration) -> FreeRdpMajor {
     freerdp_major_with(launcher, timeout, &flatpak_roots()).await
 }
@@ -273,31 +288,45 @@ pub async fn freerdp_major_with(
     }
     args.push("--version".into());
     let detected = match detect_major(&program, &args, timeout).await {
-        Some(major) => Detected::Major(major),
-        None => {
-            crate::diaglog::warn(&format!(
-                "rdp: the FreeRDP version of {} is unknown; using FreeRDP 3 options (not asked \
-                 again for {} minutes)",
-                program.display(),
-                FAILED_VERSION_TTL.as_secs() / 60
-            ));
-            Detected::Failed(Instant::now())
-        }
+        Some(major) => Detected::Major(major.unwrap_or(FreeRdpMajor::Unknown)),
+        None => Detected::Failed(Instant::now()),
     };
+    if !matches!(
+        detected,
+        Detected::Major(FreeRdpMajor::V2 | FreeRdpMajor::V3)
+    ) {
+        let how = match detected {
+            Detected::Failed(_) => format!(
+                "it did not answer (asked again after {} s)",
+                FAILED_VERSION_TTL.as_secs()
+            ),
+            Detected::Major(_) => "its output names none".to_string(),
+        };
+        crate::diaglog::warn(&format!(
+            "rdp: the FreeRDP version of {} is unknown, {how}; using FreeRDP 3 options",
+            program.display(),
+        ));
+    }
     version_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, detected);
     match detected {
         Detected::Major(major) => major,
-        Detected::Failed(_) => FreeRdpMajor::V3,
+        Detected::Failed(_) => FreeRdpMajor::Unknown,
     }
 }
 
 /// The major version `program args` prints within `timeout`, taken as soon as it is complete
 /// (a client that keeps its output open is not waited for); at most
 /// [`VERSION_OUTPUT_LIMIT`] bytes are read. The process is killed if it is still running.
-async fn detect_major(program: &Path, args: &[String], timeout: Duration) -> Option<FreeRdpMajor> {
+/// `Some(None)` is a definite "no version" (the output ended without one); `None` is no answer
+/// (the program could not be started, its output could not be read, or `timeout` passed).
+async fn detect_major(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Option<Option<FreeRdpMajor>> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
@@ -317,7 +346,7 @@ async fn detect_major(program: &Path, args: &[String], timeout: Duration) -> Opt
             let ended = read == 0 || text.len() >= VERSION_OUTPUT_LIMIT;
             let major = FreeRdpMajor::from_version_text(&String::from_utf8_lossy(&text), ended);
             if major.is_some() || ended {
-                return major;
+                return Some(major);
             }
         }
     };
@@ -530,25 +559,26 @@ impl NativeClient {
         }
     }
 
-    /// Whether this FreeRDP-based client asks for missing credentials in a dialog of its own:
-    /// Thincast and the SDL client (`sdl-freerdp`, `sdl-freerdp3`) do, and so does any FreeRDP
-    /// build not listed here. `xfreerdp*`, `wlfreerdp*` and the FreeRDP Flatpak only have a
-    /// terminal prompt, which their closed stdin cannot answer. Every client but FreeRDP asks.
+    /// Whether this client asks for missing credentials in a dialog of its own. Every client
+    /// but FreeRDP does. Among FreeRDP builds, only an allow-list of program names known to
+    /// have one: Thincast (`thincast*`), the SDL client (`sdl-freerdp*`), the Windows GUI
+    /// client (`wfreerdp*`) and the macOS app (`MacFreeRDP*`). Any other name (`xfreerdp*`,
+    /// `wlfreerdp*`, the Flatpak, a custom build) is taken to have only a terminal prompt,
+    /// which its closed stdin cannot answer: failing closed, such a launch is refused instead.
     pub fn prompts_for_credentials(&self) -> bool {
+        const WITH_DIALOG: [&str; 4] = ["thincast", "sdl-freerdp", "wfreerdp", "macfreerdp"];
         if self.kind != ClientKind::FreeRdp {
             return true;
         }
-        match &self.launcher {
-            Launcher::Program(path) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_lowercase())
-                    .unwrap_or_default();
-                !(name.starts_with("xfreerdp") || name.starts_with("wlfreerdp"))
-            }
-            Launcher::Flatpak { .. } => false,
-            Launcher::Open { .. } => true,
-        }
+        let path = match &self.launcher {
+            Launcher::Program(path) | Launcher::Open { app: path } => path,
+            Launcher::Flatpak { .. } => return false,
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        WITH_DIALOG.iter().any(|prefix| name.starts_with(prefix))
     }
 
     /// Whether this client can be handed a password on this OS (so a saved one is worth reading).
@@ -1260,15 +1290,21 @@ fn freerdp_args(conn: &Connection, major: FreeRdpMajor, from_stdin: bool) -> Vec
     args.push(
         match major {
             FreeRdpMajor::V2 => "/cert-tofu",
-            FreeRdpMajor::V3 => "/cert:tofu",
+            FreeRdpMajor::V3 | FreeRdpMajor::Unknown => "/cert:tofu",
         }
         .into(),
     );
-    if !conn.allow_non_nla {
-        // NLA only: a server (or an attacker on the first connection) that answers with TLS
-        // or standard RDP security is refused before any password is sent.
-        args.push("/sec:nla".into());
-    }
+    // Exactly one security option. NLA only: a server (or an attacker on the first connection)
+    // that answers with TLS or standard RDP security is refused before any password is sent.
+    // With `allowNonNla`, TLS without NLA too, never standard RDP security.
+    args.push(
+        match (conn.allow_non_nla, major) {
+            (false, _) | (true, FreeRdpMajor::Unknown) => "/sec:nla",
+            (true, FreeRdpMajor::V2) => "-sec-rdp",
+            (true, FreeRdpMajor::V3) => "/sec:rdp:off",
+        }
+        .into(),
+    );
     if conn.admin {
         args.push("/admin".into());
     }
@@ -1308,7 +1344,7 @@ fn freerdp_args(conn: &Connection, major: FreeRdpMajor, from_stdin: bool) -> Vec
                     args.push(format!("/gu:{user}"));
                 }
             }
-            FreeRdpMajor::V3 => {
+            FreeRdpMajor::V3 | FreeRdpMajor::Unknown => {
                 let user = user.map(|u| format!(",u:{u}")).unwrap_or_default();
                 args.push(format!("/gateway:g:{gateway}{user}"));
             }
@@ -1699,6 +1735,119 @@ impl Drop for Leftovers {
 /// is logged, so an "Opened in …" that showed nothing can be diagnosed.
 pub const EARLY_EXIT: Duration = Duration::from_secs(10);
 
+/// A client that failed within [`EARLY_EXIT`] of starting, as reported to the window that
+/// launched it (the `rdp-native-exited` event, see the `rdp` module). It names the client and
+/// how it ended, nothing else: no host, user or password.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EarlyExit {
+    /// The client's label, as in "Opened in <client>".
+    pub client: String,
+    /// The exit code, or `None` when a signal ended it. FreeRDP 2.11 (`xfreerdp`) exits with
+    /// 133 (`XF_EXIT_NEGO_FAILURE`) when the security negotiation fails, e.g. `/sec:nla`
+    /// against a server without NLA; FreeRDP 3's clients map the same failure
+    /// (`FREERDP_ERROR_SECURITY_NEGO_CONNECT_FAILED`) to `NEGO_FAILURE`, also 133 (from the
+    /// 3.x source, not run).
+    pub code: Option<i32>,
+    /// The signal that ended it (`"SIGKILL"`, or its number when it has no common name).
+    pub signal: Option<String>,
+    /// How long it ran, in seconds (one decimal).
+    pub seconds: f64,
+    /// The saved session that was launched, when there was one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// Called once with a client's early failed exit (see [`EarlyExit`]).
+pub type OnEarlyExit = Box<dyn FnOnce(EarlyExit) + Send>;
+
+/// The name of the signal that ended `status`, if one did.
+fn exit_signal(status: std::process::ExitStatus) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let signal = status.signal()?;
+        let name = match signal {
+            libc::SIGHUP => "SIGHUP",
+            libc::SIGINT => "SIGINT",
+            libc::SIGQUIT => "SIGQUIT",
+            libc::SIGILL => "SIGILL",
+            libc::SIGTRAP => "SIGTRAP",
+            libc::SIGABRT => "SIGABRT",
+            libc::SIGBUS => "SIGBUS",
+            libc::SIGFPE => "SIGFPE",
+            libc::SIGKILL => "SIGKILL",
+            libc::SIGSEGV => "SIGSEGV",
+            libc::SIGPIPE => "SIGPIPE",
+            libc::SIGALRM => "SIGALRM",
+            libc::SIGTERM => "SIGTERM",
+            other => return Some(other.to_string()),
+        };
+        Some(name.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+/// The report of a client that exited `elapsed` after starting with `status`, when that was an
+/// early failure (not a success, and within [`EARLY_EXIT`]); without a session id.
+pub fn early_exit(
+    label: &str,
+    status: std::process::ExitStatus,
+    elapsed: Duration,
+) -> Option<EarlyExit> {
+    if status.success() || elapsed > EARLY_EXIT {
+        return None;
+    }
+    let tenths = (elapsed.as_secs_f64() * 10.0).round();
+    Some(EarlyExit {
+        client: label.to_string(),
+        code: status.code(),
+        signal: exit_signal(status),
+        seconds: tenths / 10.0,
+        session_id: None,
+    })
+}
+
+/// Refusals that do not depend on the password, checked before the keyring is read (it may
+/// show an unlock prompt): a FreeRDP client without a dialog of its own cannot ask for a user
+/// name, nor for another gateway user's password.
+pub fn refuse_before_password(client: &NativeClient, conn: &Connection) -> Result<(), NativeError> {
+    if client.kind != ClientKind::FreeRdp || client.prompts_for_credentials() {
+        return Ok(());
+    }
+    if conn.gateway.is_some() && conn.other_gateway_user().is_some() {
+        return Err(NativeError::GatewayPasswordRequired);
+    }
+    if conn.username.is_none() {
+        return Err(NativeError::UsernameRequired);
+    }
+    Ok(())
+}
+
+/// The password a launch of `client` uses: `typed` when not empty, else the one saved for
+/// `session_id` (only when `client` can take a password). A launch that will be refused
+/// whatever the password is refused first, so the keyring is not read for it.
+pub async fn launch_password(
+    client: &NativeClient,
+    conn: &Connection,
+    typed: Option<Password>,
+    session_id: Option<&str>,
+    secrets: &SharedSecrets,
+) -> Result<Option<Password>, NativeError> {
+    refuse_before_password(client, conn)?;
+    Ok(match typed.filter(|p| !p.expose().is_empty()) {
+        Some(typed) => Some(typed),
+        None => match session_id {
+            Some(id) if client.takes_password() => saved_password(secrets, id, conn).await,
+            _ => None,
+        },
+    })
+}
+
 /// The log line for a client that exited `elapsed` after starting with `status`, when that
 /// was an early failure. It names the client and the exit code (or signal), nothing else.
 pub fn early_exit_note(
@@ -1706,9 +1855,7 @@ pub fn early_exit_note(
     status: std::process::ExitStatus,
     elapsed: Duration,
 ) -> Option<String> {
-    if status.success() || elapsed > EARLY_EXIT {
-        return None;
-    }
+    early_exit(label, status, elapsed)?;
     let how = match status.code() {
         Some(code) => format!("exit code {code}"),
         None => status.to_string(),
@@ -1721,12 +1868,13 @@ pub fn early_exit_note(
 
 /// Removes `leftovers` when the client exits or after `after`, whichever comes first, then
 /// keeps waiting so the client's process is reaped. An early failed exit is logged (see
-/// [`early_exit_note`]) and returned.
+/// [`early_exit_note`]), handed to `on_early_exit` (see [`EarlyExit`]) and returned.
 pub async fn supervise(
     mut child: tokio::process::Child,
     leftovers: Leftovers,
     after: Duration,
     label: String,
+    on_early_exit: Option<OnEarlyExit>,
 ) -> Option<String> {
     let started = Instant::now();
     let exited = tokio::time::timeout(after, child.wait()).await;
@@ -1734,12 +1882,14 @@ pub async fn supervise(
     let status = match exited {
         Ok(status) => status.ok(),
         Err(_) => child.wait().await.ok(),
-    };
-    let note = status.and_then(|status| early_exit_note(&label, status, started.elapsed()));
-    if let Some(note) = &note {
-        crate::diaglog::warn(note);
+    }?;
+    let elapsed = started.elapsed();
+    let note = early_exit_note(&label, status, elapsed)?;
+    crate::diaglog::warn(&note);
+    if let (Some(notify), Some(exit)) = (on_early_exit, early_exit(&label, status, elapsed)) {
+        notify(exit);
     }
-    note
+    Some(note)
 }
 
 /// What became of the password, as `rdp_launch_native` reports it.
@@ -1754,10 +1904,11 @@ pub enum CredentialUse {
     /// not used. The UI tells the user.
     Existing,
     /// Nothing was handed over and the client asks for the password itself: Remmina, the macOS
-    /// apps, unknown clients, FreeRDP clients with their own dialog (Thincast, `sdl-freerdp`)
-    /// without a user name and password, and `mstsc` without a password (which may also use a
-    /// credential the user saved). Never `xfreerdp`, `wlfreerdp` or the FreeRDP Flatpak, which
-    /// cannot ask (see [`NativeError::PasswordRequired`]).
+    /// apps, unknown clients, FreeRDP clients with their own dialog (Thincast, `sdl-freerdp`,
+    /// `wfreerdp`, MacFreeRDP) without a user name and password, and `mstsc` without a password
+    /// (which may also use a credential the user saved). Never any other FreeRDP build
+    /// (`xfreerdp`, `wlfreerdp`, the Flatpak...), which cannot ask (see
+    /// [`NativeError::PasswordRequired`]).
     Prompt,
 }
 
@@ -1766,9 +1917,8 @@ pub struct Launched {
     pub credentials: CredentialUse,
 }
 
-/// Starts `client` for `conn`, writing its connection file in `dir` when it needs one, and
-/// hands it `password` when it can take one safely. The file and any Windows credential are
-/// removed once the client exits or after [`CLEANUP_AFTER`].
+/// [`launch_notifying`] without an early-exit listener (tests).
+#[cfg(test)]
 pub async fn launch(
     client: &NativeClient,
     conn: &Connection,
@@ -1778,13 +1928,49 @@ pub async fn launch(
     launch_with(client, conn, password, dir, platform_leases()).await
 }
 
-/// [`launch`] with the credential store `mstsc`'s password goes to (none: it is not passed).
+/// Starts `client` for `conn`, writing its connection file in `dir` when it needs one, and
+/// hands it `password` when it can take one safely. The file and any Windows credential are
+/// removed once the client exits or after [`CLEANUP_AFTER`]. `on_early_exit` is told if the
+/// client fails within [`EARLY_EXIT`] of starting (an "Opened in …" that showed nothing); it
+/// is not told when the launch itself fails: that error is returned instead.
+pub async fn launch_notifying(
+    client: &NativeClient,
+    conn: &Connection,
+    password: Option<Password>,
+    dir: &Path,
+    on_early_exit: Option<OnEarlyExit>,
+) -> Result<Launched, NativeError> {
+    launch_inner(
+        client,
+        conn,
+        password,
+        dir,
+        platform_leases(),
+        on_early_exit,
+    )
+    .await
+}
+
+/// [`launch_notifying`] with the credential store `mstsc`'s password goes to (none: it is not
+/// passed) and no early-exit listener (tests).
+#[cfg(test)]
 pub async fn launch_with(
     client: &NativeClient,
     conn: &Connection,
     password: Option<Password>,
     dir: &Path,
     leases: Option<&Arc<CredentialLeases>>,
+) -> Result<Launched, NativeError> {
+    launch_inner(client, conn, password, dir, leases, None).await
+}
+
+async fn launch_inner(
+    client: &NativeClient,
+    conn: &Connection,
+    password: Option<Password>,
+    dir: &Path,
+    leases: Option<&Arc<CredentialLeases>>,
+    on_early_exit: Option<OnEarlyExit>,
 ) -> Result<Launched, NativeError> {
     let freerdp = if client.kind == ClientKind::FreeRdp {
         // Refused before anything runs (no file, no process, not even `--version`) when the
@@ -1844,12 +2030,18 @@ pub async fn launch_with(
         };
         if let Err(err) = written.await {
             // The client exited before reading it: it did not connect.
-            tokio::spawn(supervise(child, leftovers, CLEANUP_AFTER, label));
+            tokio::spawn(supervise(child, leftovers, CLEANUP_AFTER, label, None));
             return Err(NativeError::Launch {
                 message: format!("the client did not read its password: {err}"),
             });
         }
     }
-    tokio::spawn(supervise(child, leftovers, CLEANUP_AFTER, label));
+    tokio::spawn(supervise(
+        child,
+        leftovers,
+        CLEANUP_AFTER,
+        label,
+        on_early_exit,
+    ));
     Ok(Launched { credentials })
 }

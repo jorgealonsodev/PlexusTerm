@@ -1,5 +1,30 @@
 //! Remote desktop (RDP) sessions. Today: opening a saved session in the system's own RDP
 //! client (R15–R17), see [`native`].
+//!
+//! # Event `rdp-native-exited`
+//!
+//! [`NATIVE_EXITED_EVENT`] is emitted to the window that called `rdp_launch_native` when the
+//! native client it started exits with a failure (a non-zero exit code, or a signal) within
+//! [`native::EARLY_EXIT`] (10 s) of starting: it most likely never connected, although the
+//! launch already reported "Opened in <client>". The payload ([`native::EarlyExit`]) is
+//!
+//! ```text
+//! { client: string, code: number | null, signal: string | null, seconds: number,
+//!   sessionId?: string }
+//! ```
+//!
+//! `client` is the label `rdp_launch_native` returned, `code` the exit code (`null` when a
+//! signal ended it), `signal` the signal's name (`"SIGKILL"`; `null` on an exit code),
+//! `seconds` how long it ran (one decimal) and `sessionId` the request's `sessionId`, absent
+//! when it had none. It never carries a host, user name or password. Listen with
+//! `getCurrentWebviewWindow().listen("rdp-native-exited", …)`.
+//!
+//! FreeRDP exits with 133 (`XF_EXIT_NEGO_FAILURE`) when the security negotiation fails, e.g.
+//! `/sec:nla` against a server that does not offer NLA, which a session without `allowNonNla`
+//! refuses: observed on FreeRDP 2.11; FreeRDP 3's clients map the same failure
+//! (`FREERDP_ERROR_SECURITY_NEGO_CONNECT_FAILED`) to `NEGO_FAILURE`, the sixth of the exit codes
+//! from 128 as in 2.x, so 133 as well (read from the 3.x source, not run). A clean exit, or a failure after 10 s (the
+//! session ran), emits nothing; a launch that fails returns its error instead.
 
 pub mod native;
 #[cfg(windows)]
@@ -10,13 +35,17 @@ mod tests;
 
 use std::path::PathBuf;
 
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::secrets::SharedSecrets;
 use native::{
-    CLEANUP_AFTER, ClientOs, CredentialUse, NativeClientInfo, NativeError, NativeLaunchRequest,
-    SystemProbe,
+    CLEANUP_AFTER, ClientOs, CredentialUse, EarlyExit, NativeClientInfo, NativeError,
+    NativeLaunchRequest, OnEarlyExit, SystemProbe,
 };
+
+/// The event a launching window gets when its native client fails at once (see the module
+/// docs).
+pub const NATIVE_EXITED_EVENT: &str = "rdp-native-exited";
 
 /// The folder connection files are written to on this machine.
 fn launch_dir(app: &AppHandle) -> Option<PathBuf> {
@@ -83,10 +112,12 @@ pub struct NativeLaunched {
 
 /// Opens an RDP session in the native client (R15–R17). The password is the typed one, else
 /// the one saved for `sessionId` when it was saved for this endpoint; it never reaches a file
-/// or the client's arguments, and is never returned.
+/// or the client's arguments, and is never returned. A client that fails at once is reported
+/// to the calling window with [`NATIVE_EXITED_EVENT`].
 #[tauri::command]
 pub async fn rdp_launch_native(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     request: NativeLaunchRequest,
     secrets: State<'_, SharedSecrets>,
 ) -> Result<NativeLaunched, NativeError> {
@@ -99,20 +130,24 @@ pub async fn rdp_launch_native(
     let conn = target.validate()?;
     let probe = SystemProbe::current();
     let client = native::resolve_client(ClientOs::CURRENT, client_path.as_deref(), &probe)?;
-    let password = match password.filter(|p| !p.expose().is_empty()) {
-        Some(typed) => Some(typed),
-        // The keyring (which may show an unlock prompt) is only read when the client can use it.
-        None => match session_id {
-            Some(id) if client.takes_password() => {
-                native::saved_password(&secrets, &id, &conn).await
-            }
-            _ => None,
-        },
+    // Refusals that do not depend on the password come first, and the keyring (which may show
+    // an unlock prompt) is only read when the client can use it.
+    let password =
+        native::launch_password(&client, &conn, password, session_id.as_deref(), &secrets).await;
+    let result = match password {
+        Ok(password) => {
+            let dir = launch_dir(&app).ok_or_else(|| NativeError::File {
+                message: "there is no folder for connection files".into(),
+            })?;
+            let label = window.label().to_string();
+            let on_early_exit: OnEarlyExit = Box::new(move |exit: EarlyExit| {
+                let exit = EarlyExit { session_id, ..exit };
+                let _ = app.emit_to(label.as_str(), NATIVE_EXITED_EVENT, exit);
+            });
+            native::launch_notifying(&client, &conn, password, &dir, Some(on_early_exit)).await
+        }
+        Err(err) => Err(err),
     };
-    let dir = launch_dir(&app).ok_or_else(|| NativeError::File {
-        message: "there is no folder for connection files".into(),
-    })?;
-    let result = native::launch(&client, &conn, password, &dir).await;
     match &result {
         Ok(_) => crate::diaglog::info(&format!(
             "rdp: {} opened in {}",
