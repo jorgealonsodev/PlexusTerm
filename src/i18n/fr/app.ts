@@ -212,6 +212,7 @@ export const app: Messages<typeof en> = {
     groupColour: "Couleur du groupe…",
     ungroup: "Dissocier le groupe",
     groupNamed: "Groupe : {name}",
+    newInGroup: "Nouveau terminal dans le groupe {name}",
     groupName: "Nom du groupe",
     groupNameInvalid: "Saisissez un nom de groupe d’au plus {max} caractères.",
     groupNameTaken: "Un autre groupe s’appelle déjà « {name} ».",

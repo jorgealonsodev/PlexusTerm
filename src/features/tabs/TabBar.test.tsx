@@ -783,6 +783,123 @@ describe("tab groups", () => {
     fireEvent.pointerUp(window, { clientX: 150, clientY: 10, pointerId: 1 });
     expect(onMove).toHaveBeenCalledWith("t1", 0, "proyecto1");
   });
+
+  it("the + at the end of a group's name opens a terminal in the group, with the menu of the bar's + (PLX-39)", () => {
+    const onNewInGroup = vi.fn();
+    const onNew = vi.fn();
+    render(<TabBar tabs={grouped} activeKey="t1" onActivate={noop} onClose={noop} onNew={onNew} onNewAtStart={noop} onNewInGroup={onNewInGroup} />);
+    const plus = screen.getByRole("button", { name: "New terminal in group proyecto1" });
+    expect(screen.getByTitle("Group: proyecto1").contains(plus)).toBe(true);
+    fireEvent.click(plus);
+    expect(onNewInGroup).toHaveBeenLastCalledWith("proyecto1", false);
+    fireEvent.contextMenu(plus, { clientX: 5, clientY: 5 });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["New terminal", "New terminal in starting folder"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "New terminal in starting folder" }));
+    expect(onNewInGroup).toHaveBeenLastCalledWith("proyecto1", true);
+    expect(onNew).not.toHaveBeenCalled();
+  });
+
+  it("the group's + neither folds the group in the DEV column nor starts dragging it", () => {
+    const onNewInGroup = vi.fn();
+    const onToggleGroup = vi.fn();
+    const onMoveGroup = vi.fn();
+    render(
+      <TabBar
+        tabs={grouped}
+        activeKey="t1"
+        column
+        onActivate={noop}
+        onClose={noop}
+        onNew={noop}
+        onNewInGroup={onNewInGroup}
+        onToggleGroup={onToggleGroup}
+        onMoveGroup={onMoveGroup}
+      />,
+    );
+    const plus = screen.getByRole("button", { name: "New terminal in group proyecto1" });
+    fireEvent.pointerDown(plus, { button: 0, clientX: 50, clientY: 150, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientX: 50, clientY: 20, pointerId: 1 });
+    fireEvent.pointerUp(window, { clientX: 50, clientY: 20, pointerId: 1 });
+    fireEvent.click(plus);
+    fireEvent.keyDown(plus, { key: "Enter" });
+    expect(onNewInGroup).toHaveBeenCalledWith("proyecto1", false);
+    expect(onToggleGroup).not.toHaveBeenCalled();
+    expect(onMoveGroup).not.toHaveBeenCalled();
+  });
+
+  it("without onNewInGroup a group's name has no +", () => {
+    render(<TabBar tabs={grouped} activeKey="t1" onActivate={noop} onClose={noop} onNew={noop} />);
+    expect(screen.queryByRole("button", { name: /New terminal in group/ })).toBeNull();
+  });
+
+  /** Lays out `els` side by side (or stacked in the column), each `size` px, in the given order. */
+  const place = (els: HTMLElement[], column = false, size = 100) =>
+    els.forEach((el, i) => {
+      const start = i * size;
+      el.getBoundingClientRect = () =>
+        (column
+          ? { left: 0, right: 200, top: start, bottom: start + size, width: 200, height: size, x: 0, y: start }
+          : { left: start, right: start + size, top: 0, bottom: 30, width: size, height: 30, x: start, y: 0 }) as DOMRect;
+    });
+
+  it("drags a whole group by its name to before another tab, marking the place meanwhile (PLX-38)", () => {
+    const onMoveGroup = vi.fn();
+    const onMove = vi.fn();
+    render(<TabBar tabs={grouped} activeKey="t1" onActivate={noop} onClose={noop} onNew={noop} onMove={onMove} onMoveGroup={onMoveGroup} />);
+    const label = screen.getByTitle("Group: proyecto1");
+    const [one, two, three] = screen.getAllByRole("tab");
+    place([one, label, two, three]);
+    fireEvent.pointerDown(label, { button: 0, clientX: 150, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientX: 20, clientY: 10, pointerId: 1 });
+    expect(label.classList.contains("tab-group--dragging")).toBe(true);
+    expect(two.classList.contains("tab--dragging")).toBe(true);
+    expect(one.classList.contains("tab--drop-before")).toBe(true);
+    fireEvent.pointerUp(window, { clientX: 20, clientY: 10, pointerId: 1 });
+    expect(onMoveGroup).toHaveBeenCalledWith("proyecto1", "t1");
+    expect(onMove).not.toHaveBeenCalled();
+    expect(document.querySelector(".tab-group--dragging, .tab--dragging, .tab--drop-before, .tab--drop-after")).toBeNull();
+  });
+
+  it("drags a group to the end of the bar, and a drop back in place or a short press moves nothing", () => {
+    const onMoveGroup = vi.fn();
+    const first = [{ ...tab("t1", "one"), group: blue }, { ...tab("t2", "two"), group: blue }, tab("t3", "three")];
+    render(<TabBar tabs={first} activeKey="t3" onActivate={noop} onClose={noop} onNew={noop} onMoveGroup={onMoveGroup} />);
+    const label = screen.getByTitle("Group: proyecto1");
+    const [one, two, three] = screen.getAllByRole("tab");
+    place([label, one, two, three]);
+    fireEvent.pointerDown(label, { button: 0, clientX: 50, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientX: 53, clientY: 10, pointerId: 1 });
+    fireEvent.pointerUp(window, { clientX: 53, clientY: 10, pointerId: 1 });
+    fireEvent.pointerDown(label, { button: 0, clientX: 50, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientX: 120, clientY: 10, pointerId: 1 });
+    fireEvent.pointerUp(window, { clientX: 120, clientY: 10, pointerId: 1 });
+    expect(onMoveGroup).not.toHaveBeenCalled();
+    fireEvent.pointerDown(label, { button: 0, clientX: 50, clientY: 10, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientX: 390, clientY: 10, pointerId: 1 });
+    expect(three.classList.contains("tab--drop-after")).toBe(true);
+    fireEvent.pointerUp(window, { clientX: 390, clientY: 10, pointerId: 1 });
+    expect(onMoveGroup).toHaveBeenCalledWith("proyecto1", null);
+  });
+
+  it("in the DEV column, dragging a folded group's name moves it without folding or unfolding it; a click still does", () => {
+    const onMoveGroup = vi.fn();
+    const onToggleGroup = vi.fn();
+    render(
+      <TabBar tabs={folded} activeKey="t1" column onActivate={noop} onClose={noop} onNew={noop} onMoveGroup={onMoveGroup} onToggleGroup={onToggleGroup} />,
+    );
+    const label = screen.getByRole("button", { name: "Group: proyecto1" });
+    const [one] = screen.getAllByRole("tab");
+    place([one, label], true);
+    fireEvent.pointerDown(label, { button: 0, clientX: 50, clientY: 150, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientX: 50, clientY: 20, pointerId: 1 });
+    expect(one.classList.contains("tab--drop-before")).toBe(true);
+    fireEvent.pointerUp(window, { clientX: 50, clientY: 20, pointerId: 1 });
+    fireEvent.click(label);
+    expect(onMoveGroup).toHaveBeenCalledWith("proyecto1", "t1");
+    expect(onToggleGroup).not.toHaveBeenCalled();
+    fireEvent.click(label);
+    expect(onToggleGroup).toHaveBeenCalledWith("proyecto1");
+  });
 });
 
 describe("new terminal menu", () => {

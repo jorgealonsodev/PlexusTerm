@@ -1107,7 +1107,8 @@ function AppContent() {
   }, [isRunning]);
 
   const open = useCallback(
-    (target: SessionTarget, savedId?: string) => dispatch({ type: "open", target, ...(savedId ? { savedId } : {}) }),
+    (target: SessionTarget, savedId?: string, group?: string) =>
+      dispatch({ type: "open", target, ...(savedId ? { savedId } : {}), ...(group ? { group } : {}) }),
     [],
   );
   const { localShell, localShellArgs, localCwd: localStart } = terminalSettings.settings;
@@ -1115,6 +1116,8 @@ function AppContent() {
     () => open(localTargetOf({ localShell, localShellArgs, localCwd: localStart })),
     [open, localShell, localShellArgs, localStart],
   );
+  /** A local terminal in the starting folder, in `group` (see `newTerminal`). */
+  const openLocalIn = (group?: string) => open(localTargetOf({ localShell, localShellArgs, localCwd: localStart }), undefined, group);
 
   /** A workspace's folders open as a new DEV tab in the first one, with the others added. */
   const openWorkspace = ([first, ...others]: string[]) => {
@@ -1847,6 +1850,24 @@ function AppContent() {
     const name = cleanGroupName(typed);
     if (!name) setNotice(t("app.tabs.groupNameInvalid", { max: MAX_GROUP_NAME }));
     return name;
+  };
+  /**
+   * A new local terminal from a +: the bar's or column's, or a group's (`group`, which it joins).
+   * `atStart` always uses the Settings starting folder; otherwise Settings choose whether it starts
+   * there or where the active local terminal is: its program's folder, else its shell's. From the
+   * DEV column the new terminal stays in DEV mode, as the column does.
+   */
+  const newTerminal = (atStart: boolean, group?: string) => {
+    if (activeDev) devOnStart.current = `tab-${stateRef.current.nextSeq}`;
+    if (atStart) return openLocalIn(group);
+    const where = activeDev ? settings.devNewTerminalFolder : settings.newTerminalFolder;
+    const sessionId = where === "terminal" && activeTab?.target.type === "local" ? activeSession.sessionId : null;
+    if (sessionId === null) return openLocalIn(group);
+    const known = activeSession.cwd ?? devAnchor;
+    void local
+      .programCwd(sessionId)
+      .catch(() => null)
+      .then((here) => open(localTargetOf({ localShell, localShellArgs, localCwd: here ?? known ?? localStart }), undefined, group));
   };
   /**
    * Puts a tab in a group, asking for its name: the tab's repository by default. A name of an
@@ -2844,29 +2865,18 @@ function AppContent() {
             onLeaveGroup={(key) => dispatch({ type: "setGroup", key, name: null })}
             onRenameGroup={(name) => void renameGroup(name)}
             onGroupColor={(name, color) => dispatch({ type: "setGroupColor", name, color })}
+            onMoveGroup={(name, before) => dispatch({ type: "moveGroup", name, before })}
             onUngroup={(name) => dispatch({ type: "ungroup", name })}
             onToggleGroup={(name) =>
               dispatch({ type: "setGroupCollapsed", name, collapsed: !findGroup(state.tabs, name)?.collapsed })
             }
             onClose={(key) => void dispatchKeepingEdits({ type: "close", key })}
-            onNew={() => {
-              // From the DEV column the new terminal stays in DEV mode, as the column does.
-              if (activeDev) devOnStart.current = `tab-${state.nextSeq}`;
-              // Settings choose whether it starts in the starting folder or where the active local
-              // terminal is when + is clicked: its program's folder, else its shell's.
-              const where = activeDev ? settings.devNewTerminalFolder : settings.newTerminalFolder;
-              const sessionId = where === "terminal" && activeTab?.target.type === "local" ? activeSession.sessionId : null;
-              if (sessionId === null) return openLocal();
-              const known = activeSession.cwd ?? devAnchor;
-              void local
-                .programCwd(sessionId)
-                .catch(() => null)
-                .then((here) => open(localTargetOf({ localShell, localShellArgs, localCwd: here ?? known ?? localStart })));
-            }}
-            onNewAtStart={() => {
-              // Always the Settings starting folder, whatever + is set to; DEV mode carries over as with +.
-              if (activeDev) devOnStart.current = `tab-${state.nextSeq}`;
-              openLocal();
+            onNew={() => newTerminal(false)}
+            onNewAtStart={() => newTerminal(true)}
+            onNewInGroup={(name, atStart) => {
+              // A folded group opens, so the new terminal is in sight.
+              if (findGroup(state.tabs, name)?.collapsed) dispatch({ type: "setGroupCollapsed", name, collapsed: false });
+              newTerminal(atStart, name);
             }}
             onDuplicate={(key) => {
               // The copy of a DEV tab is a DEV tab too.

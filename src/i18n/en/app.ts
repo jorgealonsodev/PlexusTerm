@@ -206,6 +206,7 @@ export const app = {
     groupColour: "Group colour…",
     ungroup: "Ungroup",
     groupNamed: "Group: {name}",
+    newInGroup: "New terminal in group {name}",
     groupName: "Group name",
     groupNameInvalid: "Type a group name of at most {max} characters.",
     groupNameTaken: "Another group is already called “{name}”.",

@@ -205,6 +205,7 @@ export const app: Messages<typeof en> = {
     groupColour: "그룹 색상…",
     ungroup: "그룹 해제",
     groupNamed: "그룹: {name}",
+    newInGroup: "{name} 그룹에 새 터미널",
     groupName: "그룹 이름",
     groupNameInvalid: "{max}자 이하의 그룹 이름을 입력하세요.",
     groupNameTaken: "“{name}”(이)라는 그룹이 이미 있습니다.",

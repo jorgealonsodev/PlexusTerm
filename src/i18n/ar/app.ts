@@ -220,6 +220,7 @@ export const app: Messages<typeof en> = {
     groupColour: "لون المجموعة…",
     ungroup: "فك التجميع",
     groupNamed: "المجموعة: {name}",
+    newInGroup: "طرفية جديدة في المجموعة {name}",
     groupName: "اسم المجموعة",
     groupNameInvalid: "اكتب اسم مجموعة لا يزيد عن {max} حرفًا.",
     groupNameTaken: "توجد مجموعة أخرى باسم “{name}” بالفعل.",

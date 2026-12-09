@@ -208,6 +208,7 @@ export const app: Messages<typeof en> = {
     groupColour: "समूह का रंग…",
     ungroup: "समूह हटाएँ",
     groupNamed: "समूह: {name}",
+    newInGroup: "समूह {name} में नया टर्मिनल",
     groupName: "समूह का नाम",
     groupNameInvalid: "अधिकतम {max} वर्णों का समूह नाम लिखें।",
     groupNameTaken: "“{name}” नाम का एक और समूह पहले से है।",

@@ -56,10 +56,27 @@ describe("groupRuns", () => {
 });
 
 describe("tab groups in the reducer", () => {
-  it("puts a tab in a new group with the given name and colour, where it is", () => {
+  it("puts a tab in a new group with the given name and colour, above the tabs in no group (PLX-36)", () => {
     const state = tabsReducer(withTabs([null, null]), { type: "setGroup", key: "tab-2", name: "proyecto1", color: "#c0392b" });
-    expect(state.tabs[1].group).toEqual({ name: "proyecto1", color: "#c0392b" });
-    expect(order(state)).toEqual(["tab-1", "tab-2:proyecto1"]);
+    expect(state.tabs[0].group).toEqual({ name: "proyecto1", color: "#c0392b" });
+    expect(order(state)).toEqual(["tab-2:proyecto1", "tab-1"]);
+  });
+
+  it("a new group goes after the existing groups and before the first tab in no group", () => {
+    const state = tabsReducer(withTabs(["a", null, "b", null]), { type: "setGroup", key: "tab-4", name: "c" });
+    expect(order(state)).toEqual(["tab-1:a", "tab-4:c", "tab-2", "tab-3:b"]);
+  });
+
+  it("a tab already above every tab in no group stays where it is when its new group is made", () => {
+    const state = tabsReducer(withTabs(["a", null, null]), { type: "setGroup", key: "tab-2", name: "c" });
+    expect(order(state)).toEqual(["tab-1:a", "tab-2:c", "tab-3"]);
+  });
+
+  it("a grouped tab put in a new group keeps its place above the tabs in no group, never splitting its old group", () => {
+    const first = tabsReducer(withTabs(["a", "a", null]), { type: "setGroup", key: "tab-1", name: "c" });
+    expect(order(first)).toEqual(["tab-1:c", "tab-2:a", "tab-3"]);
+    const middle = tabsReducer(withTabs(["a", "a", "a", null]), { type: "setGroup", key: "tab-2", name: "c" });
+    expect(order(middle)).toEqual(["tab-1:a", "tab-3:a", "tab-2:c", "tab-4"]);
   });
 
   it("adds a tab to an existing group (whatever the case) at its end, with the group's name and colour", () => {
@@ -118,6 +135,40 @@ describe("tab groups in the reducer", () => {
   it("a grouped tab dragged between two tabs of another group joins that group", () => {
     const state = tabsReducer(withTabs(["a", "b", "b"]), { type: "move", key: "tab-1", to: 1 });
     expect(order(state)).toEqual(["tab-2:b", "tab-1:b", "tab-3:b"]);
+  });
+
+  it("moves a whole group before another tab, keeping its tabs' order (PLX-38)", () => {
+    const state = tabsReducer(withTabs([null, null, "a", "a"]), { type: "moveGroup", name: "A", before: "tab-1" });
+    expect(order(state)).toEqual(["tab-3:a", "tab-4:a", "tab-1", "tab-2"]);
+  });
+
+  it("moves a whole group to the end", () => {
+    const state = tabsReducer(withTabs(["a", "a", null, "b"]), { type: "moveGroup", name: "a", before: null });
+    expect(order(state)).toEqual(["tab-3", "tab-4:b", "tab-1:a", "tab-2:a"]);
+  });
+
+  it("a group moved before a tab inside another group lands before that whole group, never splitting it", () => {
+    const state = tabsReducer(withTabs(["b", "b", "a"]), { type: "moveGroup", name: "a", before: "tab-2" });
+    expect(order(state)).toEqual(["tab-3:a", "tab-1:b", "tab-2:b"]);
+  });
+
+  it("moving a group to where it already is, or an unknown group or tab, changes nothing", () => {
+    const start = withTabs(["a", "a", null]);
+    expect(tabsReducer(start, { type: "moveGroup", name: "a", before: "tab-3" })).toBe(start);
+    expect(tabsReducer(start, { type: "moveGroup", name: "zzz", before: null })).toBe(start);
+    expect(tabsReducer(start, { type: "moveGroup", name: "a", before: "tab-99" })).toBe(start);
+    expect(tabsReducer(start, { type: "moveGroup", name: "a", before: "tab-2" })).toBe(start);
+  });
+
+  it("a terminal opened in a group joins it at its end (PLX-39)", () => {
+    const state = tabsReducer(withTabs(["a", "a", null]), { type: "open", target: local, group: "A" });
+    expect(order(state)).toEqual(["tab-1:a", "tab-2:a", "tab-4:a", "tab-3"]);
+    expect(state.activeKey).toBe("tab-4");
+  });
+
+  it("a terminal opened in a group that is gone opens at the end, in no group", () => {
+    const state = tabsReducer(withTabs([null]), { type: "open", target: local, group: "gone" });
+    expect(order(state)).toEqual(["tab-1", "tab-2"]);
   });
 
   it("the copy of a grouped tab goes at the end of the same group", () => {

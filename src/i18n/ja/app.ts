@@ -206,6 +206,7 @@ export const app: Messages<typeof en> = {
     groupColour: "グループの色…",
     ungroup: "グループを解除",
     groupNamed: "グループ: {name}",
+    newInGroup: "グループ {name} に新しいターミナル",
     groupName: "グループ名",
     groupNameInvalid: "{max} 文字以内のグループ名を入力してください。",
     groupNameTaken: "「{name}」という名前のグループはすでにあります。",

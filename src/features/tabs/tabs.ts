@@ -123,7 +123,8 @@ export interface TabsState {
 }
 
 export type TabsAction =
-  | { type: "open"; target: SessionTarget; savedId?: string }
+  /** Opens a tab and makes it active; with `group`, it joins the end of that group when it exists (PLX-39). */
+  | { type: "open"; target: SessionTarget; savedId?: string; group?: string }
   /**
    * Tabs read back from tabs.json at startup (see `planRestore`), added after the open ones; their
    * keys and pane ids follow `nextSeq` and `nextPaneSeq`.
@@ -153,6 +154,11 @@ export type TabsAction =
   | { type: "setGroupColor"; name: string; color: string | null }
   /** Folds a group in the DEV column (its tabs out of sight), or unfolds it. */
   | { type: "setGroupCollapsed"; name: string; collapsed: boolean }
+  /**
+   * Moves every tab of a group, in order, before the tab `before` (before its whole group when it
+   * is in one, so no group is split), or to the end when null.
+   */
+  | { type: "moveGroup"; name: string; before: string | null }
   /** Takes every tab of a group out of it; the tabs keep their places. */
   | { type: "ungroup"; name: string }
   | { type: "split"; key: string; direction: SplitDirection }
@@ -303,12 +309,15 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
         viewers: {},
         ...(action.savedId ? { savedId: action.savedId } : {}),
       };
-      return {
+      const opened: TabsState = {
         tabs: [...state.tabs, tab],
         activeKey: tab.key,
         nextSeq: state.nextSeq + 1,
         nextPaneSeq: state.nextPaneSeq + 1,
       };
+      return action.group && findGroup(state.tabs, action.group)
+        ? tabsReducer(opened, { type: "setGroup", key: tab.key, name: action.group })
+        : opened;
     }
     case "restore": {
       if (action.tabs.length === 0) return state;
@@ -379,8 +388,12 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       if (own && sameGroup(own.name, action.name)) return state;
       const existing = findGroup(state.tabs, action.name);
       if (!existing) {
+        // A new group sits above the tabs in no group (PLX-36): before the first of them, unless it is already.
         const group: TabGroup = { name: action.name, ...(action.color ? { color: action.color } : {}) };
-        return withTabs(state, state.tabs.map((t) => (t === tab ? { ...t, group } : t)));
+        const others = state.tabs.filter((t) => t !== tab);
+        const firstLoose = others.findIndex((t) => !t.group);
+        const at = firstLoose === -1 || firstLoose >= from ? from : firstLoose;
+        return withTabs(state, [...others.slice(0, at), { ...tab, group }, ...others.slice(at)]);
       }
       // It joins at the end of the group.
       const last = lastOfGroup(state.tabs, existing.name);
@@ -407,6 +420,20 @@ export function tabsReducer(state: TabsState, action: TabsAction): TabsState {
       const { collapsed: _old, ...rest } = own;
       const group = action.collapsed ? { ...rest, collapsed: true } : rest;
       return updateGroup(state, action.name, (t) => ({ ...t, group }));
+    }
+    case "moveGroup": {
+      const own = findGroup(state.tabs, action.name);
+      if (!own) return state;
+      const inGroup = (t: Tab) => !!t.group && sameGroup(t.group.name, own.name);
+      const members = state.tabs.filter(inGroup);
+      const rest = state.tabs.filter((t) => !inGroup(t));
+      let at = action.before === null ? rest.length : rest.findIndex((t) => t.key === action.before);
+      if (at === -1) return state;
+      // Before a tab inside another group: before that whole group.
+      const target = rest[at]?.group;
+      if (target) at = rest.findIndex((t) => t.group && sameGroup(t.group.name, target.name));
+      const tabs = [...rest.slice(0, at), ...members, ...rest.slice(at)];
+      return tabs.every((t, i) => t === state.tabs[i]) ? state : { ...state, tabs };
     }
     case "ungroup":
       return updateGroup(state, action.name, withoutGroup);

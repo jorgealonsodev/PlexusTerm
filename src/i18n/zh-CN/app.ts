@@ -205,6 +205,7 @@ export const app: Messages<typeof en> = {
     groupColour: "分组颜色…",
     ungroup: "取消分组",
     groupNamed: "分组：{name}",
+    newInGroup: "在分组 {name} 中新建终端",
     groupName: "分组名称",
     groupNameInvalid: "请输入不超过 {max} 个字符的分组名称。",
     groupNameTaken: "已有另一个分组名为“{name}”。",

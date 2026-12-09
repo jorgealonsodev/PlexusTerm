@@ -86,6 +86,16 @@ interface TabBarProps {
   onGroupColor?: (name: string, color: string | null) => void;
   onUngroup?: (name: string) => void;
   /**
+   * A group dragged by its name to another place: its tabs go before the tab `before` (the first
+   * of a group or a tab in no group), or to the end when null. Without it groups do not drag.
+   */
+  onMoveGroup?: (name: string, before: string | null) => void;
+  /**
+   * The + at the end of a group's name (PLX-39): a new terminal in the group, as the bar's + opens
+   * one (`atStart`: in the starting folder, from its menu). Without it group names have no +.
+   */
+  onNewInGroup?: (name: string, atStart: boolean) => void;
+  /**
    * In the column: a click on a group's name folds it (all its tabs out of sight; the name is
    * marked while the active tab is among them) or unfolds it. Without it the names do not fold.
    */
@@ -144,8 +154,8 @@ export function TabBar(props: TabBarProps) {
   /** The menu of a group's name, and the colour menu it opens. */
   const [groupMenu, setGroupMenu] = useState<{ name: string; x: number; y: number } | null>(null);
   const [groupColorMenu, setGroupColorMenu] = useState<{ name: string; x: number; y: number } | null>(null);
-  /** The + button's right-click menu: a new terminal, or one in the starting folder. */
-  const [newMenu, setNewMenu] = useState<{ x: number; y: number } | null>(null);
+  /** The right-click menu of the bar's + (or of a group's +, with `group`): a new terminal, or one in the starting folder. */
+  const [newMenu, setNewMenu] = useState<{ x: number; y: number; group?: string } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const [dragged, setDragged] = useState<number | null>(null);
   const stopDrag = useRef<(() => void) | null>(null);
@@ -156,11 +166,20 @@ export function TabBar(props: TabBarProps) {
    */
   const [moving, setMoving] = useState<{ key: string; at: string; after: boolean; group?: string } | null>(null);
   const stopMove = useRef<(() => void) | null>(null);
+  /**
+   * The group being dragged by its name, and where it would land: before the tab `at` (null: at the
+   * end); `at` is missing while the pointer is over its own place.
+   */
+  const [movingGroup, setMovingGroup] = useState<{ name: string; at?: string | null } | null>(null);
+  const stopGroupMove = useRef<(() => void) | null>(null);
+  /** A drag of a group's name just ended: the click that follows it must not fold the group. */
+  const groupDragged = useRef(false);
   // An unmount in the middle of a drag must not leave listeners or the no-selection class behind.
   useEffect(
     () => () => {
       stopDrag.current?.();
       stopMove.current?.();
+      stopGroupMove.current?.();
     },
     [],
   );
@@ -236,8 +255,94 @@ export function TabBar(props: TabBarProps) {
     window.addEventListener("pointercancel", end);
     stopMove.current = end;
   };
+  /**
+   * Drags a whole group by its name (PLX-38) to before another group or tab in no group, or to the
+   * end: never into another group. A press that moves less than DRAG_THRESHOLD stays a click.
+   */
+  const startGroupMove = (e: ReactPointerEvent<HTMLElement>, name: string) => {
+    if (!props.onMoveGroup || e.button !== 0) return;
+    stopGroupMove.current?.();
+    const runs = groupRuns(tabs);
+    const origin = runs.findIndex((run) => run.group && sameGroup(run.group.name, name));
+    if (origin === -1) return;
+    const others = runs.filter((_, i) => i !== origin);
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let started = false;
+    let index: number | null = null;
+    /** Where the pointer drops the group: its index among the other groups and tabs, by their middles. */
+    const place = (ev: PointerEvent) => {
+      const list = listRef.current;
+      const middles = others.map((run) => {
+        const els = [
+          ...(run.group ? [...(list?.querySelectorAll<HTMLElement>(`[data-group-name="${CSS.escape(run.group.name)}"]`) ?? [])] : []),
+          ...run.tabs.flatMap((tab) => [...(list?.querySelectorAll<HTMLElement>(`[data-tab-key="${CSS.escape(tab.key)}"]`) ?? [])]),
+        ];
+        const boxes = els.map((el) => el.getBoundingClientRect());
+        if (boxes.length === 0) return Infinity;
+        return column
+          ? (Math.min(...boxes.map((b) => b.top)) + Math.max(...boxes.map((b) => b.bottom))) / 2
+          : (Math.min(...boxes.map((b) => b.left)) + Math.max(...boxes.map((b) => b.right))) / 2;
+      });
+      const at = column ? ev.clientY : ev.clientX;
+      const rtl = !column && document.documentElement.dir === "rtl";
+      index = middles.filter((middle) => (rtl ? middle > at : middle < at)).length;
+      setMovingGroup({ name, ...(index === origin ? {} : { at: others[index]?.tabs[0].key ?? null }) });
+    };
+    const move = (ev: PointerEvent) => {
+      if (!started && Math.hypot(ev.clientX - startX, ev.clientY - startY) < DRAG_THRESHOLD) return;
+      if (!started) {
+        started = true;
+        document.body.classList.add("is-moving-tab");
+      }
+      place(ev);
+    };
+    const end = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", end);
+      document.body.classList.remove("is-moving-tab");
+      stopGroupMove.current = null;
+      setMovingGroup(null);
+    };
+    const finish = () => {
+      end();
+      if (!started) return;
+      // The click after the release would fold or unfold the group: it is skipped once.
+      groupDragged.current = true;
+      setTimeout(() => (groupDragged.current = false), 0);
+      if (index === null || index === origin) return;
+      props.onMoveGroup?.(name, others[index]?.tabs[0].key ?? null);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", end);
+    stopGroupMove.current = end;
+  };
+  /** The drag classes of a group's name: dragged, or where the dragged group would land. */
+  const groupMoveClass = (group: TabGroup, first: string, last: boolean) => {
+    if (!movingGroup) return "";
+    if (sameGroup(movingGroup.name, group.name)) return " tab-group--dragging";
+    if (movingGroup.at === first) return " tab-group--drop-before";
+    // At the end after a folded group, whose tabs are out of sight: the line goes on its name.
+    if (movingGroup.at === null && last && foldsGroup(group)) return " tab-group--drop-after";
+    return "";
+  };
   /** The drag classes of one of a tab's rows: dragged, or where the dragged tab would land. */
   const moveClass = (key: string, first: boolean, last: boolean) => {
+    if (movingGroup) {
+      const tab = tabs.find((t) => t.key === key);
+      const dragged = (t: Tab) => !!t.group && sameGroup(t.group.name, movingGroup.name);
+      if (tab && dragged(tab)) return " tab--dragging";
+      // Before a tab in no group (a group's first tab is marked on the group's name).
+      if (movingGroup.at === key && !tab?.group) return first ? " tab--drop-before" : "";
+      // At the end: on the last tab, unless it is out of sight in a folded group.
+      const rest = tabs.filter((t) => !dragged(t));
+      if (movingGroup.at === null && last && rest[rest.length - 1]?.key === key) {
+        return tab?.group && foldsGroup(tab.group) ? "" : " tab--drop-after";
+      }
+      return "";
+    }
     if (!moving) return "";
     if (moving.key === key) return " tab--dragging";
     if (moving.at !== key || moving.group !== undefined) return "";
@@ -352,14 +457,22 @@ export function TabBar(props: TabBarProps) {
       props.onUngroup && { label: t("app.tabs.ungroup"), onSelect: () => props.onUngroup!(name) },
     ].filter((item) => !!item);
   /** A group's name before its tabs: a label in the bar, a heading row in the column; right-click for its menu. */
-  const groupHeader = (group: TabGroup, count: number, holdsActive = false) => {
+  const groupHeader = (group: TabGroup, count: number, holdsActive = false, first = "", last = false) => {
     const title = t("app.tabs.groupNamed", { name: group.name });
-    const toggle = column && props.onToggleGroup ? () => props.onToggleGroup!(group.name) : null;
+    const toggle = column && props.onToggleGroup
+      ? () => {
+          if (groupDragged.current) {
+            groupDragged.current = false;
+            return;
+          }
+          props.onToggleGroup!(group.name);
+        }
+      : null;
     const shut = foldsGroup(group);
     return (
       <div
         key={`group:${group.name}`}
-        className={`tab-group${column ? " tab-group--row" : ""}${group.color ? " tab-group--coloured" : ""}${toggle ? " tab-group--toggle" : ""}${holdsActive ? " tab-group--active" : ""}${moving?.group !== undefined && sameGroup(moving.group, group.name) ? " tab-group--drop" : ""}`}
+        className={`tab-group${column ? " tab-group--row" : ""}${group.color ? " tab-group--coloured" : ""}${toggle ? " tab-group--toggle" : ""}${holdsActive ? " tab-group--active" : ""}${moving?.group !== undefined && sameGroup(moving.group, group.name) ? " tab-group--drop" : ""}${props.onMoveGroup ? " tab-group--movable" : ""}${groupMoveClass(group, first, last)}`}
         style={group.color ? ({ "--group-color": group.color } as CSSProperties) : undefined}
         data-group-name={group.name}
         role={toggle ? "button" : "presentation"}
@@ -367,6 +480,7 @@ export function TabBar(props: TabBarProps) {
         aria-label={toggle ? title : undefined}
         aria-expanded={toggle ? !shut : undefined}
         title={title}
+        onPointerDown={(e) => startGroupMove(e, group.name)}
         onClick={toggle ?? undefined}
         onKeyDown={
           toggle
@@ -390,6 +504,30 @@ export function TabBar(props: TabBarProps) {
           </span>
         )}
         {shut && !folded && <span className="tab-group__count">{count}</span>}
+        {props.onNewInGroup && !folded && (
+          <button
+            type="button"
+            className="tab-group__new"
+            aria-label={t("app.tabs.newInGroup", { name: group.name })}
+            title={t("app.tabs.newInGroup", { name: group.name })}
+            // The name around it folds the group and drags it: the + does neither.
+            onPointerDown={(e) => e.stopPropagation()}
+            onKeyDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              props.onNewInGroup!(group.name, false);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setMenu(null);
+              setGroupMenu(null);
+              setNewMenu({ x: e.clientX, y: e.clientY, group: group.name });
+            }}
+          >
+            +
+          </button>
+        )}
       </div>
     );
   };
@@ -551,14 +689,14 @@ export function TabBar(props: TabBarProps) {
         aria-orientation={column ? "vertical" : undefined}
         style={column && !folded && shownWidth !== null ? { width: shownWidth } : undefined}
       >
-        {groupRuns(tabs).map((run) => {
+        {groupRuns(tabs).map((run, i, runs) => {
           if (!run.group) return run.tabs.map((tab) => tabRows(tab));
           const group = run.group;
           // A folded group hides all its tabs; its name is marked when the one on screen is among them.
           const shut = foldsGroup(group);
           return (
             <Fragment key={`group:${group.name}`}>
-              {groupHeader(group, run.tabs.length, shut && run.tabs.some((tab) => tab.key === activeKey))}
+              {groupHeader(group, run.tabs.length, shut && run.tabs.some((tab) => tab.key === activeKey), run.tabs[0].key, i === runs.length - 1)}
               {!shut && run.tabs.map((tab) => tabRows(tab))}
             </Fragment>
           );
@@ -577,14 +715,21 @@ export function TabBar(props: TabBarProps) {
         >
           +
         </button>
-        {newMenu && props.onNewAtStart && (
+        {newMenu && (newMenu.group !== undefined ? props.onNewInGroup : props.onNewAtStart) && (
           <ContextMenu
             x={newMenu.x}
             y={newMenu.y}
-            items={[
-              { label: t("app.tabs.newTerminal"), onSelect: onNew },
-              { label: t("app.tabs.newInStartFolder"), onSelect: props.onNewAtStart },
-            ]}
+            items={
+              newMenu.group !== undefined
+                ? [
+                    { label: t("app.tabs.newTerminal"), onSelect: () => props.onNewInGroup!(newMenu.group!, false) },
+                    { label: t("app.tabs.newInStartFolder"), onSelect: () => props.onNewInGroup!(newMenu.group!, true) },
+                  ]
+                : [
+                    { label: t("app.tabs.newTerminal"), onSelect: onNew },
+                    { label: t("app.tabs.newInStartFolder"), onSelect: props.onNewAtStart! },
+                  ]
+            }
             onClose={() => setNewMenu(null)}
           />
         )}

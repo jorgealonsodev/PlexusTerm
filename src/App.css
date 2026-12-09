@@ -4118,6 +4118,43 @@ body.is-dragging-group-color {
   white-space: nowrap;
 }
 
+/* The + at the end of a group's name (PLX-39): a new terminal in the group, as the bar's + opens one. */
+.tab-group__new {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(16px * var(--ui-scale, 1));
+  height: calc(16px * var(--ui-scale, 1));
+  margin-inline: 4px -4px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+
+/* In the column's row it sits at the right end. */
+.tab-group--row .tab-group__new {
+  margin-inline-start: auto;
+}
+
+.tab-group--row .tab-group__count + .tab-group__new {
+  margin-inline-start: 4px;
+}
+
+.tab-group__new:hover {
+  background: color-mix(in srgb, var(--bg) 25%, transparent);
+}
+
+.tab-group__new:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* In the DEV column a group's name folds and unfolds its tabs. */
 .tab-group--toggle {
   gap: 4px;
@@ -4151,6 +4188,35 @@ body.is-dragging-group-color {
 .tab-group.tab-group--drop {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+/* A group dragged by its name (PLX-38), and where it would land: a line before or after it. */
+.tab-group.tab-group--dragging {
+  opacity: 0.5;
+}
+
+.tab-group.tab-group--drop-before {
+  box-shadow: -4px 0 0 -2px var(--accent);
+}
+
+.tab-group.tab-group--drop-after {
+  box-shadow: 4px 0 0 -2px var(--accent);
+}
+
+.tabbar--column .tab-group.tab-group--drop-before {
+  box-shadow: 0 -3px 0 -1px var(--accent);
+}
+
+.tabbar--column .tab-group.tab-group--drop-after {
+  box-shadow: 0 3px 0 -1px var(--accent);
+}
+
+[dir="rtl"] .tabbar:not(.tabbar--column) .tab-group.tab-group--drop-before {
+  box-shadow: 4px 0 0 -2px var(--accent);
+}
+
+[dir="rtl"] .tabbar:not(.tabbar--column) .tab-group.tab-group--drop-after {
+  box-shadow: -4px 0 0 -2px var(--accent);
 }
 
 /* Like a browser's tab groups: a line of the group's colour along the bottom of its tabs, drawn over
