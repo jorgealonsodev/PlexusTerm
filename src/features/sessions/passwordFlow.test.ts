@@ -16,6 +16,8 @@ import {
   storedPasswordTarget,
   typedPasswordTarget,
 } from "./passwordFlow";
+import type { SshError } from "../ssh/sshErrors";
+import type { SshAuth } from "./types";
 
 const web: SavedSession = {
   kind: "ssh",
@@ -205,5 +207,49 @@ describe("generic password flow (any protocol)", () => {
       label: "PlexusTerm: CORP\\alice@desk.example:3389",
     });
     expect(storageFor(desk, false, true)).toEqual({ action: "forget", sessionId: "r1" });
+  });
+});
+
+describe("SSH wrappers keep the pre-generic logic (8d30a4f)", () => {
+  const errors: SshError[] = [
+    { kind: "unknownHost", host: "h", fingerprint: "f", otherKnownKeys: [] },
+    { kind: "hostKeyChanged", host: "h", fingerprint: "f", line: 3 },
+    { kind: "authFailed" },
+    { kind: "secretMissing" },
+    { kind: "unknownSession", id: 7 },
+    { kind: "connection", message: "refused" },
+    // A failed jump host: the old code only looked at the outer kind, so these are never asked again here.
+    { kind: "hop", hop: 1, name: "bastion", error: { kind: "authFailed" } },
+    { kind: "hop", hop: 1, name: "bastion", error: { kind: "secretMissing" } },
+  ];
+  const auths: SshAuth[] = [
+    { method: "password", password: "pw" },
+    { method: "key", path: "/k" },
+    { method: "agent" },
+    { method: "storedPassword", sessionId: "s1" },
+    { method: "passwordCommand", command: "pass show x" },
+  ];
+  const oldShouldAskAgain = (a: SshAuth, e: SshError) =>
+    a.method === "storedPassword" && (e.kind === "secretMissing" || e.kind === "authFailed");
+  const oldSavedPasswordRejected = (e: SshError) => e.kind === "authFailed";
+
+  for (const err of errors) {
+    const name = err.kind === "hop" ? `hop(${err.error.kind})` : err.kind;
+    for (const auth of auths) {
+      it(`shouldAskAgain(${auth.method}, ${name})`, () => {
+        expect(shouldAskAgain(auth, err)).toBe(oldShouldAskAgain(auth, err));
+      });
+    }
+    it(`savedPasswordRejected(${name})`, () => {
+      expect(savedPasswordRejected(err)).toBe(oldSavedPasswordRejected(err));
+    });
+  }
+
+  it("pins today's hop behaviour: never asked again, never a rejection", () => {
+    const stored: SshAuth = { method: "storedPassword", sessionId: "s1" };
+    for (const err of errors.filter((e) => e.kind === "hop")) {
+      expect(shouldAskAgain(stored, err)).toBe(false);
+      expect(savedPasswordRejected(err)).toBe(false);
+    }
   });
 });

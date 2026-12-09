@@ -460,6 +460,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssh_endpoint_keeps_the_stored_format() {
+        let memory = MemoryStore::shared();
+        let store: SharedSecrets = memory.clone();
+        let remember = Some(PasswordStorage::Remember {
+            session_id: "s1".into(),
+            label: "PlexusTerm: u@h:22".into(),
+        });
+        let warning = apply_storage(
+            &store,
+            remember,
+            Some("pw".into()),
+            "u@h:22".into(),
+            TIMEOUT,
+        )
+        .await;
+        assert_eq!(warning, None);
+        assert_eq!(
+            memory.get("s1").unwrap().as_deref(),
+            Some(r#"{"v":1,"endpoint":"u@h:22","password":"pw"}"#)
+        );
+        // The version gate: a value in another format is never handed out.
+        assert_eq!(
+            saved_password_for(r#"{"v":2,"endpoint":"u@h:22","password":"pw"}"#, "u@h:22"),
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn run_uses_the_blocking_pool_on_a_current_thread_runtime() {
         let store: SharedSecrets = MemoryStore::shared();
         run(&store, |s| s.set("s1", "label", "pw")).await.unwrap();
