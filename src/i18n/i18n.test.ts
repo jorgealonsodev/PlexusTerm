@@ -81,14 +81,16 @@ describe("the app locale", () => {
     expect(t("settings.language.system")).toBe("System");
   });
 
-  it("shows the English-only rdp namespace in English under another language, which keeps its own text", () => {
+  it("translates the rdp namespace in every language, which keeps its own text (RDP slice 3)", () => {
     setLocale("es");
     try {
-      expect(t("rdp.terminalOnly")).toBe("Not available for remote desktops");
+      expect(t("rdp.terminalOnly")).toBe("No disponible en escritorios remotos");
+      expect(t("rdp.palette.newConnection")).toBe("Nueva conexión RDP");
       expect(t("common.delete")).toBe("Eliminar");
     } finally {
       setLocale("en");
     }
     expect(getLocale()).toBe("en");
+    expect(t("rdp.terminalOnly")).toBe("Not available for remote desktops");
   });
 });

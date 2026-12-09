@@ -4,6 +4,7 @@ import { app } from "./app";
 import { common } from "./common";
 import { macros } from "./macros";
 import { popup } from "./popup";
+import { rdp } from "./rdp";
 import { sessions } from "./sessions";
 import { settings } from "./settings";
 import { share } from "./share";
@@ -13,4 +14,4 @@ import { tools } from "./tools";
 import { tunnels } from "./tunnels";
 
 /** The Brazilian Portuguese catalogue. */
-export const ptBR: AppCatalog = { common, app, sessions, terminal, sftp, tools, tunnels, macros, settings, ai, share, popup };
+export const ptBR: AppCatalog = { common, app, sessions, terminal, sftp, tools, tunnels, macros, settings, ai, share, popup, rdp };

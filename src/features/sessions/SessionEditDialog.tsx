@@ -7,14 +7,15 @@ import { SerialFields } from "../serial/SerialFields";
 import { TelnetFields } from "../telnet/TelnetFields";
 import { checkSetter, fieldSetter, SshFields } from "../ssh/SshFields";
 import { JumpHostsField } from "./JumpHostsField";
+import { RdpFields } from "../rdp/RdpFields";
 import { isSshSession, type LibrarySession, type SavedSession } from "./library";
 import { secretDelete, secretExists } from "./secrets";
-import { formFromSession, parseSessionForm, type EditableSession, type SessionForm } from "./sessionForm";
+import { formFromSession, parseSessionForm, type SessionForm } from "./sessionForm";
 import { t, useT } from "../../i18n/i18n";
 
 interface SessionEditDialogProps {
-  /** Existing session to edit, or a draft (new id, preset folder) to create; never a remote desktop yet. */
-  session: EditableSession;
+  /** Existing session to edit, or a draft (new id, preset folder) to create. */
+  session: LibrarySession;
   isNew: boolean;
   folders: string[];
   /** Saved SSH sessions that can be used as jump hosts or as the login of a Mosh session. */
@@ -30,6 +31,7 @@ const namePlaceholder = (kind: SessionForm["kind"]): string =>
     telnet: t("common.host"),
     mosh: t("sessions.edit.moshNamePlaceholder"),
     local: t("sessions.target.local"),
+    rdp: "DOMAIN\\user@host",
   })[kind];
 
 export function SessionEditDialog({
@@ -100,6 +102,7 @@ export function SessionEditDialog({
             <option value="serial">{t("sessions.edit.serial")}</option>
             <option value="telnet">Telnet</option>
             {offerMosh && <option value="mosh">Mosh</option>}
+            <option value="rdp">RDP</option>
             <option value="local">{t("sessions.edit.local")}</option>
           </select>
         </label>
@@ -158,6 +161,7 @@ export function SessionEditDialog({
             </div>
           </>
         )}
+        {form.kind === "rdp" && <RdpFields form={form.rdp} onChange={(rdp) => setForm((f) => ({ ...f, rdp }))} />}
         {form.kind === "mosh" && (
           <MoshFields
             form={form.mosh}

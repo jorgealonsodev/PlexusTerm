@@ -948,6 +948,11 @@ textarea::placeholder {
   color: var(--danger);
 }
 
+/* A setting that weakens security, explained next to it (e.g. RDP logins without NLA). */
+.form-warning {
+  color: var(--warning);
+}
+
 .fingerprint {
   padding: 8px;
   overflow-wrap: anywhere;

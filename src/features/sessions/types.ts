@@ -163,10 +163,15 @@ export interface RdpTarget {
 
 export type SessionTarget = LocalTarget | SshTarget | SerialTarget | TelnetTarget | MoshTarget | SharedTarget | RdpTarget;
 
-/** `[DOMAIN\]user@host[:port]` of an RDP target; the port only when asked for or not the default. */
+/**
+ * `[DOMAIN\]user@host[:port]` of an RDP target; the port only when asked for or not the default, and
+ * then an IPv6 host in brackets (`[fe80::1]:3390`), so the address reads back the same in quick connect.
+ */
 export function rdpAddress(target: Pick<RdpTarget, "host" | "port" | "username" | "domain">, withPort = false): string {
   const user = target.username ? `${target.domain ? `${target.domain}\\` : ""}${target.username}@` : "";
-  return `${user}${target.host}${withPort || target.port !== RDP_DEFAULT_PORT ? `:${target.port}` : ""}`;
+  if (!withPort && target.port === RDP_DEFAULT_PORT) return `${user}${target.host}`;
+  const host = target.host.includes(":") ? `[${target.host}]` : target.host;
+  return `${user}${host}:${target.port}`;
 }
 
 /** The SSH login of a target: its own for SSH, the one that starts the server for Mosh. */

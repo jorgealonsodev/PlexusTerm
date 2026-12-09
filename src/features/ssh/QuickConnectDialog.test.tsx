@@ -40,3 +40,75 @@ describe("QuickConnectDialog", () => {
     expect(onConnect.mock.calls[0][0]).toMatchObject({ proxyCommand: "cloudflared access ssh --hostname %h" });
   });
 });
+
+describe("QuickConnectDialog protocol selector (R3b)", () => {
+  const protocol = () => screen.getByLabelText<HTMLSelectElement>("Protocol");
+  const chooseRdp = () => fireEvent.change(protocol(), { target: { value: "rdp" } });
+  const address = () => screen.getByLabelText<HTMLInputElement>("Address");
+
+  it("starts on SSH and offers SSH and RDP", () => {
+    render(<QuickConnectDialog onConnect={vi.fn()} onCancel={() => {}} />);
+    expect(protocol().value).toBe("ssh");
+    expect(Array.from(protocol().options).map((o) => [o.value, o.text])).toEqual([
+      ["ssh", "SSH"],
+      ["rdp", "RDP"],
+    ]);
+    expect(screen.getByRole("heading").textContent).toBe("SSH session");
+    expect(screen.queryByLabelText("Address")).toBeNull();
+  });
+
+  it("connects to an RDP desktop from [DOMAIN\\]user@host[:port], with the R1 defaults", () => {
+    const onConnect = vi.fn();
+    render(<QuickConnectDialog onConnect={onConnect} onCancel={() => {}} />);
+    chooseRdp();
+    expect(screen.getByRole("heading").textContent).toBe("RDP session");
+    expect(screen.queryByLabelText("Remote host")).toBeNull();
+    expect(address().placeholder).toBe("DOMAIN\\user@host:port");
+    expect(document.activeElement).toBe(address());
+    fireEvent.change(address(), { target: { value: "CORP\\admin@[2001:db8::5]:3390" } });
+    fireEvent.click(screen.getByText("Connect"));
+    expect(onConnect).toHaveBeenCalledTimes(1);
+    expect(onConnect.mock.calls[0][0]).toEqual({
+      type: "rdp",
+      host: "2001:db8::5",
+      port: 3390,
+      username: "admin",
+      domain: "CORP",
+      adminSession: false,
+      resolution: "fit",
+      scale: 100,
+      mode: "embedded",
+      performance: "auto",
+      clipboard: true,
+      audio: false,
+      allowNonNla: false,
+    });
+  });
+
+  it("shows the exact error for an invalid address, connects to nothing and keeps the text", () => {
+    const onConnect = vi.fn();
+    render(<QuickConnectDialog onConnect={onConnect} onCancel={() => {}} />);
+    chooseRdp();
+    fireEvent.change(address(), { target: { value: "CORP\\@win" } });
+    fireEvent.click(screen.getByText("Connect"));
+    expect(screen.getByRole("alert").textContent).toBe("Write the address as [DOMAIN\\]user@host[:port]");
+    expect(address().value).toBe("CORP\\@win");
+    expect(onConnect).not.toHaveBeenCalled();
+  });
+
+  it("opens on RDP when asked to", () => {
+    render(<QuickConnectDialog initialProtocol="rdp" onConnect={vi.fn()} onCancel={() => {}} />);
+    expect(protocol().value).toBe("rdp");
+    expect(address()).toBeTruthy();
+  });
+
+  it("keeps the SSH form as it was when switching back", () => {
+    const onConnect = vi.fn();
+    render(<QuickConnectDialog onConnect={onConnect} onCancel={() => {}} />);
+    fireEvent.change(screen.getByLabelText("Remote host"), { target: { value: "u@h" } });
+    chooseRdp();
+    fireEvent.change(protocol(), { target: { value: "ssh" } });
+    fireEvent.click(screen.getByText("Connect"));
+    expect(onConnect.mock.calls[0][0]).toMatchObject({ type: "ssh", host: "h", username: "u" });
+  });
+});

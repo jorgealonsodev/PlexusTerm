@@ -81,12 +81,6 @@ function sessionTooltip(session: LibrarySession, library: SessionLibrary): strin
 
 const KIND_ICONS = { ssh: KeyRound, serial: Usb, telnet: Globe, mosh: Waypoints, local: SquareTerminal, rdp: Monitor } as const;
 
-/**
- * Whether the edit dialog can edit the session. RDP sessions have no form yet (RDP slice 3): edited as
- * SSH, they would be saved back as SSH sessions.
- */
-const canEdit = (session: LibrarySession) => !isRdpSession(session);
-
 /** The session's type as an icon coloured by type (SSH, serial, Telnet, Mosh, local or remote desktop). */
 function SessionIcon({ session }: { session: LibrarySession }) {
   const kind = session.kind ?? "ssh";
@@ -139,7 +133,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
       return [
         connect,
         ...copy,
-        ...(canEdit(session) ? [{ label: t("sessions.menu.edit"), onSelect: () => props.onEdit(session) }] : []),
+        { label: t("sessions.menu.edit"), onSelect: () => props.onEdit(session) },
         { label: t("sessions.menu.duplicate"), onSelect: () => props.onDuplicate(session) },
         { separator: true },
         { label: t("common.delete"), onSelect: () => props.onDelete(session), danger: true },
@@ -292,7 +286,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
           <span className="tree-row__label" dir="auto">{session.name}</span>
           {editable && (
             <span className="tree-row__actions">
-              {canEdit(session) && <button title={t("common.edit")} onClick={() => props.onEdit(session)}>✎</button>}
+              <button title={t("common.edit")} onClick={() => props.onEdit(session)}>✎</button>
               <button title={t("common.delete")} onClick={() => props.onDelete(session)}>🗑</button>
             </span>
           )}

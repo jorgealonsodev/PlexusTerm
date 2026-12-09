@@ -228,4 +228,78 @@ describe("a saved RDP session opened from the app (R2, R5)", () => {
     ]);
     expect(screen.getByText("build box (copy)")).toBeTruthy();
   });
+
+  it("edits it from the sessions panel in the RDP form and saves it as an RDP session", async () => {
+    await start([]);
+    fireEvent.contextMenu(await showSessions(), { clientX: 5, clientY: 5 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit…" }));
+    const dialog = await screen.findByRole("heading", { name: "Edit session" });
+    expect(dialog).toBeTruthy();
+    expect(screen.getByLabelText<HTMLSelectElement>("Session type").value).toBe("rdp");
+    fireEvent.change(screen.getByLabelText("Remote host"), { target: { value: "10.0.0.8" } });
+    fireEvent.click(screen.getByText("Save"));
+    await settle();
+    const saves = calls("sessions_save");
+    const saved = JSON.parse((saves[saves.length - 1][1] as { contents: string }).contents).sessions;
+    expect(saved).toEqual([
+      {
+        kind: "rdp",
+        id: "r1",
+        name: "build box",
+        folder: "",
+        host: "10.0.0.8",
+        port: 3389,
+        username: "admin",
+        domain: "CORP",
+        adminSession: false,
+        resolution: "fit",
+        mode: "embedded",
+        performance: "auto",
+        clipboard: true,
+        audio: false,
+        allowNonNla: false,
+      },
+    ]);
+    expect(await screen.findByTitle("rdp CORP\\admin@10.0.0.8:3389")).toBeTruthy();
+  });
 });
+
+describe("quick connect and the palette for RDP (R3b)", () => {
+  it("opens quick connect on RDP from the palette's New RDP connection, then a remote desktop tab", async () => {
+    await start([]);
+    await choose("New RDP connection");
+    const protocol = await screen.findByLabelText<HTMLSelectElement>("Protocol");
+    expect(protocol.value).toBe("rdp");
+    fireEvent.change(screen.getByLabelText("Address"), { target: { value: "LAB\\ops@win7:3390" } });
+    fireEvent.click(screen.getByText("Connect"));
+    expect(await screen.findByText(NOT_YET)).toBeTruthy();
+    expect(screen.getByRole("status", { name: "Remote desktop LAB\\ops@win7:3390" })).toBeTruthy();
+    const titles = [...document.querySelectorAll(".tabbar [role=tab]")].map((tab) => tab.textContent);
+    expect(titles[titles.length - 1]).toContain("rdp LAB\\ops@win7:3390");
+    expect(terminalCalls()).toEqual([]);
+  });
+
+  it("offers the RDP tab commands of later versions nowhere yet, not even on an RDP tab", async () => {
+    await start();
+    await keys({ key: "P", ctrlKey: true, shiftKey: true });
+    const input = screen.getByRole("combobox");
+    for (const name of ["Send Ctrl+Alt+Del", "Release keyboard", "Open in native client", "Toggle RDP HUD"]) {
+      fireEvent.change(input, { target: { value: name } });
+      expect(screen.queryAllByRole("option").map((o) => o.textContent), name).not.toContainEqual(
+        expect.stringContaining(name),
+      );
+    }
+  });
+});
+
+describe("the AI chat without a terminal (T2 review R3-003)", () => {
+  it("says to open a terminal when no tab is open", async () => {
+    await start();
+    fireEvent.click(document.querySelector(".tabbar .tab__close")!);
+    await settle();
+    expect(document.querySelectorAll(".tabbar [role=tab]")).toHaveLength(0);
+    await keys({ key: " ", code: "Space", ctrlKey: true, shiftKey: true });
+    expect(await screen.findByText("Open a terminal to chat with the AI.")).toBeTruthy();
+  });
+});
+

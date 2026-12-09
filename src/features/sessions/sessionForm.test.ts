@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { defaultSerialForm } from "../serial/serialSettings";
 import type { SavedRdpSession, SavedSession } from "./library";
+import { emptyRdpForm } from "../rdp/rdpForm";
 import { formFromSession, parseSessionForm, type SessionForm } from "./sessionForm";
 
 const form = (overrides: Partial<SessionForm> = {}): SessionForm => ({
@@ -22,6 +23,7 @@ const form = (overrides: Partial<SessionForm> = {}): SessionForm => ({
   telnet: { host: "", port: "" },
   mosh: { sshSessionId: "", serverCommand: "" },
   local: { program: "", args: "", cwd: "" },
+  rdp: emptyRdpForm,
   ...overrides,
 });
 
@@ -207,7 +209,7 @@ describe("parseSessionForm (Telnet and Mosh)", () => {
 });
 
 describe("formFromSession", () => {
-  it("takes no remote desktop: an RDP session has no edit form until RDP slice 3, so none is ever built (A3)", () => {
+  it("reads an RDP session as an RDP form, never as SSH, and saves it back as RDP (RDP slice 3)", () => {
     const rdp: SavedRdpSession = {
       kind: "rdp",
       id: "r1",
@@ -223,13 +225,9 @@ describe("formFromSession", () => {
       audio: false,
       allowNonNla: false,
     };
-    // The type refuses it…
-    // @ts-expect-error an RDP session is not an editable session
-    const typed = () => formFromSession(rdp);
-    expect(typed).toThrow("RDP sessions have no edit form yet");
-    // …and so does the code, for one that reaches it widened past the type: never read as SSH.
-    const widened = rdp as unknown as Parameters<typeof formFromSession>[0];
-    expect(() => formFromSession(widened)).toThrow("RDP sessions have no edit form yet");
+    const f = formFromSession(rdp);
+    expect([f.kind, f.host, f.rdp.host]).toEqual(["rdp", "", "win.example.com"]);
+    expect(parseSessionForm(f, "r1")).toEqual({ ok: true, session: rdp });
   });
 
   it("round-trips a saved session", () => {

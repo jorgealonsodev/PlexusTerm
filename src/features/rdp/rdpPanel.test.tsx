@@ -55,14 +55,15 @@ describe("saved RDP sessions in the sessions panel (R2)", () => {
     expect(props.onOpen).toHaveBeenCalledWith(desktop);
   });
 
-  it("offers no edit until the RDP form exists, so it is never saved back as an SSH session", () => {
+  it("offers Edit like every other session, from its menu and its row (RDP slice 3)", () => {
     const props = renderPanel();
-    expect(screen.queryByTitle("Edit")).toBeNull();
     fireEvent.contextMenu(screen.getByText("build box"), { clientX: 5, clientY: 5 });
     const items = screen.getAllByRole("menuitem").map((item) => item.textContent);
-    expect(items).toEqual(["ConnectEnter", "Duplicate", "Delete"]);
-    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
-    expect(props.onDelete).toHaveBeenCalledWith(desktop);
-    expect(props.onEdit).not.toHaveBeenCalled();
+    expect(items).toEqual(["ConnectEnter", "Edit…", "Duplicate", "Delete"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit…" }));
+    expect(props.onEdit).toHaveBeenCalledWith(desktop);
+    fireEvent.click(screen.getByTitle("Edit"));
+    expect(props.onEdit).toHaveBeenCalledTimes(2);
+    expect(props.onDelete).not.toHaveBeenCalled();
   });
 });

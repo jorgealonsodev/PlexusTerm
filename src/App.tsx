@@ -67,7 +67,6 @@ import { useDiagnosticLog } from "./features/diagnostics/useDiagnosticLog";
 import { chainTarget, collectLogins } from "./features/sessions/jumpHosts";
 import {
   isMoshSession,
-  isRdpSession,
   isSshSession,
   jumpUsers,
   resolveChain,
@@ -79,7 +78,6 @@ import {
 import { removedSshSessions, secretToForgetOnEdit } from "./features/sessions/passwordFlow";
 import { forgetSecrets } from "./features/sessions/secrets";
 import { SessionEditDialog } from "./features/sessions/SessionEditDialog";
-import type { EditableSession } from "./features/sessions/sessionForm";
 import { SessionsPanel } from "./features/sessions/SessionsPanel";
 import { SftpPanel } from "./features/sftp/SftpPanel";
 import { shownSidebarView, Sidebar, SIDEBAR_VIEWS, type SidebarView } from "./features/sidebar/Sidebar";
@@ -88,7 +86,7 @@ import type { MoshTarget, SessionTarget, SshTarget } from "./features/sessions/t
 import { useSessionLibrary } from "./features/sessions/useSessionLibrary";
 import { useSessionSync } from "./features/sessions/useSessionSync";
 import { useSettingsSync } from "./features/settings/useSettingsSync";
-import { QuickConnectDialog } from "./features/ssh/QuickConnectDialog";
+import { QuickConnectDialog, type QuickConnectProtocol } from "./features/ssh/QuickConnectDialog";
 import { TabBar } from "./features/tabs/TabBar";
 import { parseTabsDocument, planRestore, serializeTabs, snapshotTabs, type TabsDocument } from "./features/tabs/tabsPersist";
 import {
@@ -218,11 +216,11 @@ import "./App.css";
 
 
 type Modal =
-  | { kind: "quickConnect" }
+  | { kind: "quickConnect"; protocol?: QuickConnectProtocol }
   | { kind: "serial" }
   | { kind: "telnet" }
   | { kind: "mosh" }
-  | { kind: "editSession"; session: EditableSession; isNew: boolean }
+  | { kind: "editSession"; session: LibrarySession; isNew: boolean }
   | { kind: "editTunnel"; tunnel: Tunnel; isNew: boolean }
   | { kind: "settings"; section?: SettingsSection }
   | { kind: "wakeOnLan" }
@@ -2433,6 +2431,12 @@ function AppContent() {
       shortcut: shortcutLabel(id, settings.shortcuts) || undefined,
       run: () => runShortcutRef.current(SHORTCUT_ACTIONS[id].shortcut as Shortcut, true),
     })),
+    {
+      id: "newRdpConnection",
+      group: "actions" as const,
+      label: t("rdp.palette.newConnection"),
+      run: () => setModal({ kind: "quickConnect", protocol: "rdp" }),
+    },
     { id: "playRecording", group: "actions" as const, label: t("terminal.player.open"), run: () => void playRecording() },
     { id: "saveTabSet", group: "actions" as const, label: t("app.tabSets.saveAs"), run: () => void saveTabSet() },
     { id: "tabSets", group: "actions" as const, label: t("app.tabSets.menu"), run: () => setModal({ kind: "tabSets" }) },
@@ -2853,11 +2857,7 @@ function AppContent() {
                 saveError={sessions.saveError}
                 onOpen={(session) => void openSaved(session)}
                 onNewSession={(folder) => setModal({ kind: "editSession", session: draftSession(folder), isNew: true })}
-                onEdit={(session) => {
-                  // The panel offers no Edit for a remote desktop until it has a form (RDP slice 3).
-                  if (isRdpSession(session)) return;
-                  setModal({ kind: "editSession", session, isNew: false });
-                }}
+                onEdit={(session) => setModal({ kind: "editSession", session, isNew: false })}
                 onDelete={(session) =>
                   void confirmDelete(t("app.confirm.deleteSession", { name: session.name }), { type: "deleteSession", id: session.id })
                 }
@@ -3388,6 +3388,7 @@ function AppContent() {
 
       {modal?.kind === "quickConnect" && (
         <QuickConnectDialog
+          initialProtocol={modal.protocol}
           onCancel={() => setModal(null)}
           onConnect={(target) => {
             setModal(null);

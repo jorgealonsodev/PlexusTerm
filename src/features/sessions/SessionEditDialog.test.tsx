@@ -2,8 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import type { SavedSession } from "./library";
-import type { EditableSession } from "./sessionForm";
+import type { LibrarySession, SavedRdpSession, SavedSession } from "./library";
 import { PlatformContext } from "../platform/usePlatform";
 import { SessionEditDialog } from "./SessionEditDialog";
 import { ShellsContext } from "../platform/useShells";
@@ -148,7 +147,7 @@ describe("SessionEditDialog jump hosts", () => {
 });
 
 describe("SessionEditDialog Telnet and Mosh (S17.3)", () => {
-  function renderKinds(session: EditableSession, isNew: boolean) {
+  function renderKinds(session: LibrarySession, isNew: boolean) {
     const onSave = vi.fn();
     render(
       <SessionEditDialog
@@ -166,23 +165,23 @@ describe("SessionEditDialog Telnet and Mosh (S17.3)", () => {
   it("offers every session type", () => {
     renderKinds(web, true);
     const options = Array.from(screen.getByLabelText<HTMLSelectElement>("Session type").options).map((o) => o.text);
-    expect(options).toEqual(["SSH", "Serial", "Telnet", "Mosh", "Local terminal"]);
+    expect(options).toEqual(["SSH", "Serial", "Telnet", "Mosh", "RDP", "Local terminal"]);
   });
 
   it("does not offer Mosh on Windows, except to keep an existing Mosh session (S18.3)", () => {
     const kinds = () =>
       Array.from(screen.getByLabelText<HTMLSelectElement>("Session type").options).map((o) => o.text);
-    const renderOn = (session: EditableSession, isNew: boolean) =>
+    const renderOn = (session: LibrarySession, isNew: boolean) =>
       render(
         <PlatformContext.Provider value="windows">
           <SessionEditDialog session={session} isNew={isNew} folders={[]} jumpCandidates={[web]} onSave={vi.fn()} onCancel={() => {}} />
         </PlatformContext.Provider>,
       );
     renderOn(web, true);
-    expect(kinds()).toEqual(["SSH", "Serial", "Telnet", "Local terminal"]);
+    expect(kinds()).toEqual(["SSH", "Serial", "Telnet", "RDP", "Local terminal"]);
     cleanup();
     renderOn({ kind: "mosh", id: "m", name: "m", folder: "", sshSessionId: "s1" }, false);
-    expect(kinds()).toEqual(["SSH", "Serial", "Telnet", "Mosh", "Local terminal"]);
+    expect(kinds()).toEqual(["SSH", "Serial", "Telnet", "Mosh", "RDP", "Local terminal"]);
   });
 
   it("saves a Telnet session", () => {
@@ -283,5 +282,131 @@ describe("SessionEditDialog SSH options", () => {
     expect(screen.getByRole("alert").textContent).toBe(
       "The tmux session name may only use letters, digits, dots, underscores and dashes (64 at most)",
     );
+  });
+});
+
+describe("SessionEditDialog RDP (R1, R3)", () => {
+  const desktop: SavedRdpSession = {
+    kind: "rdp",
+    id: "r1",
+    name: "build box",
+    folder: "Lab",
+    host: "10.0.0.7",
+    port: 3390,
+    username: "admin",
+    domain: "CORP",
+    adminSession: false,
+    resolution: { width: 1280, height: 800 },
+    mode: "native",
+    performance: "auto",
+    clipboard: true,
+    audio: true,
+    allowNonNla: false,
+    gateway: "gw.example.com",
+  };
+  const NLA_WARNING = "The password is typed on the remote login screen; the server sees it before authenticating you.";
+
+  function renderRdp(session: LibrarySession, isNew: boolean) {
+    const onSave = vi.fn();
+    render(<SessionEditDialog session={session} isNew={isNew} folders={[]} onSave={onSave} onCancel={() => {}} />);
+    return onSave;
+  }
+  const field = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
+
+  it("creates an RDP session from the address typed, with the R1 defaults", () => {
+    const onSave = renderRdp({ ...web, id: "new", name: "" }, true);
+    fireEvent.change(screen.getByLabelText("Session type"), { target: { value: "rdp" } });
+    expect(field("Name").placeholder).toBe("DOMAIN\\user@host");
+    fireEvent.change(field("Remote host"), { target: { value: "CORP\\admin@win.corp.local:3390" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(onSave.mock.calls[0][0])).toBe(
+      '{"kind":"rdp","id":"new","name":"CORP\\\\admin@win.corp.local:3390","folder":"","host":"win.corp.local",' +
+        '"port":3390,"username":"admin","domain":"CORP","adminSession":false,"resolution":"fit","mode":"embedded",' +
+        '"performance":"auto","clipboard":true,"audio":false,"allowNonNla":false}',
+    );
+  });
+
+  it("saves every setting it shows", () => {
+    const onSave = renderRdp({ ...web, id: "new", name: "" }, true);
+    fireEvent.change(screen.getByLabelText("Session type"), { target: { value: "rdp" } });
+    fireEvent.change(field("Name"), { target: { value: "console" } });
+    fireEvent.change(field("Remote host"), { target: { value: "fe80::1" } });
+    fireEvent.change(field("Port"), { target: { value: "4000" } });
+    fireEvent.change(field("Username"), { target: { value: "admin" } });
+    fireEvent.change(field("Domain (optional)"), { target: { value: "LAB" } });
+    fireEvent.change(field("Resolution"), { target: { value: "fixed" } });
+    fireEvent.change(field("Width"), { target: { value: "1920" } });
+    fireEvent.change(field("Height"), { target: { value: "1080" } });
+    fireEvent.change(field("Scale"), { target: { value: "175" } });
+    fireEvent.change(field("Performance profile"), { target: { value: "broadband" } });
+    fireEvent.click(field("Connect to the admin (console) session"));
+    fireEvent.click(field("Share the clipboard"));
+    expect(screen.queryByText(NLA_WARNING)).toBeNull();
+    fireEvent.click(field("Allow logins without Network Level Authentication"));
+    expect(screen.getByText(NLA_WARNING)).toBeTruthy();
+    fireEvent.change(field("RD Gateway (native client only)"), { target: { value: "gw" } });
+    fireEvent.change(field("Gateway user name"), { target: { value: "LAB\\gw" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(onSave.mock.calls[0][0]).toEqual({
+      kind: "rdp",
+      id: "new",
+      name: "console",
+      folder: "",
+      host: "fe80::1",
+      port: 4000,
+      username: "admin",
+      domain: "LAB",
+      adminSession: true,
+      resolution: { width: 1920, height: 1080 },
+      scale: 175,
+      mode: "embedded",
+      performance: "broadband",
+      clipboard: false,
+      audio: false,
+      allowNonNla: true,
+      gateway: "gw",
+      gatewayUser: "LAB\\gw",
+    });
+  });
+
+  it("shows the exact error, saves nothing and keeps what was typed", () => {
+    const onSave = renderRdp({ ...web, id: "new", name: "" }, true);
+    fireEvent.change(screen.getByLabelText("Session type"), { target: { value: "rdp" } });
+    fireEvent.change(field("Remote host"), { target: { value: "win:0" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(screen.getByRole("alert").textContent).toBe("Port must be a number between 1 and 65535");
+    fireEvent.change(field("Remote host"), { target: { value: "win" } });
+    fireEvent.change(field("Resolution"), { target: { value: "fixed" } });
+    fireEvent.change(field("Width"), { target: { value: "100" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(screen.getByRole("alert").textContent).toBe("Width and height must be whole numbers from 200 to 8192");
+    expect([field("Remote host").value, field("Width").value]).toEqual(["win", "100"]);
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("edits a saved RDP session, keeping the settings it does not show, and asks the keyring nothing", async () => {
+    const onSave = renderRdp(desktop, false);
+    await settle();
+    expect(screen.getByRole("heading").textContent).toBe("Edit session");
+    expect(screen.getByLabelText<HTMLSelectElement>("Session type").value).toBe("rdp");
+    expect([field("Name").value, field("Folder").value, field("Remote host").value, field("Port").value]).toEqual([
+      "build box",
+      "Lab",
+      "10.0.0.7",
+      "3390",
+    ]);
+    expect([field("Username").value, field("Domain (optional)").value, field("Width").value, field("Height").value]).toEqual([
+      "admin",
+      "CORP",
+      "1280",
+      "800",
+    ]);
+    expect(field("Scale").value).toBe("");
+    fireEvent.change(field("Performance profile"), { target: { value: "low" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(onSave.mock.calls[0][0]).toEqual({ ...desktop, performance: "low" });
+    expect(mockedInvoke).not.toHaveBeenCalled();
+    expect(screen.queryByText(FORGET)).toBeNull();
   });
 });

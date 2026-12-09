@@ -74,8 +74,12 @@ function resolutionCheck(v: unknown): RdpFieldsCheck {
   return isSide(size.width) && isSide(size.height) ? "valid" : "invalid";
 }
 
-/** The enumerated settings of an RDP session, and the values this version knows. */
-const RDP_ENUMS: readonly (readonly [keyof RdpFields, readonly string[]])[] = [
+/**
+ * The enumerated settings of an RDP session, and the values this version knows. Every value must be
+ * spelled as an ENUM_TOKEN (rdpEnumToken.test.ts fails otherwise): older versions then keep a session
+ * using a value they do not know as a hidden entry instead of refusing the whole file (R3a).
+ */
+export const RDP_ENUMS: readonly (readonly [keyof RdpFields, readonly string[]])[] = [
   ["mode", RDP_MODES],
   ["performance", RDP_PERFORMANCE],
 ];
@@ -86,9 +90,10 @@ const RDP_ENUMS: readonly (readonly [keyof RdpFields, readonly string[]])[] = [
  * hyphens. An unknown value spelled this way is one a newer version added, and keeps its session as
  * a hidden entry (R3a); any other unknown value ("Embedded", "embedded ", other scripts, invisible
  * or control characters, "__proto__") is a typo or damage, and refuses the file like any malformed
- * value, so a hand edit never makes a session silently disappear. New enum values must follow it.
+ * value, so a hand edit never makes a session silently disappear. New enum values must follow it;
+ * rdpEnumToken.test.ts checks every value of RDP_ENUMS and "fit" against it, and pins its limits.
  */
-const ENUM_TOKEN = /^[a-z][a-zA-Z0-9-]{0,31}$/;
+export const ENUM_TOKEN = /^[a-z][a-zA-Z0-9-]{0,31}$/;
 
 /**
  * Reads RDP fields (see RdpFieldsCheck): a host, and any other field either absent (its default
