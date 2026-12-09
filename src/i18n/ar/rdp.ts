@@ -11,6 +11,7 @@ export const rdp: Messages<typeof en> = {
   form: {
     host: "المضيف البعيد",
     hostPlaceholder: "المضيف أو المجال\\المستخدم@المضيف:المنفذ",
+    namePlaceholder: "المجال\\المستخدم@المضيف",
     domain: "المجال (اختياري)",
     resolution: "الدقة",
     fit: "ملاءمة اللوحة",
@@ -33,6 +34,9 @@ export const rdp: Messages<typeof en> = {
     passwordNote: "لا تُحفظ كلمة المرور مع الجلسة أبدًا: تُطلب عند الاتصال.",
     addressInvalid: "اكتب العنوان بالشكل [المجال\\]المستخدم@المضيف[:المنفذ]",
     controlCharacters: "لا يمكن أن تحتوي الحقول على أحرف تحكم مثل علامات الجدولة أو فواصل الأسطر",
+    invalidValue: "يحتوي أحد الإعدادات على قيمة لا يمكن لهذا الإصدار حفظها",
+    usernameBackslash: "لا يمكن أن يحتوي اسم المستخدم على \\: اكتب المجال في حقل المجال",
+    domainInvalid: "لا يمكن أن يحتوي المجال على \\ أو @",
     sizeRange: "يجب أن يكون العرض والارتفاع عددين صحيحين من {min} إلى {max}",
   },
   quickConnect: {

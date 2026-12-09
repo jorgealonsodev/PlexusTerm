@@ -96,6 +96,19 @@ describe("QuickConnectDialog protocol selector (R3b)", () => {
     expect(onConnect).not.toHaveBeenCalled();
   });
 
+  it("refuses a malformed host with the address error and connects to nothing (R3-001)", () => {
+    const onConnect = vi.fn();
+    render(<QuickConnectDialog onConnect={onConnect} onCancel={() => {}} />);
+    chooseRdp();
+    for (const text of ["win:33:90", "my host", "fe80::1]:3390"]) {
+      fireEvent.change(address(), { target: { value: text } });
+      fireEvent.click(screen.getByText("Connect"));
+      expect(screen.getByRole("alert").textContent, text).toBe("Write the address as [DOMAIN\\]user@host[:port]");
+      expect(address().value).toBe(text);
+    }
+    expect(onConnect).not.toHaveBeenCalled();
+  });
+
   it("opens on RDP when asked to", () => {
     render(<QuickConnectDialog initialProtocol="rdp" onConnect={vi.fn()} onCancel={() => {}} />);
     expect(protocol().value).toBe("rdp");

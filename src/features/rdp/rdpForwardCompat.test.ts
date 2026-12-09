@@ -237,3 +237,66 @@ describe("P4 tab restore", () => {
     expect(docOf({ target: rdp }, split("p1", "p1"), "p1").tabs).toEqual([]);
   });
 });
+
+describe("P5 today's values and the enum-token boundaries (T2 verifier L21)", () => {
+  it("shows every combination of today's values, and saves each back unchanged", () => {
+    const sessions: Record<string, unknown>[] = [];
+    for (const mode of ["embedded", "native"])
+      for (const performance of ["auto", "lan", "broadband", "low"])
+        for (const resolution of ["fit", { width: 1920, height: 1080 }])
+          for (const scale of [undefined, 100, 125, 150, 175, 200])
+            for (const flags of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]) {
+              sessions.push({
+                ...bare,
+                id: `r${sessions.length}`,
+                port: 3389,
+                adminSession: (flags & 1) !== 0,
+                resolution,
+                ...(scale === undefined ? {} : { scale }),
+                mode,
+                performance,
+                clipboard: (flags & 2) !== 0,
+                audio: (flags & 4) !== 0,
+                allowNonNla: (flags & 8) !== 0,
+              });
+            }
+    expect(sessions).toHaveLength(2 * 4 * 2 * 6 * 16);
+    const library = loaded(sessions);
+    expect(library.opaqueSessions).toBeUndefined();
+    expect(library.sessions).toEqual(sessions);
+    expect(JSON.parse(serializeLibrary(library)).sessions).toEqual(sessions);
+  });
+
+  const fields = ["mode", "performance", "resolution"] as const;
+
+  it.each([["a"], ["z9"], ["a-"], ["remoteApp"], [`a${"b".repeat(31)}`]])(
+    "reads %j as a newer value in every enumerated setting: the session is hidden, the file loads",
+    (value) => {
+      for (const field of fields) {
+        const entry = { ...bare, [field]: value };
+        const library = loaded([entry]);
+        expect(library.sessions, field).toEqual([]);
+        expect(library.opaqueSessions, field).toEqual([entry]);
+      }
+    },
+  );
+
+  it.each([
+    [`a${"b".repeat(32)}`],
+    ["1abc"],
+    ["-abc"],
+    ["a_b"],
+    ["a.b"],
+    ["a b"],
+    ["é"],
+    ["\uff41"],
+    ["a\u200b"],
+    ["a\u00ad"],
+    [" embedded"],
+    ["FIT"],
+  ])("refuses the file for %j in any enumerated setting", (value) => {
+    for (const field of fields) {
+      expect(parseLibrary(file([{ ...bare, [field]: value }])), field).toEqual(INVALID);
+    }
+  });
+});

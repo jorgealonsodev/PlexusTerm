@@ -42,6 +42,8 @@ export const windowRdpScale = () => rdpScaleFor(globalThis.devicePixelRatio ?? 1
 
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+/** Whether `text` holds a control character, which no RDP text field may (see checkRdpFields). */
+export const hasControlCharacter = (text: string) => CONTROL.test(text);
 const isText = (v: unknown): v is string => typeof v === "string" && !CONTROL.test(v);
 const optionalText = (v: unknown) => v === undefined || isText(v);
 const optionalFlag = (v: unknown) => v === undefined || typeof v === "boolean";
@@ -90,8 +92,13 @@ export const RDP_ENUMS: readonly (readonly [keyof RdpFields, readonly string[]])
  * hyphens. An unknown value spelled this way is one a newer version added, and keeps its session as
  * a hidden entry (R3a); any other unknown value ("Embedded", "embedded ", other scripts, invisible
  * or control characters, "__proto__") is a typo or damage, and refuses the file like any malformed
- * value, so a hand edit never makes a session silently disappear. New enum values must follow it;
+ * value. A typo that happens to be spelled like a token ("wna" for "wan") still reads as newer and
+ * hides its session: the rule cannot tell it from a real newer value. New enum values must follow it;
  * rdpEnumToken.test.ts checks every value of RDP_ENUMS and "fit" against it, and pins its limits.
+ *
+ * Capitals are allowed after the first letter so a future value may be camelCase ("remoteApp"), as
+ * JSON settings often are; older versions must keep such a session hidden, not refuse the file. Only
+ * the first letter must be lowercase, which still catches a capitalized typo of today's values.
  */
 export const ENUM_TOKEN = /^[a-z][a-zA-Z0-9-]{0,31}$/;
 

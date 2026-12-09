@@ -15,6 +15,9 @@ const PORT_RANGE = "Port must be a number between 1 and 65535";
 const ADDRESS = "Write the address as [DOMAIN\\]user@host[:port]";
 const CONTROL = "The fields cannot contain control characters such as tabs or line breaks";
 const SIZE = "Width and height must be whole numbers from 200 to 8192";
+const USER_BACKSLASH = "The user name cannot contain \\: write the domain in the Domain field";
+const DOMAIN_INVALID = "The domain cannot contain \\ or @";
+const INVALID_VALUE = "A setting holds a value this version cannot save";
 
 /** The R1 defaults of a target opened by quick connect (jsdom/node: a pixel ratio of 1, so 100 %). */
 const targetDefaults = {
@@ -44,6 +47,17 @@ describe("quick connect RDP address: [DOMAIN\\]user@host[:port] (R3b)", () => {
     ["fe80::1", { host: "fe80::1", port: 3389 }],
     ["CORP\\admin@[2001:db8::5]:4000", { host: "2001:db8::5", port: 4000, username: "admin", domain: "CORP" }],
     ["admin@2001:db8::5", { host: "2001:db8::5", port: 3389, username: "admin" }],
+    // The documented forms (T3 verifier).
+    ["win", { host: "win", port: 3389 }],
+    ["[2001:db8::5]:3390", { host: "2001:db8::5", port: 3390 }],
+    ["user@corp.com@host", { host: "host", port: 3389, username: "user@corp.com" }],
+    // Well-formed hosts the stricter host check keeps (R3-001).
+    ["::1", { host: "::1", port: 3389 }],
+    ["::ffff:10.0.0.1", { host: "::ffff:10.0.0.1", port: 3389 }],
+    ["1:2:3:4:5:6:7:8", { host: "1:2:3:4:5:6:7:8", port: 3389 }],
+    ["[1:2:3:4:5:6:7::]:3390", { host: "1:2:3:4:5:6:7::", port: 3390 }],
+    ["win-01.corp_lab.local", { host: "win-01.corp_lab.local", port: 3389 }],
+    ["  win :3390 ", { host: "win", port: 3390 }],
   ];
   for (const [text, address] of cases) {
     it(`reads ${JSON.stringify(text)}`, () => {
@@ -72,6 +86,33 @@ describe("quick connect RDP address: [DOMAIN\\]user@host[:port] (R3b)", () => {
     ["win\tbox", CONTROL],
     ["ad\u0007min@win", CONTROL],
     ["CORP\\ad\nmin@win", CONTROL],
+    // Exact errors the T3 verifier pinned.
+    ["[fe80::1", ADDRESS],
+    ["win: 3390", PORT_RANGE],
+    ["[ ]:3390", HOST_REQUIRED],
+    // Malformed hosts (R3-001): whitespace, stray brackets, colons that are no IPv6 address.
+    ["win:33:90", ADDRESS],
+    ["my host", ADDRESS],
+    ["my host:3390", ADDRESS],
+    ["admin@my host", ADDRESS],
+    ["win box", ADDRESS],
+    ["fe80::1]:3390", ADDRESS],
+    ["win]", ADDRESS],
+    ["w[in", ADDRESS],
+    ["[win]", ADDRESS],
+    ["[win]:3390", ADDRESS],
+    ["[fe80::1]]", ADDRESS],
+    ["[[fe80::1]", ADDRESS],
+    ["[fe80:: 1]", ADDRESS],
+    ["1:2:3:4:5:6:7:8:9", ADDRESS],
+    ["1::2::3", ADDRESS],
+    ["gggg::1", ADDRESS],
+    ["12345::1", ADDRESS],
+    [":::1", ADDRESS],
+    ["fe80::1%eth0", ADDRESS],
+    ["::ffff:10.0.0.256", ADDRESS],
+    // A domain that the native client would refuse (R3-002 and native.rs): no @ in it.
+    ["CO@RP\\admin@win", ADDRESS],
   ];
   for (const [text, error] of errors) {
     it(`refuses ${JSON.stringify(text)}: ${error}`, () => {
@@ -210,6 +251,24 @@ describe("the RDP session form (R1, R3)", () => {
       [{ host: "win", domain: "CO\nRP" }, CONTROL],
       [{ host: "win", gateway: "gw\u0085" }, CONTROL],
       [{ host: "win", gatewayUser: "u\u007f" }, CONTROL],
+      // A domain needs a user name (R3-002), from the Domain field or the address.
+      [{ host: "win", domain: "CORP" }, ADDRESS],
+      [{ host: "CORP\\@win" }, ADDRESS],
+      [{ host: "CORP\\win" }, ADDRESS],
+      // Malformed hosts (R3-001).
+      [{ host: "win:33:90" }, ADDRESS],
+      [{ host: "my host" }, ADDRESS],
+      [{ host: "fe80::1]:3390" }, ADDRESS],
+      [{ host: "[fe80::1" }, ADDRESS],
+      [{ host: "[ ]:3390" }, HOST_REQUIRED],
+      [{ host: "admin@" }, HOST_REQUIRED],
+      [{ host: "win:" }, PORT_RANGE],
+      [{ host: "win: 3390" }, PORT_RANGE],
+      // The user name and domain the native client accepts (native.rs NativeTarget::validate).
+      [{ host: "win", username: "CORP\\admin" }, USER_BACKSLASH],
+      [{ host: "win", username: "\\admin", domain: "CORP" }, USER_BACKSLASH],
+      [{ host: "win", username: "admin", domain: "CO\\RP" }, DOMAIN_INVALID],
+      [{ host: "win", username: "admin", domain: "corp@lab" }, DOMAIN_INVALID],
     ];
     for (const [rdp, error] of refused) {
       expect(parseSessionForm(sessionForm(rdp), "r1"), JSON.stringify(rdp)).toEqual({ ok: false, error });
@@ -219,6 +278,30 @@ describe("the RDP session form (R1, R3)", () => {
       expect(parsed.ok && parsed.session, size).toMatchObject({ resolution: { width: Number(size), height: Number(size) } });
       expect(parsed.ok && checkRdpFields(parsed.session as unknown as Record<string, unknown>)).toBe("valid");
     }
+  });
+
+  it("keeps a domain from the address when the user name comes from the Username field, and a UPN with @", () => {
+    expect(parseSessionForm(sessionForm({ host: "CORP\\admin@win", username: "bob" }), "r1")).toMatchObject({
+      ok: true,
+      session: { host: "win", username: "bob", domain: "CORP" },
+    });
+    expect(parseSessionForm(sessionForm({ host: "win", username: "user@corp.com" }), "r1")).toMatchObject({
+      ok: true,
+      session: { host: "win", username: "user@corp.com" },
+    });
+  });
+
+  it("refuses, with the invalid-value error and not the control-character one, a setting this version would hide", () => {
+    for (const rdp of [
+      { host: "win", mode: "remoteApp" },
+      { host: "win", performance: "wan" },
+    ] as unknown as Partial<RdpForm>[]) {
+      expect(parseSessionForm(sessionForm(rdp), "r1"), JSON.stringify(rdp)).toEqual({ ok: false, error: INVALID_VALUE });
+    }
+    const malformed = { host: "win", performance: "Wan" } as unknown as Partial<RdpForm>;
+    expect(parseSessionForm(sessionForm(malformed), "r1")).toEqual({ ok: false, error: INVALID_VALUE });
+    const both = { host: "win", performance: "wan", gateway: "g\tw" } as unknown as Partial<RdpForm>;
+    expect(parseSessionForm(sessionForm(both), "r1")).toEqual({ ok: false, error: CONTROL });
   });
 
   it("fills the form back from a saved session and saves it unchanged, settings it does not show included", () => {

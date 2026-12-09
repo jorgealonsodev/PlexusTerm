@@ -6,6 +6,7 @@ import { t } from "../../i18n/i18n";
 import type { RdpMode, RdpPerformance, RdpTarget } from "../sessions/types";
 import {
   checkRdpFields,
+  hasControlCharacter,
   RDP_DEFAULT_PORT,
   RDP_DEFAULTS,
   RDP_MAX_SIZE,
@@ -29,10 +30,35 @@ type Parsed<T> = ({ ok: true } & T) | { ok: false; error: string };
 const fail = (error: string): { ok: false; error: string } => ({ ok: false, error });
 const addressInvalid = () => fail(t("rdp.form.addressInvalid"));
 
+const HEX_GROUP = /^[0-9a-fA-F]{1,4}$/;
+const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+/**
+ * Whether `text` is an IPv6 address as the native launcher reads one (Rust's `Ipv6Addr`): eight groups
+ * of 1 to 4 hex digits, fewer with one `::`, the last two may be an IPv4 address; no zone (`%eth0`).
+ */
+function isIpv6(text: string): boolean {
+  const halves = text.split("::");
+  if (halves.length > 2) return false;
+  const groupsOf = (half: string) => (half === "" ? [] : half.split(":"));
+  const groups = halves.flatMap(groupsOf);
+  // An IPv4 address may only end the address, where it stands for two groups.
+  const last = groups[groups.length - 1];
+  let count = groups.length;
+  if (last !== undefined && last.includes(".")) {
+    if (!IPV4.test(last) || !text.endsWith(last)) return false;
+    groups.pop();
+    count += 1;
+  }
+  if (!groups.every((group) => HEX_GROUP.test(group))) return false;
+  return halves.length === 2 ? count <= 7 : count === 8;
+}
+
 /**
  * Splits `[DOMAIN\]user@host[:port]`. The user is what comes before the last `@` (so `user@corp.com@host`
- * keeps a UPN), the domain what comes before its `\`. The host is a name, an IPv4 address, `[IPv6]`
- * with or without a port, or a bare IPv6 address (several colons, so no port).
+ * keeps a UPN), the domain what comes before its `\` (and never holds `@`). The host is a name, an IPv4
+ * address, `[IPv6]` with or without a port, or a bare IPv6 address (several colons, so no port); a host
+ * with whitespace, a stray `[` or `]`, or several colons that are no IPv6 address is refused (R3-001).
  */
 function splitAddress(text: string): Parsed<{ parts: AddressParts }> {
   const at = text.lastIndexOf("@");
@@ -43,7 +69,7 @@ function splitAddress(text: string): Parsed<{ parts: AddressParts }> {
     const slash = login.indexOf("\\");
     const username = (slash === -1 ? login : login.slice(slash + 1)).trim();
     const domain = slash === -1 ? undefined : login.slice(0, slash).trim();
-    if (!username || username.includes("\\") || domain === "") return addressInvalid();
+    if (!username || username.includes("\\") || domain === "" || domain?.includes("@")) return addressInvalid();
     parts.username = username;
     if (domain !== undefined) parts.domain = domain;
   } else if (rest.includes("\\")) {
@@ -55,14 +81,24 @@ function splitAddress(text: string): Parsed<{ parts: AddressParts }> {
     const bracketed = /^\[([^\]]*)\](?::(.*))?$/.exec(rest);
     if (!bracketed) return addressInvalid();
     parts.host = bracketed[1].trim();
+    // Brackets hold an IPv6 address only; empty ones are a missing host.
+    if (parts.host && !isIpv6(parts.host)) return addressInvalid();
     if (bracketed[2] !== undefined) parts.portText = bracketed[2];
-  } else if ((rest.match(/:/g) ?? []).length === 1) {
+    return { ok: true, parts };
+  }
+  if (/[[\]]/.test(rest)) return addressInvalid();
+  const colons = (rest.match(/:/g) ?? []).length;
+  if (colons === 1) {
     const colon = rest.indexOf(":");
     parts.host = rest.slice(0, colon).trim();
     parts.portText = rest.slice(colon + 1);
+  } else if (colons > 1 && !isIpv6(rest)) {
+    return addressInvalid();
   } else {
     parts.host = rest;
   }
+  // Control characters get their own error from `checked`.
+  if (!hasControlCharacter(parts.host) && /\s/.test(parts.host)) return addressInvalid();
   return { ok: true, parts };
 }
 
@@ -73,12 +109,25 @@ function parsePort(text: string | undefined): number | null {
   return port >= 1 && port <= 65535 ? port : null;
 }
 
-/** The fields after the R1 defaults, if `checkRdpFields` takes them; else the control-character error. */
+/**
+ * The fields after the R1 defaults, if `checkRdpFields` takes them and the native launcher would too
+ * (src-tauri/src/rdp/native.rs `NativeTarget::validate`: no `\` in the user name, no `\` or `@` in the
+ * domain) and a domain comes with a user name. Otherwise the error: control characters get their own;
+ * any other value `checkRdpFields` does not call valid (malformed, or one this version would hide as
+ * newer) gets the generic invalid-value error, so it is never saved.
+ */
 function checked(fields: Partial<RdpFields>): Parsed<{ fields: RdpFields }> {
   const full = rdpFields(fields);
-  return checkRdpFields(full as unknown as Record<string, unknown>) === "valid"
-    ? { ok: true, fields: full }
-    : fail(t("rdp.form.controlCharacters"));
+  if (checkRdpFields(full as unknown as Record<string, unknown>) !== "valid") {
+    const text = [full.host, full.username, full.domain, full.gateway, full.gatewayUser];
+    return text.some((v) => v !== undefined && hasControlCharacter(v))
+      ? fail(t("rdp.form.controlCharacters"))
+      : fail(t("rdp.form.invalidValue"));
+  }
+  if (full.username?.includes("\\")) return fail(t("rdp.form.usernameBackslash"));
+  if (full.domain !== undefined && /[\\@]/.test(full.domain)) return fail(t("rdp.form.domainInvalid"));
+  if (full.domain !== undefined && full.username === undefined) return addressInvalid();
+  return { ok: true, fields: full };
 }
 
 /** An address typed in quick connect, opened with the R1 defaults and this window's scale. */

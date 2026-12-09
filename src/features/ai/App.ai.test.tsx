@@ -873,3 +873,15 @@ describe("AI requests name the local shell (local shells S5)", () => {
     expect((calls("ai_complete")[0].request as { shell?: string }).shell).toBe("fish");
   });
 });
+
+describe("AI chat without a terminal (T2 review R3-003)", () => {
+  it("says to open a terminal when no tab is open", async () => {
+    await renderApp();
+    fireEvent.click(document.querySelector(".tabbar .tab__close")!);
+    await settle();
+    expect(document.querySelectorAll(".tabbar [role=tab]")).toHaveLength(0);
+    pressShortcut();
+    expect(await screen.findByText("Open a terminal to chat with the AI.")).toBeTruthy();
+    expect(chats()).toHaveLength(0);
+  });
+});

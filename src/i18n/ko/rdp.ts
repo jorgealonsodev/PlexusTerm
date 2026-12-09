@@ -11,6 +11,7 @@ export const rdp: Messages<typeof en> = {
   form: {
     host: "원격 호스트",
     hostPlaceholder: "호스트 또는 도메인\\사용자@호스트:포트",
+    namePlaceholder: "도메인\\사용자@호스트",
     domain: "도메인(선택 사항)",
     resolution: "해상도",
     fit: "창에 맞추기",
@@ -33,6 +34,9 @@ export const rdp: Messages<typeof en> = {
     passwordNote: "암호는 세션과 함께 저장되지 않으며, 연결할 때 입력을 요청합니다.",
     addressInvalid: "주소를 [도메인\\]사용자@호스트[:포트] 형식으로 입력하세요",
     controlCharacters: "필드에는 탭이나 줄 바꿈 같은 제어 문자를 넣을 수 없습니다",
+    invalidValue: "이 버전에서 저장할 수 없는 값이 설정에 있습니다",
+    usernameBackslash: "사용자 이름에는 \\를 넣을 수 없습니다. 도메인은 도메인 필드에 입력하세요",
+    domainInvalid: "도메인에는 \\나 @를 넣을 수 없습니다",
     sizeRange: "너비와 높이는 {min}에서 {max} 사이의 정수여야 합니다",
   },
   quickConnect: {

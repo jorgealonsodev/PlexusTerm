@@ -31,7 +31,7 @@ const namePlaceholder = (kind: SessionForm["kind"]): string =>
     telnet: t("common.host"),
     mosh: t("sessions.edit.moshNamePlaceholder"),
     local: t("sessions.target.local"),
-    rdp: "DOMAIN\\user@host",
+    rdp: t("rdp.form.namePlaceholder"),
   })[kind];
 
 export function SessionEditDialog({

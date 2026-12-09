@@ -11,6 +11,7 @@ export const rdp: Messages<typeof en> = {
   form: {
     host: "远程主机",
     hostPlaceholder: "主机或 域\\用户@主机:端口",
+    namePlaceholder: "域\\用户@主机",
     domain: "域（可选）",
     resolution: "分辨率",
     fit: "适应窗格",
@@ -33,6 +34,9 @@ export const rdp: Messages<typeof en> = {
     passwordNote: "密码从不随会话保存：连接时会要求输入。",
     addressInvalid: "请按 [域\\]用户@主机[:端口] 的格式输入地址",
     controlCharacters: "字段不能包含制表符或换行符等控制字符",
+    invalidValue: "某项设置的值无法由此版本保存",
+    usernameBackslash: "用户名不能包含 \\：请在“域”字段中填写域",
+    domainInvalid: "域不能包含 \\ 或 @",
     sizeRange: "宽度和高度必须是 {min} 到 {max} 之间的整数",
   },
   quickConnect: {

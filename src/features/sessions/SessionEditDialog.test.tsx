@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { LibrarySession, SavedRdpSession, SavedSession } from "./library";
 import { PlatformContext } from "../platform/usePlatform";
 import { SessionEditDialog } from "./SessionEditDialog";
+import { setLocale } from "../../i18n/i18n";
 import { ShellsContext } from "../platform/useShells";
 import { open } from "@tauri-apps/plugin-dialog";
 
@@ -383,6 +384,27 @@ describe("SessionEditDialog RDP (R1, R3)", () => {
     expect(screen.getByRole("alert").textContent).toBe("Width and height must be whole numbers from 200 to 8192");
     expect([field("Remote host").value, field("Width").value]).toEqual(["win", "100"]);
     expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("refuses a domain without a user name with the address error, and saves nothing (R3-002)", () => {
+    const onSave = renderRdp({ ...web, id: "new", name: "" }, true);
+    fireEvent.change(screen.getByLabelText("Session type"), { target: { value: "rdp" } });
+    fireEvent.change(field("Remote host"), { target: { value: "win" } });
+    fireEvent.change(field("Domain (optional)"), { target: { value: "CORP" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(screen.getByRole("alert").textContent).toBe("Write the address as [DOMAIN\\]user@host[:port]");
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it("translates the RDP name placeholder (R2-003)", () => {
+    setLocale("es");
+    try {
+      renderRdp({ ...web, id: "new", name: "" }, true);
+      fireEvent.change(screen.getByLabelText("Tipo de sesión"), { target: { value: "rdp" } });
+      expect(field("Nombre").placeholder).toBe("DOMINIO\\usuario@host");
+    } finally {
+      setLocale("en");
+    }
   });
 
   it("edits a saved RDP session, keeping the settings it does not show, and asks the keyring nothing", async () => {

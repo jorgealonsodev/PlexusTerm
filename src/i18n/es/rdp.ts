@@ -11,6 +11,7 @@ export const rdp: Messages<typeof en> = {
   form: {
     host: "Host remoto",
     hostPlaceholder: "host o DOMINIO\\usuario@host:puerto",
+    namePlaceholder: "DOMINIO\\usuario@host",
     domain: "Dominio (opcional)",
     resolution: "Resolución",
     fit: "Ajustar al panel",
@@ -33,6 +34,9 @@ export const rdp: Messages<typeof en> = {
     passwordNote: "La contraseña nunca se guarda con la sesión: se pide al conectar.",
     addressInvalid: "Escribe la dirección como [DOMINIO\\]usuario@host[:puerto]",
     controlCharacters: "Los campos no pueden contener caracteres de control, como tabuladores o saltos de línea",
+    invalidValue: "Un ajuste tiene un valor que esta versión no puede guardar",
+    usernameBackslash: "El nombre de usuario no puede contener \\: escribe el dominio en el campo Dominio",
+    domainInvalid: "El dominio no puede contener \\ ni @",
     sizeRange: "El ancho y el alto deben ser números enteros entre {min} y {max}",
   },
   quickConnect: {

@@ -9,6 +9,7 @@ export const rdp = {
   form: {
     host: "Remote host",
     hostPlaceholder: "host or DOMAIN\\user@host:port",
+    namePlaceholder: "DOMAIN\\user@host",
     domain: "Domain (optional)",
     resolution: "Resolution",
     fit: "Fit to the pane",
@@ -31,6 +32,9 @@ export const rdp = {
     passwordNote: "The password is never saved with the session: it is asked when you connect.",
     addressInvalid: "Write the address as [DOMAIN\\]user@host[:port]",
     controlCharacters: "The fields cannot contain control characters such as tabs or line breaks",
+    invalidValue: "A setting holds a value this version cannot save",
+    usernameBackslash: "The user name cannot contain \\: write the domain in the Domain field",
+    domainInvalid: "The domain cannot contain \\ or @",
     sizeRange: "Width and height must be whole numbers from {min} to {max}",
   },
   quickConnect: {

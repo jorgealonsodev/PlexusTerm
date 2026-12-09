@@ -11,6 +11,7 @@ export const rdp: Messages<typeof en> = {
   form: {
     host: "リモートホスト",
     hostPlaceholder: "ホスト、または ドメイン\\ユーザー@ホスト:ポート",
+    namePlaceholder: "ドメイン\\ユーザー@ホスト",
     domain: "ドメイン (省略可)",
     resolution: "解像度",
     fit: "ペインに合わせる",
@@ -33,6 +34,9 @@ export const rdp: Messages<typeof en> = {
     passwordNote: "パスワードはセッションと一緒に保存されません。接続時に入力を求められます。",
     addressInvalid: "アドレスは [ドメイン\\]ユーザー@ホスト[:ポート] の形式で入力してください",
     controlCharacters: "フィールドにタブや改行などの制御文字を含めることはできません",
+    invalidValue: "このバージョンでは保存できない値が設定に含まれています",
+    usernameBackslash: "ユーザー名に \\ は使えません。ドメインは [ドメイン] フィールドに入力してください",
+    domainInvalid: "ドメインに \\ や @ は使えません",
     sizeRange: "幅と高さは {min} から {max} までの整数で指定してください",
   },
   quickConnect: {

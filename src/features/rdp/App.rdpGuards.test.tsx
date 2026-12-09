@@ -291,15 +291,3 @@ describe("quick connect and the palette for RDP (R3b)", () => {
     }
   });
 });
-
-describe("the AI chat without a terminal (T2 review R3-003)", () => {
-  it("says to open a terminal when no tab is open", async () => {
-    await start();
-    fireEvent.click(document.querySelector(".tabbar .tab__close")!);
-    await settle();
-    expect(document.querySelectorAll(".tabbar [role=tab]")).toHaveLength(0);
-    await keys({ key: " ", code: "Space", ctrlKey: true, shiftKey: true });
-    expect(await screen.findByText("Open a terminal to chat with the AI.")).toBeTruthy();
-  });
-});
-

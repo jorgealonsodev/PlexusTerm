@@ -230,6 +230,24 @@ describe("formFromSession", () => {
     expect(parseSessionForm(f, "r1")).toEqual({ ok: true, session: rdp });
   });
 
+  it("names an RDP session with an empty name after its address, and reopens it with an empty name and the split fields (T3 verifier)", () => {
+    const rdpForm = form({ kind: "rdp", name: "", folder: "", rdp: { ...emptyRdpForm, host: "CORP\\admin@fe80::1", port: "3390" } });
+    const saved = parseSessionForm(rdpForm, "r2");
+    if (!saved.ok) throw new Error(saved.error);
+    expect(saved.session).toMatchObject({
+      kind: "rdp",
+      name: "CORP\\admin@[fe80::1]:3390",
+      host: "fe80::1",
+      port: 3390,
+      username: "admin",
+      domain: "CORP",
+    });
+    const edit = formFromSession(saved.session);
+    expect(edit.name).toBe("");
+    expect(edit.rdp).toMatchObject({ host: "fe80::1", port: "3390", username: "admin", domain: "CORP" });
+    expect(parseSessionForm(edit, "r2")).toEqual(saved);
+  });
+
   it("round-trips a saved session", () => {
     const parsed = parseSessionForm(form({ method: "key", keyPath: "/k", port: "2222" }), "id-9");
     if (!parsed.ok) throw new Error(parsed.error);
