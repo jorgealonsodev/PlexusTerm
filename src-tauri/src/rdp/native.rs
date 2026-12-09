@@ -6,11 +6,29 @@
 //!
 //! Passwords never reach a file or an argument: FreeRDP and Thincast read theirs from stdin
 //! (`/from-stdin:force`), `mstsc` gets a session-only Windows credential that is deleted again,
-//! and every other client prompts for it itself.
+//! and every other client prompts for it itself. FreeRDP clients with a credential dialog of
+//! their own (Thincast, `sdl-freerdp`) also start without one and ask.
 //!
 //! FreeRDP trusts a server's certificate the first time and refuses it if it later changes
 //! (`/cert:tofu` on 3.x, `/cert-tofu` on 2.x): the question it would ask reads the closed
 //! stdin, so a changed certificate is never accepted.
+//!
+//! Trusting the first certificate is only safe if the password cannot be sent before the
+//! server has proven it knows it: unless the session allows it (`allowNonNla`), FreeRDP is
+//! restricted to NLA (`/sec:nla`, the same spelling in 2.x and 3.x), so a first-connection
+//! attacker who answers "TLS only" makes FreeRDP abort the negotiation instead of sending the
+//! password inside TLS. With `allowNonNla` no security option is given and FreeRDP negotiates
+//! what the server offers (NLA, TLS or standard RDP security), as the session's warning says.
+//! `mstsc` has no `.rdp` key that requires NLA (servers enforce it): its file enables CredSSP
+//! (`enablecredsspsupport:i:1`), so NLA is used whenever the server offers it, and sets
+//! `authentication level:i:2`, so `mstsc` warns and waits for the user before it goes on with a
+//! server whose identity it cannot verify, which a downgraded first connection is.
+//!
+//! A gateway is signed in to with the session's credentials when it has no gateway user, or
+//! the session's own user (same domain): FreeRDP is given no gateway user and reuses them. A
+//! different gateway user needs its own password, which FreeRDP cannot ask for, so such a
+//! launch is refused ([`NativeError::GatewayPasswordRequired`]); the session's password is
+//! never handed to another account.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -105,17 +123,26 @@ pub enum NativeError {
     Launch { message: String },
     #[error("The password could not be handed to Remote Desktop Connection: {message}")]
     Credential { message: String },
-    /// FreeRDP and Thincast have no password prompt of their own (only a terminal one, and
-    /// their stdin is a closed pipe): without a password the launch is refused, not started.
+    /// FreeRDP clients without a dialog of their own (`xfreerdp`, `wlfreerdp`, the Flatpak;
+    /// see [`NativeClient::prompts_for_credentials`]) only have a terminal prompt, and their
+    /// stdin is a closed pipe: without a password the launch is refused, not started.
     #[error("FreeRDP cannot ask for the password: type it, or save it for this session.")]
     PasswordRequired,
-    /// FreeRDP and Thincast cannot ask for a user name either.
+    /// Those clients cannot ask for a user name either.
     #[error("FreeRDP cannot ask for the user name: set one in the session.")]
     UsernameRequired,
+    /// Those clients, with a gateway user other than the session's: the gateway would need its
+    /// own password, which they cannot ask for (and the session's is never sent instead).
+    #[error(
+        "FreeRDP cannot ask for the gateway password: leave the gateway user empty to sign in to the gateway as the session's user, or use another RDP client."
+    )]
+    GatewayPasswordRequired,
 }
 
-/// FreeRDP's major version: the gateway and certificate options are spelled differently in
-/// 2.x and 3.x, and each refuses the other's spelling.
+/// FreeRDP's major version: the gateway options are spelled differently in 2.x and 3.x, and
+/// each refuses the other's spelling. The certificate option also differs: 3.x dropped 2.x's
+/// `/cert-tofu`, while 2.x before 2.11 does not know 3.x's `/cert:tofu` (2.11 takes both).
+/// `/sec:nla` is the same in both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FreeRdpMajor {
     V2,
@@ -124,8 +151,11 @@ pub enum FreeRdpMajor {
 
 /// How long `--version` may take before the client's version counts as unknown.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a failed detection is remembered, so a client that does not answer `--version`
+/// delays one launch in this period, not every one.
+pub const FAILED_VERSION_TTL: Duration = Duration::from_secs(600);
 /// The most `--version` output read.
-const VERSION_OUTPUT_LIMIT: u64 = 4096;
+const VERSION_OUTPUT_LIMIT: usize = 4096;
 
 impl FreeRdpMajor {
     /// What the program's file name says: `xfreerdp3`, `sdl-freerdp3` and `wlfreerdp3` are
@@ -136,10 +166,21 @@ impl FreeRdpMajor {
         (stem.contains("freerdp") && stem.ends_with('3')).then_some(Self::V3)
     }
 
-    /// What `--version` printed: `This is FreeRDP version 3.5.1 (...)`.
+    /// What `--version` printed: `This is FreeRDP version 3.5.1 (...)`. (Launches read the
+    /// output as it arrives, through [`Self::from_version_text`].)
+    #[cfg(test)]
     pub fn from_version_output(text: &str) -> Option<Self> {
+        Self::from_version_text(text, true)
+    }
+
+    /// [`Self::from_version_output`] on output read so far: unless `ended`, the major version
+    /// counts only once something follows its digits (`2` may still become `20`).
+    fn from_version_text(text: &str, ended: bool) -> Option<Self> {
         let (_, rest) = text.split_once("FreeRDP version ")?;
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        if !ended && digits.len() == rest.len() {
+            return None;
+        }
         match digits.parse::<u32>().ok()? {
             2 => Some(Self::V2),
             major if major >= 3 => Some(Self::V3),
@@ -148,68 +189,115 @@ impl FreeRdpMajor {
     }
 }
 
-/// Detected versions, per program (and its modification time, so an upgrade is noticed) and
-/// Flatpak application.
-type VersionKey = (PathBuf, String, Option<SystemTime>);
+/// What a client's installation looks like now, so an upgrade is noticed: a program's
+/// modification time, or the commit each Flatpak installation has deployed for the app.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Installed {
+    Modified(Option<SystemTime>),
+    Deployed(Vec<Option<PathBuf>>),
+}
 
-fn version_cache() -> &'static Mutex<HashMap<VersionKey, FreeRdpMajor>> {
-    static CACHE: OnceLock<Mutex<HashMap<VersionKey, FreeRdpMajor>>> = OnceLock::new();
+/// Detected versions, per program, its arguments (the Flatpak app) and installation.
+type VersionKey = (PathBuf, Vec<String>, Installed);
+
+/// A detection's result: the version, or when it could not be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detected {
+    Major(FreeRdpMajor),
+    Failed(Instant),
+}
+
+/// The version a cached detection gives at `now`: a known one for good, a failed one (FreeRDP
+/// 3 options) for [`FAILED_VERSION_TTL`]; `None` when the client must be asked.
+pub fn cached_major(entry: Option<Detected>, now: Instant) -> Option<FreeRdpMajor> {
+    match entry? {
+        Detected::Major(major) => Some(major),
+        Detected::Failed(at) => {
+            (now.saturating_duration_since(at) < FAILED_VERSION_TTL).then_some(FreeRdpMajor::V3)
+        }
+    }
+}
+
+fn version_cache() -> &'static Mutex<HashMap<VersionKey, Detected>> {
+    static CACHE: OnceLock<Mutex<HashMap<VersionKey, Detected>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
+/// The commit each of `roots` (Flatpak installations) has deployed for `app`, read from its
+/// `current/active` link without running `flatpak`; `None` where it is not installed.
+fn flatpak_deployments(app: &str, roots: &[PathBuf]) -> Vec<Option<PathBuf>> {
+    roots
+        .iter()
+        .map(|root| std::fs::read_link(root.join("app").join(app).join("current/active")).ok())
+        .collect()
+}
+
 /// The FreeRDP (or Thincast) major version `launcher` runs: from the program's name when it
-/// says, else from its `--version` output (at most `timeout`, then cached per program). When
-/// it cannot be told, 3.x: the version PlexusTerm recommends, and a 2.x given 3.x options
-/// refuses to start rather than connecting with other settings.
+/// says, else from its `--version` output (at most `timeout`), cached per installation (see
+/// [`cached_major`]). When it cannot be told, 3.x: the version PlexusTerm recommends, and a
+/// 2.x given 3.x options either understands them (2.11 takes `/cert:tofu`) or refuses to
+/// start, never connecting with weaker checks.
 pub async fn freerdp_major(launcher: &Launcher, timeout: Duration) -> FreeRdpMajor {
-    let (program, mut args) = match launcher {
+    freerdp_major_with(launcher, timeout, &flatpak_roots()).await
+}
+
+/// [`freerdp_major`] with the Flatpak installations a Flatpak client's deployment is read from.
+pub async fn freerdp_major_with(
+    launcher: &Launcher,
+    timeout: Duration,
+    flatpak_roots: &[PathBuf],
+) -> FreeRdpMajor {
+    let (program, mut args, installed) = match launcher {
         Launcher::Program(path) => {
             if let Some(major) = FreeRdpMajor::from_program_name(path) {
                 return major;
             }
-            (path.clone(), Vec::new())
+            let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            (path.clone(), Vec::new(), Installed::Modified(modified))
         }
-        Launcher::Flatpak { flatpak, app } => (flatpak.clone(), vec!["run".into(), app.clone()]),
+        Launcher::Flatpak { flatpak, app } => (
+            flatpak.clone(),
+            vec!["run".to_string(), app.clone()],
+            Installed::Deployed(flatpak_deployments(app, flatpak_roots)),
+        ),
         Launcher::Open { .. } => return FreeRdpMajor::V3,
     };
-    let modified = std::fs::metadata(&program)
-        .and_then(|meta| meta.modified())
-        .ok();
-    let key = (program.clone(), args.join(" "), modified);
+    let key = (program.clone(), args.clone(), installed);
     let cached = version_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
         .copied();
-    if let Some(major) = cached {
+    if let Some(major) = cached_major(cached, Instant::now()) {
         return major;
     }
     args.push("--version".into());
-    let output = version_output(&program, &args, timeout).await;
-    match output
-        .as_deref()
-        .and_then(FreeRdpMajor::from_version_output)
-    {
-        Some(major) => {
-            version_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, major);
-            major
-        }
+    let detected = match detect_major(&program, &args, timeout).await {
+        Some(major) => Detected::Major(major),
         None => {
             crate::diaglog::warn(&format!(
-                "rdp: the FreeRDP version of {} is unknown; using FreeRDP 3 options",
-                program.display()
+                "rdp: the FreeRDP version of {} is unknown; using FreeRDP 3 options (not asked \
+                 again for {} minutes)",
+                program.display(),
+                FAILED_VERSION_TTL.as_secs() / 60
             ));
-            FreeRdpMajor::V3
+            Detected::Failed(Instant::now())
         }
+    };
+    version_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, detected);
+    match detected {
+        Detected::Major(major) => major,
+        Detected::Failed(_) => FreeRdpMajor::V3,
     }
 }
 
-/// The first [`VERSION_OUTPUT_LIMIT`] bytes `program args` prints within `timeout`; the
-/// process is killed if it is still running.
-async fn version_output(program: &Path, args: &[String], timeout: Duration) -> Option<String> {
+/// The major version `program args` prints within `timeout`, taken as soon as it is complete
+/// (a client that keeps its output open is not waited for); at most
+/// [`VERSION_OUTPUT_LIMIT`] bytes are read. The process is killed if it is still running.
+async fn detect_major(program: &Path, args: &[String], timeout: Duration) -> Option<FreeRdpMajor> {
     let mut command = tokio::process::Command::new(program);
     command
         .args(args)
@@ -218,14 +306,25 @@ async fn version_output(program: &Path, args: &[String], timeout: Duration) -> O
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
     let mut child = spawn_retrying(&mut command).await.ok()?;
-    let stdout = child.stdout.take()?;
-    let mut text = Vec::new();
-    let mut limited = stdout.take(VERSION_OUTPUT_LIMIT);
-    let read = tokio::time::timeout(timeout, limited.read_to_end(&mut text)).await;
+    let mut stdout = child.stdout.take()?;
+    let read = async {
+        let mut text = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let read = stdout.read(&mut chunk).await.ok()?;
+            let room = VERSION_OUTPUT_LIMIT.saturating_sub(text.len());
+            text.extend_from_slice(&chunk[..read.min(room)]);
+            let ended = read == 0 || text.len() >= VERSION_OUTPUT_LIMIT;
+            let major = FreeRdpMajor::from_version_text(&String::from_utf8_lossy(&text), ended);
+            if major.is_some() || ended {
+                return major;
+            }
+        }
+    };
+    let major = tokio::time::timeout(timeout, read).await.ok().flatten();
     // Ends a program still running (kill_on_drop); one that exited is reaped by tokio.
     drop(child);
-    read.ok()?.ok()?;
-    Some(String::from_utf8_lossy(&text).into_owned())
+    major
 }
 
 /// How often, and how far apart, starting a program is retried while it is "busy".
@@ -322,7 +421,7 @@ impl SystemProbe {
     }
 
     /// This machine's `PATH` (plus `%SystemRoot%\System32` on Windows), the user and system
-    /// Flatpak installations and the application folders.
+    /// Flatpak installations ([`flatpak_roots`]) and the application folders.
     pub fn current() -> Self {
         let path = std::env::var_os("PATH").unwrap_or_default();
         #[cfg(windows)]
@@ -334,16 +433,22 @@ impl SystemProbe {
             }
             None => path,
         };
-        let home = crate::platform::home_dir();
-        let mut flatpak_roots = Vec::new();
         let mut mac_roots = vec![PathBuf::from("/Applications")];
-        if let Some(home) = &home {
-            flatpak_roots.push(home.join(".local/share/flatpak"));
+        if let Some(home) = crate::platform::home_dir() {
             mac_roots.push(home.join("Applications"));
         }
-        flatpak_roots.push(PathBuf::from("/var/lib/flatpak"));
-        Self::new(Some(path), flatpak_roots, mac_roots)
+        Self::new(Some(path), flatpak_roots(), mac_roots)
     }
+}
+
+/// This machine's Flatpak installations: the user's, then the system's.
+fn flatpak_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = crate::platform::home_dir() {
+        roots.push(home.join(".local/share/flatpak"));
+    }
+    roots.push(PathBuf::from("/var/lib/flatpak"));
+    roots
 }
 
 impl Probe for SystemProbe {
@@ -422,6 +527,27 @@ impl NativeClient {
         NativeClientInfo {
             label: self.label.clone(),
             path,
+        }
+    }
+
+    /// Whether this FreeRDP-based client asks for missing credentials in a dialog of its own:
+    /// Thincast and the SDL client (`sdl-freerdp`, `sdl-freerdp3`) do, and so does any FreeRDP
+    /// build not listed here. `xfreerdp*`, `wlfreerdp*` and the FreeRDP Flatpak only have a
+    /// terminal prompt, which their closed stdin cannot answer. Every client but FreeRDP asks.
+    pub fn prompts_for_credentials(&self) -> bool {
+        if self.kind != ClientKind::FreeRdp {
+            return true;
+        }
+        match &self.launcher {
+            Launcher::Program(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                !(name.starts_with("xfreerdp") || name.starts_with("wlfreerdp"))
+            }
+            Launcher::Flatpak { .. } => false,
+            Launcher::Open { .. } => true,
         }
     }
 
@@ -573,6 +699,7 @@ pub struct NativeTarget {
     audio: Option<bool>,
     gateway: Option<String>,
     gateway_user: Option<String>,
+    allow_non_nla: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -646,12 +773,41 @@ pub struct Connection {
     /// `host[:port]`, IPv6 in brackets.
     gateway: Option<String>,
     gateway_user: Option<String>,
+    /// The session accepts TLS without NLA (off by default; see the module docs).
+    allow_non_nla: bool,
 }
 
 impl Connection {
     /// `host:port` as the clients take it (IPv6 in brackets).
     pub fn address(&self) -> String {
         format!("{}:{}", self.host.display(), self.port)
+    }
+
+    /// The gateway user to name, when it is not the session's own user: `DOMAIN\user`,
+    /// `user@DOMAIN` or `user`, compared without case, with the same domain (none when the
+    /// session has none). `None` means the gateway is signed in to with the session's
+    /// credentials.
+    fn other_gateway_user(&self) -> Option<&str> {
+        let gateway_user = self.gateway_user.as_deref()?;
+        let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        let same_domain = |d: Option<&str>| match (d, self.domain.as_deref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => same(a, b),
+            _ => false,
+        };
+        let is_session_user = self.username.as_deref().is_some_and(|user| {
+            let split = gateway_user
+                .split_once('\\')
+                .map(|(domain, name)| (name, Some(domain)))
+                .or_else(|| {
+                    gateway_user
+                        .rsplit_once('@')
+                        .map(|(name, domain)| (name, Some(domain)))
+                });
+            let whole = same(gateway_user, user) && same_domain(None);
+            whole || split.is_some_and(|(name, domain)| same(name, user) && same_domain(domain))
+        });
+        (!is_session_user).then_some(gateway_user)
     }
 }
 
@@ -829,6 +985,7 @@ impl NativeTarget {
             audio: self.audio.unwrap_or(false),
             gateway,
             gateway_user,
+            allow_non_nla: self.allow_non_nla.unwrap_or(false),
         })
     }
 }
@@ -1084,16 +1241,22 @@ enum Arg {
 ///
 /// The domain is always given, empty when the session has none: FreeRDP asks on stdin for
 /// what it lacks (user name, domain, then password), so a missing `/d:` could make it read the
-/// password as the domain. With `/u:` and `/d:` set, stdin is read only for the password (and
-/// the gateway password, see [`freerdp_stdin`]). FreeRDP 2.11 and 3.x accept an empty `/d:`.
-fn freerdp_args(conn: &Connection, major: FreeRdpMajor) -> Vec<Arg> {
+/// password as the domain. With `/u:` and `/d:` set, stdin is read only for the password (a
+/// gateway password is never asked for, see [`freerdp_stdin`]). FreeRDP 2.11 and 3.x accept
+/// an empty `/d:`. `/from-stdin:force` is given only with `from_stdin` (the password is
+/// written there); without it, a client with its own dialog asks for what it lacks.
+fn freerdp_args(conn: &Connection, major: FreeRdpMajor, from_stdin: bool) -> Vec<Arg> {
     let mut args = vec![format!("/v:{}", conn.address())];
     if let Some(user) = &conn.username {
         args.push(format!("/u:{user}"));
     }
     args.push(format!("/d:{}", conn.domain.as_deref().unwrap_or_default()));
-    args.push("/from-stdin:force".into());
+    if from_stdin {
+        args.push("/from-stdin:force".into());
+    }
     // Trust on first use; a changed certificate is refused (its question reads closed stdin).
+    // FreeRDP 2.11 accepts `/cert:tofu` too, but earlier 2.x releases only know the
+    // deprecated `/cert-tofu`, so 2.x keeps it; 3.x dropped it.
     args.push(
         match major {
             FreeRdpMajor::V2 => "/cert-tofu",
@@ -1101,6 +1264,11 @@ fn freerdp_args(conn: &Connection, major: FreeRdpMajor) -> Vec<Arg> {
         }
         .into(),
     );
+    if !conn.allow_non_nla {
+        // NLA only: a server (or an attacker on the first connection) that answers with TLS
+        // or standard RDP security is refused before any password is sent.
+        args.push("/sec:nla".into());
+    }
     if conn.admin {
         args.push("/admin".into());
     }
@@ -1129,20 +1297,19 @@ fn freerdp_args(conn: &Connection, major: FreeRdpMajor) -> Vec<Arg> {
         .into(),
     );
     if let Some(gateway) = &conn.gateway {
+        // Without a gateway user FreeRDP signs in to the gateway with the session's
+        // credentials, so the session's own user is not named.
+        let user = conn.other_gateway_user();
         match major {
             // 2.x has no `/gateway:`; its `/g:` and `/gu:` are gone from 3.x.
             FreeRdpMajor::V2 => {
                 args.push(format!("/g:{gateway}"));
-                if let Some(user) = &conn.gateway_user {
+                if let Some(user) = user {
                     args.push(format!("/gu:{user}"));
                 }
             }
             FreeRdpMajor::V3 => {
-                let user = conn
-                    .gateway_user
-                    .as_deref()
-                    .map(|u| format!(",u:{u}"))
-                    .unwrap_or_default();
+                let user = user.map(|u| format!(",u:{u}")).unwrap_or_default();
                 args.push(format!("/gateway:g:{gateway}{user}"));
             }
         }
@@ -1150,36 +1317,40 @@ fn freerdp_args(conn: &Connection, major: FreeRdpMajor) -> Vec<Arg> {
     args.into_iter().map(Arg::Text).collect()
 }
 
-/// What FreeRDP reads from stdin with `/from-stdin:force`: the password, then, when a gateway
-/// user is set, the gateway password, which is left empty (the session's password is never
-/// handed to another server; FreeRDP 3 refuses to start when that line is missing). FreeRDP
-/// has no prompt of its own, so a user name and a password are required.
+/// What `client` reads from stdin with `/from-stdin:force`: the password and one line break,
+/// nothing else (the gateway, when it has no other user, reuses the session's credentials).
+/// `None` when nothing is handed over and a client with its own dialog asks instead: without
+/// a user name or password, or with another gateway user (stdin would then be asked for that
+/// user's password). A client without a dialog cannot ask, so those cases are refused.
 fn freerdp_stdin(
+    client: &NativeClient,
     conn: &Connection,
     password: Option<&Password>,
-) -> Result<Zeroizing<Vec<u8>>, NativeError> {
-    if conn.username.is_none() {
-        return Err(NativeError::UsernameRequired);
+) -> Result<Option<Zeroizing<Vec<u8>>>, NativeError> {
+    let prompts = client.prompts_for_credentials();
+    let refuse_or_ask = |err: NativeError| if prompts { Ok(None) } else { Err(err) };
+    if conn.gateway.is_some() && conn.other_gateway_user().is_some() {
+        return refuse_or_ask(NativeError::GatewayPasswordRequired);
     }
-    let password = password
-        .map(Password::expose)
-        .filter(|p| !p.is_empty())
-        .ok_or(NativeError::PasswordRequired)?;
+    if conn.username.is_none() {
+        return refuse_or_ask(NativeError::UsernameRequired);
+    }
+    let Some(password) = password.map(Password::expose).filter(|p| !p.is_empty()) else {
+        return refuse_or_ask(NativeError::PasswordRequired);
+    };
     if password.contains(['\r', '\n', '\0']) {
         return Err(invalid("password", "it contains a line break"));
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(password.len() + 2));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(password.len().saturating_add(1)));
     bytes.extend_from_slice(password.as_bytes());
     bytes.push(b'\n');
-    if conn.gateway.is_some() && conn.gateway_user.is_some() {
-        bytes.push(b'\n');
-    }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 /// How `client` is started for `conn`. `file` is the connection file, which every client but
-/// FreeRDP needs; `password` is passed only to FreeRDP (stdin, required) and `mstsc` (a Windows
-/// credential), and only with a user name. `freerdp` picks FreeRDP's option spelling.
+/// FreeRDP needs; `password` is passed only to FreeRDP (stdin; required by clients without a
+/// dialog, see [`freerdp_stdin`]) and `mstsc` (a Windows credential), and only with a user
+/// name. `freerdp` picks FreeRDP's option spelling.
 pub fn plan_launch(
     client: &NativeClient,
     conn: &Connection,
@@ -1198,8 +1369,8 @@ pub fn plan_launch(
     let mut credential = None;
     let client_args = match client.kind {
         ClientKind::FreeRdp => {
-            stdin = Some(freerdp_stdin(conn, password.as_ref())?);
-            freerdp_args(conn, freerdp)
+            stdin = freerdp_stdin(client, conn, password.as_ref())?;
+            freerdp_args(conn, freerdp, stdin.is_some())
         }
         ClientKind::Mstsc => {
             if let (Some(password), Some(user)) = (password, &conn.username) {
@@ -1583,9 +1754,10 @@ pub enum CredentialUse {
     /// not used. The UI tells the user.
     Existing,
     /// Nothing was handed over and the client asks for the password itself: Remmina, the macOS
-    /// apps, unknown clients, and `mstsc` without a password (which may also use a credential
-    /// the user saved). Never FreeRDP, which has no prompt (see
-    /// [`NativeError::PasswordRequired`]).
+    /// apps, unknown clients, FreeRDP clients with their own dialog (Thincast, `sdl-freerdp`)
+    /// without a user name and password, and `mstsc` without a password (which may also use a
+    /// credential the user saved). Never `xfreerdp`, `wlfreerdp` or the FreeRDP Flatpak, which
+    /// cannot ask (see [`NativeError::PasswordRequired`]).
     Prompt,
 }
 
@@ -1615,8 +1787,9 @@ pub async fn launch_with(
     leases: Option<&Arc<CredentialLeases>>,
 ) -> Result<Launched, NativeError> {
     let freerdp = if client.kind == ClientKind::FreeRdp {
-        // Refused before anything runs: FreeRDP cannot ask for what is missing.
-        freerdp_stdin(conn, password.as_ref())?;
+        // Refused before anything runs (no file, no process, not even `--version`) when the
+        // client cannot ask for what is missing.
+        freerdp_stdin(client, conn, password.as_ref())?;
         freerdp_major(&client.launcher, VERSION_TIMEOUT).await
     } else {
         FreeRdpMajor::V3

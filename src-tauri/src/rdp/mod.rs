@@ -62,9 +62,18 @@ pub async fn rdp_native_client(
 /// PlexusTerm's temporary credential), `"existing"` (`mstsc` signs in with the credential the
 /// user saved for this host, which is never overwritten; the password given here was not
 /// used, and the UI should say so) or `"prompt"` (nothing was handed over: Remmina, the macOS
-/// apps, other clients and `mstsc` without a password ask for it themselves). FreeRDP and
-/// Thincast are never `"prompt"`: without a user name and password the launch fails with
-/// `usernameRequired` / `passwordRequired` instead, as they have no prompt of their own.
+/// apps, other clients, Thincast and `sdl-freerdp` without a user name and password, and
+/// `mstsc` without a password ask for it themselves). `xfreerdp`, `wlfreerdp` and the FreeRDP
+/// Flatpak are never `"prompt"`: they have no dialog of their own, so without a user name and
+/// password the launch fails with `usernameRequired` / `passwordRequired` instead.
+///
+/// A gateway without its own user (or with the session's user, same domain) receives the
+/// session's credentials: FreeRDP signs in to it with them. A different gateway user needs
+/// its own password, which `xfreerdp`, `wlfreerdp` and the Flatpak cannot ask for: that launch
+/// fails with `gatewayPasswordRequired` before anything starts (clients with a dialog ask).
+///
+/// Unless the session has `allowNonNla`, FreeRDP is restricted to NLA, so the password is
+/// never sent to a server that has not proven it knows it (see [`native`]).
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeLaunched {

@@ -315,6 +315,27 @@ fn full_target() -> NativeTarget {
     .unwrap()
 }
 
+/// [`full_target`] whose gateway user is the session's own user: FreeRDP reuses the session's
+/// credentials for the gateway, so it can be launched.
+fn freerdp_target() -> NativeTarget {
+    let mut json = serde_json::json!({
+        "host": "desk.example",
+        "port": 3390,
+        "username": "alice",
+        "domain": "CORP",
+        "adminSession": true,
+        "resolution": {"width": 1920, "height": 1080},
+        "scale": 150,
+        "performance": "lan",
+        "clipboard": false,
+        "audio": true,
+        "allowNonNla": false,
+        "gateway": "gw.example:443",
+        "gatewayUser": "CORP\\alice"
+    });
+    serde_json::from_value(json.take()).unwrap()
+}
+
 fn host_only() -> NativeTarget {
     serde_json::from_value(serde_json::json!({"host": "h.example"})).unwrap()
 }
@@ -606,7 +627,7 @@ fn assert_no_secret_in_argv(plan: &LaunchPlan) {
 
 #[test]
 fn freerdp_gets_values_as_separate_argv_and_the_password_on_stdin() {
-    let conn = full_target().validate().unwrap();
+    let conn = freerdp_target().validate().unwrap();
     let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
     let plan = plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V3).unwrap();
     assert_eq!(plan.command().get_program(), "/usr/bin/xfreerdp3");
@@ -618,20 +639,21 @@ fn freerdp_gets_values_as_separate_argv_and_the_password_on_stdin() {
             "/d:CORP",
             "/from-stdin:force",
             "/cert:tofu",
+            "/sec:nla",
             "/admin",
             "/size:1920x1080",
             "/scale-desktop:150",
             "/network:lan",
             "-clipboard",
             "/sound",
-            r"/gateway:g:gw.example:443,u:CORP\gw",
+            "/gateway:g:gw.example:443",
         ]
     );
-    // FreeRDP reads a gateway password after the password when a gateway user is set: it is
-    // left empty (the session's password is never handed to the gateway).
+    // The gateway user is the session's: no `u:`, so FreeRDP signs in to the gateway with the
+    // session's credentials and reads only the password from stdin.
     assert_eq!(
         plan.stdin().map(|s| s.to_vec()),
-        Some(format!("{PASSWORD}\n\n").into_bytes())
+        Some(format!("{PASSWORD}\n").into_bytes())
     );
     assert!(plan.windows_credential().is_none());
     assert!(!plan.needs_file());
@@ -641,7 +663,7 @@ fn freerdp_gets_values_as_separate_argv_and_the_password_on_stdin() {
 
 #[test]
 fn freerdp_2_gets_its_own_gateway_and_certificate_options() {
-    let conn = full_target().validate().unwrap();
+    let conn = freerdp_target().validate().unwrap();
     let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp"));
     let plan = plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V2).unwrap();
     assert_eq!(
@@ -652,6 +674,7 @@ fn freerdp_2_gets_its_own_gateway_and_certificate_options() {
             "/d:CORP",
             "/from-stdin:force",
             "/cert-tofu",
+            "/sec:nla",
             "/admin",
             "/size:1920x1080",
             "/scale-desktop:150",
@@ -659,12 +682,11 @@ fn freerdp_2_gets_its_own_gateway_and_certificate_options() {
             "-clipboard",
             "/sound",
             "/g:gw.example:443",
-            r"/gu:CORP\gw",
         ]
     );
     assert_eq!(
         plan.stdin().map(|s| s.to_vec()),
-        Some(format!("{PASSWORD}\n\n").into_bytes())
+        Some(format!("{PASSWORD}\n").into_bytes())
     );
     assert_no_secret_in_argv(&plan);
 
@@ -706,6 +728,7 @@ fn freerdp_always_names_the_domain_so_stdin_is_only_the_password() {
                 "/d:",
                 "/from-stdin:force",
                 cert,
+                "/sec:nla",
                 "/dynamic-resolution",
                 "/network:auto",
                 "+clipboard",
@@ -830,7 +853,7 @@ fn a_password_with_a_line_break_is_refused_without_echoing_it() {
 
 #[test]
 fn flatpak_freerdp_runs_through_flatpak_with_the_same_arguments() {
-    let conn = full_target().validate().unwrap();
+    let conn = freerdp_target().validate().unwrap();
     let flatpak = client(
         ClientKind::FreeRdp,
         Launcher::Flatpak {
@@ -1268,26 +1291,27 @@ mv "$out/prompts.tmp" "$out/prompts"
 #[cfg(unix)]
 #[tokio::test]
 async fn launch_hands_the_password_to_freerdp_on_stdin_only() {
-    let with_domain = || full_target().validate().unwrap();
+    let with_domain = || freerdp_target().validate().unwrap();
     let without_domain = || target_with("port", 3389.into()).validate().unwrap();
     let cases: [(&str, &str, Connection, &str, &[&str]); 4] = [
         (
             "xfreerdp3",
             "3.5.1",
             with_domain(),
-            "password=PW\ngateway password=\n",
+            "password=PW\n",
             &[
                 "/d:CORP",
                 "/cert:tofu",
-                r"/gateway:g:gw.example:443,u:CORP\gw",
+                "/sec:nla",
+                "/gateway:g:gw.example:443",
             ],
         ),
         (
             "xfreerdp",
             "2.11.5",
             with_domain(),
-            "password=PW\ngateway password=\n",
-            &["/d:CORP", "/cert-tofu", "/g:gw.example:443", r"/gu:CORP\gw"],
+            "password=PW\n",
+            &["/d:CORP", "/cert-tofu", "/sec:nla", "/g:gw.example:443"],
         ),
         (
             "xfreerdp3",
@@ -1528,6 +1552,8 @@ async fn a_client_that_cannot_start_leaves_no_file_behind() {
 struct FakeStore {
     existing: bool,
     fails: bool,
+    /// Like `fails`, switchable while the store is in use.
+    fail_writes: Arc<std::sync::atomic::AtomicBool>,
     log: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -1539,7 +1565,7 @@ impl FakeStore {
 
 impl CredentialStore for FakeStore {
     fn write(&self, credential: &WindowsCredential) -> std::io::Result<Written> {
-        if self.fails {
+        if self.fails || self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(std::io::Error::other("the credential store is locked"));
         }
         if self.existing {
@@ -1734,6 +1760,21 @@ async fn errors_never_carry_the_password() {
             .err()
             .unwrap(),
     );
+    let other_gateway_user: NativeTarget = serde_json::from_value(serde_json::json!({
+        "host": "h.example", "username": "u", "gateway": "gw.example", "gatewayUser": "gw"
+    }))
+    .unwrap();
+    errors.push(
+        plan_launch(
+            &freerdp,
+            &other_gateway_user.validate().unwrap(),
+            None,
+            password(),
+            FreeRdpMajor::V3,
+        )
+        .err()
+        .unwrap(),
+    );
     let kinds: Vec<String> = errors
         .iter()
         .map(|e| serde_json::to_value(e).unwrap()["kind"].to_string())
@@ -1745,7 +1786,8 @@ async fn errors_never_carry_the_password() {
             "\"passwordRequired\"",
             "\"usernameRequired\"",
             "\"launch\"",
-            "\"credential\""
+            "\"credential\"",
+            "\"gatewayPasswordRequired\""
         ]
     );
     for err in &errors {
@@ -1774,5 +1816,470 @@ fn gateway_sub_options_cannot_be_smuggled() {
     assert_eq!(
         invalid_field(target_with("gatewayUser", "gw,p:x".into())),
         "gatewayUser"
+    );
+}
+
+// ---------------------------------------------------------------- second follow-up (R1-001, L28)
+
+/// The session target for one case of [`freerdp_stdin_and_cert_options_for_every_case`].
+fn case_target(
+    domain: Option<&str>,
+    gateway: Option<&str>,
+    gateway_user: Option<&str>,
+    allow_non_nla: bool,
+) -> Connection {
+    let mut json = serde_json::json!({
+        "host": "h.example",
+        "username": "alice",
+        "allowNonNla": allow_non_nla
+    });
+    if let Some(domain) = domain {
+        json["domain"] = domain.into();
+    }
+    if let Some(gateway) = gateway {
+        json["gateway"] = gateway.into();
+    }
+    if let Some(user) = gateway_user {
+        json["gatewayUser"] = user.into();
+    }
+    serde_json::from_value::<NativeTarget>(json)
+        .unwrap()
+        .validate()
+        .unwrap()
+}
+
+/// FreeRDP 2 and 3 that cannot prompt (`xfreerdp`), every combination of domain, gateway,
+/// gateway user and `allowNonNla`: stdin is the password and one line break, there is one
+/// `/d:` and one (TOFU) certificate option, NLA is required unless the session allows less,
+/// and no password option is ever emitted. A gateway user other than the session's is refused.
+#[test]
+fn freerdp_stdin_and_cert_options_for_every_case() {
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp"));
+    let mut checked = 0;
+    for (major, cert) in [
+        (FreeRdpMajor::V2, "/cert-tofu"),
+        (FreeRdpMajor::V3, "/cert:tofu"),
+    ] {
+        for domain in [None, Some("CORP")] {
+            // (gateway user, whether it is the session's user)
+            let same = if domain.is_some() {
+                r"corp\ALICE"
+            } else {
+                "alice"
+            };
+            let gateway_users = [
+                (None, true),
+                (Some(same), true),
+                (Some("bob"), false),
+                (Some(r"CORP\bob"), false),
+                (Some(r"OTHER\alice"), false),
+                // A domain the session does not have, or none when it has one.
+                (
+                    Some(if domain.is_some() {
+                        "alice"
+                    } else {
+                        r"CORP\alice"
+                    }),
+                    false,
+                ),
+            ];
+            for gateway in [None, Some("gw.example:443")] {
+                for (gateway_user, is_session_user) in gateway_users {
+                    for allow_non_nla in [false, true] {
+                        let conn = case_target(domain, gateway, gateway_user, allow_non_nla);
+                        let case = format!(
+                            "{major:?} domain={domain:?} gateway={gateway:?} \
+                             gatewayUser={gateway_user:?} allowNonNla={allow_non_nla}"
+                        );
+                        checked += 1;
+                        let planned = plan_launch(&freerdp, &conn, None, password(), major);
+                        if gateway.is_some() && !is_session_user {
+                            let err = planned.err().unwrap();
+                            assert_eq!(
+                                serde_json::to_value(&err).unwrap(),
+                                serde_json::json!({"kind": "gatewayPasswordRequired"}),
+                                "{case}"
+                            );
+                            continue;
+                        }
+                        let plan = planned.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                        assert_eq!(
+                            plan.stdin().map(|s| s.to_vec()),
+                            Some(format!("{PASSWORD}\n").into_bytes()),
+                            "{case}"
+                        );
+                        let got = args(&plan);
+                        let count = |pred: &dyn Fn(&str) -> bool| {
+                            got.iter().filter(|a| pred(a.as_str())).count()
+                        };
+                        assert_eq!(count(&|a| a.starts_with("/d:")), 1, "{case}: {got:?}");
+                        assert!(
+                            got.contains(&format!("/d:{}", domain.unwrap_or_default())),
+                            "{case}: {got:?}"
+                        );
+                        assert_eq!(count(&|a| a.starts_with("/cert")), 1, "{case}: {got:?}");
+                        assert!(got.contains(&cert.to_string()), "{case}: {got:?}");
+                        let nla = usize::from(!allow_non_nla);
+                        assert_eq!(count(&|a| a == "/sec:nla"), nla, "{case}: {got:?}");
+                        assert_eq!(count(&|a| a.starts_with("/sec")), nla, "{case}: {got:?}");
+                        assert_eq!(count(&|a| a == "/from-stdin:force"), 1, "{case}");
+                        for arg in &got {
+                            let lower = arg.to_lowercase();
+                            assert!(
+                                !lower.starts_with("/p:")
+                                    && !lower.starts_with("/gp:")
+                                    && !lower.contains(",p:"),
+                                "{case}: {arg}"
+                            );
+                            // The session's credentials are reused: no gateway user is named.
+                            assert!(
+                                !arg.starts_with("/gu:") && !arg.contains(",u:"),
+                                "{case}: {arg}"
+                            );
+                        }
+                        let gateway_args =
+                            count(&|a| a.starts_with("/g:") || a.starts_with("/gateway:"));
+                        assert_eq!(gateway_args, usize::from(gateway.is_some()), "{case}");
+                        assert_no_secret_in_argv(&plan);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 2 * 2 * 6 * 2 * 2);
+}
+
+#[test]
+fn a_different_gateway_user_is_refused_with_its_own_error() {
+    let err = NativeError::GatewayPasswordRequired;
+    assert_eq!(
+        serde_json::to_value(&err).unwrap(),
+        serde_json::json!({"kind": "gatewayPasswordRequired"})
+    );
+    assert_eq!(
+        err.to_string(),
+        "FreeRDP cannot ask for the gateway password: leave the gateway user empty to sign in \
+         to the gateway as the session's user, or use another RDP client."
+    );
+    // A gateway user without a gateway is not used, so it is not refused.
+    let conn = case_target(None, None, Some("bob"), false);
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
+    assert!(plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V3).is_ok());
+}
+
+/// A refused FreeRDP launch writes no file, starts nothing and does not even ask the client
+/// its version (the fake is named `xfreerdp`, so its name does not tell).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_freerdp_launch_runs_no_version_check() {
+    let cases: [(Connection, Option<Password>, &str); 3] = [
+        (
+            target_with("port", 3389.into()).validate().unwrap(),
+            None,
+            "passwordRequired",
+        ),
+        (
+            host_only().validate().unwrap(),
+            password(),
+            "usernameRequired",
+        ),
+        (
+            case_target(Some("CORP"), Some("gw.example"), Some("bob"), false),
+            password(),
+            "gatewayPasswordRequired",
+        ),
+    ];
+    for (conn, pw, kind) in cases {
+        let bin = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let launch_dir = tempfile::tempdir().unwrap();
+        let fake = fake_freerdp(bin.path(), "xfreerdp", "2.11.5", out.path());
+        let freerdp = client(ClientKind::FreeRdp, Launcher::Program(fake));
+        let err = launch(&freerdp, &conn, pw, launch_dir.path())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&err).unwrap(),
+            serde_json::json!({ "kind": kind })
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            std::fs::read_dir(out.path()).unwrap().count(),
+            0,
+            "{kind}: the client was run"
+        );
+        assert_eq!(std::fs::read_dir(launch_dir.path()).unwrap().count(), 0);
+    }
+}
+
+/// With `allowNonNla` the session accepts TLS without NLA, so FreeRDP is not restricted; the
+/// `.rdp` file is the same either way (`mstsc` has no key that requires NLA).
+#[test]
+fn allow_non_nla_lifts_only_the_freerdp_nla_restriction() {
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp3"));
+    let strict = target_with("allowNonNla", false.into()).validate().unwrap();
+    let default = target_with("port", 3389.into()).validate().unwrap();
+    let relaxed = target_with("allowNonNla", true.into()).validate().unwrap();
+    for (conn, nla) in [(&strict, true), (&default, true), (&relaxed, false)] {
+        let plan = plan_launch(&freerdp, conn, None, password(), FreeRdpMajor::V3).unwrap();
+        assert_eq!(args(&plan).contains(&"/sec:nla".to_string()), nla);
+    }
+    assert_eq!(rdp_file(&strict), rdp_file(&relaxed));
+    let file = rdp_file(&strict);
+    assert!(file.contains("\r\nenablecredsspsupport:i:1\r\n"));
+    assert!(file.contains("\r\nauthentication level:i:2\r\n"));
+}
+
+/// Clients with their own credential dialogs (Thincast, the SDL client) start without a user
+/// name or password and ask; the password goes on stdin only when it can be used whole.
+#[test]
+fn freerdp_clients_that_can_prompt_start_without_credentials() {
+    let gui = [
+        "/usr/bin/sdl-freerdp3",
+        "/usr/bin/sdl-freerdp",
+        "/opt/thincast/thincast-client",
+    ];
+    for path in gui {
+        let gui = client(ClientKind::FreeRdp, program(path));
+        let with_user = target_with("port", 3389.into()).validate().unwrap();
+        let other_gateway = case_target(None, Some("gw.example"), Some("bob"), false);
+        let prompts = [
+            (&with_user, None, "no password"),
+            (&host_only().validate().unwrap(), password(), "no user name"),
+            (&other_gateway, password(), "another gateway user"),
+        ];
+        for (conn, pw, case) in prompts {
+            let plan = plan_launch(&gui, conn, None, pw, FreeRdpMajor::V3)
+                .unwrap_or_else(|e| panic!("{path} {case}: {e:?}"));
+            let got = args(&plan);
+            assert!(plan.stdin().is_none(), "{path} {case}");
+            assert!(
+                !got.iter().any(|a| a.starts_with("/from-stdin")),
+                "{path} {case}"
+            );
+            assert!(got.contains(&"/cert:tofu".to_string()), "{path} {case}");
+            assert!(got.contains(&"/sec:nla".to_string()), "{path} {case}");
+            assert_no_secret_in_argv(&plan);
+        }
+        // The other gateway user is named, so the client asks for that user's password.
+        let plan = plan_launch(&gui, &other_gateway, None, password(), FreeRdpMajor::V3).unwrap();
+        assert!(args(&plan).contains(&"/gateway:g:gw.example,u:bob".to_string()));
+        // With both, the password is handed over on stdin as for xfreerdp.
+        let plan = plan_launch(&gui, &with_user, None, password(), FreeRdpMajor::V3).unwrap();
+        assert_eq!(
+            plan.stdin().map(|s| s.to_vec()),
+            Some(format!("{PASSWORD}\n").into_bytes())
+        );
+        assert!(args(&plan).contains(&"/from-stdin:force".to_string()));
+    }
+    // Clients without a dialog of their own still refuse.
+    let no_prompt = [
+        program("/usr/bin/xfreerdp"),
+        program("/usr/bin/xfreerdp3"),
+        program("/usr/bin/wlfreerdp"),
+        program("/usr/bin/wlfreerdp3"),
+        Launcher::Flatpak {
+            flatpak: PathBuf::from("/usr/bin/flatpak"),
+            app: "com.freerdp.FreeRDP".into(),
+        },
+    ];
+    let conn = target_with("port", 3389.into()).validate().unwrap();
+    for launcher in no_prompt {
+        let cli = client(ClientKind::FreeRdp, launcher.clone());
+        let err = plan_launch(&cli, &conn, None, None, FreeRdpMajor::V3)
+            .err()
+            .unwrap_or_else(|| panic!("{launcher:?} was not refused"));
+        assert!(matches!(err, NativeError::PasswordRequired), "{launcher:?}");
+    }
+}
+
+/// End to end with a fake SDL client: it starts without a password and reports "prompt".
+#[cfg(unix)]
+#[tokio::test]
+async fn a_prompting_freerdp_client_is_launched_without_a_password() {
+    let bin = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let launch_dir = tempfile::tempdir().unwrap();
+    let fake = fake_freerdp(bin.path(), "sdl-freerdp3", "3.5.1", out.path());
+    let sdl = client(ClientKind::FreeRdp, Launcher::Program(fake));
+    let conn = target_with("port", 3389.into()).validate().unwrap();
+    let launched = launch(&sdl, &conn, None, launch_dir.path()).await.unwrap();
+    assert_eq!(launched.credentials, CredentialUse::Prompt);
+    assert_eq!(
+        serde_json::to_value(launched.credentials).unwrap(),
+        serde_json::json!("prompt")
+    );
+    assert!(wait_for(&out.path().join("argv")).await);
+    let argv = std::fs::read_to_string(out.path().join("argv")).unwrap();
+    assert!(!argv.contains("/from-stdin"), "{argv}");
+}
+
+/// Counts the lines of `path` (a fake's run log); 0 when it does not exist.
+fn runs_in(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|r| r.lines().count())
+        .unwrap_or(0)
+}
+
+/// Gives `path` a modification time other than its current one (an upgraded client).
+fn touch_other_mtime(path: &Path, secs: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_version_cache_notices_an_upgrade() {
+    let bin = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let runs = out.path().join("version-runs");
+    let timeout = Duration::from_secs(5);
+    let path = fake_freerdp(bin.path(), "xfreerdp", "2.11.5", out.path());
+    touch_other_mtime(&path, 1_000_000);
+    let launcher = Launcher::Program(path.clone());
+    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V2);
+    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V2);
+    assert_eq!(runs_in(&runs), 1);
+    // Upgraded in place: a new modification time, so the version is asked again.
+    fake_freerdp(bin.path(), "xfreerdp", "3.5.1", out.path());
+    touch_other_mtime(&path, 2_000_000);
+    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V3);
+    assert_eq!(runs_in(&runs), 2);
+}
+
+/// A failed detection is remembered too, so a client that hangs on `--version` delays one
+/// launch, not every one; an upgrade (new modification time) asks again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_version_detection_is_cached() {
+    let bin = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let runs = out.path().join("runs");
+    let script = format!(
+        "#!/bin/sh\necho run >> '{}'\nexec sleep 5\n",
+        runs.display()
+    );
+    let path = executable(bin.path(), "xfreerdp", &script);
+    touch_other_mtime(&path, 1_000_000);
+    let launcher = Launcher::Program(path.clone());
+    let timeout = Duration::from_millis(300);
+    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V3);
+    let started = std::time::Instant::now();
+    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V3);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "waited again"
+    );
+    assert_eq!(runs_in(&runs), 1);
+    touch_other_mtime(&path, 2_000_000);
+    assert_eq!(freerdp_major(&launcher, timeout).await, FreeRdpMajor::V3);
+    assert_eq!(runs_in(&runs), 2);
+}
+
+#[test]
+fn a_failed_detection_is_trusted_for_ten_minutes_only() {
+    assert_eq!(FAILED_VERSION_TTL, Duration::from_secs(600));
+    let at = std::time::Instant::now();
+    let later = |secs| at.checked_add(Duration::from_secs(secs)).unwrap();
+    let failed = Some(Detected::Failed(at));
+    assert_eq!(cached_major(failed, later(0)), Some(FreeRdpMajor::V3));
+    assert_eq!(cached_major(failed, later(599)), Some(FreeRdpMajor::V3));
+    assert_eq!(cached_major(failed, later(600)), None);
+    let known = Some(Detected::Major(FreeRdpMajor::V2));
+    assert_eq!(cached_major(known, later(100_000)), Some(FreeRdpMajor::V2));
+    assert_eq!(cached_major(None, at), None);
+}
+
+/// A client that prints its version but keeps its output open (or leaves a child holding it)
+/// is not waited for until the timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_version_printed_before_the_output_closes_is_used() {
+    let bin = tempfile::tempdir().unwrap();
+    let path = executable(
+        bin.path(),
+        "xfreerdp",
+        "#!/bin/sh\necho 'This is FreeRDP version 2.11.5 (2.11.5)'\nexec sleep 5\n",
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(
+        freerdp_major(&Launcher::Program(path), Duration::from_secs(4)).await,
+        FreeRdpMajor::V2
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// A Flatpak's version is cached per installed deployment (the commit `current/active` points
+/// to), not per the `flatpak` program.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_flatpak_version_cache_follows_the_installed_commit() {
+    let bin = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let runs = bin.path().join("runs");
+    let script = format!(
+        "#!/bin/sh\necho run >> '{}'\n[ \"$1 $2 $3\" = 'run com.freerdp.FreeRDP --version' ] && echo 'This is FreeRDP version 2.9.0 (2.9.0)'\n",
+        runs.display()
+    );
+    let flatpak = executable(bin.path(), "flatpak", &script);
+    let app = root.path().join("app/com.freerdp.FreeRDP");
+    std::fs::create_dir_all(app.join("x86_64/stable/commit1")).unwrap();
+    std::fs::create_dir_all(app.join("x86_64/stable/commit2")).unwrap();
+    std::os::unix::fs::symlink("x86_64/stable", app.join("current")).unwrap();
+    let active = app.join("x86_64/stable/active");
+    std::os::unix::fs::symlink("commit1", &active).unwrap();
+    let launcher = Launcher::Flatpak {
+        flatpak: flatpak.clone(),
+        app: "com.freerdp.FreeRDP".into(),
+    };
+    let roots = [root.path().to_path_buf()];
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        freerdp_major_with(&launcher, timeout, &roots).await,
+        FreeRdpMajor::V2
+    );
+    // flatpak itself updated: the application is the same, so it is not asked again.
+    touch_other_mtime(&flatpak, 1_000_000);
+    assert_eq!(
+        freerdp_major_with(&launcher, timeout, &roots).await,
+        FreeRdpMajor::V2
+    );
+    assert_eq!(runs_in(&runs), 1);
+    // The application was updated to another commit: asked again.
+    std::fs::remove_file(&active).unwrap();
+    std::os::unix::fs::symlink("commit2", &active).unwrap();
+    assert_eq!(
+        freerdp_major_with(&launcher, timeout, &roots).await,
+        FreeRdpMajor::V2
+    );
+    assert_eq!(runs_in(&runs), 2);
+}
+
+/// A credential write that fails neither counts as a lease nor deletes the one another launch
+/// to the same host still holds.
+#[test]
+fn a_failed_write_keeps_the_other_lease() {
+    let store = FakeStore::default();
+    let leases = CredentialLeases::new(Box::new(store.clone()));
+    let held = leases.acquire(&mstsc_credential("h.example")).unwrap();
+    assert!(held.is_some());
+    store
+        .fail_writes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(leases.acquire(&mstsc_credential("h.example")).is_err());
+    assert_eq!(store.log(), ["write TERMSRV/h.example"], "nothing deleted");
+    store
+        .fail_writes
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    // The failed write did not count: releasing the one lease deletes the credential.
+    drop(held);
+    assert_eq!(
+        store.log(),
+        ["write TERMSRV/h.example", "delete TERMSRV/h.example"]
     );
 }
