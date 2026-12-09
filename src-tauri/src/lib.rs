@@ -13,6 +13,7 @@ mod mosh;
 mod platform;
 mod project;
 mod pty;
+mod rdp;
 mod screen_color;
 mod secrets;
 mod serial;
@@ -1477,6 +1478,7 @@ pub fn run() {
                 }
                 app.state::<share::ShareManager>().set_dir(dir);
             }
+            rdp::cleanup_at_start(app.handle());
             let handle = app.handle().clone();
             app.manage(
                 TunnelManager::for_current_user(move |update| {
@@ -1572,6 +1574,8 @@ pub fn run() {
             secret_available,
             secret_exists,
             secret_delete,
+            rdp::rdp_native_client,
+            rdp::rdp_launch_native,
             sftp_home,
             sftp_list,
             sftp_read_text,

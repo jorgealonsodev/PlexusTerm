@@ -1,0 +1,1298 @@
+//! Opening an RDP session in the system's own client (R15–R17).
+//!
+//! The pieces are pure where they can be, so they are tested on any OS: discovery goes through
+//! a [`Probe`], the `.rdp` text and the client's argv are built from a validated
+//! [`Connection`], and only [`launch`] touches the filesystem and starts a process.
+//!
+//! Passwords never reach a file or an argument: FreeRDP and Thincast read theirs from stdin
+//! (`/from-stdin:force`), `mstsc` gets a session-only Windows credential that is deleted again,
+//! and every other client prompts for it itself.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::io::AsyncWriteExt;
+use zeroize::Zeroizing;
+
+use crate::secrets::{self, SharedSecrets};
+
+/// How long a `.rdp` file (and a Windows credential) outlives the launch when the client is
+/// still running: the client has read them by then.
+pub const CLEANUP_AFTER: Duration = Duration::from_secs(60);
+
+/// Prefix and suffix of every connection file PlexusTerm writes.
+const FILE_PREFIX: &str = "plexusterm-";
+const FILE_SUFFIX: &str = ".rdp";
+/// Random characters in a connection file's name.
+const FILE_RANDOM_CHARS: usize = 16;
+
+/// The longest host, user, domain or gateway accepted.
+const MAX_TEXT: usize = 256;
+/// The longest DNS name.
+const MAX_HOST: usize = 253;
+/// The remote desktop's smallest and largest side (R8).
+const MIN_SIDE: i64 = 200;
+const MAX_SIDE: i64 = 8192;
+/// The remote scales offered, in percent (R1).
+const SCALES: [i64; 5] = [100, 125, 150, 175, 200];
+const DEFAULT_PORT: i64 = 3389;
+
+/// Every key a `.rdp` file may contain, in the order they are written. Passwords
+/// (`password 51:b:`, `gatewaypassword`) are never among them.
+pub const RDP_KEYS: &[&str] = &[
+    "full address",
+    "username",
+    "domain",
+    "administrative session",
+    "screen mode id",
+    "dynamic resolution",
+    "desktopwidth",
+    "desktopheight",
+    "desktopscalefactor",
+    "connection type",
+    "networkautodetect",
+    "redirectclipboard",
+    "audiomode",
+    "gatewayhostname",
+    "gatewayusagemethod",
+    "gatewayprofileusagemethod",
+    "gatewayusername",
+    "enablecredsspsupport",
+    "authentication level",
+    "prompt for credentials",
+    "redirectdrives",
+    "redirectprinters",
+    "redirectsmartcards",
+    "redirectcomports",
+    "redirectposdevices",
+    "drivestoredirect",
+    "devicestoredirect",
+    "usbdevicestoredirect",
+    "camerastoredirect",
+];
+
+#[derive(Debug, thiserror::Error, serde::Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum NativeError {
+    /// A session field the client cannot be given safely; `field` uses the session's names.
+    #[error("The {field} is not valid: {reason}.")]
+    InvalidField {
+        field: &'static str,
+        reason: &'static str,
+    },
+    #[error(
+        "No RDP client found. Install FreeRDP 3 (xfreerdp3) or set a client in Settings → Connections."
+    )]
+    NoClient,
+    /// The client set in Settings → Connections is not an existing absolute path.
+    #[error("The RDP client {path} was not found.")]
+    ClientNotFound { path: String },
+    #[error("The connection file could not be written: {message}")]
+    File { message: String },
+    #[error("The RDP client could not be started: {message}")]
+    Launch { message: String },
+    #[error("The password could not be handed to Remote Desktop Connection: {message}")]
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "only Windows writes a credential")
+    )]
+    Credential { message: String },
+}
+
+fn invalid(field: &'static str, reason: &'static str) -> NativeError {
+    NativeError::InvalidField { field, reason }
+}
+
+fn file_error(err: std::io::Error) -> NativeError {
+    NativeError::File {
+        message: err.to_string(),
+    }
+}
+
+/// The operating system whose clients are looked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientOs {
+    Windows,
+    Linux,
+    MacOs,
+}
+
+impl ClientOs {
+    pub const CURRENT: Self = if cfg!(windows) {
+        Self::Windows
+    } else if cfg!(target_os = "macos") {
+        Self::MacOs
+    } else {
+        Self::Linux
+    };
+}
+
+/// Where discovery looks: the `PATH`, installed Flatpaks and macOS application folders.
+pub trait Probe {
+    /// The executable `name` on the `PATH`.
+    fn program(&self, name: &str) -> Option<PathBuf>;
+    /// Whether the Flatpak application `id` is installed.
+    fn flatpak_app(&self, id: &str) -> bool;
+    /// The macOS application bundle `<name>.app`.
+    fn mac_app(&self, name: &str) -> Option<PathBuf>;
+}
+
+/// The real [`Probe`]: no process is run, only the filesystem is looked at.
+pub struct SystemProbe {
+    search_path: OsString,
+    flatpak_roots: Vec<PathBuf>,
+    mac_roots: Vec<PathBuf>,
+}
+
+impl SystemProbe {
+    pub fn new(
+        search_path: Option<OsString>,
+        flatpak_roots: Vec<PathBuf>,
+        mac_roots: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            search_path: search_path.unwrap_or_default(),
+            flatpak_roots,
+            mac_roots,
+        }
+    }
+
+    /// This machine's `PATH` (plus `%SystemRoot%\System32` on Windows), the user and system
+    /// Flatpak installations and the application folders.
+    pub fn current() -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        #[cfg(windows)]
+        let path = match std::env::var_os("SystemRoot") {
+            Some(root) => {
+                let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+                dirs.push(PathBuf::from(root).join("System32"));
+                std::env::join_paths(dirs).unwrap_or(path)
+            }
+            None => path,
+        };
+        let home = crate::platform::home_dir();
+        let mut flatpak_roots = Vec::new();
+        let mut mac_roots = vec![PathBuf::from("/Applications")];
+        if let Some(home) = &home {
+            flatpak_roots.push(home.join(".local/share/flatpak"));
+            mac_roots.push(home.join("Applications"));
+        }
+        flatpak_roots.push(PathBuf::from("/var/lib/flatpak"));
+        Self::new(Some(path), flatpak_roots, mac_roots)
+    }
+}
+
+impl Probe for SystemProbe {
+    fn program(&self, name: &str) -> Option<PathBuf> {
+        crate::platform::find_program(name, &self.search_path)
+    }
+
+    fn flatpak_app(&self, id: &str) -> bool {
+        self.flatpak_roots
+            .iter()
+            .any(|root| root.join("app").join(id).is_dir())
+    }
+
+    fn mac_app(&self, name: &str) -> Option<PathBuf> {
+        self.mac_roots
+            .iter()
+            .map(|root| root.join(format!("{name}.app")))
+            .find(|bundle| bundle.is_dir())
+    }
+}
+
+/// How a client is driven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientKind {
+    /// Windows' Remote Desktop Connection: a `.rdp` file and a Windows credential.
+    Mstsc,
+    /// FreeRDP or Thincast: command-line options, the password on stdin.
+    FreeRdp,
+    /// Remmina: a `.rdp` file; it asks for the password.
+    Remmina,
+    /// A macOS application opened with the `.rdp` file through `open`.
+    MacApp,
+    /// A client set in Settings that PlexusTerm does not know: given the `.rdp` file only.
+    Generic,
+}
+
+/// How a client's process is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launcher {
+    Program(PathBuf),
+    Flatpak { flatpak: PathBuf, app: String },
+    Open { app: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeClient {
+    pub kind: ClientKind,
+    /// The name the UI shows ("Opened in <label>").
+    pub label: String,
+    pub launcher: Launcher,
+}
+
+/// A client as the UI sees it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeClientInfo {
+    pub label: String,
+    /// What is run: a program path, `flatpak run <id>` or an application bundle.
+    pub path: String,
+}
+
+impl NativeClient {
+    fn new(kind: ClientKind, label: &str, launcher: Launcher) -> Self {
+        Self {
+            kind,
+            label: label.to_string(),
+            launcher,
+        }
+    }
+
+    pub fn info(&self) -> NativeClientInfo {
+        let path = match &self.launcher {
+            Launcher::Program(path) | Launcher::Open { app: path } => path.display().to_string(),
+            Launcher::Flatpak { app, .. } => format!("flatpak run {app}"),
+        };
+        NativeClientInfo {
+            label: self.label.clone(),
+            path,
+        }
+    }
+
+    /// Whether this client can be handed a password on this OS (so a saved one is worth reading).
+    pub fn takes_password(&self) -> bool {
+        match self.kind {
+            ClientKind::FreeRdp => true,
+            ClientKind::Mstsc => cfg!(windows),
+            ClientKind::Remmina | ClientKind::MacApp | ClientKind::Generic => false,
+        }
+    }
+}
+
+/// The first client found on `os`, in the R16 order.
+pub fn discover(os: ClientOs, probe: &dyn Probe) -> Option<NativeClient> {
+    match os {
+        ClientOs::Windows => probe.program("mstsc.exe").map(|path| {
+            NativeClient::new(
+                ClientKind::Mstsc,
+                "Remote Desktop Connection",
+                Launcher::Program(path),
+            )
+        }),
+        ClientOs::Linux => {
+            let programs = [
+                ("thincast-client", ClientKind::FreeRdp, "Thincast"),
+                ("xfreerdp3", ClientKind::FreeRdp, "FreeRDP"),
+                ("xfreerdp", ClientKind::FreeRdp, "FreeRDP"),
+                ("remmina", ClientKind::Remmina, "Remmina"),
+            ];
+            for (name, kind, label) in programs {
+                if let Some(path) = probe.program(name) {
+                    return Some(NativeClient::new(kind, label, Launcher::Program(path)));
+                }
+            }
+            let flatpak = probe.program("flatpak")?;
+            let apps = [
+                (
+                    "com.freerdp.FreeRDP",
+                    ClientKind::FreeRdp,
+                    "FreeRDP (Flatpak)",
+                ),
+                (
+                    "org.remmina.Remmina",
+                    ClientKind::Remmina,
+                    "Remmina (Flatpak)",
+                ),
+            ];
+            apps.into_iter()
+                .find(|(id, ..)| probe.flatpak_app(id))
+                .map(|(id, kind, label)| {
+                    let launcher = Launcher::Flatpak {
+                        flatpak,
+                        app: id.to_string(),
+                    };
+                    NativeClient::new(kind, label, launcher)
+                })
+        }
+        ClientOs::MacOs => {
+            // "Microsoft Remote Desktop" is Windows App's name before its 2024 rename.
+            let apps = [
+                ("Thincast Client", "Thincast"),
+                ("Windows App", "Windows App"),
+                ("Microsoft Remote Desktop", "Windows App"),
+            ];
+            apps.into_iter().find_map(|(name, label)| {
+                probe
+                    .mac_app(name)
+                    .map(|app| NativeClient::new(ClientKind::MacApp, label, Launcher::Open { app }))
+            })
+        }
+    }
+}
+
+/// The client at `path`, set in Settings → Connections; its kind comes from its file name.
+fn client_from_path(os: ClientOs, path: &str) -> Result<NativeClient, NativeError> {
+    let not_found = || NativeError::ClientNotFound {
+        path: path.to_string(),
+    };
+    let candidate = PathBuf::from(path);
+    if !candidate.is_absolute() {
+        return Err(not_found());
+    }
+    let name = candidate
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if os == ClientOs::MacOs && name.ends_with(".app") && candidate.is_dir() {
+        let label = name.trim_end_matches(".app").to_string();
+        return Ok(NativeClient {
+            kind: ClientKind::MacApp,
+            label,
+            launcher: Launcher::Open { app: candidate },
+        });
+    }
+    if !candidate.is_file() {
+        return Err(not_found());
+    }
+    let lower = name.to_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let (kind, label) = if stem == "mstsc" {
+        (ClientKind::Mstsc, "Remote Desktop Connection")
+    } else if stem.starts_with("thincast") {
+        (ClientKind::FreeRdp, "Thincast")
+    } else if stem.contains("freerdp") {
+        (ClientKind::FreeRdp, "FreeRDP")
+    } else if stem.contains("remmina") {
+        (ClientKind::Remmina, "Remmina")
+    } else {
+        (ClientKind::Generic, name.as_str())
+    };
+    Ok(NativeClient::new(kind, label, Launcher::Program(candidate)))
+}
+
+/// The client set in Settings (when not blank), else the first one discovered.
+pub fn resolve_client(
+    os: ClientOs,
+    override_path: Option<&str>,
+    probe: &dyn Probe,
+) -> Result<NativeClient, NativeError> {
+    match override_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => client_from_path(os, path),
+        None => discover(os, probe).ok_or(NativeError::NoClient),
+    }
+}
+
+/// `"fit"` or `{width, height}`, as the session stores it.
+#[derive(Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum ResolutionWire {
+    Keyword(String),
+    Size { width: i64, height: i64 },
+}
+
+/// An RDP session target as the frontend holds it (`RdpTarget`); unknown fields are ignored and
+/// absent ones take their R1 defaults. Nothing here is trusted until [`NativeTarget::validate`].
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTarget {
+    host: String,
+    port: Option<i64>,
+    username: Option<String>,
+    domain: Option<String>,
+    admin_session: Option<bool>,
+    resolution: Option<ResolutionWire>,
+    scale: Option<i64>,
+    performance: Option<String>,
+    clipboard: Option<bool>,
+    audio: Option<bool>,
+    gateway: Option<String>,
+    gateway_user: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    Fit,
+    Size { width: u16, height: u16 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Performance {
+    Auto,
+    Lan,
+    Broadband,
+    Low,
+}
+
+impl Performance {
+    /// The `.rdp` `connection type` value.
+    fn connection_type(self) -> u8 {
+        match self {
+            Self::Auto => 7,
+            Self::Lan => 6,
+            Self::Broadband => 4,
+            Self::Low => 2,
+        }
+    }
+
+    /// FreeRDP's `/network:` value.
+    fn freerdp(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Lan => "lan",
+            Self::Broadband => "broadband-high",
+            Self::Low => "broadband-low",
+        }
+    }
+}
+
+/// A validated host: a DNS name or IPv4 address, or an IPv6 address (kept without brackets).
+#[derive(Debug, Clone)]
+enum Host {
+    Name(String),
+    V6(String),
+}
+
+impl Host {
+    /// The host as it goes before `:port`.
+    fn display(&self) -> String {
+        match self {
+            Self::Name(name) => name.clone(),
+            Self::V6(addr) => format!("[{addr}]"),
+        }
+    }
+}
+
+/// A target whose every field is safe to put in a `.rdp` line or an argv item.
+#[derive(Debug, Clone)]
+pub struct Connection {
+    /// The host exactly as saved, for the saved-password endpoint.
+    saved_host: String,
+    host: Host,
+    port: u16,
+    username: Option<String>,
+    domain: Option<String>,
+    admin: bool,
+    resolution: Resolution,
+    scale: Option<u16>,
+    performance: Performance,
+    clipboard: bool,
+    audio: bool,
+    /// `host[:port]`, IPv6 in brackets.
+    gateway: Option<String>,
+    gateway_user: Option<String>,
+}
+
+impl Connection {
+    /// `host:port` as the clients take it (IPv6 in brackets).
+    pub fn address(&self) -> String {
+        format!("{}:{}", self.host.display(), self.port)
+    }
+}
+
+/// Control characters, including the Unicode line and paragraph separators (the same set the
+/// frontend's library sanitising rejects).
+fn is_control(c: char) -> bool {
+    c.is_control() || c == '\u{2028}' || c == '\u{2029}'
+}
+
+/// Optional text: absent or empty is `None`; control characters and overlong text are refused.
+fn optional_text(
+    field: &'static str,
+    value: &Option<String>,
+) -> Result<Option<String>, NativeError> {
+    let Some(value) = value.as_deref().filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if value.chars().any(is_control) {
+        return Err(invalid(field, "it contains a control character"));
+    }
+    if value.chars().count() > MAX_TEXT {
+        return Err(invalid(field, "it is too long"));
+    }
+    Ok(Some(value.to_string()))
+}
+
+/// A DNS name, IPv4 address or IPv6 address (bare or in brackets), never a port.
+fn parse_host(field: &'static str, value: &str) -> Result<Host, NativeError> {
+    if value.is_empty() {
+        return Err(invalid(field, "it is empty"));
+    }
+    if value.chars().any(is_control) {
+        return Err(invalid(field, "it contains a control character"));
+    }
+    let bare = value
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(value);
+    if bare.contains(':') {
+        return bare
+            .parse::<std::net::Ipv6Addr>()
+            .map(|_| Host::V6(bare.to_string()))
+            .map_err(|_| invalid(field, "it is not a host name or address"));
+    }
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    if bare.len() > MAX_HOST
+        || bare != value
+        || bare.starts_with(['-', '.'])
+        || !bare.chars().all(allowed)
+    {
+        return Err(invalid(field, "it is not a host name or address"));
+    }
+    Ok(Host::Name(bare.to_string()))
+}
+
+fn parse_port(field: &'static str, port: i64) -> Result<u16, NativeError> {
+    u16::try_from(port)
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| invalid(field, "the port must be between 1 and 65535"))
+}
+
+/// A gateway `host[:port]`, with IPv6 hosts in brackets.
+fn parse_gateway(value: &str) -> Result<String, NativeError> {
+    const FIELD: &str = "gateway";
+    if value.chars().any(is_control) {
+        return Err(invalid(FIELD, "it contains a control character"));
+    }
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let (addr, after) = rest
+            .split_once(']')
+            .ok_or_else(|| invalid(FIELD, "it is not a host name or address"))?;
+        let port = match after {
+            "" => None,
+            _ => Some(
+                after
+                    .strip_prefix(':')
+                    .ok_or_else(|| invalid(FIELD, "it is not a host name or address"))?,
+            ),
+        };
+        (format!("[{addr}]"), port)
+    } else {
+        match value.split_once(':') {
+            Some((host, port)) => (host.to_string(), Some(port)),
+            None => (value.to_string(), None),
+        }
+    };
+    let host = parse_host(FIELD, &host)?;
+    let Some(port) = port else {
+        return Ok(host.display());
+    };
+    let port = port
+        .parse::<i64>()
+        .map_err(|_| invalid(FIELD, "the port must be between 1 and 65535"))?;
+    Ok(format!("{}:{}", host.display(), parse_port(FIELD, port)?))
+}
+
+impl NativeTarget {
+    /// The connection when every field is safe for a `.rdp` file and an argv item. Field names
+    /// in errors are the session's (`host`, `gatewayUser`...).
+    pub fn validate(&self) -> Result<Connection, NativeError> {
+        let host = parse_host("host", &self.host)?;
+        let port = parse_port("port", self.port.unwrap_or(DEFAULT_PORT))?;
+        let username = optional_text("username", &self.username)?;
+        if username.as_deref().is_some_and(|u| u.contains('\\')) {
+            return Err(invalid("username", "the domain goes in the domain field"));
+        }
+        let domain = optional_text("domain", &self.domain)?;
+        if domain.as_deref().is_some_and(|d| d.contains(['\\', '@'])) {
+            return Err(invalid("domain", "it contains \\ or @"));
+        }
+        let resolution = match &self.resolution {
+            None => Resolution::Fit,
+            Some(ResolutionWire::Keyword(k)) if k == "fit" => Resolution::Fit,
+            Some(ResolutionWire::Size { width, height }) => {
+                let side = |v: i64| {
+                    (MIN_SIDE..=MAX_SIDE)
+                        .contains(&v)
+                        .then(|| u16::try_from(v).ok())
+                        .flatten()
+                        .ok_or_else(|| {
+                            invalid("resolution", "each side must be 200 to 8192 pixels")
+                        })
+                };
+                Resolution::Size {
+                    width: side(*width)?,
+                    height: side(*height)?,
+                }
+            }
+            Some(ResolutionWire::Keyword(_)) => {
+                return Err(invalid("resolution", "it must be \"fit\" or a size"));
+            }
+        };
+        let scale = match self.scale {
+            None => None,
+            Some(s) if SCALES.contains(&s) => u16::try_from(s).ok(),
+            Some(_) => return Err(invalid("scale", "it must be 100, 125, 150, 175 or 200")),
+        };
+        let performance = match self.performance.as_deref() {
+            None | Some("auto") => Performance::Auto,
+            Some("lan") => Performance::Lan,
+            Some("broadband") => Performance::Broadband,
+            Some("low") => Performance::Low,
+            Some(_) => {
+                return Err(invalid(
+                    "performance",
+                    "it must be auto, lan, broadband or low",
+                ));
+            }
+        };
+        let gateway = match optional_text("gateway", &self.gateway)? {
+            Some(gateway) => Some(parse_gateway(&gateway)?),
+            None => None,
+        };
+        let gateway_user = optional_text("gatewayUser", &self.gateway_user)?;
+        if gateway_user.as_deref().is_some_and(|u| u.contains(',')) {
+            // FreeRDP separates `/gateway:` sub-options with commas.
+            return Err(invalid("gatewayUser", "it contains a comma"));
+        }
+        Ok(Connection {
+            saved_host: self.host.clone(),
+            host,
+            port,
+            username,
+            domain,
+            admin: self.admin_session.unwrap_or(false),
+            resolution,
+            scale,
+            performance,
+            clipboard: self.clipboard.unwrap_or(true),
+            audio: self.audio.unwrap_or(false),
+            gateway,
+            gateway_user,
+        })
+    }
+}
+
+/// The keyring endpoint a saved RDP password is bound to (R18): `rdp:[domain\]user@host:port`,
+/// with the host exactly as saved. `None` without a user name (no password can be saved then).
+pub fn password_endpoint(conn: &Connection) -> Option<String> {
+    let user = conn.username.as_deref()?;
+    let domain = conn
+        .domain
+        .as_deref()
+        .map(|d| format!("{d}\\"))
+        .unwrap_or_default();
+    Some(format!(
+        "rdp:{domain}{user}@{}:{}",
+        conn.saved_host, conn.port
+    ))
+}
+
+/// The `.rdp` file for `conn`: only [`RDP_KEYS`], CRLF line ends, no password, and drive,
+/// printer, smart-card, port, POS and USB redirection always off.
+pub fn rdp_file(conn: &Connection) -> String {
+    let flag = |on: bool| u8::from(on);
+    let mut lines = vec![format!("full address:s:{}", conn.address())];
+    if let Some(user) = &conn.username {
+        lines.push(format!("username:s:{user}"));
+    }
+    if let Some(domain) = &conn.domain {
+        lines.push(format!("domain:s:{domain}"));
+    }
+    lines.push(format!("administrative session:i:{}", flag(conn.admin)));
+    lines.push("screen mode id:i:1".into());
+    match conn.resolution {
+        Resolution::Fit => lines.push("dynamic resolution:i:1".into()),
+        Resolution::Size { width, height } => {
+            lines.push("dynamic resolution:i:0".into());
+            lines.push(format!("desktopwidth:i:{width}"));
+            lines.push(format!("desktopheight:i:{height}"));
+        }
+    }
+    if let Some(scale) = conn.scale {
+        lines.push(format!("desktopscalefactor:i:{scale}"));
+    }
+    lines.push(format!(
+        "connection type:i:{}",
+        conn.performance.connection_type()
+    ));
+    lines.push(format!(
+        "networkautodetect:i:{}",
+        flag(conn.performance == Performance::Auto)
+    ));
+    lines.push(format!("redirectclipboard:i:{}", flag(conn.clipboard)));
+    // 0 plays the remote sound here, 2 plays it nowhere.
+    lines.push(format!("audiomode:i:{}", if conn.audio { 0 } else { 2 }));
+    match &conn.gateway {
+        Some(gateway) => {
+            lines.push(format!("gatewayhostname:s:{gateway}"));
+            lines.push("gatewayusagemethod:i:1".into());
+            lines.push("gatewayprofileusagemethod:i:1".into());
+            if let Some(user) = &conn.gateway_user {
+                lines.push(format!("gatewayusername:s:{user}"));
+            }
+        }
+        None => lines.push("gatewayusagemethod:i:0".into()),
+    }
+    lines.extend(
+        [
+            "enablecredsspsupport:i:1",
+            // Warn (never silently connect) when the server cannot be authenticated.
+            "authentication level:i:2",
+            "prompt for credentials:i:0",
+            "redirectdrives:i:0",
+            "redirectprinters:i:0",
+            "redirectsmartcards:i:0",
+            "redirectcomports:i:0",
+            "redirectposdevices:i:0",
+            "drivestoredirect:s:",
+            "devicestoredirect:s:",
+            "usbdevicestoredirect:s:",
+            "camerastoredirect:s:",
+        ]
+        .map(String::from),
+    );
+    // Defence in depth: a key that is not on the allow-list is never written.
+    lines
+        .iter()
+        .filter(|line| allowed_line(line))
+        .map(|line| format!("{line}\r\n"))
+        .collect()
+}
+
+/// Whether `line`'s key is in [`RDP_KEYS`].
+fn allowed_line(line: &str) -> bool {
+    line.split_once(':')
+        .is_some_and(|(key, _)| RDP_KEYS.contains(&key))
+}
+
+/// The file's bytes: UTF-16LE with a BOM for `mstsc` (as it writes them itself), UTF-8 for
+/// every other client.
+pub fn encode_rdp_file(text: &str, kind: ClientKind) -> Vec<u8> {
+    match kind {
+        ClientKind::Mstsc => [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect(),
+        _ => text.as_bytes().to_vec(),
+    }
+}
+
+/// A password, wiped from memory when dropped and never shown by `Debug`.
+pub struct Password(Zeroizing<String>);
+
+impl From<String> for Password {
+    fn from(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+}
+
+impl Password {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(***)")
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Password {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// `rdp_launch_native`'s request: the session's target, and where its password comes from
+/// (a typed one wins over the saved one of `sessionId`).
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeLaunchRequest {
+    pub target: NativeTarget,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub password: Option<Password>,
+    /// The client set in Settings → Connections; blank or absent means "discover".
+    #[serde(default)]
+    pub client_path: Option<String>,
+}
+
+/// The credential `mstsc` reads for `TERMSRV/<host>`.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "read by the Windows credential writer (and tests)"
+    )
+)]
+pub struct WindowsCredential {
+    target: String,
+    username: String,
+    password: Password,
+}
+
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "read by the Windows credential writer (and tests)"
+    )
+)]
+impl WindowsCredential {
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn password_utf16(&self) -> Zeroizing<Vec<u16>> {
+        Zeroizing::new(self.password.expose().encode_utf16().collect())
+    }
+}
+
+impl std::fmt::Debug for WindowsCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowsCredential")
+            .field("target", &self.target)
+            .field("username", &self.username)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What starting a client takes: a program and separate argv items (no shell), and where its
+/// password goes, if anywhere.
+pub struct LaunchPlan {
+    program: PathBuf,
+    args: Vec<OsString>,
+    stdin: Option<Zeroizing<Vec<u8>>>,
+    credential: Option<WindowsCredential>,
+    #[cfg(test)]
+    needs_file: bool,
+}
+
+impl LaunchPlan {
+    /// The command, without its stdio set up.
+    pub fn command(&self) -> std::process::Command {
+        let mut command = std::process::Command::new(&self.program);
+        command.args(&self.args);
+        command
+    }
+
+    /// The bytes written to the client's stdin, which is then closed.
+    pub fn stdin(&self) -> Option<&[u8]> {
+        self.stdin.as_ref().map(|bytes| bytes.as_slice())
+    }
+
+    pub fn windows_credential(&self) -> Option<&WindowsCredential> {
+        self.credential.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn needs_file(&self) -> bool {
+        self.needs_file
+    }
+
+    #[cfg(test)]
+    pub fn passes_password(&self) -> bool {
+        self.stdin.is_some() || self.credential.is_some()
+    }
+}
+
+/// Whether `kind` is started with a connection file (every client but FreeRDP).
+fn needs_file(kind: ClientKind) -> bool {
+    kind != ClientKind::FreeRdp
+}
+
+/// One argv item of a client: text, or the connection file (which Flatpak must forward).
+enum Arg {
+    Text(String),
+    File,
+}
+
+/// FreeRDP / Thincast options. User values go only into `/v:`, `/u:`, `/d:` and the gateway's
+/// `g:`/`u:`, all validated; `/p:` is never emitted.
+fn freerdp_args(conn: &Connection, password_on_stdin: bool) -> Vec<Arg> {
+    let mut args = vec![format!("/v:{}", conn.address())];
+    if let Some(user) = &conn.username {
+        args.push(format!("/u:{user}"));
+    }
+    if let Some(domain) = &conn.domain {
+        args.push(format!("/d:{domain}"));
+    }
+    if password_on_stdin {
+        args.push("/from-stdin:force".into());
+    }
+    if conn.admin {
+        args.push("/admin".into());
+    }
+    args.push(match conn.resolution {
+        Resolution::Fit => "/dynamic-resolution".into(),
+        Resolution::Size { width, height } => format!("/size:{width}x{height}"),
+    });
+    if let Some(scale) = conn.scale {
+        args.push(format!("/scale-desktop:{scale}"));
+    }
+    args.push(format!("/network:{}", conn.performance.freerdp()));
+    args.push(
+        if conn.clipboard {
+            "+clipboard"
+        } else {
+            "-clipboard"
+        }
+        .into(),
+    );
+    args.push(
+        if conn.audio {
+            "/sound"
+        } else {
+            "/audio-mode:2"
+        }
+        .into(),
+    );
+    if let Some(gateway) = &conn.gateway {
+        let user = conn
+            .gateway_user
+            .as_deref()
+            .map(|u| format!(",u:{u}"))
+            .unwrap_or_default();
+        args.push(format!("/gateway:g:{gateway}{user}"));
+    }
+    args.into_iter().map(Arg::Text).collect()
+}
+
+/// How `client` is started for `conn`. `file` is the connection file, which every client but
+/// FreeRDP needs; `password` is passed only to FreeRDP (stdin) and `mstsc` (a Windows
+/// credential), and only with a user name.
+pub fn plan_launch(
+    client: &NativeClient,
+    conn: &Connection,
+    file: Option<&Path>,
+    password: Option<Password>,
+) -> Result<LaunchPlan, NativeError> {
+    let needs_file = needs_file(client.kind);
+    if needs_file && file.is_none() {
+        return Err(NativeError::File {
+            message: "no connection file was written".into(),
+        });
+    }
+    let password = password.filter(|p| !p.expose().is_empty() && conn.username.is_some());
+    let mut stdin = None;
+    let mut credential = None;
+    let client_args = match client.kind {
+        ClientKind::FreeRdp => {
+            if let Some(password) = &password {
+                if password.expose().contains(['\r', '\n', '\0']) {
+                    return Err(invalid("password", "it contains a line break"));
+                }
+                let mut bytes = Zeroizing::new(Vec::with_capacity(password.expose().len() + 1));
+                bytes.extend_from_slice(password.expose().as_bytes());
+                bytes.push(b'\n');
+                stdin = Some(bytes);
+            }
+            freerdp_args(conn, stdin.is_some())
+        }
+        ClientKind::Mstsc => {
+            if let (Some(password), Some(user)) = (password, &conn.username) {
+                let username = match &conn.domain {
+                    Some(domain) => format!("{domain}\\{user}"),
+                    None => user.clone(),
+                };
+                credential = Some(WindowsCredential {
+                    target: format!("TERMSRV/{}", conn.host.display()),
+                    username,
+                    password,
+                });
+            }
+            let mut args = vec![Arg::File];
+            if conn.admin {
+                args.push(Arg::Text("/admin".into()));
+            }
+            args
+        }
+        ClientKind::Remmina => vec![Arg::Text("-c".into()), Arg::File],
+        ClientKind::MacApp | ClientKind::Generic => vec![Arg::File],
+    };
+    let file_arg = || file.map(|f| f.as_os_str().to_owned()).unwrap_or_default();
+    let plain = |args: Vec<Arg>| -> Vec<OsString> {
+        args.into_iter()
+            .map(|arg| match arg {
+                Arg::Text(text) => OsString::from(text),
+                Arg::File => file_arg(),
+            })
+            .collect()
+    };
+    let (program, args) = match &client.launcher {
+        Launcher::Program(path) => (path.clone(), plain(client_args)),
+        Launcher::Flatpak { flatpak, app } => {
+            let forwards_file = client_args.iter().any(|a| matches!(a, Arg::File));
+            let mut args: Vec<OsString> = vec!["run".into()];
+            if forwards_file {
+                // Exports the file into the sandbox through the document portal.
+                args.push("--file-forwarding".into());
+            }
+            args.push(app.into());
+            for arg in client_args {
+                match arg {
+                    Arg::Text(text) => args.push(text.into()),
+                    Arg::File => args.extend(["@@".into(), file_arg(), "@@".into()]),
+                }
+            }
+            (flatpak.clone(), args)
+        }
+        Launcher::Open { app } => {
+            // Waits for the application, so the file stays until it quits or CLEANUP_AFTER.
+            let mut args: Vec<OsString> = vec!["-W".into(), "-a".into(), app.into()];
+            args.extend(plain(client_args));
+            (PathBuf::from("/usr/bin/open"), args)
+        }
+    };
+    Ok(LaunchPlan {
+        program,
+        args,
+        stdin,
+        credential,
+        #[cfg(test)]
+        needs_file,
+    })
+}
+
+/// The saved password of session `session_id`, only when it was saved for `conn`'s endpoint.
+/// A missing, unreadable or mismatched secret is `None` (the client asks instead).
+pub async fn saved_password(
+    secrets: &SharedSecrets,
+    session_id: &str,
+    conn: &Connection,
+) -> Option<Password> {
+    let endpoint = password_endpoint(conn)?;
+    let id = session_id.to_string();
+    let value = secrets::run(secrets, move |s| s.get(&id))
+        .await
+        .ok()
+        .flatten()
+        .map(Zeroizing::new)?;
+    secrets::saved_password_for(&value, &endpoint).map(Password::from)
+}
+
+/// The folder connection files go to: `$XDG_RUNTIME_DIR/plexusterm-rdp` on Linux (a per-user
+/// tmpfs), else `<app local data>/rdp-launch` (under `%LOCALAPPDATA%` on Windows).
+pub fn launch_dir_in(
+    os: ClientOs,
+    runtime_dir: Option<OsString>,
+    local_data: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let runtime = runtime_dir
+        .map(PathBuf::from)
+        .filter(|dir| os == ClientOs::Linux && dir.is_absolute());
+    match runtime {
+        Some(dir) => Some(dir.join("plexusterm-rdp")),
+        None => local_data.map(|dir| dir.join("rdp-launch")),
+    }
+}
+
+/// Creates `dir` (and its parents) readable only by the user: `0700` on Unix, an owner-only
+/// ACL on Windows. An existing `dir` must be a real directory the user owns; it is tightened.
+pub fn prepare_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::other(
+                "the folder for connection files is not a directory",
+            ));
+        }
+        // SAFETY: geteuid takes no arguments, has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return Err(std::io::Error::other(
+                "the folder for connection files belongs to another user",
+            ));
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(dir)?;
+        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+            return Err(std::io::Error::other(
+                "the folder for connection files is not a directory",
+            ));
+        }
+        super::windows::restrict_to_owner(dir)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Writes `contents` to a new file with a random name in `dir`, created exclusively
+/// (`O_EXCL`) and with mode `0600` on Unix.
+pub fn write_rdp_file(dir: &Path, contents: &[u8]) -> std::io::Result<PathBuf> {
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix(FILE_PREFIX)
+        .suffix(FILE_SUFFIX)
+        .rand_bytes(FILE_RANDOM_CHARS);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    // Removed again by NamedTempFile's drop if writing fails.
+    let mut file = builder.tempfile_in(dir)?;
+    file.write_all(contents)?;
+    file.flush()?;
+    let (_, path) = file.keep().map_err(|err| err.error)?;
+    Ok(path)
+}
+
+/// Deletes connection files in `dir` older than `older_than` (left behind by a crash). Other
+/// files, and ones a running PlexusTerm may still be handing to a client, are kept.
+pub fn sweep_stale(dir: &Path, older_than: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(FILE_PREFIX) || !name.ends_with(FILE_SUFFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > older_than);
+        if meta.file_type().is_file() && stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// What a launch leaves behind; removed when dropped (also on every error path).
+pub struct Leftovers {
+    file: Option<PathBuf>,
+    /// The `TERMSRV/<host>` Windows credential PlexusTerm wrote.
+    credential: Option<String>,
+}
+
+impl Leftovers {
+    pub fn new(file: Option<PathBuf>, credential: Option<String>) -> Self {
+        Self { file, credential }
+    }
+}
+
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        if let Some(file) = self.file.take()
+            && let Err(err) = std::fs::remove_file(&file)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::diaglog::warn(&format!("rdp: a connection file was not removed: {err}"));
+        }
+        if let Some(target) = self.credential.take() {
+            #[cfg(windows)]
+            super::windows::delete_credential(&target);
+            #[cfg(not(windows))]
+            drop(target);
+        }
+    }
+}
+
+/// Removes `leftovers` when the client exits or after `after`, whichever comes first, then
+/// keeps waiting so the client's process is reaped.
+pub async fn supervise(mut child: tokio::process::Child, leftovers: Leftovers, after: Duration) {
+    let exited = tokio::time::timeout(after, child.wait()).await;
+    drop(leftovers);
+    if exited.is_err() {
+        let _ = child.wait().await;
+    }
+}
+
+/// The outcome of a launch.
+pub struct Launched {
+    /// Whether the client was handed a password (else it asks for one).
+    pub credentials: bool,
+}
+
+/// Starts `client` for `conn`, writing its connection file in `dir` when it needs one, and
+/// hands it `password` when it can take one safely. The file and any Windows credential are
+/// removed once the client exits or after [`CLEANUP_AFTER`].
+pub async fn launch(
+    client: &NativeClient,
+    conn: &Connection,
+    password: Option<Password>,
+    dir: &Path,
+) -> Result<Launched, NativeError> {
+    let file = if !needs_file(client.kind) {
+        None
+    } else {
+        prepare_dir(dir).map_err(file_error)?;
+        let bytes = encode_rdp_file(&rdp_file(conn), client.kind);
+        Some(write_rdp_file(dir, &bytes).map_err(file_error)?)
+    };
+    #[cfg_attr(
+        not(windows),
+        allow(unused_mut, reason = "only Windows records a credential to remove")
+    )]
+    let mut leftovers = Leftovers::new(file.clone(), None);
+    let plan = plan_launch(client, conn, file.as_deref(), password)?;
+    let mut credentials = plan.stdin().is_some();
+    if let Some(credential) = plan.windows_credential() {
+        #[cfg(windows)]
+        {
+            match super::windows::write_credential(credential) {
+                Ok(super::windows::Written::Ours) => {
+                    leftovers.credential = Some(credential.target().to_string());
+                    credentials = true;
+                }
+                // The user's own saved credential for this host is kept and used.
+                Ok(super::windows::Written::KeptExisting) => {}
+                Err(err) => {
+                    return Err(NativeError::Credential {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = credential;
+    }
+    let mut command = tokio::process::Command::from(plan.command());
+    command
+        .stdin(if plan.stdin().is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().map_err(|err| NativeError::Launch {
+        message: err.to_string(),
+    })?;
+    if let (Some(bytes), Some(mut pipe)) = (plan.stdin(), child.stdin.take()) {
+        let written = async {
+            pipe.write_all(bytes).await?;
+            pipe.shutdown().await
+        };
+        if let Err(err) = written.await {
+            credentials = false;
+            crate::diaglog::warn(&format!("rdp: the client did not read its password: {err}"));
+        }
+    }
+    tokio::spawn(supervise(child, leftovers, CLEANUP_AFTER));
+    Ok(Launched { credentials })
+}
