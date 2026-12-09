@@ -1,4 +1,4 @@
-//! Saved SSH passwords, kept only in the system keyring (Secret Service on Linux).
+//! Saved session passwords, kept only in the system keyring (Secret Service on Linux).
 //!
 //! Secrets are addressed by the saved session id. They never leave the backend:
 //! the frontend can only ask whether one exists, delete it, or connect with it.
@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
+use std::time::Duration;
 
 /// Keyring service under which every PlexusTerm secret is stored.
 pub const SERVICE: &str = "dev.plexusterm.app";
@@ -155,6 +156,95 @@ impl SecretStore for KeyringStore {
     }
 }
 
+/// What to do with the saved password of a session once a login succeeded.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum PasswordStorage {
+    /// Save the typed password in the keyring.
+    Remember { session_id: String, label: String },
+    /// Delete the saved password.
+    Forget { session_id: String },
+}
+
+const SAVED_PASSWORD_VERSION: u32 = 1;
+
+/// Keyring value of a saved password: the password bound to the endpoint it was
+/// typed for, so it is never sent anywhere else (e.g. after the session was edited).
+/// The endpoint is any normalized string naming where the password goes, such as
+/// SSH's `user@host:port`. Deliberately not `Debug`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedPassword {
+    v: u32,
+    endpoint: String,
+    password: String,
+}
+
+impl SavedPassword {
+    fn encode(endpoint: String, password: String) -> String {
+        serde_json::to_string(&Self {
+            v: SAVED_PASSWORD_VERSION,
+            endpoint,
+            password,
+        })
+        .expect("a struct of strings always serializes")
+    }
+}
+
+/// The password when keyring `value` was saved for `endpoint`. Values saved for another
+/// endpoint, in another format or as plain text (older builds) yield `None`.
+pub(crate) fn saved_password_for(value: &str, endpoint: &str) -> Option<String> {
+    let saved: SavedPassword = serde_json::from_str(value).ok()?;
+    (saved.v == SAVED_PASSWORD_VERSION && saved.endpoint == endpoint).then_some(saved.password)
+}
+
+/// Saves or forgets the session's password after a successful login to `endpoint`. A
+/// keyring failure does not fail the login: it becomes the returned warning, which never
+/// contains the password.
+pub(crate) async fn apply_storage(
+    secrets: &SharedSecrets,
+    storage: Option<PasswordStorage>,
+    typed_password: Option<String>,
+    endpoint: String,
+    timeout: Duration,
+) -> Option<String> {
+    let (failure, result) = match (storage, typed_password) {
+        (Some(PasswordStorage::Remember { session_id, label }), Some(password)) => {
+            let value = SavedPassword::encode(endpoint, password);
+            let update = run(secrets, move |s| s.set(&session_id, &label, &value));
+            (
+                "The password could not be saved in the system keyring",
+                bounded(timeout, update).await,
+            )
+        }
+        (Some(PasswordStorage::Forget { session_id }), _) => {
+            let update = run(secrets, move |s| s.delete(&session_id));
+            (
+                "The saved password could not be removed from the system keyring",
+                bounded(timeout, update).await,
+            )
+        }
+        _ => return None,
+    };
+    result.err().map(|reason| format!("{failure}: {reason}"))
+}
+
+/// Runs a keyring update for at most `timeout`; the error is a reason for the user.
+async fn bounded(
+    timeout: Duration,
+    update: impl std::future::Future<Output = Result<(), SecretError>>,
+) -> Result<(), String> {
+    // On timeout the blocking keyring call keeps running in the background and may
+    // still complete once the keyring is unlocked; the connection goes on regardless.
+    match tokio::time::timeout(timeout, update).await {
+        Ok(result) => result.map_err(|err| err.to_string()),
+        Err(_) => Err("the system keyring did not respond in time (it may be locked)".into()),
+    }
+}
+
 /// In-memory store for tests; it also records labels.
 #[cfg(test)]
 #[derive(Default)]
@@ -248,6 +338,126 @@ impl SecretStore for BlockingStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An endpoint that is not `user@host:port`, as RDP sessions will use.
+    const RDP_ENDPOINT: &str = r"rdp:CORP\alice@desk.example:3389";
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn remember_s1() -> Option<PasswordStorage> {
+        Some(PasswordStorage::Remember {
+            session_id: "s1".into(),
+            label: "PlexusTerm RDP".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn remember_binds_the_password_to_any_endpoint_string() {
+        let memory = MemoryStore::shared();
+        let store: SharedSecrets = memory.clone();
+        let warning = apply_storage(
+            &store,
+            remember_s1(),
+            Some("pw".into()),
+            RDP_ENDPOINT.into(),
+            TIMEOUT,
+        )
+        .await;
+        assert_eq!(warning, None);
+        assert_eq!(memory.label("s1").as_deref(), Some("PlexusTerm RDP"));
+        let value = memory.get("s1").unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&value).unwrap(),
+            serde_json::json!({"v": 1, "endpoint": RDP_ENDPOINT, "password": "pw"})
+        );
+        assert_eq!(
+            saved_password_for(&value, RDP_ENDPOINT).as_deref(),
+            Some("pw")
+        );
+        // Never handed to another endpoint, e.g. the SSH form of the same user and host.
+        assert_eq!(saved_password_for(&value, "alice@desk.example:3389"), None);
+        assert_eq!(saved_password_for("pw", RDP_ENDPOINT), None);
+    }
+
+    #[tokio::test]
+    async fn remember_without_a_typed_password_and_no_storage_change_nothing() {
+        let memory = MemoryStore::shared();
+        let store: SharedSecrets = memory.clone();
+        store.set("s1", "l", "old").unwrap();
+        assert_eq!(
+            apply_storage(&store, remember_s1(), None, RDP_ENDPOINT.into(), TIMEOUT).await,
+            None
+        );
+        assert_eq!(
+            apply_storage(
+                &store,
+                None,
+                Some("pw".into()),
+                RDP_ENDPOINT.into(),
+                TIMEOUT
+            )
+            .await,
+            None
+        );
+        assert_eq!(store.get("s1").unwrap().as_deref(), Some("old"));
+    }
+
+    #[tokio::test]
+    async fn forget_deletes_the_secret_of_any_endpoint() {
+        let memory = MemoryStore::shared();
+        let store: SharedSecrets = memory.clone();
+        store.set("s1", "l", "old").unwrap();
+        let forget = Some(PasswordStorage::Forget {
+            session_id: "s1".into(),
+        });
+        assert_eq!(
+            apply_storage(&store, forget, None, RDP_ENDPOINT.into(), TIMEOUT).await,
+            None
+        );
+        assert_eq!(store.get("s1").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_keyring_failure_is_a_warning_without_the_password() {
+        let store: SharedSecrets = Arc::new(NoStore);
+        let warning = apply_storage(
+            &store,
+            remember_s1(),
+            Some("hunter2".into()),
+            RDP_ENDPOINT.into(),
+            TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            warning,
+            "The password could not be saved in the system keyring: the system keyring is not available"
+        );
+        assert!(!warning.contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn a_keyring_that_does_not_answer_becomes_a_timeout_warning() {
+        let (blocking, release) = BlockingStore::new();
+        let store: SharedSecrets = blocking;
+        let forget = Some(PasswordStorage::Forget {
+            session_id: "s1".into(),
+        });
+        let warning = apply_storage(
+            &store,
+            forget,
+            None,
+            RDP_ENDPOINT.into(),
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(
+            warning.as_deref(),
+            Some(
+                "The saved password could not be removed from the system keyring: the system keyring did not respond in time (it may be locked)"
+            )
+        );
+        drop(release);
+    }
 
     #[tokio::test]
     async fn run_uses_the_blocking_pool_on_a_current_thread_runtime() {

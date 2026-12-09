@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { emptyLibrary, libraryReducer, type LibrarySession, type SavedSession } from "./library";
 import {
+  SAVED_PASSWORD_FAILURE,
+  savedPasswordRejectedWith,
+  shouldAskAgainWith,
+  sshSavedPasswordFailure,
+  type PasswordEndpoint,
+  type SavedPasswordErrorPredicate,
   secretToForgetOnEdit,
   removedSshSessions,
   savedPasswordRejected,
@@ -156,5 +162,48 @@ describe("secretToForgetOnEdit", () => {
     expect(secretToForgetOnEdit(web, { ...web, host: " 10.0.0.1 " })).toBeNull();
     const key: SavedSession = { ...web, auth: { method: "key", path: "/k" } };
     expect(secretToForgetOnEdit(key, { ...key, auth: { method: "agent" } })).toBeNull();
+  });
+});
+
+describe("generic password flow (any protocol)", () => {
+  // A non-SSH protocol with its own errors, as RDP will have.
+  type RdpLikeError = { kind: "logonFailure" } | { kind: "noCredentials" } | { kind: "tls"; message: string };
+  const rdpFailure: SavedPasswordErrorPredicate<RdpLikeError> = (err) => {
+    if (err.kind === "logonFailure") return SAVED_PASSWORD_FAILURE.REJECTED;
+    if (err.kind === "noCredentials") return SAVED_PASSWORD_FAILURE.MISSING;
+    return null;
+  };
+  const desk: PasswordEndpoint = { id: "r1", username: "CORP\\alice", host: "desk.example", port: 3389 };
+  const stored = { method: "storedPassword", sessionId: "r1" };
+
+  it("asks again when the predicate says the saved password is missing or rejected", () => {
+    expect(shouldAskAgainWith(stored, { kind: "logonFailure" }, rdpFailure)).toBe(true);
+    expect(shouldAskAgainWith(stored, { kind: "noCredentials" }, rdpFailure)).toBe(true);
+    expect(shouldAskAgainWith(stored, { kind: "tls", message: "x" }, rdpFailure)).toBe(false);
+  });
+
+  it("never loops on a typed password, whatever the predicate says", () => {
+    expect(shouldAskAgainWith({ method: "password" }, { kind: "logonFailure" }, rdpFailure)).toBe(false);
+  });
+
+  it("reports a rejection only when the predicate classifies it as rejected", () => {
+    expect(savedPasswordRejectedWith({ kind: "logonFailure" }, rdpFailure)).toBe(true);
+    expect(savedPasswordRejectedWith({ kind: "noCredentials" }, rdpFailure)).toBe(false);
+    expect(savedPasswordRejectedWith({ kind: "tls", message: "x" }, rdpFailure)).toBe(false);
+  });
+
+  it("classifies SSH errors like shouldAskAgain and savedPasswordRejected", () => {
+    expect(sshSavedPasswordFailure({ kind: "authFailed" })).toBe("rejected");
+    expect(sshSavedPasswordFailure({ kind: "secretMissing" })).toBe("missing");
+    expect(sshSavedPasswordFailure({ kind: "connection", message: "refused" })).toBeNull();
+  });
+
+  it("saves and forgets the password of any {id, username, host, port}", () => {
+    expect(storageFor(desk, true, false)).toEqual({
+      action: "remember",
+      sessionId: "r1",
+      label: "PlexusTerm: CORP\\alice@desk.example:3389",
+    });
+    expect(storageFor(desk, false, true)).toEqual({ action: "forget", sessionId: "r1" });
   });
 });

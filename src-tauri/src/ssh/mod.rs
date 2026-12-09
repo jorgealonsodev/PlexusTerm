@@ -175,19 +175,7 @@ pub enum SshAuth {
     },
 }
 
-/// What to do with the saved password of a session once a login succeeded.
-#[derive(Debug, Clone, serde::Deserialize)]
-#[serde(
-    tag = "action",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum PasswordStorage {
-    /// Save the typed password (`SshAuth::Password`) in the keyring.
-    Remember { session_id: String, label: String },
-    /// Delete the saved password.
-    Forget { session_id: String },
-}
+pub use crate::secrets::PasswordStorage;
 
 /// Hand-written so secrets never reach logs or panic messages.
 impl std::fmt::Debug for SshAuth {
@@ -489,42 +477,12 @@ fn endpoint(username: &str, host: &str, port: u16) -> String {
     format!("{}@{}:{port}", username.trim(), host.trim())
 }
 
-const SAVED_PASSWORD_VERSION: u32 = 1;
-
-/// Keyring value of a saved password: the password bound to the endpoint it was
-/// typed for, so it is never sent anywhere else (e.g. after the session was edited).
-/// Deliberately not `Debug`.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct SavedPassword {
-    v: u32,
-    endpoint: String,
-    password: String,
-}
-
-impl SavedPassword {
-    fn encode(endpoint: String, password: String) -> String {
-        serde_json::to_string(&Self {
-            v: SAVED_PASSWORD_VERSION,
-            endpoint,
-            password,
-        })
-        .expect("a struct of strings always serializes")
-    }
-
-    /// The password when `value` was saved for `endpoint`. Values saved for another
-    /// endpoint, in another format or as plain text (older builds) yield `None`.
-    fn password_for(value: &str, endpoint: &str) -> Option<String> {
-        let saved: Self = serde_json::from_str(value).ok()?;
-        (saved.v == SAVED_PASSWORD_VERSION && saved.endpoint == endpoint).then_some(saved.password)
-    }
-}
-
 /// An authenticated connection and the jump host connections it goes through.
 pub(crate) struct Chain {
     pub connection: Connection,
     /// Outermost first; they must stay open as long as `connection`.
     pub jumps: Vec<Connection>,
-    /// User-facing keyring problems after the logins (see [`apply_storage`]).
+    /// User-facing keyring problems after the logins (see [`secrets::apply_storage`]).
     pub warnings: Vec<String>,
 }
 
@@ -801,7 +759,8 @@ async fn connect_hop(
             // The typed password was never checked, so it is not saved.
             KeysOutcome::Accepted => {
                 let warning =
-                    apply_storage(secrets, hop.storage, None, endpoint, storage_timeout).await;
+                    secrets::apply_storage(secrets, hop.storage, None, endpoint, storage_timeout)
+                        .await;
                 return Ok((handle, warning));
             }
             KeysOutcome::Rejected => {}
@@ -824,7 +783,7 @@ async fn connect_hop(
         &endpoint,
     )
     .await?;
-    let warning = apply_storage(
+    let warning = secrets::apply_storage(
         secrets,
         hop.storage,
         typed_password,
@@ -993,50 +952,6 @@ async fn try_default_keys(
     KeysOutcome::Rejected
 }
 
-/// Saves or forgets the session's password after a successful login. A keyring
-/// failure does not fail the login: it becomes the returned warning, which never
-/// contains the password.
-async fn apply_storage(
-    secrets: &SharedSecrets,
-    storage: Option<PasswordStorage>,
-    typed_password: Option<String>,
-    endpoint: String,
-    timeout: Duration,
-) -> Option<String> {
-    let (failure, result) = match (storage, typed_password) {
-        (Some(PasswordStorage::Remember { session_id, label }), Some(password)) => {
-            let value = SavedPassword::encode(endpoint, password);
-            let update = secrets::run(secrets, move |s| s.set(&session_id, &label, &value));
-            (
-                "The password could not be saved in the system keyring",
-                bounded(timeout, update).await,
-            )
-        }
-        (Some(PasswordStorage::Forget { session_id }), _) => {
-            let update = secrets::run(secrets, move |s| s.delete(&session_id));
-            (
-                "The saved password could not be removed from the system keyring",
-                bounded(timeout, update).await,
-            )
-        }
-        _ => return None,
-    };
-    result.err().map(|reason| format!("{failure}: {reason}"))
-}
-
-/// Runs a keyring update for at most `timeout`; the error is a reason for the user.
-async fn bounded(
-    timeout: Duration,
-    update: impl std::future::Future<Output = Result<(), secrets::SecretError>>,
-) -> Result<(), String> {
-    // On timeout the blocking keyring call keeps running in the background and may
-    // still complete once the keyring is unlocked; the connection goes on regardless.
-    match tokio::time::timeout(timeout, update).await {
-        Ok(result) => result.map_err(|err| err.to_string()),
-        Err(_) => Err("the system keyring did not respond in time (it may be locked)".into()),
-    }
-}
-
 async fn authenticate(
     handle: &mut Connection,
     user: &str,
@@ -1059,7 +974,7 @@ async fn authenticate(
                 .await
                 .ok()
                 .flatten()
-                .and_then(|value| SavedPassword::password_for(&value, endpoint))
+                .and_then(|value| secrets::saved_password_for(&value, endpoint))
                 .ok_or(SshError::SecretMissing)?;
             handle
                 .authenticate_password(user, password)
