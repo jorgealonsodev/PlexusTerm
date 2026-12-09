@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { emptyLibrary, libraryReducer, type SavedSession } from "./library";
-import { decodeIni, parseSessionsIni, planImport } from "./iniImport";
+import { emptyLibrary, libraryReducer, parseLibrary, serializeLibrary, type SavedRdpSession, type SavedSession } from "./library";
+import { decodeIni, parseSessionsIni, planImport, skippedLabel } from "./iniImport";
+import { isRdpFields } from "../rdp/rdpTarget";
+
+/** What an imported RDP session holds besides its address: the R1 defaults, logins with NLA only. */
+const RDP_IMPORT_DEFAULTS = {
+  adminSession: false,
+  resolution: "fit",
+  mode: "embedded",
+  performance: "auto",
+  clipboard: true,
+  audio: false,
+  allowNonNla: false,
+} as const;
 
 const SAMPLE = [
   "[Misc]",
@@ -45,11 +57,20 @@ describe("decodeIni", () => {
 describe("parseSessionsIni", () => {
   const parsed = parseSessionsIni(SAMPLE);
 
-  it("imports SSH and Telnet sessions from every Bookmarks section with their SubRep folder", () => {
+  it("imports SSH, Telnet and RDP sessions from every Bookmarks section with their SubRep folder", () => {
     expect(parsed.sessions).toEqual([
       { kind: "ssh", name: "web", folder: "Imported", host: "web.example.com", port: 2222, username: "deploy" },
       { kind: "ssh", name: "bare", folder: "Imported", host: "bare.example.com", port: 22, username: "" },
       { kind: "telnet", name: "telnet box", folder: "Imported", host: "tel.example.com", port: 23 },
+      {
+        kind: "rdp",
+        name: "desktop",
+        folder: "Imported",
+        host: "rdp.example.com",
+        port: 3389,
+        username: "admin",
+        ...RDP_IMPORT_DEFAULTS,
+      },
       { kind: "ssh", name: "db1", folder: "Imported/Prod/DB", host: "10.0.0.5", port: 22, username: "admin" },
     ]);
   });
@@ -62,10 +83,9 @@ describe("parseSessionsIni", () => {
     });
   });
 
-  it("counts skipped lines per type and reason (Telnet is imported, not skipped)", () => {
+  it("counts skipped lines per type and reason (Telnet and RDP are imported, not skipped)", () => {
     expect(parsed.skipped).toEqual({
-      "type 91": 1,
-      RDP: 1,
+      "type 1": 1,
       unrecognized: 1,
       invalid: 1,
       VNC: 1,
@@ -130,8 +150,18 @@ describe("planImport", () => {
         port: 23,
       },
       {
-        kind: "ssh",
+        kind: "rdp",
         id: "id3",
+        name: "desktop",
+        folder: "Imported",
+        host: "rdp.example.com",
+        port: 3389,
+        username: "admin",
+        ...RDP_IMPORT_DEFAULTS,
+      },
+      {
+        kind: "ssh",
+        id: "id4",
         name: "db1",
         folder: "Imported/Prod/DB",
         host: "10.0.0.5",
@@ -184,5 +214,136 @@ describe("planImport", () => {
   it("treats a different port or user as a different session", () => {
     const text = "[Bookmarks]\nweb=#109#0%web.example.com%22%deploy%\n";
     expect(planImport(library, parseSessionsIni(text), () => "x").toAdd).toHaveLength(1);
+  });
+});
+
+/**
+ * A sessions .ini file saves an RDP session as `#91#4%host%port%user%…`, then settings whose positions are not
+ * confirmed (they are not imported), then `#font…#…` blocks. The user may be `DOMAIN\user`.
+ */
+const RDP_INI = [
+  "[Bookmarks]",
+  "SubRep=",
+  "ImgNum=42",
+  "WinSrv=#91#4%192.168.1.10%3389%CORP\\Administrator%0%0%-1%-1%0%0%0%%%%0%-1%0%%0%-1%-1%0%0%0%0%-1%0%-1%0%0%0%0%0%-1%-1%#Font%10%0%0%-1%15%236,236,236%30,30,30%180,180,192%0%-1%0%%xterm%-1%-1%_Std_Colors_0_%80%24%0%1%-1%<none>%%0%0%-1#0# #-1",
+  "build box=#91#4%build.lan%3390%%0%0%-1",
+  "no port=#91#4%noport.lan%%alice@corp.example.com%",
+  "v6=#91#4%fe80::10%%ops%",
+  "linux=#109#0%linux.lan%22%root%",
+  "",
+  "[Bookmarks_1]",
+  "SubRep=Windows\\Servers",
+  "ImgNum=41",
+  "dc=#91#4%dc01.corp.lan%3389% CORP\\svc_admin %",
+  "switch=#98#1%sw.lan%23%%",
+  "no host=#91#4%  %3389%admin%",
+  "empty domain=#91#4%h1.lan%3389%\\alice%",
+  "two domains=#91#4%h2.lan%3389%CORP\\ops\\alice%",
+  "at domain=#91#4%h3.lan%3389%CO@RP\\alice%",
+  "big port=#91#4%h4.lan%70000%alice%",
+  "word port=#91#4%h5.lan%rdp%alice%",
+  "spaced host=#91#4%bad host.lan%3389%%",
+  "tab host=#91#4%bad\thost.lan%3389%%",
+  "",
+  "[Passwords]",
+  "CORP\\Administrator@192.168.1.10=SECRET_RDP_HASH",
+].join("\r\n");
+
+const rdp = (fields: Partial<SavedRdpSession> & Pick<SavedRdpSession, "name" | "folder" | "host" | "port">) => ({
+  kind: "rdp",
+  ...RDP_IMPORT_DEFAULTS,
+  ...fields,
+});
+
+describe("parseSessionsIni: RDP sessions", () => {
+  const parsed = parseSessionsIni(RDP_INI);
+
+  it("imports host, port (3389 when blank), user and domain, with the R1 defaults for the rest", () => {
+    expect(parsed.sessions).toEqual([
+      rdp({ name: "WinSrv", folder: "Imported", host: "192.168.1.10", port: 3389, username: "Administrator", domain: "CORP" }),
+      rdp({ name: "build box", folder: "Imported", host: "build.lan", port: 3390 }),
+      rdp({ name: "no port", folder: "Imported", host: "noport.lan", port: 3389, username: "alice@corp.example.com" }),
+      rdp({ name: "v6", folder: "Imported", host: "fe80::10", port: 3389, username: "ops" }),
+      { kind: "ssh", name: "linux", folder: "Imported", host: "linux.lan", port: 22, username: "root" },
+      rdp({
+        name: "dc",
+        folder: "Imported/Windows/Servers",
+        host: "dc01.corp.lan",
+        port: 3389,
+        username: "svc_admin",
+        domain: "CORP",
+      }),
+      { kind: "telnet", name: "switch", folder: "Imported/Windows/Servers", host: "sw.lan", port: 23 },
+    ]);
+  });
+
+  it("skips RDP entries the session form would refuse, counted apart from entries without a host", () => {
+    expect(parsed.skipped).toEqual({ invalid: 1, rdpInvalid: 7 });
+  });
+
+  it("imports only sessions a saved RDP session accepts, and never their passwords", () => {
+    for (const session of parsed.sessions.filter((s) => s.kind === "rdp")) {
+      expect(isRdpFields(session as unknown as Record<string, unknown>)).toBe(true);
+    }
+    expect(JSON.stringify(parsed)).not.toContain("SECRET_RDP_HASH");
+  });
+
+  it("labels the skipped RDP entries in the preview", () => {
+    expect(skippedLabel("rdpInvalid")).toBe("RDP sessions with an invalid address, port or user name");
+  });
+});
+
+describe("planImport: RDP sessions", () => {
+  const saved: SavedRdpSession = {
+    kind: "rdp",
+    id: "old",
+    name: "WinSrv",
+    folder: "Imported",
+    host: "192.168.1.10",
+    port: 3389,
+    username: "Administrator",
+    domain: "CORP",
+    ...RDP_IMPORT_DEFAULTS,
+    allowNonNla: true,
+  };
+  const library = libraryReducer(emptyLibrary, { type: "saveSession", session: saved });
+
+  it("adds new RDP sessions with logins without NLA off, and skips saved duplicates", () => {
+    let n = 0;
+    const text = [
+      "[Bookmarks]",
+      "WinSrv=#91#4%192.168.1.10%3389%CORP\\Administrator%",
+      "other domain=#91#4%192.168.1.10%3389%LAB\\Administrator%",
+      "WinSrv ssh=#109#0%192.168.1.10%3389%Administrator%",
+    ].join("\n");
+    const plan = planImport(library, parseSessionsIni(text), () => `id${++n}`);
+    expect(plan.duplicates).toBe(1);
+    expect(plan.toAdd).toEqual([
+      {
+        ...rdp({ name: "other domain", folder: "Imported", host: "192.168.1.10", port: 3389, username: "Administrator", domain: "LAB" }),
+        id: "id1",
+      },
+      {
+        kind: "ssh",
+        id: "id2",
+        name: "WinSrv ssh",
+        folder: "Imported",
+        host: "192.168.1.10",
+        port: 3389,
+        username: "Administrator",
+        auth: { method: "password" },
+      },
+    ]);
+    expect(plan.skipped).toEqual({});
+  });
+
+  it("de-duplicates repeated RDP lines and adds sessions that load back unchanged", () => {
+    const text = "[Bookmarks]\nSubRep=\nw=#91#4%w.lan%%u%\n[Bookmarks_1]\nSubRep=\nw=#91#4%w.lan%3389%u%\n";
+    const plan = planImport(emptyLibrary, parseSessionsIni(text), () => "x");
+    expect(plan.duplicates).toBe(1);
+    expect(plan.toAdd).toHaveLength(1);
+    const lib = plan.toAdd.reduce((l, session) => libraryReducer(l, { type: "saveSession", session }), emptyLibrary);
+    const loaded = parseLibrary(serializeLibrary(lib));
+    expect(loaded.ok && loaded.library.sessions).toEqual(plan.toAdd);
   });
 });

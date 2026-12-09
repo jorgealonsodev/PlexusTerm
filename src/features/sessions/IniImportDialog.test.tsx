@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { SavedSession } from "./library";
+import type { SavedRdpSession, SavedSession } from "./library";
 import { IniImportDialog } from "./IniImportDialog";
 
 const imported: SavedSession = {
@@ -36,6 +36,40 @@ describe("IniImportDialog", () => {
     expect(onConfirm).toHaveBeenCalledWith([imported]);
     fireEvent.click(screen.getByText("Cancel"));
     expect(onClose).toHaveBeenCalled();
+  });
+
+  it("previews imported RDP sessions and the RDP entries it skips", () => {
+    const desktop: SavedRdpSession = {
+      kind: "rdp",
+      id: "r1",
+      name: "WinSrv",
+      folder: "Imported",
+      host: "192.168.1.10",
+      port: 3389,
+      username: "Administrator",
+      domain: "CORP",
+      adminSession: false,
+      resolution: "fit",
+      mode: "embedded",
+      performance: "auto",
+      clipboard: true,
+      audio: false,
+      allowNonNla: false,
+    };
+    const onConfirm = vi.fn();
+    render(
+      <IniImportDialog
+        result={{ ok: true, plan: { toAdd: [imported, desktop], duplicates: 1, skipped: { rdpInvalid: 2, invalid: 1 } } }}
+        onConfirm={onConfirm}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("2 sessions to import.")).toBeTruthy();
+    expect(screen.getByText("1 duplicate already saved will be skipped.")).toBeTruthy();
+    expect(screen.getByText("RDP sessions with an invalid address, port or user name: 2")).toBeTruthy();
+    expect(screen.getByText("Sessions without a host: 1")).toBeTruthy();
+    fireEvent.click(screen.getByText("Import 2 sessions"));
+    expect(onConfirm).toHaveBeenCalledWith([imported, desktop]);
   });
 
   it("lists the proxy commands the imported sessions would run before importing them", () => {

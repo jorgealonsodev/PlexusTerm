@@ -206,8 +206,10 @@ A saved SSH session can reach its server through up to 3 jump hosts (bastions), 
 
 - SSH sessions from the `[Bookmarks]` / `[Bookmarks_N]` sections are imported with their host, port (22 when missing or invalid) and username, and Telnet sessions with their host and port (23 when missing or invalid), under an **Imported** folder that keeps the folder path saved in the file.
 - Imported SSH sessions use password authentication; change it later with **Edit**. Private key paths are not imported.
-- Other session types (RDP, VNC, Serial, WSL, FTP, ...), entries without a host and unrecognized lines are skipped and counted per type in the preview.
-- Sessions already saved with the same type, folder, name, host, port and username are skipped as duplicates.
+- RDP sessions are imported with their host, port (3389 when missing) and user name; a user written `DOMAIN\user` becomes the user and its **Domain**, and a `user@domain` name is kept as written. Every other setting takes the defaults of a new RDP session (fit to the pane, automatic performance, shared clipboard, not the admin session, no RD Gateway), and **logins without Network Level Authentication** are off, as when importing an export: a file may come from someone else. Change them later with **Edit**.
+- An RDP entry the session form would refuse (a host with spaces or control characters, a port outside 1–65535, a user name with more than one `\`, an empty domain or a domain with `@`) is not imported; the preview counts it as an RDP session with an invalid address, port or user name.
+- Other session types (VNC, Serial, WSL, FTP, ...), entries without a host and unrecognized lines are skipped and counted per type in the preview.
+- Sessions already saved with the same type, folder, name, host, port and username (and, for RDP, domain) are skipped as duplicates.
 - Passwords are never imported: the `[Passwords]` section and any other section are not read.
 
 ### Import hosts from ~/.ssh/config

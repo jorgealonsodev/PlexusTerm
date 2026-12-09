@@ -45,6 +45,9 @@ export const rdp: Messages<typeof en> = {
     address: "주소",
     addressPlaceholder: "도메인\\사용자@호스트:포트",
   },
+  import: {
+    skippedInvalid: "주소, 포트 또는 사용자 이름이 잘못된 RDP 세션",
+  },
   palette: {
     newConnection: "새 RDP 연결",
   },

@@ -45,6 +45,9 @@ export const rdp: Messages<typeof en> = {
     address: "Dirección",
     addressPlaceholder: "DOMINIO\\usuario@host:puerto",
   },
+  import: {
+    skippedInvalid: "Sesiones RDP con una dirección, un puerto o un nombre de usuario no válidos",
+  },
   palette: {
     newConnection: "Nueva conexión RDP",
   },

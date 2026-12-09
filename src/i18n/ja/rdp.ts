@@ -45,6 +45,9 @@ export const rdp: Messages<typeof en> = {
     address: "アドレス",
     addressPlaceholder: "ドメイン\\ユーザー@ホスト:ポート",
   },
+  import: {
+    skippedInvalid: "アドレス、ポート、ユーザー名が無効な RDP セッション",
+  },
   palette: {
     newConnection: "新しい RDP 接続",
   },

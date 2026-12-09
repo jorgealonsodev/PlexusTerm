@@ -45,6 +45,9 @@ export const rdp: Messages<typeof en> = {
     address: "العنوان",
     addressPlaceholder: "المجال\\المستخدم@المضيف:المنفذ",
   },
+  import: {
+    skippedInvalid: "جلسات RDP ذات عنوان أو منفذ أو اسم مستخدم غير صالح",
+  },
   palette: {
     newConnection: "اتصال RDP جديد",
   },

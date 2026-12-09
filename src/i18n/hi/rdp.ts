@@ -45,6 +45,9 @@ export const rdp: Messages<typeof en> = {
     address: "पता",
     addressPlaceholder: "डोमेन\\उपयोगकर्ता@होस्ट:पोर्ट",
   },
+  import: {
+    skippedInvalid: "अमान्य पते, पोर्ट या उपयोगकर्ता नाम वाले RDP सेशन",
+  },
   palette: {
     newConnection: "नया RDP कनेक्शन",
   },

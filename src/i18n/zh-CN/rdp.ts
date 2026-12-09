@@ -45,6 +45,9 @@ export const rdp: Messages<typeof en> = {
     address: "地址",
     addressPlaceholder: "域\\用户@主机:端口",
   },
+  import: {
+    skippedInvalid: "地址、端口或用户名无效的 RDP 会话",
+  },
   palette: {
     newConnection: "新建 RDP 连接",
   },

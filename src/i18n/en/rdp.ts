@@ -43,6 +43,10 @@ export const rdp = {
     address: "Address",
     addressPlaceholder: "DOMAIN\\user@host:port",
   },
+  /** The sessions .ini import (shown in its preview). */
+  import: {
+    skippedInvalid: "RDP sessions with an invalid address, port or user name",
+  },
   palette: {
     newConnection: "New RDP connection",
   },
