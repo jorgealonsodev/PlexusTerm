@@ -83,7 +83,12 @@ describe("the app locale", () => {
 
   it("shows the English-only rdp namespace in English under another language, which keeps its own text", () => {
     setLocale("es");
-    expect(t("rdp.terminalOnly")).toBe("Not available for remote desktops");
-    expect(t("common.delete")).toBe("Eliminar");
+    try {
+      expect(t("rdp.terminalOnly")).toBe("Not available for remote desktops");
+      expect(t("common.delete")).toBe("Eliminar");
+    } finally {
+      setLocale("en");
+    }
+    expect(getLocale()).toBe("en");
   });
 });

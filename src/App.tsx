@@ -723,7 +723,6 @@ function AppContent() {
       });
     }
   }, [state.tabs, dev.state, recentFolderLimit]);
-  /** A tab's panes other than `pane` and its own viewer and chat: what DEV mode on `pane` hides. */
   /**
    * Whether `tab` is a remote desktop, saying so when it is: the terminal-only features that check
    * it (DEV mode, sharing, macros and their recording, AI chat, file viewer, recording player) do
@@ -734,6 +733,7 @@ function AppContent() {
     setNotice(t("rdp.terminalOnly"));
     return true;
   };
+  /** A tab's panes other than `pane` and its own viewer and chat: what DEV mode on `pane` hides. */
   const othersOf = (tab: Tab, pane: string) => {
     const linkOf = (id: string) => tab.chats[id] ?? tab.viewers?.[id];
     return paneIds(tab.layout).filter((id) => (linkOf(id)?.terminalPaneId ?? id) !== pane);
@@ -1705,7 +1705,8 @@ function AppContent() {
   const openAssistantFor = (tab: Tab) => {
     if (refusedOnDesktop(tab)) return;
     const next = chatAction(tab);
-    if (next.kind === "unavailable") return;
+    // Only a remote desktop has no chat (tabs.test pins it), refused above; never silent all the same.
+    if (next.kind === "unavailable") return setNotice(t("app.notice.noTerminalForAi"));
     if (next.kind === "full") {
       return setNotice(t("app.notice.tabFull", { max: MAX_PANES }));
     }
@@ -1744,7 +1745,7 @@ function AppContent() {
     }
     if (refusedOnDesktop(tab)) return;
     const next = chatAction({ ...tab, focusedPane: paneId }).kind;
-    if (next === "unavailable") return;
+    if (next === "unavailable") return setNotice(t("app.notice.noTerminalForAi"));
     if (next === "full") return setNotice(t("app.notice.tabFull", { max: MAX_PANES }));
     void commandHistory.ready();
     dispatch({ type: "focusPane", key: tab.key, paneId });
@@ -2852,8 +2853,11 @@ function AppContent() {
                 saveError={sessions.saveError}
                 onOpen={(session) => void openSaved(session)}
                 onNewSession={(folder) => setModal({ kind: "editSession", session: draftSession(folder), isNew: true })}
-                // The panel offers no Edit for a remote desktop until it has a form (RDP slice 3).
-                onEdit={(session) => !isRdpSession(session) && setModal({ kind: "editSession", session, isNew: false })}
+                onEdit={(session) => {
+                  // The panel offers no Edit for a remote desktop until it has a form (RDP slice 3).
+                  if (isRdpSession(session)) return;
+                  setModal({ kind: "editSession", session, isNew: false });
+                }}
                 onDelete={(session) =>
                   void confirmDelete(t("app.confirm.deleteSession", { name: session.name }), { type: "deleteSession", id: session.id })
                 }

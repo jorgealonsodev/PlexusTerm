@@ -208,10 +208,28 @@ describe("parseSessionForm (Telnet and Mosh)", () => {
 
 describe("formFromSession", () => {
   it("takes no remote desktop: an RDP session has no edit form until RDP slice 3, so none is ever built (A3)", () => {
-    const formOf = (session: SavedRdpSession) =>
-      // @ts-expect-error an RDP session is not an editable session
-      formFromSession(session);
-    expect(typeof formOf).toBe("function");
+    const rdp: SavedRdpSession = {
+      kind: "rdp",
+      id: "r1",
+      name: "win",
+      folder: "",
+      host: "win.example.com",
+      port: 3389,
+      adminSession: false,
+      resolution: "fit",
+      mode: "embedded",
+      performance: "auto",
+      clipboard: true,
+      audio: false,
+      allowNonNla: false,
+    };
+    // The type refuses it…
+    // @ts-expect-error an RDP session is not an editable session
+    const typed = () => formFromSession(rdp);
+    expect(typed).toThrow("RDP sessions have no edit form yet");
+    // …and so does the code, for one that reaches it widened past the type: never read as SSH.
+    const widened = rdp as unknown as Parameters<typeof formFromSession>[0];
+    expect(() => formFromSession(widened)).toThrow("RDP sessions have no edit form yet");
   });
 
   it("round-trips a saved session", () => {

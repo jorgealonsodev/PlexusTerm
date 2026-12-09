@@ -276,6 +276,19 @@ describe("AI chat panes (S9)", () => {
     expect(tab(openChat(state)).focusedPane).toBe("pane-1");
   });
 
+  it("is unavailable for a remote desktop only, never for a terminal tab in any state", () => {
+    const rdp: SessionTarget = { type: "rdp", host: "h", port: 3389, adminSession: false, resolution: "fit", scale: 100, mode: "embedded", performance: "auto", clipboard: true, audio: false, allowNonNla: false };
+    expect(chatAction(tab(open(initialTabs, rdp)))).toEqual({ kind: "unavailable" });
+    const ssh: SessionTarget = { type: "ssh", host: "srv", port: 22, username: "bob", auth: { method: "agent" } };
+    for (const target of [{ type: "local" } as SessionTarget, ssh]) {
+      let state = open(initialTabs, target);
+      const states = [state, openChat(state)];
+      for (let i = 1; i < MAX_PANES; i++) state = tabsReducer(state, { type: "split", key: tab(state).key, direction: "row" });
+      states.push(state);
+      for (const s of states) expect(chatAction(tab(s)).kind).not.toBe("unavailable");
+    }
+  });
+
   it("does nothing when the tab is full", () => {
     let state = open(initialTabs);
     for (let i = 1; i < MAX_PANES; i++) state = tabsReducer(state, { type: "split", key: tab(state).key, direction: "row" });

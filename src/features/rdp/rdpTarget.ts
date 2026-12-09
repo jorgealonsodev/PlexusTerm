@@ -57,12 +57,12 @@ const isScale = (v: unknown) => (RDP_SCALES as readonly unknown[]).includes(v);
 export type RdpFieldsCheck = "valid" | "newer" | "invalid";
 
 /**
- * An enumerated setting: absent or known, a value a newer version may have added (plain text), or
- * malformed (not text, empty, or with control characters).
+ * An enumerated setting: absent or known, a value a newer version may have added (spelled like an
+ * enum token, see ENUM_TOKEN), or malformed (anything else, a hand-edited typo included).
  */
 function enumCheck(values: readonly string[], v: unknown): RdpFieldsCheck {
   if (v === undefined || values.includes(v as string)) return "valid";
-  return isText(v) && v.trim() !== "" ? "newer" : "invalid";
+  return typeof v === "string" && ENUM_TOKEN.test(v) ? "newer" : "invalid";
 }
 
 /** "fit", a size within the limits, or another kind of resolution a newer version may name. */
@@ -79,6 +79,16 @@ const RDP_ENUMS: readonly (readonly [keyof RdpFields, readonly string[]])[] = [
   ["mode", RDP_MODES],
   ["performance", RDP_PERFORMANCE],
 ];
+
+/**
+ * How every enum value the app writes is spelled ("embedded", "native", "auto", "lan", "broadband",
+ * "low", and the resolution "fit"): a lowercase ASCII letter, then up to 31 ASCII letters, digits or
+ * hyphens. An unknown value spelled this way is one a newer version added, and keeps its session as
+ * a hidden entry (R3a); any other unknown value ("Embedded", "embedded ", other scripts, invisible
+ * or control characters, "__proto__") is a typo or damage, and refuses the file like any malformed
+ * value, so a hand edit never makes a session silently disappear. New enum values must follow it.
+ */
+const ENUM_TOKEN = /^[a-z][a-zA-Z0-9-]{0,31}$/;
 
 /**
  * Reads RDP fields (see RdpFieldsCheck): a host, and any other field either absent (its default

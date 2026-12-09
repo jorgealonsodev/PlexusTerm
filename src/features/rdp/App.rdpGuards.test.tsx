@@ -69,7 +69,7 @@ async function start(tabs: unknown[] = [rdpTab], active = 0) {
   if (tabs.includes(rdpTab)) await screen.findByText(NOT_YET);
   await settle();
 }
-/** No backend call that would open a terminal, an SSH connection or a file browser. */
+/** The backend calls made so far that open a terminal, an SSH connection or a file browser (tests expect none). */
 const terminalCalls = () =>
   vi
     .mocked(invoke)
@@ -189,7 +189,7 @@ describe("a saved RDP session opened from the app (R2, R5)", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Sessions" }));
     return screen.findByTitle(address);
   };
-  /** The tabs' titles, and the remote desktop panes. */
+  /** The titles of the tab bar's tabs, in order. */
   const tabTitles = () => [...document.querySelectorAll(".tabbar [role=tab]")].map((tab) => tab.textContent);
 
   it("opens a remote desktop tab from the sessions panel, with no terminal, SSH connection or password prompt", async () => {

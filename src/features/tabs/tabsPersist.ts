@@ -255,6 +255,16 @@ function readGroup(value: unknown): TabGroup | null {
   };
 }
 
+/**
+ * The layout a tab restores with: a remote desktop tab has exactly one pane (R5), its focused one,
+ * whatever layout was saved; any other tab keeps its own. `desktop` says which it was, so the
+ * caller also leaves out what only terminals bring back (folders, screens, DEV mode).
+ */
+function restoredLayout(target: SessionTarget | undefined, layout: PaneLayout, focused: string) {
+  const desktop = target !== undefined && isRemoteDesktop(target);
+  return { desktop, layout: desktop ? leaf(focused) : layout };
+}
+
 function parseTab(value: unknown): SavedTab | null {
   if (!isObject(value) || !isObject(value.source)) return null;
   let source: SavedSource;
@@ -269,9 +279,7 @@ function parseTab(value: unknown): SavedTab | null {
   const readIds = paneIds(read);
   if (readIds.length > MAX_PANES || new Set(readIds).size !== readIds.length) return null;
   const focused = readIds.includes(value.focused as string) ? (value.focused as string) : readIds[0];
-  // A remote desktop tab has exactly one pane (R5): its focused one, with no folder or DEV mode.
-  const desktop = "target" in source && isRemoteDesktop(source.target);
-  const layout = desktop ? leaf(focused) : read;
+  const { desktop, layout } = restoredLayout("target" in source ? source.target : undefined, read, focused);
   const ids = paneIds(layout);
   const panes: SavedTab["panes"] = {};
   if (!desktop && isObject(value.panes)) {
@@ -349,10 +357,8 @@ export function planRestore(
     let target = targets[index];
     if (!target) return;
     const key = `tab-${start.nextSeq + plan.tabs.length}`;
-    // A saved session that is a remote desktop now opens in one pane (R5), whatever layout its tab
-    // had: no terminal screen, folder or DEV mode comes back with it.
-    const desktop = isRemoteDesktop(target);
-    const savedLayout = desktop ? leaf(saved.focused) : saved.layout;
+    // A saved session that is a remote desktop now opens in one pane, whatever layout its tab had.
+    const { desktop, layout: savedLayout } = restoredLayout(target, saved.layout, saved.focused);
     const renamed = new Map<string, string>();
     for (const id of paneIds(savedLayout)) renamed.set(id, `pane-${paneSeq++}`);
     for (const [id, pane] of renamed) {

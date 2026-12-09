@@ -198,6 +198,12 @@ function formWithName(session: EditableSession): SessionForm {
     const mosh = { sshSessionId: session.sshSessionId, serverCommand: session.serverCommand ?? "" };
     return { ...emptySsh, ...common, kind: "mosh", serial: defaultSerialForm, mosh };
   }
+  // Besides the type: a session of another kind that reaches here past it (an RDP session cast or
+  // widened on the way) is refused loudly, never read as SSH and saved back as one.
+  if (!isSshSession(session)) {
+    const kind = (session as { kind?: unknown }).kind;
+    throw new Error(kind === "rdp" ? "RDP sessions have no edit form yet" : `no edit form for ${String(kind)} sessions`);
+  }
   return {
     ...common,
     kind: "ssh",
