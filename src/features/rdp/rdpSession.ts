@@ -1,12 +1,12 @@
 /**
  * Embedded RDP sessions (PRD slice 7): the backend commands `rdp_connect`, `rdp_close`,
  * `rdp_sign_out`, `rdp_disconnect`, `rdp_known_hosts` and `rdp_forget_host`, the typed errors they answer with, and the text the
- * user is told (always translated, never a raw backend string). The desktop's frames arrive on the
- * channel `connectRdp` is given (slice 8, see `frameTransport.ts`); input and resize come in
- * slice 9.
+ * user is told (always translated, never a raw backend string). The desktop's frames, and the tab's
+ * input and resize requests, travel on the session's video socket, opened with the ticket
+ * `rdp_connect` returns (slice 9, see `frameTransport.ts`).
  */
 import { invoke } from "@tauri-apps/api/core";
-import type { FrameChannel } from "./frameTransport";
+import type { VideoTicket } from "./frameTransport";
 import { t } from "../../i18n/i18n";
 import { SAVED_PASSWORD_FAILURE, type SavedPasswordFailure } from "../sessions/passwordFlow";
 import type { PasswordStorage, RdpTarget } from "../sessions/types";
@@ -63,10 +63,21 @@ export interface RdpError {
   new?: string;
 }
 
-/** What `rdp_connect` reports: the id `rdp_close` takes, and a keyring warning when one failed. */
+/**
+ * What `rdp_connect` reports: the id `rdp_close` takes, a keyring warning when one failed, and the
+ * ticket of the session's video socket.
+ */
 export interface RdpConnected {
   id: string;
   storageWarning?: string;
+  video?: VideoTicket;
+}
+
+/** The pane's size for a session that fits its window (R8): device pixels, scale in percent. */
+export interface RdpFit {
+  width: number;
+  height: number;
+  scale: number;
 }
 
 /** Whether the fingerprint the prompt showed means "remember it" or "this once" (R6a). */
@@ -84,6 +95,8 @@ export interface RdpConnectRequest {
   trustedFingerprint?: string;
   trust?: RdpTrust;
   storage?: PasswordStorage;
+  /** The pane's measured size, when the session fits its window (R8). */
+  fit?: RdpFit;
 }
 
 /** A pinned RDP host, as Settings → Known RDP hosts lists it (R6). */
@@ -149,9 +162,9 @@ export function rdpSessionEndOf(payload: unknown): RdpSessionEnd | null {
 
 /**
  * Opens the session; rejects with an {@link RdpError} (or a newer kind) when it cannot. The
- * desktop's frame messages arrive on `frames` (`onFrame`), from before this resolves.
+ * desktop arrives on the video socket of the returned ticket (`frameTransport.ts`).
  */
-export function connectRdp(request: RdpConnectRequest, frames?: FrameChannel | null): Promise<RdpConnected> {
+export function connectRdp(request: RdpConnectRequest): Promise<RdpConnected> {
   const body = {
     id: request.id,
     target: request.target,
@@ -160,8 +173,9 @@ export function connectRdp(request: RdpConnectRequest, frames?: FrameChannel | n
     ...(request.trustedFingerprint ? { trustedFingerprint: request.trustedFingerprint } : {}),
     ...(request.trust ? { trust: request.trust } : {}),
     ...(request.storage ? { storage: request.storage } : {}),
+    ...(request.fit ? { fit: request.fit } : {}),
   };
-  return invoke<RdpConnected>("rdp_connect", { request: body, ...(frames ? { onFrame: frames } : {}) });
+  return invoke<RdpConnected>("rdp_connect", { request: body });
 }
 
 /** Closes (or cancels) the session of `id`; true when there was one. */

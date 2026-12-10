@@ -290,11 +290,13 @@ describe("quick connect and the palette for RDP (R3b)", () => {
     expect(terminalCalls()).toEqual([]);
   });
 
-  it("offers the RDP tab commands of later versions nowhere yet, not even on an RDP tab", async () => {
+  // Send Ctrl+Alt+Del and Release keyboard arrived with slice 9 (App.rdpKeyboard.test.tsx); the HUD
+  // comes with slice 14.
+  it("offers the RDP tab command of a later version nowhere yet, not even on an RDP tab", async () => {
     await start();
     await keys({ key: "P", ctrlKey: true, shiftKey: true });
     const input = screen.getByRole("combobox");
-    for (const name of ["Send Ctrl+Alt+Del", "Release keyboard", "Toggle RDP HUD"]) {
+    for (const name of ["Toggle RDP HUD"]) {
       fireEvent.change(input, { target: { value: name } });
       expect(screen.queryAllByRole("option").map((o) => o.textContent), name).not.toContainEqual(
         expect.stringContaining(name),

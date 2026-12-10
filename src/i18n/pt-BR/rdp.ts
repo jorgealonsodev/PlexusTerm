@@ -18,6 +18,11 @@ export const rdp: Messages<typeof en> = {
     disconnected: "Desconectado. A sessão remota continua aberta.",
     signOutRefused: "O servidor não encerrou a sessão, então o PlexusTerm desconectou: a sessão remota pode continuar aberta. Para encerrá-la, saia pelo menu Iniciar da área de trabalho remota.",
     reconnect: "Reconectar",
+    keyboard: "Teclado da área de trabalho remota",
+    captured: "Teclado capturado — Ctrl+Alt+Home o libera",
+    capturedShort: "Teclado capturado",
+    preview: "Prévia",
+    previewDetail: "A área de trabalho remota integrada é uma prévia: a reconexão automática, a exibição de status e a área de transferência compartilhada ainda virão. Abrir no cliente nativo está sempre disponível.",
   },
   tab: {
     connecting: "Conectando…",
@@ -28,6 +33,7 @@ export const rdp: Messages<typeof en> = {
     signOut: "Sair",
     disconnect: "Desconectar",
     notConnected: "A área de trabalho remota não está conectada",
+    sendCtrlAltDel: "Enviar Ctrl+Alt+Del",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -175,5 +181,7 @@ export const rdp: Messages<typeof en> = {
   },
   palette: {
     newConnection: "Nova conexão RDP",
+    sendCtrlAltDel: "Enviar Ctrl+Alt+Del",
+    releaseKeyboard: "Liberar teclado",
   },
 };

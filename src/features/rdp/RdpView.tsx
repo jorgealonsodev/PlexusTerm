@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { CircleAlert, CircleCheck, Loader2, Monitor } from "lucide-react";
+import type { CompositionEvent, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
+import { CircleAlert, CircleCheck, Loader2, Lock, Monitor } from "lucide-react";
 import { useT } from "../../i18n/i18n";
 import { rdpAddress, type RdpTarget } from "../sessions/types";
 import { PasswordPrompt } from "../sessions/PasswordPrompt";
@@ -7,7 +8,11 @@ import { storageFor } from "../sessions/passwordFlow";
 import { secretExists } from "../sessions/secrets";
 import { listenHere } from "../windows/currentWindow";
 import { RdpTrustPrompt } from "./RdpTrustPrompt";
-import { openFrameChannel } from "./frameTransport";
+import { openVideo, type VideoLink } from "./frameTransport";
+import { InputQueue, MOUSE_BUTTON, type MouseButton } from "./inputQueue";
+import { fitSize, KEY_ACTION, keyAction, lockStates, toDesktop, WheelAccumulator, type FitSize } from "./keyboardCapture";
+import { registerRdpPane } from "./rdpControls";
+import { CTRL_ALT_DEL, scancodeOf, strokesOf, type Scancode } from "./scancodes";
 import { FRAME_KIND, SURFACE_FAILURE, SurfaceUploader, type TooLargeFailure } from "./surfaceUploader";
 import {
   closeRdp,
@@ -62,6 +67,30 @@ type DrawNotice =
   | { kind: typeof DRAW_NOTICE.CONTEXT_LOST }
   | (Omit<TooLargeFailure, "kind"> & { kind: typeof DRAW_NOTICE.TOO_LARGE });
 
+/** Whether two notices say the same: a refused frame repeating one does not render again (A2). */
+function sameNotice(a: DrawNotice | null, b: DrawNotice | null): boolean {
+  if (a === null || b === null) return a === b;
+  if (a.kind !== b.kind) return false;
+  if (a.kind === DRAW_NOTICE.TOO_LARGE && b.kind === DRAW_NOTICE.TOO_LARGE) {
+    return a.width === b.width && a.height === b.height && a.max === b.max;
+  }
+  return true;
+}
+
+/** How long the "Keyboard captured" badge shows before it becomes a lock icon (R9). */
+export const CAPTURE_BADGE_MS = 3000;
+/** How long the pane's size must hold before the remote desktop is resized to it (R8). */
+export const RESIZE_DEBOUNCE_MS = 300;
+
+/** `MouseEvent.button` (0 left, 1 middle, 2 right, 3 back, 4 forward) as the wire numbers it. */
+const BUTTONS: readonly MouseButton[] = [
+  MOUSE_BUTTON.LEFT,
+  MOUSE_BUTTON.MIDDLE,
+  MOUSE_BUTTON.RIGHT,
+  MOUSE_BUTTON.BACK,
+  MOUSE_BUTTON.FORWARD,
+];
+
 const GL_OPTIONS: WebGLContextAttributes = { alpha: false, antialias: false, depth: false, stencil: false };
 
 /** What the tab's icon shows for a phase (R14a): the prompts are part of connecting. */
@@ -100,7 +129,14 @@ interface RdpViewProps {
  * A remote desktop tab's session (R6–R6c, R14a): it connects when the tab is first shown, asks
  * before trusting an unknown certificate, asks again for a rejected password and reports every
  * failure in the user's language. The desktop is painted into a WebGL canvas from the frames the
- * session sends (slice 8, Path B: `surfaceUploader.ts`); input and resize come in slice 9.
+ * session sends (slice 8, Path B: `surfaceUploader.ts`) on its video socket (`frameTransport.ts`).
+ *
+ * Slice 9 (R8, R9, P5): focusing the pane captures the keyboard (a badge for 3 s, then a lock):
+ * keys go to the remote as scancodes, PlexusTerm's own shortcuts included, through the input queue
+ * that also carries the pointer and the wheels. Ctrl+Alt+Home, or a click outside, gives the
+ * keyboard back, releasing on the remote any key still held. A session that fits its window
+ * starts at the pane's size and asks for the new size 300 ms after the pane (or the screen's
+ * scale) changes.
  */
 export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onOpenNative, onStateChange }: RdpViewProps) {
   const t = useT();
@@ -133,17 +169,119 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const contextLost = useRef(false);
   /** The session's last size message that was applied, replayed into a rebuilt painter. */
   const lastSize = useRef<ArrayBuffer | null>(null);
+  /** What `drawing` and `notice` are now, so a frame that changes neither renders nothing (A2). */
+  const drawingNow = useRef(false);
+  const noticeNow = useRef<DrawNotice | null>(null);
+  const pane = useRef<HTMLDivElement>(null);
+  /** The hidden field that holds the keyboard focus, and IME composition, while captured. */
+  const keys = useRef<HTMLTextAreaElement>(null);
+  /** The session's video socket and the input queue on it, while connected. */
+  const video = useRef<VideoLink | null>(null);
+  const queue = useRef<InputQueue | null>(null);
+  /** Whether the pane has the keyboard (R9): what the handlers read, `captured` what renders. */
+  const capturedNow = useRef(false);
+  const [captured, setCaptured] = useState(false);
+  /** The badge's first 3 s; then only the lock icon shows. */
+  const [badge, setBadge] = useState(false);
+  /** Keys pressed on the remote and not released yet, by `KeyboardEvent.code`. */
+  const pressed = useRef(new Map<string, Scancode>());
+  /** The lock keys' states are sent with the first key of each capture. */
+  const locksSent = useRef(false);
+  const wheelY = useRef(new WheelAccumulator());
+  const wheelX = useRef(new WheelAccumulator());
+  /** The last desktop pixel the pointer was on: a button released outside the picture lands there. */
+  const lastPoint = useRef<{ x: number; y: number } | null>(null);
+  /** The size last asked for (R8), so the same size is not asked for again. */
+  const lastFit = useRef<FitSize | null>(null);
+  const fits = target.resolution === "fit";
+
+  const showDrawing = (value: boolean) => {
+    if (drawingNow.current === value) return;
+    drawingNow.current = value;
+    setDrawing(value);
+  };
+  const showNotice = (next: DrawNotice | null) => {
+    if (sameNotice(noticeNow.current, next)) return;
+    noticeNow.current = next;
+    setNotice(next);
+  };
+
+  /** Takes the keyboard (R9): the badge shows, and keys go to the remote. */
+  const capture = () => {
+    if (capturedNow.current) return;
+    capturedNow.current = true;
+    locksSent.current = false;
+    setCaptured(true);
+    setBadge(true);
+  };
+
+  /** Gives the keyboard back: every key still held is released on the remote, so none sticks. */
+  const release = (blur = true) => {
+    if (!capturedNow.current) return;
+    capturedNow.current = false;
+    for (const held of pressed.current.values()) {
+      for (const stroke of strokesOf(held)) queue.current?.press(stroke.code, stroke.extended, true, stroke.extended1);
+    }
+    pressed.current.clear();
+    if (mounted.current) {
+      setCaptured(false);
+      setBadge(false);
+    }
+    if (blur && keys.current && document.activeElement === keys.current) keys.current.blur();
+  };
+
+  /** Closes the session's video socket and its input queue (a new attempt, the end, the tab). */
+  const closeVideo = () => {
+    release();
+    queue.current?.dispose();
+    queue.current = null;
+    video.current?.close();
+    video.current = null;
+  };
+
+  /** The pane's size as the desktop to ask for (R8); null while the pane is not laid out. */
+  const measureFit = (): FitSize | null => {
+    const box = pane.current?.getBoundingClientRect();
+    if (!box || box.width < 1 || box.height < 1) return null;
+    return fitSize(box.width, box.height, globalThis.devicePixelRatio || 1);
+  };
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      closeVideo();
       // Closing the tab disconnects without asking; the remote session stays logged on (R14a).
       void closeRdp(id);
       painter.current?.dispose();
       painter.current = null;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
+
+  // The tab menu and the palette reach this pane's keyboard by its session id (R3b, R9).
+  useEffect(
+    () =>
+      registerRdpPane(id, {
+        sendCtrlAltDel: () => {
+          const input = queue.current;
+          if (!input) return;
+          for (const stroke of CTRL_ALT_DEL) input.press(stroke.code, stroke.extended, false);
+          for (const stroke of [...CTRL_ALT_DEL].reverse()) input.press(stroke.code, stroke.extended, true);
+        },
+        releaseKeyboard: () => release(),
+        captured: () => capturedNow.current,
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [id],
+  );
+
+  // The badge shows for 3 s, then only the lock (R9).
+  useEffect(() => {
+    if (!badge) return;
+    const timer = setTimeout(() => setBadge(false), CAPTURE_BADGE_MS);
+    return () => clearTimeout(timer);
+  }, [badge]);
 
   // A lost WebGL context (driver reset, sleep) drops the painter; a restored one gets a new painter
   // at the session's size. No backend command redraws the whole desktop, so the pane says the
@@ -157,7 +295,10 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       contextLost.current = true;
       painter.current?.dispose();
       painter.current = null;
-      if (mounted.current) setNotice({ kind: DRAW_NOTICE.CONTEXT_LOST });
+      // A desktop too large to draw stays explained: nothing was drawn to lose (R3-003).
+      if (mounted.current && noticeNow.current?.kind !== DRAW_NOTICE.TOO_LARGE) {
+        showNotice({ kind: DRAW_NOTICE.CONTEXT_LOST });
+      }
     };
     const onRestored = () => {
       contextLost.current = false;
@@ -172,7 +313,163 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       element.removeEventListener("webglcontextlost", onLost);
       element.removeEventListener("webglcontextrestored", onRestored);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // The wheels (R9): a native listener, so the page does not scroll as well.
+  useEffect(() => {
+    const element = canvas.current;
+    if (!element) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!capturedNow.current || !queue.current) return;
+      event.preventDefault();
+      const point = pointAt(event);
+      if (!point) return;
+      const vertical = wheelY.current.take(event.deltaY, event.deltaMode);
+      if (vertical !== 0) queue.current.wheel(point.x, point.y, vertical, false);
+      // The browser's right is positive, as the remote's.
+      const horizontal = -wheelX.current.take(event.deltaX, event.deltaMode);
+      if (horizontal !== 0) queue.current.wheel(point.x, point.y, horizontal, true);
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // A session that fits its window follows the pane (R8): its size, 300 ms after it changes, and
+  // the screen's scale when the window moves to another monitor.
+  const connectedNow = phase.kind === "connected";
+  useEffect(() => {
+    if (!connectedNow || !fits) return;
+    const element = pane.current;
+    if (!element) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const fit = measureFit();
+        const last = lastFit.current;
+        if (!fit || !queue.current) return;
+        if (last && last.width === fit.width && last.height === fit.height && last.scale === fit.scale) return;
+        lastFit.current = fit;
+        queue.current.resize(fit.width, fit.height, fit.scale);
+      }, RESIZE_DEBOUNCE_MS);
+    };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
+    observer?.observe(element);
+    let media: MediaQueryList | null = null;
+    const onScale = () => {
+      schedule();
+      watchScale();
+    };
+    const watchScale = () => {
+      media?.removeEventListener("change", onScale);
+      media = globalThis.matchMedia?.(`(resolution: ${globalThis.devicePixelRatio || 1}dppx)`) ?? null;
+      media?.addEventListener("change", onScale);
+    };
+    watchScale();
+    return () => {
+      clearTimeout(timer);
+      observer?.disconnect();
+      media?.removeEventListener("change", onScale);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectedNow, fits]);
+
+  /** The desktop pixel under the pointer, or null outside the picture (or before a size). */
+  const pointAt = (event: { clientX: number; clientY: number }) => {
+    const element = canvas.current;
+    const size = painter.current?.size;
+    if (!element || !size) return null;
+    return toDesktop(event.clientX, event.clientY, element.getBoundingClientRect(), size);
+  };
+
+  const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!queue.current) return;
+    // Clicking the desktop captures the keyboard (R9).
+    keys.current?.focus({ preventScroll: true });
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // A pointer that cannot be captured still clicks.
+    }
+    const button = BUTTONS[event.button];
+    const point = pointAt(event);
+    if (point) lastPoint.current = point;
+    if (button !== undefined && point) queue.current.button(button, point.x, point.y, false);
+  };
+
+  const onPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    // Input is dropped while the pane does not have the keyboard (PRD §9).
+    if (!capturedNow.current || !queue.current) return;
+    const point = pointAt(event);
+    if (!point) return;
+    lastPoint.current = point;
+    queue.current.move(point.x, point.y);
+  };
+
+  const onPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!queue.current) return;
+    const button = BUTTONS[event.button];
+    const point = pointAt(event) ?? lastPoint.current;
+    if (button !== undefined && point) queue.current.button(button, point.x, point.y, true);
+  };
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const input = queue.current;
+    if (!capturedNow.current || !input) return;
+    const native = event.nativeEvent;
+    const action = keyAction(native);
+    // What the OS reserves is left to it (Ctrl+Alt+Del, the Linux console switch).
+    if (action === KEY_ACTION.OS) return;
+    // Nothing else reaches PlexusTerm's shortcuts while captured.
+    event.stopPropagation();
+    // An input method composing keeps its keys; its text comes with compositionend.
+    if (action === KEY_ACTION.IGNORE) return;
+    event.preventDefault();
+    if (action === KEY_ACTION.RELEASE) {
+      release();
+      return;
+    }
+    if (!locksSent.current) {
+      locksSent.current = true;
+      input.locks(lockStates(native));
+    }
+    if (action === KEY_ACTION.UNICODE) {
+      input.text(native.key);
+      return;
+    }
+    const scancode = scancodeOf(native.code);
+    if (!scancode) return;
+    pressed.current.set(native.code, scancode);
+    for (const stroke of strokesOf(scancode)) input.press(stroke.code, stroke.extended, false, stroke.extended1);
+  };
+
+  const onKeyUp = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const input = queue.current;
+    const code = event.nativeEvent.code;
+    const held = pressed.current.get(code);
+    if (!capturedNow.current || !input || !held) return;
+    event.preventDefault();
+    event.stopPropagation();
+    pressed.current.delete(code);
+    for (const stroke of strokesOf(held)) input.press(stroke.code, stroke.extended, true, stroke.extended1);
+  };
+
+  /** An input method's result, typed as Unicode (R9); the field is emptied for the next one. */
+  const onCompositionEnd = (event: CompositionEvent<HTMLTextAreaElement>) => {
+    if (capturedNow.current && event.data) queue.current?.text(event.data);
+    event.currentTarget.value = "";
+  };
+
+  /** Text that arrived without a key (an emoji picker, dictation), typed as Unicode. */
+  const onInput = (event: { nativeEvent: Event }) => {
+    const field = keys.current;
+    // While an input method composes, its text is sent once, at compositionend.
+    if (!field || !capturedNow.current || (event.nativeEvent as InputEvent).isComposing) return;
+    if (field.value) queue.current?.text(field.value);
+    field.value = "";
+  };
 
   /** Paints one frame message of the attempt `mine`; frames of an older attempt are ignored. */
   const paint = (mine: number, message: ArrayBuffer) => {
@@ -180,7 +477,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     if (!painter.current) {
       const gl = canvas.current?.getContext("webgl", GL_OPTIONS) ?? null;
       if (!gl) {
-        setNotice({ kind: DRAW_NOTICE.NO_WEBGL });
+        showNotice({ kind: DRAW_NOTICE.NO_WEBGL });
         return;
       }
       painter.current = new SurfaceUploader(gl);
@@ -188,17 +485,19 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     if (painter.current.handle(message)) {
       if (message.byteLength > 0 && new DataView(message).getUint8(0) === FRAME_KIND.SIZE) {
         lastSize.current = message;
+        // A size that fits ends the explanation of one that did not (R3-001).
+        if (noticeNow.current?.kind === DRAW_NOTICE.TOO_LARGE) showNotice(null);
       }
-      setDrawing(true);
+      showDrawing(true);
       return;
     }
     const failure = painter.current.failure;
     if (failure?.kind === SURFACE_FAILURE.NO_PROGRAM) {
-      setNotice({ kind: DRAW_NOTICE.NO_WEBGL });
+      showNotice({ kind: DRAW_NOTICE.NO_WEBGL });
     } else if (failure?.kind === SURFACE_FAILURE.TOO_LARGE) {
       lastSize.current = null;
-      setDrawing(false);
-      setNotice({ kind: DRAW_NOTICE.TOO_LARGE, width: failure.width, height: failure.height, max: failure.max });
+      showDrawing(false);
+      showNotice({ kind: DRAW_NOTICE.TOO_LARGE, width: failure.width, height: failure.height, max: failure.max });
     }
   };
 
@@ -220,16 +519,18 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
         ...(options.useSaved ? { useSaved: true } : {}),
       };
     }
+    closeVideo();
     setPhase({ kind: "connecting" });
     setWaited(0);
-    setDrawing(false);
+    showDrawing(false);
     lastSize.current = null;
     // A new session starts with its own picture; a window without WebGL still has none.
-    setNotice((current) => (current?.kind === DRAW_NOTICE.NO_WEBGL ? current : null));
-    const frames = openFrameChannel((message) => paint(mine, message));
+    showNotice(noticeNow.current?.kind === DRAW_NOTICE.NO_WEBGL ? noticeNow.current : null);
+    // R8: a session that fits its window starts at the pane's size.
+    const fit = fits ? measureFit() : null;
+    lastFit.current = fit;
     try {
-      const connected = await connectRdp(
-        {
+      const connected = await connectRdp({
           id,
           target,
           ...(options.useSaved && sessionId ? { sessionId } : {}),
@@ -241,12 +542,17 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
               }
             : {}),
           ...(options.storage ? { storage: options.storage } : {}),
-        },
-        frames,
-      );
+          ...(fit ? { fit } : {}),
+        });
       if (!mounted.current || mine !== generation.current) return;
       // The password (and what to do with it) was used: nothing keeps it in the webview.
       attempt.current = {};
+      // The desktop and the input travel on the session's own socket (P1).
+      const link = connected.video ? openVideo(connected.video, { onFrame: (message) => paint(mine, message) }) : null;
+      if (link) {
+        video.current = link;
+        queue.current = new InputQueue((message) => link.send(message));
+      }
       setPhase({
         kind: "connected",
         ...(connected.storageWarning ? { warning: connected.storageWarning } : {}),
@@ -320,6 +626,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     listenHere(RDP_SESSION_EVENT, ({ payload }) => {
       const end = rdpSessionEndOf(payload);
       if (!end || end.id !== id || !mounted.current) return;
+      closeVideo();
       if (end.kind === RDP_SESSION_END.FAILED && end.error) setPhase({ kind: "error", error: end.error });
       else if (end.kind === RDP_SESSION_END.SIGNED_OUT) setPhase({ kind: "signedOut" });
       else if (end.kind === RDP_SESSION_END.DISCONNECTED) setPhase({ kind: "disconnected" });
@@ -353,6 +660,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const cancel = () => {
     // Whatever is still being connected belongs to the cancelled attempt: its result is ignored.
     generation.current += 1;
+    closeVideo();
     void closeRdp(id);
     attempt.current = {};
     setPhase({ kind: "cancelled" });
@@ -394,6 +702,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
 
   return (
     <div
+      ref={pane}
       className={showDesktop ? "rdp-pane rdp-pane--desktop" : "rdp-pane"}
       hidden={!active}
       role="status"
@@ -401,13 +710,53 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       data-rdp-state={state}
       aria-label={t("rdp.view.label", { address })}
     >
-      <canvas ref={canvas} className="rdp-pane__desktop" hidden={!showDesktop} aria-label={t("rdp.view.desktop")} />
+      <canvas
+        ref={canvas}
+        className="rdp-pane__desktop"
+        hidden={!showDesktop}
+        aria-label={t("rdp.view.desktop")}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        // The focus stays on the keyboard field: a click must not move it to the page.
+        onMouseDown={(event) => event.preventDefault()}
+        onContextMenu={(event) => event.preventDefault()}
+      />
+      {phase.kind === "connected" && (
+        <textarea
+          ref={keys}
+          className="rdp-pane__keys"
+          aria-label={t("rdp.view.keyboard")}
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          onFocus={capture}
+          onBlur={() => release(false)}
+          onKeyDown={onKeyDown}
+          onKeyUp={onKeyUp}
+          onCompositionEnd={onCompositionEnd}
+          onInput={onInput}
+        />
+      )}
+      {captured &&
+        (badge ? (
+          <p className="rdp-pane__badge">{t("rdp.view.captured")}</p>
+        ) : (
+          <span className="rdp-pane__lock" role="img" aria-label={t("rdp.view.capturedShort")} title={t("rdp.view.captured")}>
+            <Lock size={12} aria-hidden="true" />
+          </span>
+        ))}
       {!showDesktop && (
         <>
           <Monitor size={32} aria-hidden="true" />
           <p className="rdp-pane__address" dir="auto">
             {address}
           </p>
+          {/* The embedded client ships as a preview until reconnection and the HUD (PRD slice 9). */}
+          <span className="rdp-pane__preview" title={t("rdp.view.previewDetail")}>
+            {t("rdp.view.preview")}
+          </span>
         </>
       )}
       {phase.kind === "connecting" && (

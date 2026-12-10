@@ -183,3 +183,33 @@ describe("RDP tabs in groups, tab sets and layout history (R14a)", () => {
     expect(summarizeLayout(history[0].tabs, () => null).details[0]).toMatchObject({ title: "build box", group: "Servers" });
   });
 });
+
+describe("Send Ctrl+Alt+Del in an RDP tab's menu (R9)", () => {
+  const item = (name: string) => screen.getByRole("menuitem", { name }) as HTMLButtonElement;
+  const openMenu = (row: HTMLElement) => fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
+
+  it("sends it to a connected tab, after Disconnect", () => {
+    const onRdpCtrlAltDel = vi.fn();
+    renderBar({ state: "connected" }, { onRdpCtrlAltDel });
+    openMenu(rdpRow());
+    const labels = screen.getAllByRole("menuitem").map((i) => i.textContent);
+    expect(labels[labels.indexOf("Disconnect") + 1]).toBe("Send Ctrl+Alt+Del");
+    fireEvent.click(item("Send Ctrl+Alt+Del"));
+    expect(onRdpCtrlAltDel).toHaveBeenCalledWith("t1");
+  });
+
+  it("is greyed out while the tab is not connected, and absent on terminal tabs", () => {
+    const onRdpCtrlAltDel = vi.fn();
+    renderBar({ state: "connecting" }, { onRdpCtrlAltDel });
+    openMenu(rdpRow());
+    expect([item("Send Ctrl+Alt+Del").disabled, item("Send Ctrl+Alt+Del").title]).toEqual([
+      true,
+      "The remote desktop is not connected",
+    ]);
+    fireEvent.click(item("Send Ctrl+Alt+Del"));
+    expect(onRdpCtrlAltDel).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: "Escape" });
+    openMenu(localRow());
+    expect(screen.queryByRole("menuitem", { name: "Send Ctrl+Alt+Del" })).toBeNull();
+  });
+});

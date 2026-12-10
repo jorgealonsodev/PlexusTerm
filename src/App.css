@@ -1305,6 +1305,58 @@ textarea::placeholder {
   display: none;
 }
 
+/* The field that holds the keyboard while the pane has it (R9): focused, never seen. */
+.rdp-pane__keys {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* "Keyboard captured" for 3 s, then a small lock in the corner (R9). */
+.rdp-pane__badge,
+.rdp-pane__lock {
+  position: absolute;
+  top: 8px;
+  z-index: 1;
+  margin: 0;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  pointer-events: none;
+}
+
+.rdp-pane__badge {
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  border-radius: 999px;
+}
+
+.rdp-pane__lock {
+  right: 8px;
+  display: flex;
+  padding: 3px;
+  border-radius: 4px;
+  opacity: 0.8;
+}
+
+/* The embedded client is a preview until slice 14. */
+.rdp-pane__preview {
+  padding: 1px 8px;
+  border: 1px solid var(--warning);
+  border-radius: 999px;
+  color: var(--warning);
+  font-size: 0.85em;
+}
+
 /* A keyring warning or a lost graphics context over the desktop, at its foot. */
 .rdp-pane--desktop .rdp-pane__notice {
   position: absolute;

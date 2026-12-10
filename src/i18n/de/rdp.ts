@@ -18,6 +18,11 @@ export const rdp: Messages<typeof en> = {
     disconnected: "Getrennt. Die Remotesitzung bleibt angemeldet.",
     signOutRefused: "Der Server hat die Sitzung nicht beendet, daher hat PlexusTerm die Verbindung getrennt: Die Remotesitzung ist möglicherweise noch angemeldet. Um sie zu beenden, melden Sie sich über das Startmenü des Remotedesktops ab.",
     reconnect: "Neu verbinden",
+    keyboard: "Tastatur des Remotedesktops",
+    captured: "Tastatur erfasst — Strg+Alt+Pos1 gibt sie frei",
+    capturedShort: "Tastatur erfasst",
+    preview: "Vorschau",
+    previewDetail: "Der eingebettete Remotedesktop ist eine Vorschau: automatisches Neuverbinden, die Statusanzeige und die gemeinsame Zwischenablage folgen noch. Im nativen Client öffnen ist immer verfügbar.",
   },
   tab: {
     connecting: "Verbindung wird hergestellt…",
@@ -28,6 +33,7 @@ export const rdp: Messages<typeof en> = {
     signOut: "Abmelden",
     disconnect: "Trennen",
     notConnected: "Der Remotedesktop ist nicht verbunden",
+    sendCtrlAltDel: "Strg+Alt+Entf senden",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -175,5 +181,7 @@ export const rdp: Messages<typeof en> = {
   },
   palette: {
     newConnection: "Neue RDP-Verbindung",
+    sendCtrlAltDel: "Strg+Alt+Entf senden",
+    releaseKeyboard: "Tastatur freigeben",
   },
 };

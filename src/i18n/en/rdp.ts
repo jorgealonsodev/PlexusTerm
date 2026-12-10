@@ -17,6 +17,13 @@ export const rdp = {
     disconnected: "Disconnected. The remote session is still signed in.",
     signOutRefused: "The server did not end the session, so PlexusTerm disconnected: the remote session may still be signed in. To end it, sign out from the remote desktop's Start menu.",
     reconnect: "Reconnect",
+    /** The hidden field that holds the keyboard while the pane has it (R9). */
+    keyboard: "Remote desktop keyboard",
+    captured: "Keyboard captured — Ctrl+Alt+Home releases",
+    capturedShort: "Keyboard captured",
+    preview: "Preview",
+    previewDetail:
+      "The embedded remote desktop is a preview: automatic reconnection, the status display and the shared clipboard are still to come. Open in native client is always available.",
   },
   /** An RDP tab in the tab bar (R14a): its icon's states and its menu's Sign out and Disconnect. */
   tab: {
@@ -28,6 +35,7 @@ export const rdp = {
     signOut: "Sign out",
     disconnect: "Disconnect",
     notConnected: "The remote desktop is not connected",
+    sendCtrlAltDel: "Send Ctrl+Alt+Del",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -185,5 +193,7 @@ export const rdp = {
   },
   palette: {
     newConnection: "New RDP connection",
+    sendCtrlAltDel: "Send Ctrl+Alt+Del",
+    releaseKeyboard: "Release keyboard",
   },
 };

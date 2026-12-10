@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 /**
- * A connected tab paints its desktop (PRD slice 8, Path B): the frame channel goes to
- * `rdp_connect` as `onFrame`, its messages are uploaded into the canvas's WebGL texture, the desktop
- * replaces the pane's text once it paints, and a reconnect ignores the old session's frames.
+ * A connected tab paints its desktop (PRD slice 8, Path B): the frames arrive on the session's video
+ * socket (slice 9: opened with the ticket `rdp_connect` returns), are uploaded into the canvas's
+ * WebGL texture, the desktop replaces the pane's text once it paints, and a reconnect ignores the
+ * old session's frames.
  */
+import { Profiler } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
@@ -11,16 +13,32 @@ import type { RdpTarget } from "../sessions/types";
 import { RdpView } from "./RdpView";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-/** Every frame channel the pane opened, in order, with the handler the backend would feed. */
-const channels = vi.hoisted(() => ({ opened: [] as { token: object; onFrame: (message: ArrayBuffer) => void }[] }));
+/** The event handlers the pane registers: a test ends a session through them. */
+const listeners = vi.hoisted(() => ({ handlers: [] as ((event: { payload: unknown }) => void)[] }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (_event: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.handlers.push(handler);
+    return () => {};
+  }),
+}));
+/** Every video socket the pane opened, in order, with the handler the backend would feed. */
+const channels = vi.hoisted(() => ({
+  opened: [] as { ticket: unknown; onFrame: (message: ArrayBuffer) => void; closed: boolean }[],
+}));
 vi.mock("./frameTransport", () => ({
-  openFrameChannel: (onFrame: (message: ArrayBuffer) => void) => {
-    const token = { channel: channels.opened.length };
-    channels.opened.push({ token, onFrame });
-    return token;
+  openVideo: (ticket: unknown, handlers: { onFrame: (message: ArrayBuffer) => void }) => {
+    const socket = { ticket, onFrame: handlers.onFrame, closed: false };
+    channels.opened.push(socket);
+    return {
+      send: () => {},
+      close: () => {
+        socket.closed = true;
+      },
+    };
   },
 }));
+
+const TICKET = { port: 41234, token: "ab".repeat(32) };
 
 const target: RdpTarget = {
   type: "rdp",
@@ -84,7 +102,7 @@ beforeEach(() => {
   );
   vi.stubGlobal("requestAnimationFrame", (paint: () => void) => setTimeout(paint, 0));
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-    if (cmd === "rdp_connect") return { id: "rdp:pane-1" };
+    if (cmd === "rdp_connect") return { id: "rdp:pane-1", video: TICKET };
     return null;
   });
 });
@@ -92,6 +110,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   channels.opened.length = 0;
+  listeners.handlers.length = 0;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.mocked(invoke).mockReset();
@@ -100,12 +119,12 @@ afterEach(() => {
 const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 20)));
 
 describe("painting the remote desktop (slice 8)", () => {
-  it("passes the frame channel to rdp_connect and paints its frames into the canvas", async () => {
+  it("opens the session's video socket with its ticket and paints its frames into the canvas", async () => {
     // No user name and TLS allowed: it connects at once, without a prompt.
     render(<RdpView target={{ ...target, username: undefined }} active tabKey="pane-1" />);
     await settle();
-    const connect = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "rdp_connect");
-    expect(connect?.[1]).toMatchObject({ onFrame: channels.opened[0].token });
+    expect(channels.opened).toHaveLength(1);
+    expect(channels.opened[0].ticket).toEqual(TICKET);
     expect(screen.getByText("Connected. Waiting for the desktop…")).toBeTruthy();
     const desktop = screen.getByLabelText("Remote desktop") as HTMLCanvasElement;
     expect(desktop.hidden).toBe(true);
@@ -120,14 +139,12 @@ describe("painting the remote desktop (slice 8)", () => {
     expect(screen.queryByText("Connected. Waiting for the desktop…")).toBeNull();
   });
 
-  it("ignores the frames of an earlier attempt after reconnecting", async () => {
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
-      if (cmd === "rdp_connect") throw { kind: "unreachable", reason: "refused" };
-      return null;
-    });
+  it("ignores the frames of an earlier session after reconnecting, and closes its socket", async () => {
     render(<RdpView target={{ ...target, username: undefined }} active tabKey="pane-1" />);
     await settle();
-    vi.mocked(invoke).mockImplementation(async (cmd: string) => (cmd === "rdp_connect" ? { id: "rdp:pane-1" } : null));
+    // The server ends the session; the tab reconnects.
+    act(() => listeners.handlers.forEach((handler) => handler({ payload: { id: "rdp:pane-1", kind: "closed" } })));
+    expect(channels.opened[0].closed).toBe(true);
     act(() => screen.getByText("Reconnect").click());
     await settle();
     expect(channels.opened).toHaveLength(2);
@@ -203,5 +220,68 @@ describe("painting the remote desktop (slice 8)", () => {
     act(() => channels.opened[0].onFrame(sizeMessage(64, 32)));
     expect(screen.getByText(/WebGL is not available/)).toBeTruthy();
     expect(screen.getByText("Connected. Waiting for the desktop…")).toBeTruthy();
+  });
+
+  it("does not render the pane again for frames that change nothing it shows (A2)", async () => {
+    let commits = 0;
+    gl = fakeGl({ getParameter: () => 4096 });
+    render(
+      <Profiler id="pane" onRender={() => (commits += 1)}>
+        <RdpView target={{ ...target, username: undefined }} active tabKey="pane-1" />
+      </Profiler>,
+    );
+    await settle();
+    act(() => channels.opened[0].onFrame(sizeMessage(5000, 10)));
+    await settle();
+    const refused = commits;
+    act(() => {
+      for (let i = 0; i < 5; i += 1) channels.opened[0].onFrame(sizeMessage(5000, 10));
+      for (let i = 0; i < 5; i += 1) channels.opened[0].onFrame(oneRect());
+    });
+    await settle();
+    expect(commits).toBe(refused);
+
+    act(() => {
+      channels.opened[0].onFrame(sizeMessage(64, 32));
+      channels.opened[0].onFrame(oneRect());
+    });
+    await settle();
+    const drawing = commits;
+    act(() => {
+      for (let i = 0; i < 5; i += 1) channels.opened[0].onFrame(oneRect());
+    });
+    await settle();
+    expect(commits).toBe(drawing);
+  });
+
+  it("clears the too-large notice when a later size fits (R3-001)", async () => {
+    gl = fakeGl({ getParameter: () => 4096 });
+    render(<RdpView target={{ ...target, username: undefined }} active tabKey="pane-1" />);
+    await settle();
+    act(() => channels.opened[0].onFrame(sizeMessage(5000, 10)));
+    expect(screen.getByText(/cannot draw a 5000×10 desktop/)).toBeTruthy();
+    act(() => {
+      channels.opened[0].onFrame(sizeMessage(64, 32));
+      channels.opened[0].onFrame(oneRect());
+    });
+    expect(screen.queryByText(/cannot draw a 5000×10 desktop/)).toBeNull();
+    expect((screen.getByLabelText("Remote desktop") as HTMLCanvasElement).hidden).toBe(false);
+  });
+
+  it("keeps the too-large explanation when the WebGL context is lost and restored (R3-003)", async () => {
+    gl = fakeGl({ getParameter: () => 4096 });
+    render(<RdpView target={{ ...target, username: undefined }} active tabKey="pane-1" />);
+    await settle();
+    act(() => channels.opened[0].onFrame(sizeMessage(5000, 10)));
+    const desktop = screen.getByLabelText("Remote desktop") as HTMLCanvasElement;
+    act(() => {
+      desktop.dispatchEvent(new Event("webglcontextlost", { cancelable: true }));
+    });
+    expect(screen.getByText(/cannot draw a 5000×10 desktop/)).toBeTruthy();
+    act(() => {
+      desktop.dispatchEvent(new Event("webglcontextrestored"));
+    });
+    expect(screen.getByText(/cannot draw a 5000×10 desktop/)).toBeTruthy();
+    expect(screen.queryByText(/graphics card was reset/)).toBeNull();
   });
 });

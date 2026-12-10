@@ -142,6 +142,7 @@ import { SharedView } from "./features/share/SharedView";
 import { RdpView } from "./features/rdp/RdpView";
 import { isRemoteDesktop } from "./features/rdp/rdpTarget";
 import { disconnectRdp, rdpSessionId, signOutRdp, type RdpTabStatus } from "./features/rdp/rdpSession";
+import { rdpKeyboardCaptured, releaseRdpKeyboard, sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
 import { useNativeClient, useNativeLauncher } from "./features/rdp/useNativeLauncher";
 import { NATIVE_EXITED_EVENT, nativeExitNotice, nativeExitOf, type NativeExitNotice } from "./features/rdp/nativeExit";
 import { NativeExitToast } from "./features/rdp/NativeExitToast";
@@ -2535,6 +2536,28 @@ function AppContent() {
           },
         ]
       : []),
+    // A connected remote desktop's keyboard (R3b, R9): Ctrl+Alt+Del, which the local OS keeps, and
+    // giving the keyboard back while the pane has it.
+    ...(activeTab && isRemoteDesktop(activeTab.target) && rdpStatus.get(activeTab.key)?.state === "connected"
+      ? [
+          {
+            id: "rdpSendCtrlAltDel",
+            group: "actions" as const,
+            label: t("rdp.palette.sendCtrlAltDel"),
+            run: () => void sendRdpCtrlAltDel(rdpSessionId(activeTab.key)),
+          },
+        ]
+      : []),
+    ...(activeTab && isRemoteDesktop(activeTab.target) && rdpKeyboardCaptured(rdpSessionId(activeTab.key))
+      ? [
+          {
+            id: "rdpReleaseKeyboard",
+            group: "actions" as const,
+            label: t("rdp.palette.releaseKeyboard"),
+            run: () => void releaseRdpKeyboard(rdpSessionId(activeTab.key)),
+          },
+        ]
+      : []),
     { id: "playRecording", group: "actions" as const, label: t("terminal.player.open"), run: () => void playRecording() },
     { id: "saveTabSet", group: "actions" as const, label: t("app.tabSets.saveAs"), run: () => void saveTabSet() },
     { id: "tabSets", group: "actions" as const, label: t("app.tabSets.menu"), run: () => setModal({ kind: "tabSets" }) },
@@ -3062,6 +3085,7 @@ function AppContent() {
             rdpStatus={rdpStatus}
             onRdpSignOut={(key) => void signOutRdp(rdpSessionId(key)).catch(() => {})}
             onRdpDisconnect={(key) => void disconnectRdp(rdpSessionId(key)).catch(() => {})}
+            onRdpCtrlAltDel={(key) => sendRdpCtrlAltDel(rdpSessionId(key))}
             shared={sharedTabs}
             onShare={openShare}
           />

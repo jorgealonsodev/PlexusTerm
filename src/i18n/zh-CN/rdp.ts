@@ -18,6 +18,11 @@ export const rdp: Messages<typeof en> = {
     disconnected: "已断开连接。远程会话仍保持登录。",
     signOutRefused: "服务器没有结束会话，因此 PlexusTerm 已断开连接：远程会话可能仍保持登录。要结束它，请从远程桌面的“开始”菜单注销。",
     reconnect: "重新连接",
+    keyboard: "远程桌面键盘",
+    captured: "已捕获键盘 — 按 Ctrl+Alt+Home 释放",
+    capturedShort: "已捕获键盘",
+    preview: "预览",
+    previewDetail: "内嵌远程桌面目前是预览版：自动重新连接、状态显示和共享剪贴板将在后续提供。随时可以使用“在本机客户端中打开”。",
   },
   tab: {
     connecting: "正在连接…",
@@ -28,6 +33,7 @@ export const rdp: Messages<typeof en> = {
     signOut: "注销",
     disconnect: "断开连接",
     notConnected: "远程桌面未连接",
+    sendCtrlAltDel: "发送 Ctrl+Alt+Del",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -174,5 +180,7 @@ export const rdp: Messages<typeof en> = {
   },
   palette: {
     newConnection: "新建 RDP 连接",
+    sendCtrlAltDel: "发送 Ctrl+Alt+Del",
+    releaseKeyboard: "释放键盘",
   },
 };

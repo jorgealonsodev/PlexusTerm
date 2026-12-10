@@ -1,0 +1,332 @@
+// @vitest-environment jsdom
+/**
+ * Slice 9 (R8, R9, P5): a connected pane opens the session's video socket, captures the keyboard
+ * when focused (badge, then a lock), sends keys as scancodes and the pointer through the coalescing
+ * queue, gives the keyboard back on Ctrl+Alt+Home or a click outside, sends Ctrl+Alt+Del from the
+ * tab menu, and asks for the pane's size when the session fits its window.
+ */
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import type { RdpTarget } from "../sessions/types";
+import { RdpView } from "./RdpView";
+import { MOVE_FLUSH_MS } from "./inputQueue";
+import { sendRdpCtrlAltDel } from "./rdpControls";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+/** Every video socket the pane opened: its ticket, the painter's handler, what the pane sent. */
+const sockets = vi.hoisted(() => ({
+  opened: [] as { ticket: unknown; onFrame: (message: ArrayBuffer) => void; sent: ArrayBuffer[]; closed: boolean }[],
+}));
+vi.mock("./frameTransport", () => ({
+  openVideo: (ticket: unknown, handlers: { onFrame: (message: ArrayBuffer) => void }) => {
+    const socket = { ticket, onFrame: handlers.onFrame, sent: [] as ArrayBuffer[], closed: false };
+    sockets.opened.push(socket);
+    return {
+      send: (message: ArrayBuffer) => socket.sent.push(message),
+      close: () => {
+        socket.closed = true;
+      },
+    };
+  },
+}));
+
+const TICKET = { port: 41234, token: "ab".repeat(32) };
+
+const target: RdpTarget = {
+  type: "rdp",
+  host: "desk.example",
+  port: 3389,
+  adminSession: false,
+  resolution: "fit",
+  scale: 100,
+  mode: "embedded",
+  performance: "auto",
+  clipboard: true,
+  audio: false,
+  allowNonNla: true,
+};
+
+/** A WebGL context that accepts everything. */
+function fakeGl() {
+  return new Proxy({ canvas: { width: 0, height: 0 }, getParameter: () => 16384 } as Record<string, unknown>, {
+    get: (object, key: string) =>
+      key in object ? object[key] : key.toUpperCase() === key ? 1 : () => (key.startsWith("get") ? true : {}),
+  });
+}
+
+function sizeMessage(width: number, height: number): ArrayBuffer {
+  const buffer = new ArrayBuffer(17);
+  const view = new DataView(buffer);
+  view.setUint8(0, 1);
+  view.setUint16(13, width, true);
+  view.setUint16(15, height, true);
+  return buffer;
+}
+
+/** Every input event the pane sent, as `[kind, flags, a, b, c]`, across its batches. */
+function events(sent: ArrayBuffer[]): number[][] {
+  const out: number[][] = [];
+  for (const message of sent) {
+    const view = new DataView(message);
+    if (view.getUint8(0) !== 1) continue;
+    for (let i = 0; i < view.getUint16(1, true); i += 1) {
+      const at = 3 + i * 8;
+      out.push([
+        view.getUint8(at),
+        view.getUint8(at + 1),
+        view.getUint16(at + 2, true),
+        view.getUint16(at + 4, true),
+        view.getInt16(at + 6, true),
+      ]);
+    }
+  }
+  return out;
+}
+
+/** The resize requests the pane sent, as `[width, height, scale]`. */
+function resizes(sent: ArrayBuffer[]): number[][] {
+  return sent
+    .map((message) => new DataView(message))
+    .filter((view) => view.getUint8(0) === 2)
+    .map((view) => [view.getUint16(1, true), view.getUint16(3, true), view.getUint16(5, true)]);
+}
+
+/** The size `.rdp-pane` measures, in CSS pixels (jsdom lays nothing out). */
+let paneSize = { width: 800, height: 600 };
+/** The ResizeObservers the pane made. */
+let observers: { callback: () => void }[] = [];
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => fakeGl() as unknown as RenderingContext);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    // The canvas shows the 64×32 desktop at its own size; the pane is `paneSize`.
+    if (this instanceof HTMLCanvasElement) return new DOMRect(0, 0, 64, 32);
+    return new DOMRect(0, 0, paneSize.width, paneSize.height);
+  });
+  vi.stubGlobal("requestAnimationFrame", (paint: () => void) => setTimeout(paint, 0));
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      readonly entry: { callback: () => void };
+      constructor(callback: () => void) {
+        this.entry = { callback };
+        observers.push(this.entry);
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("devicePixelRatio", 1.5);
+  paneSize = { width: 800, height: 600 };
+  vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+    cmd === "rdp_connect" ? { id: "rdp:pane-1", video: TICKET } : null,
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  sockets.opened.length = 0;
+  observers = [];
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.mocked(invoke).mockReset();
+});
+
+const settle = () => act(() => vi.advanceTimersByTimeAsync(20));
+
+/** Renders a connected pane showing a 64×32 desktop; returns its socket and keyboard. */
+async function connected(view: Partial<RdpTarget> = {}) {
+  render(<RdpView target={{ ...target, ...view }} active tabKey="pane-1" />);
+  await settle();
+  const socket = sockets.opened[0];
+  act(() => socket.onFrame(sizeMessage(64, 32)));
+  await settle();
+  const keyboard = screen.getByLabelText("Remote desktop keyboard") as HTMLTextAreaElement;
+  return { socket, keyboard, desktop: screen.getByLabelText("Remote desktop") as HTMLCanvasElement };
+}
+
+const BADGE = "Keyboard captured — Ctrl+Alt+Home releases";
+
+describe("the remote desktop's input (slice 9)", () => {
+  it("opens the session's video socket with the ticket rdp_connect returned", async () => {
+    await connected();
+    expect(sockets.opened).toHaveLength(1);
+    expect(sockets.opened[0].ticket).toEqual(TICKET);
+  });
+
+  it("captures the keyboard on focus: a badge for 3 s, then a lock; keys go as scancodes", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    expect(screen.getByText(BADGE)).toBeTruthy();
+    await act(() => vi.advanceTimersByTimeAsync(3000));
+    expect(screen.queryByText(BADGE)).toBeNull();
+    expect(screen.getByLabelText("Keyboard captured")).toBeTruthy();
+
+    fireEvent.keyDown(keyboard, { code: "KeyA", key: "a" });
+    fireEvent.keyUp(keyboard, { code: "KeyA", key: "a" });
+    fireEvent.keyDown(keyboard, { code: "AltRight", key: "AltGraph" });
+    expect(events(socket.sent)).toEqual([
+      // The lock keys' states, with the first key.
+      [6, 0, 0, 0, 0],
+      [1, 0, 0x1e, 0, 0],
+      [1, 1, 0x1e, 0, 0],
+      [1, 2, 0x38, 0, 0],
+    ]);
+  });
+
+  it("sends Ctrl+Shift+P to the remote while captured, and opens the palette after the release chord", async () => {
+    const palette = vi.fn();
+    const shortcuts = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.shiftKey && event.code === "KeyP") palette();
+    };
+    window.addEventListener("keydown", shortcuts);
+    try {
+      const { socket, keyboard } = await connected();
+      act(() => keyboard.focus());
+      const pressed = fireEvent.keyDown(keyboard, { code: "KeyP", key: "P", ctrlKey: true, shiftKey: true });
+      expect(pressed).toBe(false);
+      expect(palette).not.toHaveBeenCalled();
+      expect(events(socket.sent)).toContainEqual([1, 0, 0x19, 0, 0]);
+
+      fireEvent.keyDown(keyboard, { code: "Home", key: "Home", ctrlKey: true, altKey: true });
+      expect(document.activeElement).not.toBe(keyboard);
+      expect(screen.queryByText(BADGE)).toBeNull();
+      expect(screen.queryByLabelText("Keyboard captured")).toBeNull();
+      // The key still held is released on the remote, so it does not stick.
+      expect(events(socket.sent)).toContainEqual([1, 1, 0x19, 0, 0]);
+      expect(events(socket.sent)).not.toContainEqual([1, 0, 0x47, 0, 0]);
+
+      fireEvent.keyDown(document.body, { code: "KeyP", key: "P", ctrlKey: true, shiftKey: true });
+      expect(palette).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener("keydown", shortcuts);
+    }
+  });
+
+  it("gives the keyboard back when the pane loses focus, releasing held keys", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.keyDown(keyboard, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+    act(() => keyboard.blur());
+    expect(screen.queryByLabelText("Keyboard captured")).toBeNull();
+    expect(events(socket.sent).slice(-1)[0]).toEqual([1, 1, 0x2a, 0, 0]);
+    // Keys typed elsewhere are not sent.
+    const count = socket.sent.length;
+    fireEvent.keyDown(keyboard, { code: "KeyA", key: "a" });
+    expect(socket.sent).toHaveLength(count);
+  });
+
+  it("never captures Ctrl+Alt+Del: the tab menu sends it instead", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    const pressed = fireEvent.keyDown(keyboard, { code: "Delete", key: "Delete", ctrlKey: true, altKey: true });
+    expect(pressed).toBe(true);
+    expect(events(socket.sent)).toEqual([]);
+
+    expect(sendRdpCtrlAltDel("rdp:pane-1")).toBe(true);
+    expect(events(socket.sent)).toEqual([
+      [1, 0, 0x1d, 0, 0],
+      [1, 0, 0x38, 0, 0],
+      [1, 2, 0x53, 0, 0],
+      [1, 3, 0x53, 0, 0],
+      [1, 1, 0x38, 0, 0],
+      [1, 1, 0x1d, 0, 0],
+    ]);
+  });
+
+  it("types IME text as Unicode when the composition ends", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.keyDown(keyboard, { code: "KeyN", key: "Process", keyCode: 229 });
+    fireEvent.compositionEnd(keyboard, { data: "日" });
+    expect(events(socket.sent)).toEqual([
+      [2, 0, 0x65e5, 0, 0],
+      [2, 1, 0x65e5, 0, 0],
+    ]);
+  });
+
+  it("types text that arrives without a key (an emoji picker) as Unicode", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.input(keyboard, { target: { value: "é" } });
+    expect(events(socket.sent)).toEqual([
+      [2, 0, 0xe9, 0, 0],
+      [2, 1, 0xe9, 0, 0],
+    ]);
+    expect(keyboard.value).toBe("");
+  });
+
+  it("coalesces pointer moves and sends a click where the pointer is", async () => {
+    const { socket, desktop } = await connected();
+    fireEvent.pointerDown(desktop, { clientX: 1, clientY: 2, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(desktop, { clientX: 3, clientY: 4, pointerId: 1 });
+    fireEvent.pointerMove(desktop, { clientX: 5, clientY: 6, pointerId: 1 });
+    fireEvent.pointerMove(desktop, { clientX: 7, clientY: 8, pointerId: 1 });
+    expect(events(socket.sent)).toEqual([[4, 0, 1, 2, 0]]);
+    await act(() => vi.advanceTimersByTimeAsync(MOVE_FLUSH_MS));
+    expect(events(socket.sent)).toEqual([
+      [4, 0, 1, 2, 0],
+      [3, 0, 7, 8, 0],
+    ]);
+    fireEvent.pointerUp(desktop, { clientX: 9, clientY: 10, button: 0, pointerId: 1 });
+    expect(events(socket.sent).slice(-1)[0]).toEqual([4, 1, 9, 10, 0]);
+    // The click captured the keyboard.
+    expect(screen.getByText(BADGE)).toBeTruthy();
+  });
+
+  it("sends the wheel and the horizontal wheel in notches", async () => {
+    const { socket, desktop, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.wheel(desktop, { clientX: 2, clientY: 3, deltaY: 100, deltaMode: 0 });
+    fireEvent.wheel(desktop, { clientX: 2, clientY: 3, deltaX: 3, deltaMode: 1 });
+    expect(events(socket.sent).filter(([kind]) => kind === 5)).toEqual([
+      [5, 0, 2, 3, -120],
+      [5, 1, 2, 3, 120],
+    ]);
+  });
+
+  it("asks for the pane's size in device pixels when the session fits its window (R8)", async () => {
+    const { socket } = await connected();
+    const connect = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "rdp_connect");
+    expect((connect?.[1] as { request: Record<string, unknown> }).request.fit).toEqual({
+      width: 1200,
+      height: 900,
+      scale: 150,
+    });
+    paneSize = { width: 1000, height: 700 };
+    act(() => observers.forEach((observer) => observer.callback()));
+    await act(() => vi.advanceTimersByTimeAsync(250));
+    expect(resizes(socket.sent)).toEqual([]);
+    await act(() => vi.advanceTimersByTimeAsync(100));
+    expect(resizes(socket.sent)).toEqual([[1500, 1050, 150]]);
+    // The same size again sends nothing.
+    act(() => observers.forEach((observer) => observer.callback()));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(resizes(socket.sent)).toHaveLength(1);
+  });
+
+  it("keeps a fixed resolution: no pane size, no resize", async () => {
+    const { socket } = await connected({ resolution: { width: 1024, height: 768 } });
+    const connect = vi.mocked(invoke).mock.calls.find(([cmd]) => cmd === "rdp_connect");
+    expect((connect?.[1] as { request: Record<string, unknown> }).request.fit).toBeUndefined();
+    paneSize = { width: 1000, height: 700 };
+    act(() => observers.forEach((observer) => observer.callback()));
+    await act(() => vi.advanceTimersByTimeAsync(400));
+    expect(resizes(socket.sent)).toEqual([]);
+  });
+
+  it("closes the socket when the tab closes", async () => {
+    const { socket } = await connected();
+    cleanup();
+    expect(socket.closed).toBe(true);
+  });
+
+  it("marks the embedded remote desktop as a preview", async () => {
+    render(<RdpView target={target} active={false} tabKey="pane-1" />);
+    expect(screen.getByText("Preview")).toBeTruthy();
+  });
+});

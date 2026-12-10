@@ -18,6 +18,11 @@ export const rdp: Messages<typeof en> = {
     disconnected: "切断しました。リモート セッションはサインインしたままです。",
     signOutRefused: "サーバーがセッションを終了しなかったため、PlexusTerm は切断しました。リモート セッションはサインインしたままの可能性があります。終了するには、リモート デスクトップのスタート メニューからサインアウトしてください。",
     reconnect: "再接続",
+    keyboard: "リモート デスクトップのキーボード",
+    captured: "キーボードをキャプチャ中 — Ctrl+Alt+Home で解除",
+    capturedShort: "キーボードをキャプチャ中",
+    preview: "プレビュー",
+    previewDetail: "埋め込みリモート デスクトップはプレビュー版です。自動再接続、状態表示、共有クリップボードは今後対応予定です。ネイティブ クライアントで開く機能はいつでも使えます。",
   },
   tab: {
     connecting: "接続中…",
@@ -28,6 +33,7 @@ export const rdp: Messages<typeof en> = {
     signOut: "サインアウト",
     disconnect: "切断",
     notConnected: "リモート デスクトップは接続されていません",
+    sendCtrlAltDel: "Ctrl+Alt+Del を送信",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -174,5 +180,7 @@ export const rdp: Messages<typeof en> = {
   },
   palette: {
     newConnection: "新しい RDP 接続",
+    sendCtrlAltDel: "Ctrl+Alt+Del を送信",
+    releaseKeyboard: "キーボードを解放",
   },
 };

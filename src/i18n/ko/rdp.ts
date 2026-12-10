@@ -18,6 +18,11 @@ export const rdp: Messages<typeof en> = {
     disconnected: "연결을 끊었습니다. 원격 세션은 로그인된 상태로 남아 있습니다.",
     signOutRefused: "서버가 세션을 종료하지 않아 PlexusTerm이 연결을 끊었습니다. 원격 세션은 아직 로그인된 상태일 수 있습니다. 종료하려면 원격 데스크톱의 시작 메뉴에서 로그아웃하세요.",
     reconnect: "다시 연결",
+    keyboard: "원격 데스크톱 키보드",
+    captured: "키보드 캡처됨 — Ctrl+Alt+Home으로 해제",
+    capturedShort: "키보드 캡처됨",
+    preview: "미리 보기",
+    previewDetail: "내장 원격 데스크톱은 미리 보기입니다. 자동 재연결, 상태 표시, 공유 클립보드는 추후 제공됩니다. 기본 클라이언트에서 열기는 언제든 사용할 수 있습니다.",
   },
   tab: {
     connecting: "연결 중…",
@@ -28,6 +33,7 @@ export const rdp: Messages<typeof en> = {
     signOut: "로그아웃",
     disconnect: "연결 끊기",
     notConnected: "원격 데스크톱이 연결되어 있지 않습니다",
+    sendCtrlAltDel: "Ctrl+Alt+Del 보내기",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -174,5 +180,7 @@ export const rdp: Messages<typeof en> = {
   },
   palette: {
     newConnection: "새 RDP 연결",
+    sendCtrlAltDel: "Ctrl+Alt+Del 보내기",
+    releaseKeyboard: "키보드 해제",
   },
 };

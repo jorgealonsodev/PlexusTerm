@@ -18,6 +18,11 @@ export const rdp: Messages<typeof en> = {
     disconnected: "قُطع الاتصال. لا تزال الجلسة البعيدة مسجَّلة الدخول.",
     signOutRefused: "لم يُنهِ الخادم الجلسة، فقطع PlexusTerm الاتصال: قد تظل الجلسة البعيدة مسجَّلة الدخول. لإنهائها، سجِّل الخروج من قائمة «ابدأ» في سطح المكتب البعيد.",
     reconnect: "إعادة الاتصال",
+    keyboard: "لوحة مفاتيح سطح المكتب البعيد",
+    captured: "لوحة المفاتيح ملتقَطة — Ctrl+Alt+Home يحررها",
+    capturedShort: "لوحة المفاتيح ملتقَطة",
+    preview: "معاينة",
+    previewDetail: "سطح المكتب البعيد المضمّن نسخة معاينة: إعادة الاتصال التلقائي وعرض الحالة والحافظة المشتركة ستأتي لاحقًا. الفتح في العميل الأصلي متاح دائمًا.",
   },
   tab: {
     connecting: "جارٍ الاتصال…",
@@ -28,6 +33,7 @@ export const rdp: Messages<typeof en> = {
     signOut: "تسجيل الخروج",
     disconnect: "قطع الاتصال",
     notConnected: "سطح المكتب البعيد غير متصل",
+    sendCtrlAltDel: "إرسال Ctrl+Alt+Del",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -174,5 +180,7 @@ export const rdp: Messages<typeof en> = {
   },
   palette: {
     newConnection: "اتصال RDP جديد",
+    sendCtrlAltDel: "إرسال Ctrl+Alt+Del",
+    releaseKeyboard: "تحرير لوحة المفاتيح",
   },
 };

@@ -18,6 +18,11 @@ export const rdp: Messages<typeof en> = {
     disconnected: "Déconnecté. La session distante reste ouverte.",
     signOutRefused: "Le serveur n’a pas mis fin à la session, PlexusTerm s’est donc déconnecté : la session distante est peut-être toujours ouverte. Pour la fermer, fermez la session depuis le menu Démarrer du bureau distant.",
     reconnect: "Reconnecter",
+    keyboard: "Clavier du bureau distant",
+    captured: "Clavier capturé — Ctrl+Alt+Origine le libère",
+    capturedShort: "Clavier capturé",
+    preview: "Aperçu",
+    previewDetail: "Le bureau distant intégré est un aperçu : la reconnexion automatique, l’affichage d’état et le presse-papiers partagé arrivent plus tard. Ouvrir dans le client natif reste toujours disponible.",
   },
   tab: {
     connecting: "Connexion…",
@@ -28,6 +33,7 @@ export const rdp: Messages<typeof en> = {
     signOut: "Fermer la session",
     disconnect: "Déconnecter",
     notConnected: "Le bureau distant n’est pas connecté",
+    sendCtrlAltDel: "Envoyer Ctrl+Alt+Suppr",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -175,5 +181,7 @@ export const rdp: Messages<typeof en> = {
   },
   palette: {
     newConnection: "Nouvelle connexion RDP",
+    sendCtrlAltDel: "Envoyer Ctrl+Alt+Suppr",
+    releaseKeyboard: "Libérer le clavier",
   },
 };

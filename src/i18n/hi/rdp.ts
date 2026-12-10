@@ -18,6 +18,11 @@ export const rdp: Messages<typeof en> = {
     disconnected: "डिस्कनेक्ट हो गया। रिमोट सत्र अब भी साइन इन है।",
     signOutRefused: "सर्वर ने सत्र समाप्त नहीं किया, इसलिए PlexusTerm ने डिस्कनेक्ट कर दिया: रिमोट सत्र अब भी साइन इन हो सकता है। इसे समाप्त करने के लिए, रिमोट डेस्कटॉप के Start मेनू से साइन आउट करें।",
     reconnect: "फिर कनेक्ट करें",
+    keyboard: "रिमोट डेस्कटॉप कीबोर्ड",
+    captured: "कीबोर्ड कैप्चर किया गया — Ctrl+Alt+Home से छोड़ें",
+    capturedShort: "कीबोर्ड कैप्चर किया गया",
+    preview: "पूर्वावलोकन",
+    previewDetail: "एम्बेडेड रिमोट डेस्कटॉप एक पूर्वावलोकन है: स्वचालित पुनः कनेक्शन, स्थिति प्रदर्शन और साझा क्लिपबोर्ड बाद में आएंगे। नेटिव क्लाइंट में खोलें हमेशा उपलब्ध है।",
   },
   tab: {
     connecting: "कनेक्ट हो रहा है…",
@@ -28,6 +33,7 @@ export const rdp: Messages<typeof en> = {
     signOut: "साइन आउट",
     disconnect: "डिस्कनेक्ट",
     notConnected: "रिमोट डेस्कटॉप कनेक्टेड नहीं है",
+    sendCtrlAltDel: "Ctrl+Alt+Del भेजें",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -174,5 +180,7 @@ export const rdp: Messages<typeof en> = {
   },
   palette: {
     newConnection: "नया RDP कनेक्शन",
+    sendCtrlAltDel: "Ctrl+Alt+Del भेजें",
+    releaseKeyboard: "कीबोर्ड छोड़ें",
   },
 };
