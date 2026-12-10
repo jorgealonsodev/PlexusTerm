@@ -1,13 +1,29 @@
 import { useEffect, useRef, useState } from "react";
 import type { CompositionEvent, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
 import { CircleAlert, CircleCheck, Loader2, Lock, Monitor } from "lucide-react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useT } from "../../i18n/i18n";
 import { rdpAddress, type RdpTarget } from "../sessions/types";
 import { PasswordPrompt } from "../sessions/PasswordPrompt";
 import { storageFor } from "../sessions/passwordFlow";
 import { secretExists } from "../sessions/secrets";
 import { listenHere } from "../windows/currentWindow";
+import type { PathDrag } from "../drop/pathDrag";
 import { RdpTrustPrompt } from "./RdpTrustPrompt";
+import {
+  cancelFileTransfer,
+  copyFilesToRemote,
+  filesErrorText,
+  FILES_POLL_MS,
+  formatBytes,
+  pasteDroppedFiles,
+  RDP_DROP_EVENT,
+  sameFilesState,
+  rdpFilesState,
+  transferActive,
+  transferFailureText,
+  type RdpFilesState,
+} from "./rdpFiles";
 import { openVideo, type VideoLink } from "./frameTransport";
 import { ackMessage, focusMessage, visibilityMessage } from "./sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "./inputQueue";
@@ -88,6 +104,8 @@ function sameNotice(a: DrawNotice | null, b: DrawNotice | null): boolean {
 
 /** How long the "Keyboard captured" badge shows before it becomes a lock icon (R9). */
 export const CAPTURE_BADGE_MS = 3000;
+/** How long a drop's refusal or failure stays on the pane (R10b). */
+const FILES_NOTICE_MS = 6000;
 /** How long the pane's size must hold before the remote desktop is resized to it (R8). */
 export const RESIZE_DEBOUNCE_MS = 300;
 /** Messages held for a Path A renderer that is not made yet; more are dropped (§9's bounds). */
@@ -134,6 +152,11 @@ interface RdpViewProps {
   onOpenNative?: () => void;
   /** The connection's state changed: the tab's icon and menu follow it (R14a). */
   onStateChange?: (status: RdpTabStatus) => void;
+  /**
+   * Whether the remote's clipboard now holds files (R10c): the tab menu and the palette offer
+   * **Save copied files…** while it does.
+   */
+  onFilesChange?: (state: RdpFilesState) => void;
 }
 
 /**
@@ -160,7 +183,16 @@ interface RdpViewProps {
  * Reconnect waits until the backend has closed the old session. A specific end the backend reports
  * afterwards (signed out, failed…) replaces "the connection closed".
  */
-export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onOpenNative, onStateChange }: RdpViewProps) {
+export function RdpView({
+  target,
+  active,
+  tabKey,
+  sessionId,
+  onOpenSettings,
+  onOpenNative,
+  onStateChange,
+  onFilesChange,
+}: RdpViewProps) {
   const t = useT();
   const id = rdpSessionId(tabKey);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
@@ -243,6 +275,16 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
    */
   const closingNow = useRef(0);
   const [closing, setClosing] = useState(false);
+  /** R10a–R10c: what the remote's clipboard offers, and how the transfer is going. */
+  const [files, setFiles] = useState<RdpFilesState | null>(null);
+  /** Files the OS is dragging over the pane, when it is over it (the overlay's count). */
+  const [dragging, setDragging] = useState<number | null>(null);
+  /** A one-off message of a drop or a save (refused, failed), cleared after a few seconds. */
+  const [filesNotice, setFilesNotice] = useState<string | null>(null);
+  /** Where an in-app drag (the explorer's rows) was released over the desktop, in desktop pixels. */
+  const dropPoint = useRef<{ x: number; y: number } | null>(null);
+  /** Whether the session shares its clipboard: without it a drop is refused (R10b). */
+  const clipboardOff = target.clipboard === false;
   const fits = target.resolution === "fit";
 
   const showDrawing = (value: boolean) => {
@@ -258,11 +300,13 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
 
   /**
    * R10: tells the session whether the pane has the keyboard, which is when the local clipboard is
-   * shared with the remote desktop. A pane that is not the active tab's, or is scrolled out of
-   * view, has nothing to share.
+   * shared with the remote desktop. A pane that is not the active tab's, is scrolled out of view, or
+   * belongs to a hidden page (the window is in the background) has nothing to share (L70
+   * R3-focus-ignores-hidden-page).
    */
   const reportFocus = () => {
-    const focused = capturedNow.current && active && intersecting.current;
+    const pageHidden = typeof document !== "undefined" && document.hidden === true;
+    const focused = capturedNow.current && active && intersecting.current && !pageHidden;
     if (focusNow.current === focused) return;
     focusNow.current = focused;
     video.current?.send(focusMessage(focused));
@@ -340,6 +384,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     mounted.current = true;
     return () => {
       mounted.current = false;
+      // A closed tab's remote clipboard cannot offer files any more (R10c's menu item goes away).
+      onFilesChange?.({ remoteFiles: false, transfer: null });
       closeVideo();
       // Closing the tab disconnects without asking; the remote session stays logged on (R14a).
       void closeRdp(id);
@@ -553,6 +599,160 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     const size = pathAOn.current ? pathA.current?.size : painter.current?.size;
     if (!element || !size) return null;
     return toDesktop(event.clientX, event.clientY, element.getBoundingClientRect(), size);
+  };
+
+  /**
+   * R10a/R10b: offers `paths` to the remote's clipboard and, once it has accepted the file list,
+   * pastes them there: the pointer moves to the drop point and clicks, then Ctrl+V (R10b). A refused
+   * or unanswered list means nothing is clicked or pasted, and the pane says why.
+   */
+  const copyAndPaste = async (paths: string[], point: { x: number; y: number } | null) => {
+    if (clipboardOff) {
+      setFilesNotice(t("rdp.files.clipboardOff"));
+      return;
+    }
+    if (paths.length === 0) return;
+    setFilesNotice(null);
+    try {
+      const copied = await copyFilesToRemote(id, paths);
+      if (!mounted.current) return;
+      const input = queue.current;
+      if (!copied.acknowledged || !input) {
+        setFilesNotice(t("rdp.files.pasteFailed"));
+        return;
+      }
+      pasteDroppedFiles(input, point);
+    } catch (err) {
+      if (!mounted.current) return;
+      setFilesNotice(t("rdp.files.copyFailed", { reason: filesErrorText(err) }));
+    }
+  };
+  /** What the pane's drop listeners call, always the handler of the latest render. */
+  const dropNow = useRef(copyAndPaste);
+  dropNow.current = copyAndPaste;
+
+  // R10c: the remote's clipboard is polled while connected, so the tab menu and the palette offer
+  // Save copied files… exactly while it holds files, and the progress toast follows a transfer.
+  useEffect(() => {
+    if (phase.kind !== "connected") {
+      setFiles(null);
+      return;
+    }
+    let stopped = false;
+    const poll = () => {
+      rdpFilesState(id)
+        .then((next) => {
+          if (!stopped && mounted.current) setFiles((current) => (sameFilesState(current, next) ? current : next));
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, FILES_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [phase.kind, id]);
+
+  // The tab menu and the palette read it from the tab: only a remote clipboard that offers files
+  // makes Save copied files… available, and nothing is ever downloaded without that click (R10c).
+  const filesAvailable = files?.remoteFiles === true;
+  useEffect(() => {
+    onFilesChange?.({ remoteFiles: filesAvailable, transfer: files?.transfer ?? null });
+    // Reported when the availability changes, not when the parent passes a new callback.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filesAvailable]);
+
+  // A drop's refusal or failure is shown for a few seconds, then the pane is quiet again.
+  useEffect(() => {
+    if (!filesNotice) return;
+    const timer = setTimeout(() => setFilesNotice(null), FILES_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [filesNotice]);
+
+  // R10b: files dragged from the OS file manager onto the pane. The overlay counts them while they
+  // are over it, and the drop offers them to the remote and pastes them where they landed.
+  useEffect(() => {
+    if (phase.kind !== "connected") return;
+    let stop: (() => void) | undefined;
+    let disposed = false;
+    /** Whether a physical point (the OS reports device pixels) is over this pane's picture. */
+    const inside = ({ x, y }: { x: number; y: number }) => {
+      const rect = pane.current?.getBoundingClientRect();
+      if (!rect) return false;
+      const [cx, cy] = [x / (globalThis.devicePixelRatio || 1), y / (globalThis.devicePixelRatio || 1)];
+      return cx >= rect.left && cx <= rect.right && cy >= rect.top && cy <= rect.bottom;
+    };
+    const at = ({ x, y }: { x: number; y: number }) => {
+      const ratio = globalThis.devicePixelRatio || 1;
+      return pointAt({ clientX: x / ratio, clientY: y / ratio });
+    };
+    try {
+      getCurrentWebview()
+        .onDragDropEvent(({ payload }) => {
+          if (payload.type === "enter") {
+            setDragging(inside(payload.position) ? payload.paths.length : null);
+            return;
+          }
+          if (payload.type === "over") {
+            // The `over` event names no paths: the count of the `enter` is kept while inside.
+            setDragging((count) => (inside(payload.position) ? count : null));
+            return;
+          }
+          setDragging(null);
+          if (payload.type !== "drop" || !inside(payload.position)) return;
+          void dropNow.current(payload.paths, at(payload.position));
+        })
+        .then((unlisten) => (disposed ? unlisten() : (stop = unlisten)))
+        .catch(() => {});
+    } catch {
+      // Not running inside Tauri (e.g. tests): no desktop drops.
+    }
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase.kind]);
+
+  // R10b: files dragged from the PlexusTerm explorer are delivered by the app's own drag, which
+  // dispatches its drop on the pane (`pathDrag.ts`); the release point was recorded just before.
+  useEffect(() => {
+    const element = pane.current;
+    if (!element) return;
+    const onDrop = (event: Event) => {
+      const drag = (event as CustomEvent<PathDrag>).detail;
+      if (!drag || !Array.isArray(drag.paths)) return;
+      if (drag.origin?.kind !== "local") {
+        // An SFTP session's paths are not this computer's (PRD §4, R10b).
+        setFilesNotice(t("rdp.files.onlyLocal"));
+        return;
+      }
+      void dropNow.current(
+        drag.paths.map((path) => path.path),
+        dropPoint.current,
+      );
+    };
+    element.addEventListener(RDP_DROP_EVENT, onDrop);
+    return () => element.removeEventListener(RDP_DROP_EVENT, onDrop);
+  }, [t]);
+
+  /** An in-app drag is over the pane: the overlay shows, without a count it does not know. */
+  const onPanePointerMove = () => {
+    if (globalThis.document?.body?.classList?.contains("is-dragging-path")) {
+      setDragging((count) => count ?? 0);
+    }
+  };
+
+  /**
+   * The release of an in-app drag is recorded before the app dispatches it, so the click of R10b
+   * lands where the user dropped the files (outside the picture: no click, only Ctrl+V).
+   */
+  const onPanePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (globalThis.document?.body?.classList?.contains("is-dragging-path")) {
+      dropPoint.current = pointAt(event);
+    }
+    setDragging(null);
   };
 
   const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
@@ -983,6 +1183,21 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
 
   /** The desktop replaces the pane's text once the session paints. */
   const showDesktop = phase.kind === "connected" && drawing;
+  /** R10a–R10c: the transfer the toast shows, while it has something to say. */
+  const transfer = files?.transfer ?? null;
+  const showTransfer = transfer !== null && (transferActive(transfer) || transfer.cancelled || transfer.failed !== null);
+  const transferText = !transfer
+    ? ""
+    : transfer.failed
+      ? t("rdp.files.failed", { reason: transferFailureText(transfer.failed) })
+      : transfer.cancelled
+        ? t("rdp.files.cancelled")
+        : t(transfer.direction === "download" ? "rdp.files.download" : "rdp.files.offer", {
+            done: transfer.filesDone,
+            files: transfer.files,
+            sent: formatBytes(transfer.bytesDone),
+            total: formatBytes(transfer.bytes),
+          });
 
   return (
     <div
@@ -992,6 +1207,9 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       role="status"
       aria-live="polite"
       data-rdp-state={state}
+      data-rdp-drop={phase.kind === "connected" ? tabKey : undefined}
+      onPointerMove={onPanePointerMove}
+      onPointerUp={onPanePointerUp}
       aria-label={t("rdp.view.label", { address })}
     >
       <canvas
@@ -1170,6 +1388,38 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
           }
           onCancel={cancel}
         />
+      )}
+      {/* R10b: the overlay that counts what a drop would copy, or says why it cannot. */}
+      {dragging !== null && phase.kind === "connected" && (
+        <p className="rdp-pane__drop" role="status">
+          {clipboardOff
+            ? t("rdp.files.clipboardOff")
+            : dragging > 0
+              ? t("rdp.files.dropCount", { count: dragging })
+              : t("rdp.files.drop")}
+        </p>
+      )}
+      {/* R10a–R10c: the transfer's progress and its Cancel. */}
+      {showTransfer && transfer && (
+        <div className="rdp-files" role="status">
+          <span>{transferText}</span>
+          {!transfer.cancelled && !transfer.failed && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                void cancelFileTransfer(id).catch(() => false);
+              }}
+            >
+              {t("rdp.files.cancel")}
+            </button>
+          )}
+        </div>
+      )}
+      {filesNotice && (
+        <p className="form-error rdp-pane__notice" role="status">
+          {filesNotice}
+        </p>
       )}
     </div>
   );

@@ -121,7 +121,7 @@ export const rdp = {
     adminSession: "Connect to the admin (console) session",
     clipboard: "Share the clipboard",
     clipboardDetail:
-      "Text and images copied on either computer can be pasted on the other one while the remote desktop has the keyboard. Files are not copied yet. Turning this off does not offer the clipboard to the remote computer at all.",
+      "Text, images and files copied on either computer can be pasted on the other one while the remote desktop has the keyboard. Turning this off does not offer the clipboard to the remote computer at all.",
     allowNonNla: "Allow logins without Network Level Authentication",
     nonNlaWarning: "Without NLA, the server gets your password before it has proven it knows it: with a user name, PlexusTerm sends it automatically over TLS; without one, you type it on the remote login screen. Turn this on only for servers you trust.",
     gateway: "RD Gateway (native client only)",
@@ -197,6 +197,36 @@ export const rdp = {
   /** The sessions .ini import (shown in its preview). */
   import: {
     skippedInvalid: "RDP sessions with an invalid address, port or user name",
+  },
+  /** Files on the shared clipboard (R10a–R10c, PRD slice 13b). */
+  files: {
+    offer: "Copying to the remote desktop: {done} of {files} files, {sent} of {total}",
+    download: "Saving from the remote desktop: {done} of {files} files, {sent} of {total}",
+    cancel: "Cancel",
+    cancelled: "The transfer was cancelled.",
+    failed: "The transfer could not finish: {reason}",
+    drop: "Drop to copy to the remote desktop",
+    dropCount: "Drop to copy {count} files to the remote desktop",
+    clipboardOff: "Clipboard sharing is off for this connection",
+    onlyLocal: "Only local files can be dropped on a remote desktop",
+    copyFailed: "The files could not be offered to the remote desktop: {reason}",
+    pasteFailed: "The remote desktop did not take the files, so nothing was pasted. Paste them with Ctrl+V in the window that should receive them.",
+    save: "Save copied files…",
+    chooseFolder: "Choose the folder for the copied files",
+    saved: "The remote files were saved.",
+    saveFailed: "The remote files could not be saved: {reason}",
+    error: {
+      notConnected: "The remote desktop is not connected.",
+      busy: "A file transfer is already running.",
+      notLocal: "Only local files can be copied to a remote desktop.",
+      missing: "The file or folder is not there any more.",
+      unreadable: "The file or folder cannot be read.",
+      tooMany: "There are too many files in one transfer.",
+      tooLarge: "The files are larger than one transfer allows.",
+      name: "A file name from the remote computer is not safe to save.",
+      refused: "The remote computer refused the transfer.",
+      generic: "The file transfer failed.",
+    },
   },
   palette: {
     newConnection: "New RDP connection",

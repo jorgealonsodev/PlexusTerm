@@ -79,6 +79,13 @@ interface TabBarProps {
    * Disconnect are offered only while connected. A tab missing here is not connected.
    */
   rdpStatus?: ReadonlyMap<string, RdpTabStatus>;
+  /**
+   * Whether each RDP tab's remote clipboard holds files (R10c): only then does its menu offer
+   * **Save copied files…**, so nothing is downloaded without that click.
+   */
+  rdpFiles?: ReadonlyMap<string, boolean>;
+  /** Saves what an RDP tab's remote clipboard holds (R10c), into a folder the app asks for. */
+  onRdpSaveFiles?: (key: string) => void;
   /** The tab menu's Sign out of a connected RDP tab (R14a); without it the menu has no such item. */
   onRdpSignOut?: (key: string) => void;
   /** The tab menu's Disconnect of a connected RDP tab (R14a): the remote session stays signed in. */
@@ -472,6 +479,13 @@ export function TabBar(props: TabBarProps) {
             label: t("rdp.native.open"),
             onSelect: () => props.onOpenNative!(key),
             ...(props.nativeClientMissing ? { disabled: true, title: t("rdp.native.error.noClient") } : {}),
+          },
+        props.onRdpSaveFiles &&
+          desktop &&
+          props.rdpFiles?.get(key) === true && {
+            label: t("rdp.files.save"),
+            onSelect: () => props.onRdpSaveFiles!(key),
+            ...notConnected,
           },
         props.onRdpSignOut &&
           desktop && { label: t("rdp.tab.signOut"), onSelect: () => props.onRdpSignOut!(key), ...notConnected },

@@ -133,6 +133,40 @@ function renderBar(nativeClientMissing: boolean) {
   return onOpenNative;
 }
 
+describe("Save copied files… in the tab menu of an RDP tab (R10c)", () => {
+  const SAVE = "Save copied files…";
+
+  function renderSaveMenu(files: ReadonlyMap<string, boolean>) {
+    const onRdpSaveFiles = vi.fn();
+    render(
+      <TabBar
+        tabs={[rdpTab, localTab]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        rdpStatus={new Map([["t1", { state: "connected" as const }]])}
+        rdpFiles={files}
+        onRdpSaveFiles={onRdpSaveFiles}
+      />,
+    );
+    return onRdpSaveFiles;
+  }
+
+  it("saves the remote's copied files when its clipboard holds them", () => {
+    const onRdpSaveFiles = renderSaveMenu(new Map([["t1", true]]));
+    fireEvent.contextMenu(screen.getByTitle("rdp CORP\\admin@10.0.0.7"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: SAVE }));
+    expect(onRdpSaveFiles).toHaveBeenCalledWith("t1");
+  });
+
+  it("is not offered while the remote's clipboard holds no files", () => {
+    renderSaveMenu(new Map([["t1", false]]));
+    fireEvent.contextMenu(screen.getByTitle("rdp CORP\\admin@10.0.0.7"), { clientX: 5, clientY: 5 });
+    expect(screen.queryByRole("menuitem", { name: SAVE })).toBeNull();
+  });
+});
+
 describe("Open in native client in the tab menu of an RDP tab (R15)", () => {
   it("opens the tab's desktop in the native client", () => {
     const onOpenNative = renderBar(false);

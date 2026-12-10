@@ -119,6 +119,27 @@ describe("Open in native client in the palette (R3b, R15, R16)", () => {
     expect(screen.getByRole("combobox")).toBeTruthy();
   });
 
+  it("offers Save copied files… only while the remote clipboard holds files (R10c)", async () => {
+    // The pane polls its session; this one says the remote's clipboard holds files.
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "rdp_files_state") return { remoteFiles: true };
+      if (cmd === "rdp_save_files") return null;
+      if (cmd === "secret_exists") return true;
+      if (cmd === "rdp_connect") return { id: "rdp:test", video: { port: 4000, token: "ab".repeat(32) } };
+      if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true });
+      if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions: [desktop] });
+      if (cmd === "tabs_state_load") return JSON.stringify({ version: 1, active: 0, tabs: [rdpTab] });
+      return cmd.endsWith("_list") ? [] : null;
+    });
+    render(<App />);
+    await screen.findByRole("status", { name: /^Remote desktop / });
+    await settle();
+    vi.mocked(pickFile).mockResolvedValue("/tmp/out");
+    await choose("Save copied files…");
+    expect(pickFile).toHaveBeenCalledWith(expect.objectContaining({ directory: true }));
+    expect(calls("rdp_save_files")).toEqual([["rdp_save_files", { id: "rdp:tab-1", dir: "/tmp/out" }]]);
+  });
+
   it("still lets New RDP connection open quick connect on RDP when no client is found", async () => {
     await start([rdpTab], 0, null);
     await choose("New RDP connection");

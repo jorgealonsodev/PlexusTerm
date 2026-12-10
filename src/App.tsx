@@ -142,6 +142,7 @@ import { SharedView } from "./features/share/SharedView";
 import { RdpView } from "./features/rdp/RdpView";
 import { isRemoteDesktop } from "./features/rdp/rdpTarget";
 import { disconnectRdp, rdpSessionId, signOutRdp, type RdpTabStatus } from "./features/rdp/rdpSession";
+import { filesErrorText, RDP_DROP_EVENT, saveCopiedFiles as saveRdpFiles } from "./features/rdp/rdpFiles";
 import { sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
 import { useNativeClient, useNativeLauncher } from "./features/rdp/useNativeLauncher";
 import { NATIVE_EXITED_EVENT, nativeExitNotice, nativeExitOf, type NativeExitNotice } from "./features/rdp/nativeExit";
@@ -582,6 +583,16 @@ function AppContent() {
   const [rdpStatus, setRdpStatus] = useState<ReadonlyMap<string, RdpTabStatus>>(() => new Map());
   const reportRdpStatus = (key: string, status: RdpTabStatus) =>
     setRdpStatus((current) => new Map(current).set(key, status));
+  /**
+   * Whether each RDP tab's remote clipboard holds files (R10c): the tab menu and the palette offer
+   * **Save copied files…** only while one does, so nothing is ever downloaded automatically.
+   */
+  const [rdpFiles, setRdpFiles] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const reportRdpFiles = (key: string, available: boolean) =>
+    setRdpFiles((current) => {
+      if ((current.get(key) ?? false) === available) return current;
+      return new Map(current).set(key, available);
+    });
   /** The native client of a session that closed right away (T5), and why. */
   const [nativeExit, setNativeExit] = useState<NativeExitNotice | null>(null);
   /** The client found (R16), asked only while an RDP session is saved or open; null greys out "Open in native client". */
@@ -1364,6 +1375,20 @@ function AppContent() {
           }
         : {}),
     });
+  /**
+   * R10c: **Save copied files…**: asks for a folder and downloads what the remote's clipboard holds
+   * there. Only this click downloads anything; the pane's toast shows the progress.
+   */
+  const saveRdpCopiedFiles = async (key: string) => {
+    const dir = await pickFile({ title: t("rdp.files.chooseFolder"), multiple: false, directory: true });
+    if (typeof dir !== "string") return;
+    try {
+      await saveRdpFiles(rdpSessionId(key), dir);
+      setNotice(t("rdp.files.saved"));
+    } catch (err) {
+      setNotice(t("rdp.files.saveFailed", { reason: filesErrorText(err) }));
+    }
+  };
   /** Sends Ctrl+Alt+Del to an RDP tab's pane (R9); says so when nothing could be sent (L55). */
   const sendCtrlAltDel = (key: string) => {
     if (!sendRdpCtrlAltDel(rdpSessionId(key))) setNotice(t("rdp.tab.ctrlAltDelFailed"));
@@ -2166,6 +2191,15 @@ function AppContent() {
 
   const dropRef = useRef<(drag: PathDrag, target: Element | null) => void>(() => {});
   dropRef.current = (drag, target) => {
+    // An RDP pane takes local files and pastes them on the remote desktop (R10b): its own listener
+    // reads the drag and the point where it was released, recorded from the release.
+    const rdpPane = target?.getAttribute("data-rdp-pane");
+    if (rdpPane && target) {
+      target
+        .querySelector("[data-rdp-drop]")
+        ?.dispatchEvent(new CustomEvent(RDP_DROP_EVENT, { bubbles: true, detail: drag }));
+      return;
+    }
     const paneId = target?.getAttribute("data-drop-pane");
     if (paneId) return dropOnPane(paneId, drag);
     // Files dropped on an AI chat are attached to its next question (S6).
@@ -2537,6 +2571,17 @@ function AppContent() {
             label: t("rdp.native.open"),
             ...(nativeClient === null ? { detail: t("rdp.native.error.noClient"), disabled: true } : {}),
             run: () => openTabNative(activeTab.key),
+          },
+        ]
+      : []),
+    // R10c: a remote clipboard holding files offers saving them, and only this click downloads.
+    ...(activeTab && isRemoteDesktop(activeTab.target) && rdpFiles.get(activeTab.key) === true
+      ? [
+          {
+            id: "rdpSaveCopiedFiles",
+            group: "actions" as const,
+            label: t("rdp.files.save"),
+            run: () => void saveRdpCopiedFiles(activeTab.key),
           },
         ]
       : []),
@@ -3078,6 +3123,8 @@ function AppContent() {
             onOpenNative={openTabNative}
             nativeClientMissing={nativeClient === null}
             rdpStatus={rdpStatus}
+            rdpFiles={rdpFiles}
+            onRdpSaveFiles={(key) => void saveRdpCopiedFiles(key)}
             onRdpSignOut={(key) => void signOutRdp(rdpSessionId(key)).catch(() => {})}
             onRdpDisconnect={(key) => void disconnectRdp(rdpSessionId(key)).catch(() => {})}
             onRdpCtrlAltDel={sendCtrlAltDel}
@@ -3223,7 +3270,11 @@ function AppContent() {
                         // nor anything that looks for a terminal's classes (Ctrl+wheel zoom).
                         return (
                           <div className="pane-stack">
-                            <div className="pane-stack__desktop">
+                            <div
+                              className="pane-stack__desktop"
+                              data-drop-pane={paneId}
+                              data-rdp-pane={tab.key}
+                            >
                               <RdpView
                                 target={tab.target}
                                 active={active}
@@ -3232,6 +3283,7 @@ function AppContent() {
                                 onOpenSettings={() => setModal({ kind: "settings", section: "ssh" })}
                                 onOpenNative={() => openTabNative(tab.key)}
                                 onStateChange={(status) => reportRdpStatus(tab.key, status)}
+                                onFilesChange={(files) => reportRdpFiles(tab.key, files.remoteFiles)}
                               />
                             </div>
                           </div>
