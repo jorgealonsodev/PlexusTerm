@@ -1,0 +1,267 @@
+// @vitest-environment jsdom
+/**
+ * Path A (PRD §8.1, P2, P3; slice 11): a tab asks its session to send H.264 only when this window
+ * decodes it with WebCodecs; the messages go to the Worker's compositor; and when Path A cannot
+ * draw (a `pathA` end, a decoder error) the tab reconnects once on Path B, remembers it for this
+ * tab and says so, never looping.
+ */
+import { act, cleanup, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import type { RdpTarget } from "../sessions/types";
+import { RdpView } from "./RdpView";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+const listeners = vi.hoisted(() => ({ handlers: [] as ((event: { payload: unknown }) => void)[] }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (_event: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.handlers.push(handler);
+    return () => {};
+  }),
+}));
+const channels = vi.hoisted(() => ({
+  opened: [] as { ticket: unknown; onFrame: (message: ArrayBuffer) => void; closed: boolean }[],
+}));
+vi.mock("./frameTransport", () => ({
+  openVideo: (ticket: unknown, handlers: { onFrame: (message: ArrayBuffer) => void }) => {
+    const socket = { ticket, onFrame: handlers.onFrame, closed: false };
+    channels.opened.push(socket);
+    return {
+      send: () => {},
+      close: () => {
+        socket.closed = true;
+      },
+    };
+  },
+}));
+/** What this window's probe answers, and the tabs that already fell back. */
+const video = vi.hoisted(() => ({
+  capability: { path: "pathB", codec: null } as { path: string; codec: string | null },
+  fellBack: new Set<string>(),
+  remembered: [] as string[],
+}));
+vi.mock("./videoPath", () => ({
+  VIDEO_PATH: { A: "pathA", B: "pathB" },
+  videoCapability: async () => video.capability,
+  pathAFellBack: (tabKey: string) => video.fellBack.has(tabKey),
+  rememberPathAFallback: (tabKey: string) => {
+    video.fellBack.add(tabKey);
+    video.remembered.push(tabKey);
+  },
+}));
+/** The Path A renderers the pane made, with the events they report to it. */
+const renderers = vi.hoisted(() => ({
+  made: [] as {
+    codec: string;
+    frames: ArrayBuffer[];
+    disposed: number;
+    events: { onPresent?: () => void; onError?: (error: { kind: string; width?: number; height?: number; max?: number }) => void };
+  }[],
+}));
+vi.mock("./pathARenderer", () => ({
+  createPathARenderer: (options: {
+    codec: string;
+    events: { onPresent?: () => void; onError?: (error: { kind: string }) => void };
+  }) => {
+    const renderer = {
+      codec: options.codec,
+      frames: [] as ArrayBuffer[],
+      disposed: 0,
+      size: { width: 0, height: 0 },
+      events: options.events,
+      handle(message: ArrayBuffer) {
+        renderer.frames.push(message);
+        return true;
+      },
+      dispose() {
+        renderer.disposed += 1;
+      },
+    };
+    renderers.made.push(renderer);
+    return renderer;
+  },
+}));
+
+const TICKET = { port: 41234, token: "ab".repeat(32) };
+
+const target: RdpTarget = {
+  type: "rdp",
+  host: "desk.example",
+  port: 3389,
+  username: "alice",
+  adminSession: false,
+  resolution: "fit",
+  scale: 100,
+  mode: "embedded",
+  performance: "auto",
+  clipboard: true,
+  audio: false,
+  allowNonNla: true,
+};
+
+const CONNECTED = "Connected. Waiting for the desktop…";
+const PATH_B_NOTICE =
+  "H.264 video could not be used here, so PlexusTerm connected to the remote desktop without it. The picture uses more bandwidth.";
+
+/** Records every `rdp_connect` request, and answers with a ticket. */
+function backend() {
+  const connects: Record<string, unknown>[] = [];
+  const closes: string[] = [];
+  vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd === "rdp_connect") {
+      connects.push((args as { request: Record<string, unknown> }).request);
+      return { id: "rdp:pane-1", video: TICKET };
+    }
+    if (cmd === "rdp_close") {
+      closes.push((args as { id: string }).id);
+      return true;
+    }
+    if (cmd === "secret_exists") return true;
+    return null;
+  });
+  return { connects, closes };
+}
+
+const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+
+function renderPane() {
+  return render(<RdpView target={target} active tabKey="pane-1" sessionId="r1" />);
+}
+
+/** The pane's `rdp-session` listener, through which a test sends the backend's events. */
+function sessionEvent(payload: unknown) {
+  const listener = listeners.handlers[0];
+  expect(listener).toBeTruthy();
+  act(() => listener({ payload }));
+}
+
+function frame(): ArrayBuffer {
+  const buffer = new ArrayBuffer(17);
+  const view = new DataView(buffer);
+  view.setUint8(0, 1);
+  view.setUint16(13, 64, true);
+  view.setUint16(15, 32, true);
+  return buffer;
+}
+
+beforeEach(() => {
+  video.capability = { path: "pathA", codec: "avc1.42E01E" };
+  video.fellBack.clear();
+  video.remembered.length = 0;
+  renderers.made.length = 0;
+  channels.opened.length = 0;
+  listeners.handlers.length = 0;
+});
+
+afterEach(() => {
+  cleanup();
+  vi.mocked(invoke).mockReset();
+});
+
+describe("Path A in a tab (slice 11)", () => {
+  it("asks the session for H.264 only when this window decodes it (§8.1)", async () => {
+    const { connects } = backend();
+    renderPane();
+    await settle();
+    expect(connects[0].webCodecsH264).toBe(true);
+    cleanup();
+
+    video.capability = { path: "pathB", codec: null };
+    renderPane();
+    await settle();
+    // Path B is the absence of the flag, as before.
+    expect(connects[1].webCodecsH264).toBeUndefined();
+  });
+
+  it("hands the session's messages to the Path A renderer of this window's codec", async () => {
+    backend();
+    renderPane();
+    await settle();
+    act(() => channels.opened[0].onFrame(frame()));
+    expect(renderers.made).toHaveLength(1);
+    expect(renderers.made[0].codec).toBe("avc1.42E01E");
+    expect(renderers.made[0].frames).toHaveLength(1);
+  });
+
+  it("reconnects on Path B once when the session ends on pathA, and says so", async () => {
+    const { connects } = backend();
+    renderPane();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    sessionEvent({ kind: "failed", id: "rdp:pane-1", error: { kind: "protocol", stage: "pathA" } });
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    expect(connects).toHaveLength(2);
+    expect(connects[0].webCodecsH264).toBe(true);
+    // The retry is Path B, and the tab remembers the fallback.
+    expect(connects[1].webCodecsH264).toBeUndefined();
+    expect(video.remembered).toEqual(["pane-1"]);
+    expect(await screen.findByText(PATH_B_NOTICE)).toBeTruthy();
+    expect(renderers.made[0].disposed).toBe(1);
+  });
+
+  it("reconnects on Path B once when the decoder fails, closing the session it leaves behind", async () => {
+    const { connects, closes } = backend();
+    renderPane();
+    await settle();
+    act(() => channels.opened[0].onFrame(frame()));
+    act(() => renderers.made[0].events.onError?.({ kind: "decoder" }));
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    expect(connects).toHaveLength(2);
+    expect(connects[1].webCodecsH264).toBeUndefined();
+    // The backend session was still open: it is closed before the new one takes its id.
+    expect(closes).toEqual(["rdp:pane-1"]);
+    expect(await screen.findByText(PATH_B_NOTICE)).toBeTruthy();
+  });
+
+  it("never asks again after falling back, and never loops (§8.1)", async () => {
+    const { connects } = backend();
+    renderPane();
+    await settle();
+    sessionEvent({ kind: "failed", id: "rdp:pane-1", error: { kind: "protocol", stage: "pathA" } });
+    await settle();
+    expect(connects).toHaveLength(2);
+    // Path B itself fails on a pathA end (a server that cannot be shown): no third attempt.
+    sessionEvent({ kind: "failed", id: "rdp:pane-1", error: { kind: "protocol", stage: "pathA" } });
+    expect(await screen.findByText("The RDP negotiation failed.")).toBeTruthy();
+    expect(connects).toHaveLength(2);
+    // A manual Reconnect also stays on Path B.
+    act(() => (screen.getByRole("button", { name: "Reconnect" }) as HTMLButtonElement).click());
+    await settle();
+    expect(connects).toHaveLength(3);
+    expect(connects[2].webCodecsH264).toBeUndefined();
+  });
+
+  it("closes the session with an error when Path A sends what cannot be read (§9)", async () => {
+    const { connects, closes } = backend();
+    renderPane();
+    await settle();
+    act(() => channels.opened[0].onFrame(frame()));
+    act(() => renderers.made[0].events.onError?.({ kind: "protocol" }));
+    expect(
+      await screen.findByText("The remote desktop sent a picture PlexusTerm cannot draw, so the session was closed."),
+    ).toBeTruthy();
+    expect(closes).toEqual(["rdp:pane-1"]);
+    expect(connects).toHaveLength(1);
+  });
+
+  it("shows why the desktop cannot be drawn in this window, and stays connected", async () => {
+    backend();
+    renderPane();
+    await settle();
+    act(() => channels.opened[0].onFrame(frame()));
+    act(() => renderers.made[0].events.onError?.({ kind: "tooLarge", width: 5000, height: 10, max: 4096 }));
+    expect(screen.getByText(/cannot draw a 5000×10 desktop/)).toBeTruthy();
+    // Nothing is drawn: the pane says so and the session keeps running.
+    expect((screen.getByLabelText("Remote desktop") as HTMLCanvasElement).hidden).toBe(true);
+    act(() => renderers.made[0].events.onError?.({ kind: "noProgram" }));
+    expect(screen.getByText(/WebGL is not available/)).toBeTruthy();
+  });
+
+  it("connects on Path B when the tab already fell back before it was shown", async () => {
+    video.fellBack.add("pane-1");
+    const { connects } = backend();
+    renderPane();
+    await settle();
+    expect(connects[0].webCodecsH264).toBeUndefined();
+    expect(renderers.made).toHaveLength(0);
+  });
+});

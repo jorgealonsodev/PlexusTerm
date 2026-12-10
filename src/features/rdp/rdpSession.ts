@@ -99,8 +99,8 @@ export interface RdpConnectRequest {
   fit?: FitSize;
   /**
    * The tab's WebCodecs decodes H.264, so the backend may send the bitstream for the GPU to decode
-   * (PRD §8.1, Path A). Sent only when true; absent or false is Path B (no H.264), which every
-   * tab uses until the WebCodecs decoder exists (slice 11).
+   * (PRD §8.1, Path A). Sent only when this window's `isConfigSupported` accepted H.264 and the
+   * tab has not already fallen back (`videoPath.ts`, slice 11); absent or false is Path B.
    */
   webCodecsH264?: boolean;
 }

@@ -24,6 +24,8 @@ export const rdp: Messages<typeof en> = {
     capturedShort: "Clavier capturé",
     preview: "Aperçu",
     previewDetail: "Le bureau distant intégré est un aperçu : la reconnexion automatique, l’affichage d’état et le presse-papiers partagé arrivent plus tard. Ouvrir dans le client natif reste toujours disponible.",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "La vidéo H.264 n\'a pas pu être utilisée ici : PlexusTerm s\'est connecté au bureau à distance sans elle. L\'image consomme plus de bande passante.",
   },
   tab: {
     connecting: "Connexion…",

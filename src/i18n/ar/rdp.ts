@@ -24,6 +24,8 @@ export const rdp: Messages<typeof en> = {
     capturedShort: "لوحة المفاتيح ملتقَطة",
     preview: "معاينة",
     previewDetail: "سطح المكتب البعيد المضمّن نسخة معاينة: إعادة الاتصال التلقائي وعرض الحالة والحافظة المشتركة ستأتي لاحقًا. الفتح في العميل الأصلي متاح دائمًا.",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "تعذّر استخدام فيديو H.264 هنا، لذلك اتصل PlexusTerm بسطح المكتب البعيد بدونه. تستهلك الصورة نطاقًا تردديًا أكبر.",
   },
   tab: {
     connecting: "جارٍ الاتصال…",

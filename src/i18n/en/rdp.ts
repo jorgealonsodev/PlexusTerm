@@ -25,6 +25,8 @@ export const rdp = {
     preview: "Preview",
     previewDetail:
       "The embedded remote desktop is a preview: automatic reconnection, the status display and the shared clipboard are still to come. Open in native client is always available.",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "H.264 video could not be used here, so PlexusTerm connected to the remote desktop without it. The picture uses more bandwidth.",
   },
   /** An RDP tab in the tab bar (R14a): its icon's states and its menu's Sign out and Disconnect. */
   tab: {

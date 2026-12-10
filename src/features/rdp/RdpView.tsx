@@ -14,6 +14,9 @@ import { fitSize, KEY_ACTION, keyAction, lockStates, toDesktop, WheelAccumulator
 import { registerRdpPane } from "./rdpControls";
 import { CTRL_ALT_DEL, scancodeOf, strokesOf, type Scancode } from "./scancodes";
 import { FRAME_KIND, SURFACE_FAILURE, SurfaceUploader, type TooLargeFailure } from "./surfaceUploader";
+import { COMPOSITOR_ERROR, type CompositorError } from "./pathACompositor";
+import { createPathARenderer, type DesktopRenderer } from "./pathARenderer";
+import { pathAFellBack, rememberPathAFallback, videoCapability, VIDEO_PATH } from "./videoPath";
 import {
   closeRdp,
   connectRdp,
@@ -86,6 +89,8 @@ function sameNotice(a: DrawNotice | null, b: DrawNotice | null): boolean {
 export const CAPTURE_BADGE_MS = 3000;
 /** How long the pane's size must hold before the remote desktop is resized to it (R8). */
 export const RESIZE_DEBOUNCE_MS = 300;
+/** Messages held for a Path A renderer that is not made yet; more are dropped (§9's bounds). */
+const PENDING_PATH_A_MAX = 256;
 
 /** `MouseEvent.button` (0 left, 1 middle, 2 right, 3 back, 4 forward) as the wire numbers it. */
 const BUTTONS: readonly MouseButton[] = [
@@ -143,6 +148,12 @@ interface RdpViewProps {
  * starts at the pane's size and asks for the new size 300 ms after the pane (or the screen's
  * scale) changes.
  *
+ * Slice 11 (§8.1, P2, P3): when this window decodes H.264 with WebCodecs, the session is asked for
+ * Path A instead: its H.264 chunks and EGFX surfaces are decoded and composited by a dedicated
+ * Worker that owns the pane's `OffscreenCanvas` (or, without one, by the same compositor here).
+ * When Path A cannot draw -- the session ends on `pathA`, or the decoder fails -- the tab connects
+ * once more without the flag, on Path B, remembers it for the rest of its life and says so.
+ *
  * The session lives as long as its video socket (L55): a socket that closes, or a ticket that is
  * missing or refused, ends it, and the pane shows the end with Reconnect instead of "Connected";
  * Reconnect waits until the backend has closed the old session. A specific end the backend reports
@@ -171,10 +182,26 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const canvas = useRef<HTMLCanvasElement>(null);
   /** The desktop's painter, made on the first frame; it keeps one texture for the tab. */
   const painter = useRef<SurfaceUploader | null>(null);
+  /** Path A's renderer: the Worker that decodes and composites, or the same compositor here. */
+  const pathA = useRef<DesktopRenderer | null>(null);
+  /** Whether the attempt being made asked the session for Path A (§8.1). */
+  const pathAOn = useRef(false);
+  /** Whether this attempt wants Path A: its renderer is made after its canvas is in place. */
+  const pathAWanted = useRef(false);
+  /** Whether the pane's canvas is a Worker's now: the next attempt needs a new one. */
+  const canvasTransferred = useRef(false);
+  /** The AVC codec this window accepted (§8.1). */
+  const codec = useRef<string | null>(null);
+  /** Messages that arrived before the Path A renderer of the new canvas was made. */
+  const pendingPathA = useRef<ArrayBuffer[]>([]);
   /** Whether the current session has painted (its first frame arrived). */
   const [drawing, setDrawing] = useState(false);
   /** Why the pane cannot show (all of) the desktop: the session still runs, the pane says why. */
   const [notice, setNotice] = useState<DrawNotice | null>(null);
+  /** The desktop was reached again without H.264: the picture uses more bandwidth (slice 11). */
+  const [pathBNotice, setPathBNotice] = useState(false);
+  /** A Path A session gets a canvas of its own: one given to a Worker cannot be given again. */
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
   /** The WebGL context is lost: frames are dropped until it is restored. */
   const contextLost = useRef(false);
   /** The session's last size message that was applied, replayed into a rebuilt painter. */
@@ -254,6 +281,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const videoClosed = (mine: number) => {
     if (!mounted.current || mine !== generation.current || !video.current) return;
     pressed.current.clear();
+    attempt.current = {};
     closeVideo();
     endSession();
     setPhase({ kind: "videoClosed" });
@@ -330,6 +358,9 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     const element = canvas.current;
     if (!element) return;
     const onLost = (event: Event) => {
+      // Path A's context belongs to the Worker (or to the compositor of this thread): a lost one
+      // is reported there, and the pane never uses this canvas then.
+      if (pathAOn.current) return;
       // Asks the browser to restore the context.
       event.preventDefault();
       contextLost.current = true;
@@ -341,6 +372,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       }
     };
     const onRestored = () => {
+      if (pathAOn.current) return;
       contextLost.current = false;
       const gl = element.getContext("webgl", GL_OPTIONS);
       if (!gl || !mounted.current) return;
@@ -353,8 +385,40 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       element.removeEventListener("webglcontextlost", onLost);
       element.removeEventListener("webglcontextrestored", onRestored);
     };
+    // A new canvas of a Path A attempt brings its own context to watch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [canvasEpoch]);
+
+  // Path A's renderer (P2): made once the canvas of the attempt is in place, and freed with it.
+  useEffect(() => {
+    if (!pathAWanted.current) return;
+    const element = canvas.current;
+    if (!element) return;
+    const mine = generation.current;
+    const renderer = createPathARenderer({
+      canvas: element,
+      codec: codec.current ?? "",
+      events: {
+        onPresent: () => {
+          if (!mounted.current || mine !== generation.current) return;
+          // A size that fits is on the canvas: the explanation of one that did not goes away.
+          if (noticeNow.current?.kind === DRAW_NOTICE.TOO_LARGE) showNotice(null);
+          showDrawing(true);
+        },
+        onError: (error) => rendererFailed(mine, error),
+      },
+    });
+    pathA.current = renderer;
+    const waiting = pendingPathA.current;
+    pendingPathA.current = [];
+    if (renderer) for (const message of waiting) renderer.handle(message);
+    return () => {
+      renderer?.dispose();
+      if (pathA.current === renderer) pathA.current = null;
+    };
+    // Rebuilt only for a new canvas: the attempt's messages and size live in refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canvasEpoch]);
 
   // The wheels (R9): a native listener, so the page does not scroll as well.
   useEffect(() => {
@@ -419,7 +483,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   /** The desktop pixel under the pointer, or null outside the picture (or before a size). */
   const pointAt = (event: { clientX: number; clientY: number }) => {
     const element = canvas.current;
-    const size = painter.current?.size;
+    const size = pathAOn.current ? pathA.current?.size : painter.current?.size;
     if (!element || !size) return null;
     return toDesktop(event.clientX, event.clientY, element.getBoundingClientRect(), size);
   };
@@ -511,9 +575,69 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     field.value = "";
   };
 
+  /**
+   * Path A broke (a `pathA` end, a decoder error): the tab connects once more without the flag, on
+   * Path B, and remembers it for the rest of this tab's life (§8.1, P3). It never loops.
+   */
+  const fallBackToPathB = async (mine: number) => {
+    if (!mounted.current || mine !== generation.current || !pathAOn.current) return;
+    pathAOn.current = false;
+    pathAWanted.current = false;
+    rememberPathAFallback(tabKey);
+    setPathBNotice(true);
+    closeVideo();
+    setPhase({ kind: "connecting" });
+    // The same credentials: a typed password was not saved anywhere and cannot be asked again
+    // without a prompt, which an automatic reconnection must not show. Taken before the wait: the
+    // socket's own end may clear them meanwhile.
+    const credentials = { ...attempt.current };
+    // The backend session may still be open (a decoder error) or already ended (a `pathA` end):
+    // the new attempt must not find it open, and Reconnect is not asked for.
+    await closeRdp(id).catch(() => false);
+    if (!mounted.current) return;
+    void connect({ ...credentials });
+  };
+
+  /** Why Path A stopped drawing: a fallback, an error, or a notice the pane shows (§8.1). */
+  const rendererFailed = (mine: number, error: CompositorError) => {
+    if (!mounted.current || mine !== generation.current) return;
+    if (error.kind === COMPOSITOR_ERROR.DECODER) {
+      void fallBackToPathB(mine);
+      return;
+    }
+    if (error.kind === COMPOSITOR_ERROR.PROTOCOL) {
+      // A message the tab cannot read: nothing can be drawn of it, so the session ends (§9).
+      closeVideo();
+      endSession();
+      setPhase({ kind: "error", error: { kind: RDP_ERROR.PROTOCOL, stage: "graphics" } });
+      return;
+    }
+    if (error.kind === COMPOSITOR_ERROR.TOO_LARGE) {
+      showDrawing(false);
+      showNotice({
+        kind: DRAW_NOTICE.TOO_LARGE,
+        width: error.width ?? 0,
+        height: error.height ?? 0,
+        max: error.max ?? 0,
+      });
+      return;
+    }
+    showNotice({ kind: DRAW_NOTICE.NO_WEBGL });
+  };
+
   /** Paints one frame message of the attempt `mine`; frames of an older attempt are ignored. */
   const paint = (mine: number, message: ArrayBuffer) => {
-    if (!mounted.current || mine !== generation.current || contextLost.current) return;
+    if (!mounted.current || mine !== generation.current) return;
+    // Path A: the Worker (or the compositor here) reads every kind of the wire (§8.1).
+    if (pathAOn.current) {
+      const renderer = pathA.current;
+      if (renderer) renderer.handle(message);
+      // The renderer of an attempt is made once its canvas is in place; the session's first
+      // messages wait here (a bounded number: the socket's frames start after the canvas is).
+      else if (pendingPathA.current.length < PENDING_PATH_A_MAX) pendingPathA.current.push(message);
+      return;
+    }
+    if (contextLost.current) return;
     if (!painter.current) {
       const gl = canvas.current?.getContext("webgl", GL_OPTIONS) ?? null;
       if (!gl) {
@@ -560,6 +684,23 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       };
     }
     closeVideo();
+    // §8.1: Path A only when this window decodes H.264 (probed once) and this tab has not fallen
+    // back. The probe is remembered by the process, not by the tab.
+    const capability = await videoCapability();
+    if (!mounted.current || mine !== generation.current) return;
+    const usePathA = capability.path === VIDEO_PATH.A && capability.codec !== null && !pathAFellBack(tabKey);
+    pathAOn.current = usePathA;
+    pathAWanted.current = usePathA;
+    codec.current = capability.codec;
+    // A canvas handed to the Worker cannot be handed over again, and Path B cannot take a context
+    // on it: a Path A attempt, and the attempt after it, gets a canvas of its own.
+    if (usePathA || canvasTransferred.current) {
+      painter.current?.dispose();
+      painter.current = null;
+      contextLost.current = false;
+      setCanvasEpoch((epoch) => epoch + 1);
+    }
+    canvasTransferred.current = usePathA;
     setPhase({ kind: "connecting" });
     setWaited(0);
     showDrawing(false);
@@ -583,12 +724,12 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
             : {}),
           ...(options.storage ? { storage: options.storage } : {}),
           ...(fit ? { fit } : {}),
-          // PRD §8.1: Path A waits for the WebCodecs decoder (slice 11); until then, Path B.
-          webCodecsH264: false,
+          // §8.1: Path A only when this window decodes H.264 (slice 11), else Path B.
+          webCodecsH264: usePathA,
         });
       if (!mounted.current || mine !== generation.current) return;
-      // The password (and what to do with it) was used: nothing keeps it in the webview.
-      attempt.current = {};
+      // What the attempt was made with stays until the session ends: a Path A failure reconnects
+      // once without asking for the password again (§8.1), and nothing is stored.
       // The desktop and the input travel on the session's own socket (P1).
       const link = connected.video
         ? openVideo(connected.video, { onFrame: (message) => paint(mine, message), onClose: () => videoClosed(mine) })
@@ -614,6 +755,11 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       }
       if (isRdpError(err, RDP_ERROR.CANCELLED)) {
         setPhase({ kind: "cancelled" });
+        return;
+      }
+      if (error.kind === RDP_ERROR.PROTOCOL && error.stage === "pathA" && pathAOn.current) {
+        // Path A could not even start here: the tab tries Path B (§8.1).
+        void fallBackToPathB(mine);
         return;
       }
       if (error.kind === RDP_ERROR.UNKNOWN_HOST && error.fingerprint && error.certificate) {
@@ -676,6 +822,17 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     listenHere(RDP_SESSION_EVENT, ({ payload }) => {
       const end = rdpSessionEndOf(payload);
       if (!end || end.id !== id || !mounted.current) return;
+      if (
+        end.kind === RDP_SESSION_END.FAILED &&
+        end.error?.kind === RDP_ERROR.PROTOCOL &&
+        end.error.stage === "pathA" &&
+        pathAOn.current
+      ) {
+        // The session ended on Path A: the tab reconnects once on Path B (§8.1).
+        void fallBackToPathB(generation.current);
+        return;
+      }
+      attempt.current = {};
       // The socket closing says less than the session's own end (signed out, failed…), which may
       // come after it and replaces it; `videoClosed` never replaces an end already shown (R3-001).
       if (end.kind === RDP_SESSION_END.VIDEO_CLOSED && !video.current) return;
@@ -766,6 +923,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       aria-label={t("rdp.view.label", { address })}
     >
       <canvas
+        key={canvasEpoch}
         ref={canvas}
         className="rdp-pane__desktop"
         hidden={!showDesktop}
@@ -845,6 +1003,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
             <p className="form-error rdp-pane__notice">{t("rdp.view.contextLost")}</p>
           )}
           {phase.warning && <p className="form-error rdp-pane__notice">{phase.warning}</p>}
+          {pathBNotice && <p className="form-error rdp-pane__notice">{t("rdp.view.pathB")}</p>}
         </>
       )}
       {phase.kind === "error" && (

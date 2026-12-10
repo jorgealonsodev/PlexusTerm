@@ -24,6 +24,8 @@ export const rdp: Messages<typeof en> = {
     capturedShort: "키보드 캡처됨",
     preview: "미리 보기",
     previewDetail: "내장 원격 데스크톱은 미리 보기입니다. 자동 재연결, 상태 표시, 공유 클립보드는 추후 제공됩니다. 기본 클라이언트에서 열기는 언제든 사용할 수 있습니다.",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "여기에서는 H.264 비디오를 사용할 수 없어 PlexusTerm이 H.264 없이 원격 데스크톱에 연결했습니다. 화면이 더 많은 대역폭을 사용합니다.",
   },
   tab: {
     connecting: "연결 중…",

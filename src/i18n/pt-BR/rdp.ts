@@ -24,6 +24,8 @@ export const rdp: Messages<typeof en> = {
     capturedShort: "Teclado capturado",
     preview: "Prévia",
     previewDetail: "A área de trabalho remota integrada é uma prévia: a reconexão automática, a exibição de status e a área de transferência compartilhada ainda virão. Abrir no cliente nativo está sempre disponível.",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "O vídeo H.264 não pôde ser usado aqui, então o PlexusTerm se conectou à área de trabalho remota sem ele. A imagem usa mais largura de banda.",
   },
   tab: {
     connecting: "Conectando…",

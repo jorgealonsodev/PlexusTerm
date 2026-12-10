@@ -24,6 +24,8 @@ export const rdp: Messages<typeof en> = {
     capturedShort: "Teclado capturado",
     preview: "Vista previa",
     previewDetail: "El escritorio remoto integrado es una vista previa: la reconexión automática, la pantalla de estado y el portapapeles compartido llegarán más adelante. Abrir en el cliente nativo está siempre disponible.",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "No se pudo usar el vídeo H.264 aquí, así que PlexusTerm se conectó al escritorio remoto sin él. La imagen consume más ancho de banda.",
   },
   tab: {
     connecting: "Conectando…",

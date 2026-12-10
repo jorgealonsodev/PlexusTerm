@@ -24,6 +24,8 @@ export const rdp: Messages<typeof en> = {
     capturedShort: "已捕获键盘",
     preview: "预览",
     previewDetail: "内嵌远程桌面目前是预览版：自动重新连接、状态显示和共享剪贴板将在后续提供。随时可以使用“在本机客户端中打开”。",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "此处无法使用 H.264 视频，因此 PlexusTerm 在不使用 H.264 的情况下连接了远程桌面。画面会占用更多带宽。",
   },
   tab: {
     connecting: "正在连接…",

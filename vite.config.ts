@@ -8,6 +8,8 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [react()],
+  // The remote desktop's H.264 path owns an OffscreenCanvas from a module Worker (PRD P2).
+  worker: { format: "es" },
   test: {
     setupFiles: ["src/testSetup.ts"],
     // App-level tests render the whole window in jsdom; a loaded CI runner (Windows above all)

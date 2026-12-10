@@ -24,6 +24,8 @@ export const rdp: Messages<typeof en> = {
     capturedShort: "Tastatur erfasst",
     preview: "Vorschau",
     previewDetail: "Der eingebettete Remotedesktop ist eine Vorschau: automatisches Neuverbinden, die Statusanzeige und die gemeinsame Zwischenablage folgen noch. Im nativen Client öffnen ist immer verfügbar.",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "H.264-Video konnte hier nicht verwendet werden, daher hat PlexusTerm den Remotedesktop ohne H.264 verbunden. Das Bild verbraucht mehr Bandbreite.",
   },
   tab: {
     connecting: "Verbindung wird hergestellt…",

@@ -24,6 +24,8 @@ export const rdp: Messages<typeof en> = {
     capturedShort: "キーボードをキャプチャ中",
     preview: "プレビュー",
     previewDetail: "埋め込みリモート デスクトップはプレビュー版です。自動再接続、状態表示、共有クリップボードは今後対応予定です。ネイティブ クライアントで開く機能はいつでも使えます。",
+    /** The desktop was reached again without H.264 (slice 11). */
+    pathB: "ここでは H.264 ビデオを使用できなかったため、PlexusTerm は H.264 なしでリモートデスクトップに接続しました。画面の帯域使用量が増えます。",
   },
   tab: {
     connecting: "接続中…",
