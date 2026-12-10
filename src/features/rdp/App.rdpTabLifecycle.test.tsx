@@ -11,6 +11,8 @@ import App from "../../App";
 import { DEFAULT_SETTINGS } from "../settings/settings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+/** The session's video socket (slice 9): an open one, so a connected pane stays connected (L55). */
+vi.mock("./frameTransport", () => ({ openVideo: () => ({ send: () => {}, close: () => {} }) }));
 /** The event listeners the app registers: a test sends an event through their handlers. */
 const listeners = vi.hoisted(() => ({
   registered: [] as { event: string; handler: (event: { payload: unknown }) => void }[],
@@ -43,7 +45,7 @@ const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c ==
 async function start() {
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
     if (cmd === "secret_exists") return true;
-    if (cmd === "rdp_connect") return { id: "rdp:test" };
+    if (cmd === "rdp_connect") return { id: "rdp:test", video: { port: 4000, token: "ab".repeat(32) } };
     if (cmd === "rdp_sign_out" || cmd === "rdp_disconnect") return true;
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true });
     if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions: [desktop] });

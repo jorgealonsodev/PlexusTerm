@@ -17,6 +17,7 @@ export const rdp: Messages<typeof en> = {
     signedOut: "साइन आउट हो गया।",
     disconnected: "डिस्कनेक्ट हो गया। रिमोट सत्र अब भी साइन इन है।",
     signOutRefused: "सर्वर ने सत्र समाप्त नहीं किया, इसलिए PlexusTerm ने डिस्कनेक्ट कर दिया: रिमोट सत्र अब भी साइन इन हो सकता है। इसे समाप्त करने के लिए, रिमोट डेस्कटॉप के Start मेनू से साइन आउट करें।",
+    videoClosed: "रिमोट डेस्कटॉप की तस्वीर लाने वाला कनेक्शन बंद हो गया, इसलिए PlexusTerm ने डिस्कनेक्ट कर दिया। रिमोट सत्र अब भी साइन इन है।",
     reconnect: "फिर कनेक्ट करें",
     keyboard: "रिमोट डेस्कटॉप कीबोर्ड",
     captured: "कीबोर्ड कैप्चर किया गया — Ctrl+Alt+Home से छोड़ें",
@@ -34,6 +35,7 @@ export const rdp: Messages<typeof en> = {
     disconnect: "डिस्कनेक्ट",
     notConnected: "रिमोट डेस्कटॉप कनेक्टेड नहीं है",
     sendCtrlAltDel: "Ctrl+Alt+Del भेजें",
+    ctrlAltDelFailed: "Ctrl+Alt+Del नहीं भेजा गया: रिमोट डेस्कटॉप जुड़ा नहीं है।",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -66,6 +68,7 @@ export const rdp: Messages<typeof en> = {
     certificateUnreadable: "सर्वर का प्रमाणपत्र पढ़ा नहीं जा सकता, इसलिए पिन नहीं किया जा सकता।",
     knownHosts: "ज्ञात RDP होस्ट की सूची पढ़ी या लिखी नहीं जा सकती। PlexusTerm सेटिंग्स फ़ोल्डर में rdp_known_hosts.json ठीक करें या हटाएँ।",
     alreadyOpen: "यह रिमोट डेस्कटॉप पहले से जुड़ा है।",
+    video: "PlexusTerm रिमोट डेस्कटॉप लाने वाला कनेक्शन नहीं खोल सका, इसलिए उसने डिस्कनेक्ट कर दिया। रिमोट सत्र अब भी साइन इन है।",
     cancelled: "कनेक्शन रद्द कर दिया गया।",
     generic: "रिमोट डेस्कटॉप नहीं खुल सका।",
     loginFailed: "लॉगिन विफल।",
@@ -181,6 +184,5 @@ export const rdp: Messages<typeof en> = {
   palette: {
     newConnection: "नया RDP कनेक्शन",
     sendCtrlAltDel: "Ctrl+Alt+Del भेजें",
-    releaseKeyboard: "कीबोर्ड छोड़ें",
   },
 };

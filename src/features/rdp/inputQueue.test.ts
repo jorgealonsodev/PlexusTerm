@@ -129,3 +129,16 @@ describe("the input queue", () => {
     expect(send).not.toHaveBeenCalled();
   });
 });
+
+describe("T9 verifier probes (L55)", () => {
+  it("coalesces moves for 8 ms", () => {
+    expect(MOVE_FLUSH_MS).toBe(8);
+    const { queue, sent, timers, runTimers } = setup();
+    queue.move(1, 2);
+    queue.move(3, 4);
+    expect(timers.map((timer) => timer.ms)).toEqual([8]);
+    expect(sent).toEqual([]);
+    runTimers();
+    expect(sent.map(decode)).toEqual([[[3, 0, 3, 4, 0]]]);
+  });
+});

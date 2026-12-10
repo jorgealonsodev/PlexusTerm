@@ -4,7 +4,7 @@
  * the same socket, waiting until it is open.
  */
 import { describe, expect, it, vi } from "vitest";
-import { openVideo, type VideoTicket } from "./frameTransport";
+import { isVideoTicket, openVideo, type VideoTicket } from "./frameTransport";
 
 const TOKEN = "ab".repeat(32);
 
@@ -88,5 +88,64 @@ describe("the video socket", () => {
       { port: 1, token: `${TOKEN.slice(1)}/` },
     ];
     for (const ticket of bad) expect(openVideo(ticket, { onFrame: () => {} }, create)).toBeNull();
+  });
+
+  it("never opens a socket for a malformed ticket (L55)", () => {
+    FakeSocket.opened.length = 0;
+    const bad: unknown[] = [
+      null,
+      undefined,
+      "ws://127.0.0.1:1/x",
+      { port: 1 },
+      { token: TOKEN },
+      { port: "4000", token: TOKEN },
+      { port: -1, token: TOKEN },
+      { port: 1, token: TOKEN.toUpperCase() },
+      { port: 1, token: `${TOKEN}0` },
+    ];
+    for (const ticket of bad) {
+      expect(isVideoTicket(ticket)).toBe(false);
+      expect(openVideo(ticket as VideoTicket, { onFrame: () => {} }, create)).toBeNull();
+    }
+    expect(FakeSocket.opened).toEqual([]);
+  });
+});
+
+describe("the video socket's send buffer (L55)", () => {
+  it("drops the oldest held messages past 256, keeping the newest in order", () => {
+    FakeSocket.opened.length = 0;
+    const link = openVideo({ port: 1, token: TOKEN }, { onFrame: () => {} }, create)!;
+    const [socket] = FakeSocket.opened;
+    const messages = Array.from({ length: 258 }, (_, i) => new ArrayBuffer(i + 1));
+    for (const message of messages) link.send(message);
+    socket.open();
+    expect(socket.sent).toHaveLength(256);
+    expect(socket.sent[0]).toBe(messages[2]);
+    expect(socket.sent[255]).toBe(messages[257]);
+  });
+
+  it("drops what is sent after the socket closed instead of holding it", () => {
+    FakeSocket.opened.length = 0;
+    const link = openVideo({ port: 1, token: TOKEN }, { onFrame: () => {} }, create)!;
+    const [socket] = FakeSocket.opened;
+    socket.readyState = 3;
+    socket.onclose?.();
+    link.send(new ArrayBuffer(1));
+    link.send(new ArrayBuffer(2));
+    // Even a socket that (wrongly) opened later gets nothing that was held.
+    socket.open();
+    expect(socket.sent).toEqual([]);
+  });
+
+  it("drops what is sent while the socket is closing", () => {
+    FakeSocket.opened.length = 0;
+    const link = openVideo({ port: 1, token: TOKEN }, { onFrame: () => {} }, create)!;
+    const [socket] = FakeSocket.opened;
+    socket.open();
+    socket.readyState = 2;
+    link.send(new ArrayBuffer(1));
+    socket.readyState = 1;
+    socket.onopen?.();
+    expect(socket.sent).toEqual([]);
   });
 });

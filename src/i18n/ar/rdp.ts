@@ -17,6 +17,7 @@ export const rdp: Messages<typeof en> = {
     signedOut: "تم تسجيل الخروج.",
     disconnected: "قُطع الاتصال. لا تزال الجلسة البعيدة مسجَّلة الدخول.",
     signOutRefused: "لم يُنهِ الخادم الجلسة، فقطع PlexusTerm الاتصال: قد تظل الجلسة البعيدة مسجَّلة الدخول. لإنهائها، سجِّل الخروج من قائمة «ابدأ» في سطح المكتب البعيد.",
+    videoClosed: "أُغلق الاتصال الذي ينقل صورة سطح المكتب البعيد، فقطع PlexusTerm الاتصال. لا تزال الجلسة البعيدة مسجَّلة الدخول.",
     reconnect: "إعادة الاتصال",
     keyboard: "لوحة مفاتيح سطح المكتب البعيد",
     captured: "لوحة المفاتيح ملتقَطة — Ctrl+Alt+Home يحررها",
@@ -34,6 +35,7 @@ export const rdp: Messages<typeof en> = {
     disconnect: "قطع الاتصال",
     notConnected: "سطح المكتب البعيد غير متصل",
     sendCtrlAltDel: "إرسال Ctrl+Alt+Del",
+    ctrlAltDelFailed: "لم يُرسَل Ctrl+Alt+Del: سطح المكتب البعيد غير متصل.",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -66,6 +68,7 @@ export const rdp: Messages<typeof en> = {
     certificateUnreadable: "تعذّرت قراءة شهادة الخادم، لذا لا يمكن تثبيتها.",
     knownHosts: "تعذّرت قراءة قائمة مضيفي RDP المعروفين أو كتابتها. أصلح أو احذف rdp_known_hosts.json في مجلد إعدادات PlexusTerm.",
     alreadyOpen: "سطح المكتب البعيد هذا متصل بالفعل.",
+    video: "تعذّر على PlexusTerm فتح الاتصال الذي ينقل سطح المكتب البعيد، فقطع الاتصال. لا تزال الجلسة البعيدة مسجَّلة الدخول.",
     cancelled: "أُلغي الاتصال.",
     generic: "تعذّر فتح سطح المكتب البعيد.",
     loginFailed: "فشل تسجيل الدخول.",
@@ -181,6 +184,5 @@ export const rdp: Messages<typeof en> = {
   palette: {
     newConnection: "اتصال RDP جديد",
     sendCtrlAltDel: "إرسال Ctrl+Alt+Del",
-    releaseKeyboard: "تحرير لوحة المفاتيح",
   },
 };

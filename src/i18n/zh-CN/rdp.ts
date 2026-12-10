@@ -17,6 +17,7 @@ export const rdp: Messages<typeof en> = {
     signedOut: "已注销。",
     disconnected: "已断开连接。远程会话仍保持登录。",
     signOutRefused: "服务器没有结束会话，因此 PlexusTerm 已断开连接：远程会话可能仍保持登录。要结束它，请从远程桌面的“开始”菜单注销。",
+    videoClosed: "传输远程桌面画面的连接已关闭，因此 PlexusTerm 已断开连接。远程会话仍保持登录。",
     reconnect: "重新连接",
     keyboard: "远程桌面键盘",
     captured: "已捕获键盘 — 按 Ctrl+Alt+Home 释放",
@@ -34,6 +35,7 @@ export const rdp: Messages<typeof en> = {
     disconnect: "断开连接",
     notConnected: "远程桌面未连接",
     sendCtrlAltDel: "发送 Ctrl+Alt+Del",
+    ctrlAltDelFailed: "未发送 Ctrl+Alt+Del：远程桌面未连接。",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -66,6 +68,7 @@ export const rdp: Messages<typeof en> = {
     certificateUnreadable: "无法读取服务器证书，因此无法固定。",
     knownHosts: "无法读取或写入已知 RDP 主机列表。请修复或删除 PlexusTerm 设置文件夹中的 rdp_known_hosts.json。",
     alreadyOpen: "此远程桌面已连接。",
+    video: "PlexusTerm 无法打开传输远程桌面的连接，因此已断开连接。远程会话仍保持登录。",
     cancelled: "连接已取消。",
     generic: "无法打开远程桌面。",
     loginFailed: "登录失败。",
@@ -181,6 +184,5 @@ export const rdp: Messages<typeof en> = {
   palette: {
     newConnection: "新建 RDP 连接",
     sendCtrlAltDel: "发送 Ctrl+Alt+Del",
-    releaseKeyboard: "释放键盘",
   },
 };

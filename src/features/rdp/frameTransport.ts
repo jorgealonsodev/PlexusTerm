@@ -26,7 +26,10 @@ export interface VideoHandlers {
 
 /** The tab's end of the socket. */
 export interface VideoLink {
-  /** Sends a message to the session; held until the socket is open. */
+  /**
+   * Sends a message to the session; held while the socket opens, dropped once it is closing or
+   * closed (it never reaches the session then).
+   */
   send(message: ArrayBuffer): void;
   close(): void;
 }
@@ -77,16 +80,19 @@ export function openVideo(
     if (event.data instanceof ArrayBuffer) handlers.onFrame(event.data);
   };
   socket.onclose = () => {
+    closed = true;
     waiting = [];
     handlers.onClose?.();
   };
   return {
     send(message) {
       if (closed) return;
-      if (socket.readyState === 1) {
+      if (socket.readyState === WebSocket.OPEN) {
         socket.send(message);
         return;
       }
+      // Closing or closed: nothing will ever carry it (the pane hears it through `onClose`).
+      if (socket.readyState !== WebSocket.CONNECTING) return;
       if (waiting.length >= MAX_WAITING) waiting.shift();
       waiting.push(message);
     },

@@ -14,6 +14,8 @@ import App from "../../App";
 import { DEFAULT_SETTINGS } from "../settings/settings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+/** The session's video socket (slice 9): an open one, so a connected pane stays connected (L55). */
+vi.mock("./frameTransport", () => ({ openVideo: () => ({ send: () => {}, close: () => {} }) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/webview", () => ({ getCurrentWebview: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
@@ -49,7 +51,7 @@ const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c ==
 async function start(tabs: unknown[], active = 0, client: unknown = null) {
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
     if (cmd === "secret_exists") return true;
-    if (cmd === "rdp_connect") return { id: "rdp:test" };
+    if (cmd === "rdp_connect") return { id: "rdp:test", video: { port: 4000, token: "ab".repeat(32) } };
     if (cmd === "rdp_native_client") return client;
     if (cmd === "rdp_launch_native") return { client: FREERDP, credentials: "passed" };
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true });

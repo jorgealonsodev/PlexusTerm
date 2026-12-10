@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 /**
- * R3b, R9: the palette's keyboard commands for a remote desktop. "Send Ctrl+Alt+Del" is offered on
- * a connected RDP tab and reaches the remote on the session's socket; "Release keyboard" only
- * while the pane has the keyboard; neither on a terminal tab.
+ * R3b, R9: the palette's keyboard command for a remote desktop. "Send Ctrl+Alt+Del" is offered on
+ * a connected RDP tab and reaches the remote on the session's socket, and says so when nothing
+ * could be sent; never on a terminal tab. There is no "Release keyboard" command (L55): while
+ * the pane has the keyboard the palette shortcut goes to the remote, and opening the palette
+ * releases it anyway.
  */
 import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -26,6 +28,12 @@ vi.mock("../terminal/TerminalView", () => ({
 }));
 /** What the pane sent on its video socket. */
 const socket = vi.hoisted(() => ({ sent: [] as ArrayBuffer[] }));
+/** Makes the pane controls report that nothing was sent (a pane without its socket). */
+const controls = vi.hoisted(() => ({ fail: false }));
+vi.mock("./rdpControls", async (original) => {
+  const actual = await original<typeof import("./rdpControls")>();
+  return { ...actual, sendRdpCtrlAltDel: (id: string) => (controls.fail ? false : actual.sendRdpCtrlAltDel(id)) };
+});
 vi.mock("./frameTransport", () => ({
   openVideo: () => ({ send: (message: ArrayBuffer) => socket.sent.push(message), close: () => {} }),
 }));
@@ -34,6 +42,7 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
   socket.sent.length = 0;
+  controls.fail = false;
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async () => null);
 });
@@ -95,10 +104,28 @@ describe("the palette's remote keyboard commands (R3b, R9)", () => {
     ]);
   });
 
-  it("offers neither command on a terminal tab, and Release keyboard only while captured", async () => {
+  it("says so when Ctrl+Alt+Del could not be sent", async () => {
+    await start([rdpTab]);
+    await waitFor(() => expect(document.querySelector(".rdp-pane")?.getAttribute("data-rdp-state")).toBe("connected"));
+    controls.fail = true;
+    await options("Send Ctrl+Alt+Del");
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    await settle();
+    expect(keys()).toEqual([]);
+    expect(await screen.findByText("Ctrl+Alt+Del was not sent: the remote desktop is not connected.")).toBeTruthy();
+  });
+
+  it("offers no command on a terminal tab, and never a Release keyboard command", async () => {
     await start([localTab, rdpTab]);
     expect(await options("Send Ctrl+Alt+Del")).toEqual([]);
     fireEvent.keyDown(screen.getByRole("combobox"), { key: "Escape" });
+    expect(await options("Release keyboard")).toEqual([]);
+  });
+
+  it("offers no Release keyboard command, even while the pane has the keyboard", async () => {
+    await start([rdpTab]);
+    await waitFor(() => expect(document.querySelector(".rdp-pane")?.getAttribute("data-rdp-state")).toBe("connected"));
+    act(() => (screen.getByLabelText("Remote desktop keyboard") as HTMLTextAreaElement).focus());
     expect(await options("Release keyboard")).toEqual([]);
   });
 });

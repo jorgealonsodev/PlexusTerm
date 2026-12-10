@@ -17,6 +17,7 @@ export const rdp: Messages<typeof en> = {
     signedOut: "サインアウトしました。",
     disconnected: "切断しました。リモート セッションはサインインしたままです。",
     signOutRefused: "サーバーがセッションを終了しなかったため、PlexusTerm は切断しました。リモート セッションはサインインしたままの可能性があります。終了するには、リモート デスクトップのスタート メニューからサインアウトしてください。",
+    videoClosed: "リモート デスクトップの画面を送る接続が閉じたため、PlexusTerm は切断しました。リモート セッションはサインインしたままです。",
     reconnect: "再接続",
     keyboard: "リモート デスクトップのキーボード",
     captured: "キーボードをキャプチャ中 — Ctrl+Alt+Home で解除",
@@ -34,6 +35,7 @@ export const rdp: Messages<typeof en> = {
     disconnect: "切断",
     notConnected: "リモート デスクトップは接続されていません",
     sendCtrlAltDel: "Ctrl+Alt+Del を送信",
+    ctrlAltDelFailed: "Ctrl+Alt+Del は送信されませんでした。リモート デスクトップが接続されていません。",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -66,6 +68,7 @@ export const rdp: Messages<typeof en> = {
     certificateUnreadable: "サーバーの証明書を読み取れないため、ピン留めできません。",
     knownHosts: "既知の RDP ホストの一覧を読み書きできません。PlexusTerm の設定フォルダーの rdp_known_hosts.json を修正または削除してください。",
     alreadyOpen: "このリモート デスクトップはすでに接続されています。",
+    video: "PlexusTerm はリモート デスクトップを送る接続を開けなかったため、切断しました。リモート セッションはサインインしたままです。",
     cancelled: "接続はキャンセルされました。",
     generic: "リモート デスクトップを開けませんでした。",
     loginFailed: "ログインに失敗しました。",
@@ -181,6 +184,5 @@ export const rdp: Messages<typeof en> = {
   palette: {
     newConnection: "新しい RDP 接続",
     sendCtrlAltDel: "Ctrl+Alt+Del を送信",
-    releaseKeyboard: "キーボードを解放",
   },
 };

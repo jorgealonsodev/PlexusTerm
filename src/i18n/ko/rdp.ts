@@ -17,6 +17,7 @@ export const rdp: Messages<typeof en> = {
     signedOut: "로그아웃했습니다.",
     disconnected: "연결을 끊었습니다. 원격 세션은 로그인된 상태로 남아 있습니다.",
     signOutRefused: "서버가 세션을 종료하지 않아 PlexusTerm이 연결을 끊었습니다. 원격 세션은 아직 로그인된 상태일 수 있습니다. 종료하려면 원격 데스크톱의 시작 메뉴에서 로그아웃하세요.",
+    videoClosed: "원격 데스크톱 화면을 전달하는 연결이 닫혀 PlexusTerm이 연결을 끊었습니다. 원격 세션은 로그인된 상태로 남아 있습니다.",
     reconnect: "다시 연결",
     keyboard: "원격 데스크톱 키보드",
     captured: "키보드 캡처됨 — Ctrl+Alt+Home으로 해제",
@@ -34,6 +35,7 @@ export const rdp: Messages<typeof en> = {
     disconnect: "연결 끊기",
     notConnected: "원격 데스크톱이 연결되어 있지 않습니다",
     sendCtrlAltDel: "Ctrl+Alt+Del 보내기",
+    ctrlAltDelFailed: "Ctrl+Alt+Del을 보내지 못했습니다. 원격 데스크톱이 연결되어 있지 않습니다.",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -66,6 +68,7 @@ export const rdp: Messages<typeof en> = {
     certificateUnreadable: "서버 인증서를 읽을 수 없어 고정할 수 없습니다.",
     knownHosts: "알려진 RDP 호스트 목록을 읽거나 쓸 수 없습니다. PlexusTerm 설정 폴더의 rdp_known_hosts.json을 고치거나 삭제하세요.",
     alreadyOpen: "이 원격 데스크톱은 이미 연결되어 있습니다.",
+    video: "PlexusTerm이 원격 데스크톱을 전달하는 연결을 열지 못해 연결을 끊었습니다. 원격 세션은 로그인된 상태로 남아 있습니다.",
     cancelled: "연결이 취소되었습니다.",
     generic: "원격 데스크톱을 열 수 없습니다.",
     loginFailed: "로그인 실패.",
@@ -181,6 +184,5 @@ export const rdp: Messages<typeof en> = {
   palette: {
     newConnection: "새 RDP 연결",
     sendCtrlAltDel: "Ctrl+Alt+Del 보내기",
-    releaseKeyboard: "키보드 해제",
   },
 };

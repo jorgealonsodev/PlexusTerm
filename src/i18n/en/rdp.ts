@@ -16,6 +16,7 @@ export const rdp = {
     signedOut: "Signed out.",
     disconnected: "Disconnected. The remote session is still signed in.",
     signOutRefused: "The server did not end the session, so PlexusTerm disconnected: the remote session may still be signed in. To end it, sign out from the remote desktop's Start menu.",
+    videoClosed: "The connection that carries the remote desktop's picture closed, so PlexusTerm disconnected. The remote session is still signed in.",
     reconnect: "Reconnect",
     /** The hidden field that holds the keyboard while the pane has it (R9). */
     keyboard: "Remote desktop keyboard",
@@ -36,6 +37,7 @@ export const rdp = {
     disconnect: "Disconnect",
     notConnected: "The remote desktop is not connected",
     sendCtrlAltDel: "Send Ctrl+Alt+Del",
+    ctrlAltDelFailed: "Ctrl+Alt+Del was not sent: the remote desktop is not connected.",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -71,6 +73,7 @@ export const rdp = {
     knownHosts:
       "The list of known RDP hosts cannot be read or written. Fix or remove rdp_known_hosts.json in the PlexusTerm settings folder.",
     alreadyOpen: "This remote desktop is already connected.",
+    video: "PlexusTerm could not open the connection that carries the remote desktop, so it disconnected. The remote session is still signed in.",
     cancelled: "The connection was cancelled.",
     generic: "The remote desktop could not be opened.",
     loginFailed: "Login failed.",
@@ -194,6 +197,5 @@ export const rdp = {
   palette: {
     newConnection: "New RDP connection",
     sendCtrlAltDel: "Send Ctrl+Alt+Del",
-    releaseKeyboard: "Release keyboard",
   },
 };

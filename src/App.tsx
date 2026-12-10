@@ -142,7 +142,7 @@ import { SharedView } from "./features/share/SharedView";
 import { RdpView } from "./features/rdp/RdpView";
 import { isRemoteDesktop } from "./features/rdp/rdpTarget";
 import { disconnectRdp, rdpSessionId, signOutRdp, type RdpTabStatus } from "./features/rdp/rdpSession";
-import { rdpKeyboardCaptured, releaseRdpKeyboard, sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
+import { sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
 import { useNativeClient, useNativeLauncher } from "./features/rdp/useNativeLauncher";
 import { NATIVE_EXITED_EVENT, nativeExitNotice, nativeExitOf, type NativeExitNotice } from "./features/rdp/nativeExit";
 import { NativeExitToast } from "./features/rdp/NativeExitToast";
@@ -1364,6 +1364,10 @@ function AppContent() {
           }
         : {}),
     });
+  /** Sends Ctrl+Alt+Del to an RDP tab's pane (R9); says so when nothing could be sent (L55). */
+  const sendCtrlAltDel = (key: string) => {
+    if (!sendRdpCtrlAltDel(rdpSessionId(key))) setNotice(t("rdp.tab.ctrlAltDelFailed"));
+  };
   /** Opens an RDP tab's desktop in the system's RDP client, the saved session as it is saved now (R15). */
   const openTabNative = (key: string) => {
     const tab = state.tabs.find((candidate) => candidate.key === key);
@@ -2536,25 +2540,16 @@ function AppContent() {
           },
         ]
       : []),
-    // A connected remote desktop's keyboard (R3b, R9): Ctrl+Alt+Del, which the local OS keeps, and
-    // giving the keyboard back while the pane has it.
+    // A connected remote desktop's Ctrl+Alt+Del, which the local OS keeps (R3b, R9). There is no
+    // "Release keyboard": while captured the palette shortcut goes to the remote, and opening the
+    // palette takes the focus, which releases the keyboard (L55).
     ...(activeTab && isRemoteDesktop(activeTab.target) && rdpStatus.get(activeTab.key)?.state === "connected"
       ? [
           {
             id: "rdpSendCtrlAltDel",
             group: "actions" as const,
             label: t("rdp.palette.sendCtrlAltDel"),
-            run: () => void sendRdpCtrlAltDel(rdpSessionId(activeTab.key)),
-          },
-        ]
-      : []),
-    ...(activeTab && isRemoteDesktop(activeTab.target) && rdpKeyboardCaptured(rdpSessionId(activeTab.key))
-      ? [
-          {
-            id: "rdpReleaseKeyboard",
-            group: "actions" as const,
-            label: t("rdp.palette.releaseKeyboard"),
-            run: () => void releaseRdpKeyboard(rdpSessionId(activeTab.key)),
+            run: () => sendCtrlAltDel(activeTab.key),
           },
         ]
       : []),
@@ -3085,7 +3080,7 @@ function AppContent() {
             rdpStatus={rdpStatus}
             onRdpSignOut={(key) => void signOutRdp(rdpSessionId(key)).catch(() => {})}
             onRdpDisconnect={(key) => void disconnectRdp(rdpSessionId(key)).catch(() => {})}
-            onRdpCtrlAltDel={(key) => sendRdpCtrlAltDel(rdpSessionId(key))}
+            onRdpCtrlAltDel={sendCtrlAltDel}
             shared={sharedTabs}
             onShare={openShare}
           />

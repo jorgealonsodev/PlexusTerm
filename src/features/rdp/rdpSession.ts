@@ -7,6 +7,7 @@
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { VideoTicket } from "./frameTransport";
+import type { FitSize } from "./keyboardCapture";
 import { t } from "../../i18n/i18n";
 import { SAVED_PASSWORD_FAILURE, type SavedPasswordFailure } from "../sessions/passwordFlow";
 import type { PasswordStorage, RdpTarget } from "../sessions/types";
@@ -38,6 +39,11 @@ export const RDP_ERROR = {
   KNOWN_HOSTS: "knownHosts",
   ALREADY_OPEN: "alreadyOpen",
   CANCELLED: "cancelled",
+  /**
+   * Not a backend error: `rdp_connect` gave no usable video ticket, or its socket could not be
+   * opened, so the pane ended the session (L55).
+   */
+  VIDEO: "video",
 } as const;
 
 /** What the first-connection prompt shows (R6a). */
@@ -73,13 +79,6 @@ export interface RdpConnected {
   video?: VideoTicket;
 }
 
-/** The pane's size for a session that fits its window (R8): device pixels, scale in percent. */
-export interface RdpFit {
-  width: number;
-  height: number;
-  scale: number;
-}
-
 /** Whether the fingerprint the prompt showed means "remember it" or "this once" (R6a). */
 export const RDP_TRUST = { ONCE: "once", ALWAYS: "always" } as const;
 export type RdpTrust = (typeof RDP_TRUST)[keyof typeof RDP_TRUST];
@@ -96,7 +95,8 @@ export interface RdpConnectRequest {
   trust?: RdpTrust;
   storage?: PasswordStorage;
   /** The pane's measured size, when the session fits its window (R8). */
-  fit?: RdpFit;
+  /** The pane's size for a session that fits its window (R8). */
+  fit?: FitSize;
 }
 
 /** A pinned RDP host, as Settings → Known RDP hosts lists it (R6). */
@@ -108,8 +108,8 @@ export interface KnownRdpHost {
 }
 
 /**
- * How a live session ended (`SessionEvent` in session.rs): by itself (`closed`, `failed`), or by the
- * tab menu's Sign out and Disconnect (R14a).
+ * How a live session ended (`SessionEvent` in session.rs): by itself (`closed`, `failed`), by the
+ * tab menu's Sign out and Disconnect (R14a), or because its video socket closed (`videoClosed`).
  */
 export const RDP_SESSION_END = {
   CLOSED: "closed",
@@ -118,6 +118,8 @@ export const RDP_SESSION_END = {
   DISCONNECTED: "disconnected",
   /** Sign out, but the server kept the session (denied, or no answer in 5 s): it was disconnected. */
   SIGN_OUT_REFUSED: "signOutRefused",
+  /** The video socket closed (a webview reload): the session was disconnected, still signed in (L55). */
+  VIDEO_CLOSED: "videoClosed",
 } as const;
 
 /**
@@ -285,6 +287,8 @@ export function rdpErrorText(err: unknown): string {
       return t("rdp.error.alreadyOpen");
     case RDP_ERROR.CANCELLED:
       return t("rdp.error.cancelled");
+    case RDP_ERROR.VIDEO:
+      return t("rdp.error.video");
     default:
       return t("rdp.error.generic");
   }

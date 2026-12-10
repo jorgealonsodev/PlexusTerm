@@ -17,6 +17,7 @@ export const rdp: Messages<typeof en> = {
     signedOut: "Sessão encerrada.",
     disconnected: "Desconectado. A sessão remota continua aberta.",
     signOutRefused: "O servidor não encerrou a sessão, então o PlexusTerm desconectou: a sessão remota pode continuar aberta. Para encerrá-la, saia pelo menu Iniciar da área de trabalho remota.",
+    videoClosed: "A conexão que leva a imagem da área de trabalho remota foi fechada, então o PlexusTerm desconectou. A sessão remota continua aberta.",
     reconnect: "Reconectar",
     keyboard: "Teclado da área de trabalho remota",
     captured: "Teclado capturado — Ctrl+Alt+Home o libera",
@@ -34,6 +35,7 @@ export const rdp: Messages<typeof en> = {
     disconnect: "Desconectar",
     notConnected: "A área de trabalho remota não está conectada",
     sendCtrlAltDel: "Enviar Ctrl+Alt+Del",
+    ctrlAltDelFailed: "Ctrl+Alt+Del não foi enviado: a área de trabalho remota não está conectada.",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -66,6 +68,7 @@ export const rdp: Messages<typeof en> = {
     certificateUnreadable: "Não é possível ler o certificado do servidor, então ele não pode ser fixado.",
     knownHosts: "A lista de hosts RDP conhecidos não pode ser lida nem gravada. Corrija ou remova rdp_known_hosts.json na pasta de configurações do PlexusTerm.",
     alreadyOpen: "Esta área de trabalho remota já está conectada.",
+    video: "O PlexusTerm não conseguiu abrir a conexão que leva a área de trabalho remota, então desconectou. A sessão remota continua aberta.",
     cancelled: "A conexão foi cancelada.",
     generic: "Não foi possível abrir a área de trabalho remota.",
     loginFailed: "Falha no início de sessão.",
@@ -182,6 +185,5 @@ export const rdp: Messages<typeof en> = {
   palette: {
     newConnection: "Nova conexão RDP",
     sendCtrlAltDel: "Enviar Ctrl+Alt+Del",
-    releaseKeyboard: "Liberar teclado",
   },
 };

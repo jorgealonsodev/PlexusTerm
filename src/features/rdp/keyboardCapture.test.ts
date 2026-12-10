@@ -103,3 +103,30 @@ describe("the wheel", () => {
     expect(wheel.take(0.4, 0)).toBe(-1);
   });
 });
+
+describe("T9 verifier probes (L55)", () => {
+  it("fits a 1001×700 CSS pane at DPR 1.5 as 1500×1050 at 150 %, within 200–8192", () => {
+    expect(fitSize(1001, 700, 1.5)).toEqual({ width: 1500, height: 1050, scale: 150 });
+    expect(fitSize(100, 100, 1.5)).toEqual({ width: 200, height: 200, scale: 150 });
+    expect(fitSize(6000, 6000, 1.5)).toEqual({ width: 8192, height: 8192, scale: 150 });
+  });
+
+  it("decides each key as R9 says", () => {
+    expect(keyAction(stroke("F2", "F2", { ctrlKey: true, altKey: true }))).toBe(KEY_ACTION.OS);
+    expect(keyAction(stroke("Delete", "Delete", { ctrlKey: true, altKey: true }))).toBe(KEY_ACTION.OS);
+    expect(keyAction(stroke("Home", "Home"))).toBe(KEY_ACTION.FORWARD);
+    expect(keyAction(stroke("Home", "Home", { ctrlKey: true, altKey: true }))).toBe(KEY_ACTION.RELEASE);
+    expect(keyAction(stroke("KeyP", "P", { ctrlKey: true, shiftKey: true }))).toBe(KEY_ACTION.FORWARD);
+    expect(keyAction(stroke("AltRight", "AltGraph"))).toBe(KEY_ACTION.FORWARD);
+    expect(keyAction(stroke("KeyK", "k", { isComposing: true }))).toBe(KEY_ACTION.IGNORE);
+    expect(keyAction(stroke("", "Unidentified"))).toBe(KEY_ACTION.IGNORE);
+  });
+
+  it("keeps fractions of a wheel notch across events", () => {
+    const wheel = new WheelAccumulator();
+    expect(wheel.take(50, 0)).toBe(-60);
+    expect(wheel.take(0.5, 0)).toBe(0);
+    expect(wheel.take(0.5, 0)).toBe(-1);
+    expect(wheel.take(-1, 0)).toBe(1);
+  });
+});

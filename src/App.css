@@ -1348,13 +1348,25 @@ textarea::placeholder {
   opacity: 0.8;
 }
 
-/* The embedded client is a preview until slice 14. */
+/* The embedded client is a preview from slice 9 until slice 14 (reconnection and the HUD). */
 .rdp-pane__preview {
   padding: 1px 8px;
   border: 1px solid var(--warning);
   border-radius: 999px;
   color: var(--warning);
   font-size: 0.85em;
+}
+
+/* Over a drawn desktop the label stays as a small chip in the top-left corner (the lock sits top
+   right, the badge in the middle); clicks go through it to the desktop. */
+.rdp-pane__preview--corner {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 1;
+  background: var(--surface);
+  opacity: 0.85;
+  pointer-events: none;
 }
 
 /* A keyring warning or a lost graphics context over the desktop, at its foot. */

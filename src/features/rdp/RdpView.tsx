@@ -50,7 +50,12 @@ type Phase =
   /** Ended by the tab menu's Disconnect: the remote session stays signed in (R14a). */
   | { kind: "disconnected" }
   /** Sign out, but the server kept the session: the connection was closed instead (R14a). */
-  | { kind: "signOutRefused" };
+  | { kind: "signOutRefused" }
+  /**
+   * The video socket closed while the session was connected (L55): the backend ends the session
+   * as Disconnect does, so the remote session stays signed in.
+   */
+  | { kind: "videoClosed" };
 
 /** Why a connected pane cannot show (all of) the desktop. */
 const DRAW_NOTICE = {
@@ -137,6 +142,9 @@ interface RdpViewProps {
  * keyboard back, releasing on the remote any key still held. A session that fits its window
  * starts at the pane's size and asks for the new size 300 ms after the pane (or the screen's
  * scale) changes.
+ *
+ * The session lives as long as its video socket (L55): a socket that closes, or a ticket that is
+ * missing or refused, ends it, and the pane shows the end with Reconnect instead of "Connected".
  */
 export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onOpenNative, onStateChange }: RdpViewProps) {
   const t = useT();
@@ -230,6 +238,19 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     if (blur && keys.current && document.activeElement === keys.current) keys.current.blur();
   };
 
+  /**
+   * The video socket of the attempt `mine` closed while connected (L55). Nothing more can reach
+   * the remote through it, so keys still held are forgotten here and the keyboard is given back.
+   * The backend ends the session too; closing it here also covers a socket that never opened.
+   */
+  const videoClosed = (mine: number) => {
+    if (!mounted.current || mine !== generation.current || !video.current) return;
+    pressed.current.clear();
+    closeVideo();
+    void closeRdp(id);
+    setPhase({ kind: "videoClosed" });
+  };
+
   /** Closes the session's video socket and its input queue (a new attempt, the end, the tab). */
   const closeVideo = () => {
     release();
@@ -265,12 +286,11 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       registerRdpPane(id, {
         sendCtrlAltDel: () => {
           const input = queue.current;
-          if (!input) return;
+          if (!input) return false;
           for (const stroke of CTRL_ALT_DEL) input.press(stroke.code, stroke.extended, false);
           for (const stroke of [...CTRL_ALT_DEL].reverse()) input.press(stroke.code, stroke.extended, true);
+          return true;
         },
-        releaseKeyboard: () => release(),
-        captured: () => capturedNow.current,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [id],
@@ -548,11 +568,17 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       // The password (and what to do with it) was used: nothing keeps it in the webview.
       attempt.current = {};
       // The desktop and the input travel on the session's own socket (P1).
-      const link = connected.video ? openVideo(connected.video, { onFrame: (message) => paint(mine, message) }) : null;
-      if (link) {
-        video.current = link;
-        queue.current = new InputQueue((message) => link.send(message));
+      const link = connected.video
+        ? openVideo(connected.video, { onFrame: (message) => paint(mine, message), onClose: () => videoClosed(mine) })
+        : null;
+      if (!link) {
+        // Without its socket the session can show nothing and take no input: end it (L55).
+        void closeRdp(id);
+        setPhase({ kind: "error", error: { kind: RDP_ERROR.VIDEO } });
+        return;
       }
+      video.current = link;
+      queue.current = new InputQueue((message) => link.send(message));
       setPhase({
         kind: "connected",
         ...(connected.storageWarning ? { warning: connected.storageWarning } : {}),
@@ -631,6 +657,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       else if (end.kind === RDP_SESSION_END.SIGNED_OUT) setPhase({ kind: "signedOut" });
       else if (end.kind === RDP_SESSION_END.DISCONNECTED) setPhase({ kind: "disconnected" });
       else if (end.kind === RDP_SESSION_END.SIGN_OUT_REFUSED) setPhase({ kind: "signOutRefused" });
+      else if (end.kind === RDP_SESSION_END.VIDEO_CLOSED) setPhase({ kind: "videoClosed" });
       else setPhase({ kind: "closed" });
     })
       .then((unlisten) => (disposed ? unlisten() : (stop = unlisten)))
@@ -693,7 +720,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
             phase.kind === "cancelled" ||
             phase.kind === "signedOut" ||
             phase.kind === "disconnected" ||
-            phase.kind === "signOutRefused"
+            phase.kind === "signOutRefused" ||
+            phase.kind === "videoClosed"
           ? "closed"
           : "connecting";
 
@@ -747,13 +775,19 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
             <Lock size={12} aria-hidden="true" />
           </span>
         ))}
+      {/* The embedded client is a preview from slice 9 until slice 14 (reconnection and the HUD):
+          the label stays while the desktop is drawn, as a corner chip that takes no input. */}
+      {showDesktop && (
+        <span className="rdp-pane__preview rdp-pane__preview--corner" title={t("rdp.view.previewDetail")}>
+          {t("rdp.view.preview")}
+        </span>
+      )}
       {!showDesktop && (
         <>
           <Monitor size={32} aria-hidden="true" />
           <p className="rdp-pane__address" dir="auto">
             {address}
           </p>
-          {/* The embedded client ships as a preview until reconnection and the HUD (PRD slice 9). */}
           <span className="rdp-pane__preview" title={t("rdp.view.previewDetail")}>
             {t("rdp.view.preview")}
           </span>
@@ -829,7 +863,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
         phase.kind === "cancelled" ||
         phase.kind === "signedOut" ||
         phase.kind === "disconnected" ||
-        phase.kind === "signOutRefused") && (
+        phase.kind === "signOutRefused" ||
+        phase.kind === "videoClosed") && (
         <>
           <p className="muted rdp-pane__state">
             {phase.kind === "closed"
@@ -840,7 +875,9 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
                   ? t("rdp.view.disconnected")
                   : phase.kind === "signOutRefused"
                     ? t("rdp.view.signOutRefused")
-                    : t("rdp.error.cancelled")}
+                    : phase.kind === "videoClosed"
+                      ? t("rdp.view.videoClosed")
+                      : t("rdp.error.cancelled")}
           </p>
           <div className="rdp-pane__actions">
             <button type="button" className="btn" onClick={() => void begin()}>

@@ -17,6 +17,7 @@ export const rdp: Messages<typeof en> = {
     signedOut: "Déconnecté de la session.",
     disconnected: "Déconnecté. La session distante reste ouverte.",
     signOutRefused: "Le serveur n’a pas mis fin à la session, PlexusTerm s’est donc déconnecté : la session distante est peut-être toujours ouverte. Pour la fermer, fermez la session depuis le menu Démarrer du bureau distant.",
+    videoClosed: "La connexion qui transporte l’image du bureau distant s’est fermée, PlexusTerm s’est donc déconnecté. La session distante reste ouverte.",
     reconnect: "Reconnecter",
     keyboard: "Clavier du bureau distant",
     captured: "Clavier capturé — Ctrl+Alt+Origine le libère",
@@ -34,6 +35,7 @@ export const rdp: Messages<typeof en> = {
     disconnect: "Déconnecter",
     notConnected: "Le bureau distant n’est pas connecté",
     sendCtrlAltDel: "Envoyer Ctrl+Alt+Suppr",
+    ctrlAltDelFailed: "Ctrl+Alt+Suppr n’a pas été envoyé : le bureau distant n’est pas connecté.",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -66,6 +68,7 @@ export const rdp: Messages<typeof en> = {
     certificateUnreadable: "Le certificat du serveur est illisible, donc impossible à épingler.",
     knownHosts: "La liste des hôtes RDP connus ne peut être ni lue ni écrite. Corrigez ou supprimez rdp_known_hosts.json dans le dossier de configuration de PlexusTerm.",
     alreadyOpen: "Ce bureau distant est déjà connecté.",
+    video: "PlexusTerm n’a pas pu ouvrir la connexion qui transporte le bureau distant, il s’est donc déconnecté. La session distante reste ouverte.",
     cancelled: "La connexion a été annulée.",
     generic: "Le bureau distant n'a pas pu être ouvert.",
     loginFailed: "Échec de la connexion.",
@@ -182,6 +185,5 @@ export const rdp: Messages<typeof en> = {
   palette: {
     newConnection: "Nouvelle connexion RDP",
     sendCtrlAltDel: "Envoyer Ctrl+Alt+Suppr",
-    releaseKeyboard: "Libérer le clavier",
   },
 };

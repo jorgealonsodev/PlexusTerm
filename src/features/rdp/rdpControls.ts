@@ -4,12 +4,11 @@
  */
 
 export interface RdpPaneControls {
-  /** Sends Ctrl+Alt+Del to the remote (the local OS keeps the real chord). */
-  sendCtrlAltDel(): void;
-  /** Gives the keyboard back to PlexusTerm. */
-  releaseKeyboard(): void;
-  /** Whether the pane has the keyboard now. */
-  captured(): boolean;
+  /**
+   * Sends Ctrl+Alt+Del to the remote (the local OS keeps the real chord); false when nothing was
+   * sent because the pane has no open session socket.
+   */
+  sendCtrlAltDel(): boolean;
 }
 
 const panes = new Map<string, RdpPaneControls>();
@@ -22,21 +21,7 @@ export function registerRdpPane(id: string, controls: RdpPaneControls): () => vo
   };
 }
 
-/** Sends Ctrl+Alt+Del to the pane of `id`; false when there is none. */
+/** Sends Ctrl+Alt+Del to the pane of `id`; false when there is none, or it sent nothing. */
 export function sendRdpCtrlAltDel(id: string): boolean {
-  const pane = panes.get(id);
-  pane?.sendCtrlAltDel();
-  return pane !== undefined;
-}
-
-/** Releases the keyboard of the pane of `id`; false when there is none. */
-export function releaseRdpKeyboard(id: string): boolean {
-  const pane = panes.get(id);
-  pane?.releaseKeyboard();
-  return pane !== undefined;
-}
-
-/** Whether the pane of `id` has the keyboard. */
-export function rdpKeyboardCaptured(id: string): boolean {
-  return panes.get(id)?.captured() ?? false;
+  return panes.get(id)?.sendCtrlAltDel() ?? false;
 }

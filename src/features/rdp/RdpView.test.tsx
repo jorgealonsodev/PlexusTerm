@@ -13,6 +13,8 @@ import { RdpView } from "./RdpView";
 import type { RdpTabStatus } from "./rdpSession";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
+/** The session's video socket (slice 9): an open one, so a connected pane stays connected (L55). */
+vi.mock("./frameTransport", () => ({ openVideo: () => ({ send: () => {}, close: () => {} }) }));
 /** The event listeners the pane registers: a test sends an event through its handler. */
 const listeners = vi.hoisted(() => ({
   registered: [] as { event: string; handler: (event: { payload: unknown }) => void; stop: () => void }[],
@@ -69,7 +71,7 @@ interface Backend {
 }
 
 /** Answers the pane's commands; `connects` records every `rdp_connect` request, in order. */
-function backend({ hasSecret = false, connect = async () => ({ id: "rdp:pane-1" }), hosts = [] }: Backend = {}) {
+function backend({ hasSecret = false, connect = async () => ({ id: "rdp:pane-1", video: { port: 4000, token: "ab".repeat(32) } }), hosts = [] }: Backend = {}) {
   const connects: Record<string, unknown>[] = [];
   const closes: string[] = [];
   vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
@@ -136,7 +138,7 @@ describe("an embedded RDP session (slice 7)", () => {
     const { connects } = backend({
       connect: async (request) => {
         expect(request.password).toBe("s3cret");
-        return { id: "rdp:pane-1" };
+        return { id: "rdp:pane-1", video: { port: 4000, token: "ab".repeat(32) } };
       },
     });
     renderPane();
@@ -161,7 +163,7 @@ describe("an embedded RDP session (slice 7)", () => {
       connect: async () => {
         attempt += 1;
         if (attempt === 1) throw { kind: "unknownHost", fingerprint: FINGERPRINT, certificate: CERTIFICATE };
-        return { id: "rdp:pane-1" };
+        return { id: "rdp:pane-1", video: { port: 4000, token: "ab".repeat(32) } };
       },
     });
     renderPane();
@@ -190,7 +192,7 @@ describe("an embedded RDP session (slice 7)", () => {
       connect: async () => {
         attempt += 1;
         if (attempt === 1) throw { kind: "unknownHost", fingerprint: FINGERPRINT, certificate: CERTIFICATE };
-        return { id: "rdp:pane-1" };
+        return { id: "rdp:pane-1", video: { port: 4000, token: "ab".repeat(32) } };
       },
     });
     renderPane();
@@ -205,7 +207,7 @@ describe("an embedded RDP session (slice 7)", () => {
       connect: async () => {
         attempt += 1;
         if (attempt === 1) throw { kind: "unknownHost", fingerprint: FINGERPRINT, certificate: CERTIFICATE };
-        return { id: "rdp:pane-1" };
+        return { id: "rdp:pane-1", video: { port: 4000, token: "ab".repeat(32) } };
       },
     });
     renderPane();
@@ -256,7 +258,7 @@ describe("an embedded RDP session (slice 7)", () => {
       connect: async () => {
         attempt += 1;
         if (attempt === 1) throw { kind: "authFailed" };
-        return { id: "rdp:pane-1" };
+        return { id: "rdp:pane-1", video: { port: 4000, token: "ab".repeat(32) } };
       },
     });
     renderPane();
@@ -364,7 +366,7 @@ describe("an embedded RDP session (slice 7)", () => {
     await settle();
     expect(screen.getByText("The connection was cancelled.")).toBeTruthy();
     await act(async () => {
-      resolveConnect?.({ id: "rdp:pane-1" });
+      resolveConnect?.({ id: "rdp:pane-1", video: { port: 4000, token: "ab".repeat(32) } });
       await Promise.resolve();
     });
     expect(screen.queryByText(CONNECTED)).toBeNull();
@@ -447,7 +449,7 @@ describe("an embedded RDP session (slice 7)", () => {
         // A connection takes a moment, so the pane is seen connecting.
         await new Promise((resolve) => setTimeout(resolve, 5));
         if (fail) throw { kind: "unreachable", reason: "refused" };
-        return { id: "rdp:pane-1" };
+        return { id: "rdp:pane-1", video: { port: 4000, token: "ab".repeat(32) } };
       },
     });
     renderPane({ onStateChange: (status) => states.push(status) });

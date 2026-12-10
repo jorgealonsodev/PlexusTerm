@@ -17,6 +17,7 @@ export const rdp: Messages<typeof en> = {
     signedOut: "Abgemeldet.",
     disconnected: "Getrennt. Die Remotesitzung bleibt angemeldet.",
     signOutRefused: "Der Server hat die Sitzung nicht beendet, daher hat PlexusTerm die Verbindung getrennt: Die Remotesitzung ist möglicherweise noch angemeldet. Um sie zu beenden, melden Sie sich über das Startmenü des Remotedesktops ab.",
+    videoClosed: "Die Verbindung, die das Bild des Remote-Desktops überträgt, wurde geschlossen, daher hat PlexusTerm die Verbindung getrennt. Die Remotesitzung bleibt angemeldet.",
     reconnect: "Neu verbinden",
     keyboard: "Tastatur des Remotedesktops",
     captured: "Tastatur erfasst — Strg+Alt+Pos1 gibt sie frei",
@@ -34,6 +35,7 @@ export const rdp: Messages<typeof en> = {
     disconnect: "Trennen",
     notConnected: "Der Remotedesktop ist nicht verbunden",
     sendCtrlAltDel: "Strg+Alt+Entf senden",
+    ctrlAltDelFailed: "Strg+Alt+Entf wurde nicht gesendet: Der Remote-Desktop ist nicht verbunden.",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -66,6 +68,7 @@ export const rdp: Messages<typeof en> = {
     certificateUnreadable: "Das Zertifikat des Servers kann nicht gelesen und daher nicht gebunden werden.",
     knownHosts: "Die Liste der bekannten RDP-Hosts kann nicht gelesen oder geschrieben werden. Repariere oder entferne rdp_known_hosts.json im PlexusTerm-Einstellungsordner.",
     alreadyOpen: "Dieser Remote-Desktop ist bereits verbunden.",
+    video: "PlexusTerm konnte die Verbindung, die den Remote-Desktop überträgt, nicht öffnen und hat daher getrennt. Die Remotesitzung bleibt angemeldet.",
     cancelled: "Die Verbindung wurde abgebrochen.",
     generic: "Der Remote-Desktop konnte nicht geöffnet werden.",
     loginFailed: "Anmeldung fehlgeschlagen.",
@@ -182,6 +185,5 @@ export const rdp: Messages<typeof en> = {
   palette: {
     newConnection: "Neue RDP-Verbindung",
     sendCtrlAltDel: "Strg+Alt+Entf senden",
-    releaseKeyboard: "Tastatur freigeben",
   },
 };

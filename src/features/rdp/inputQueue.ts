@@ -26,6 +26,11 @@ const MAX_EVENTS = 512;
 
 const MESSAGE = { INPUT: 1, RESIZE: 2 } as const;
 const KIND = { KEY: 1, UNICODE: 2, MOVE: 3, BUTTON: 4, WHEEL: 5, SYNC: 6 } as const;
+/**
+ * An event's flag bits. Their meaning depends on the event's kind, so values repeat: RELEASE,
+ * EXTENDED and EXTENDED1 are a key's (RELEASE also a button's and a Unicode unit's), HORIZONTAL is
+ * the wheel's.
+ */
 const FLAG = { RELEASE: 1, EXTENDED: 2, EXTENDED1: 4, HORIZONTAL: 1 } as const;
 
 /** Runs `flush` after `ms`; the returned function cancels it. */
@@ -60,12 +65,10 @@ export class InputQueue {
     this.now([KIND.KEY, flags, code, 0, 0]);
   }
 
-  /** One UTF-16 code unit pressed or released (text without a key: IME, emoji pickers). */
-  unicode(unit: number, released: boolean): void {
-    this.now([KIND.UNICODE, released ? FLAG.RELEASE : 0, unit, 0, 0]);
-  }
-
-  /** Types `text` as Unicode presses: each character's units pressed, then released. */
+  /**
+   * Types `text` (an IME result, an emoji picker, a key with no scancode) as Unicode presses:
+   * each character's UTF-16 units pressed, then released, all in one batch.
+   */
   text(text: string): void {
     if (this.disposed) return;
     for (const character of text) {

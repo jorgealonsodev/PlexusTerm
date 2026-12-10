@@ -14,17 +14,34 @@ import { MOVE_FLUSH_MS } from "./inputQueue";
 import { sendRdpCtrlAltDel } from "./rdpControls";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
-/** Every video socket the pane opened: its ticket, the painter's handler, what the pane sent. */
+/** The event handlers the pane registers: a test ends a session through them. */
+const listeners = vi.hoisted(() => ({ handlers: [] as ((event: { payload: unknown }) => void)[] }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (_event: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.handlers.push(handler);
+    return () => {};
+  }),
+}));
+/** Every video socket the pane opened: its ticket, its handlers, what the pane sent. */
 const sockets = vi.hoisted(() => ({
-  opened: [] as { ticket: unknown; onFrame: (message: ArrayBuffer) => void; sent: ArrayBuffer[]; closed: boolean }[],
+  opened: [] as {
+    ticket: unknown;
+    onFrame: (message: ArrayBuffer) => void;
+    onClose?: () => void;
+    sent: ArrayBuffer[];
+    closed: boolean;
+  }[],
 }));
 vi.mock("./frameTransport", () => ({
-  openVideo: (ticket: unknown, handlers: { onFrame: (message: ArrayBuffer) => void }) => {
-    const socket = { ticket, onFrame: handlers.onFrame, sent: [] as ArrayBuffer[], closed: false };
+  openVideo: (ticket: unknown, handlers: { onFrame: (message: ArrayBuffer) => void; onClose?: () => void }) => {
+    // A ticket the transport refuses opens nothing.
+    if ((ticket as { token?: unknown }).token === "rejected") return null;
+    const socket = { ticket, onFrame: handlers.onFrame, onClose: handlers.onClose, sent: [] as ArrayBuffer[], closed: false };
     sockets.opened.push(socket);
     return {
-      send: (message: ArrayBuffer) => socket.sent.push(message),
+      send: (message: ArrayBuffer) => {
+        if (!socket.closed) socket.sent.push(message);
+      },
       close: () => {
         socket.closed = true;
       },
@@ -129,6 +146,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   sockets.opened.length = 0;
+  listeners.handlers.length = 0;
   observers = [];
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -328,5 +346,149 @@ describe("the remote desktop's input (slice 9)", () => {
   it("marks the embedded remote desktop as a preview", async () => {
     render(<RdpView target={target} active={false} tabKey="pane-1" />);
     expect(screen.getByText("Preview")).toBeTruthy();
+  });
+
+  it("keeps the Preview label in a corner while the desktop is drawn (S7)", async () => {
+    await connected();
+    const label = screen.getByText("Preview");
+    expect(label.classList.contains("rdp-pane__preview--corner")).toBe(true);
+    expect(label.getAttribute("title")).toContain("preview");
+  });
+});
+
+describe("the video socket's end (L55)", () => {
+  it("passes onClose to the socket, and leaves Connected when it closes", async () => {
+    const { socket, keyboard } = await connected();
+    expect(typeof socket.onClose).toBe("function");
+    act(() => keyboard.focus());
+    fireEvent.keyDown(keyboard, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+    const sentBefore = socket.sent.length;
+    vi.mocked(invoke).mockClear();
+    socket.closed = true;
+    act(() => socket.onClose?.());
+    await settle();
+    const pane = document.querySelector(".rdp-pane")!;
+    expect(pane.getAttribute("data-rdp-state")).toBe("closed");
+    expect(screen.getByText(/carries the remote desktop's picture closed/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    // The keyboard is given back here; nothing more goes to a socket that is gone.
+    expect(screen.queryByLabelText("Keyboard captured")).toBeNull();
+    expect(screen.queryByLabelText("Remote desktop keyboard")).toBeNull();
+    expect(socket.sent).toHaveLength(sentBefore);
+    expect(sendRdpCtrlAltDel("rdp:pane-1")).toBe(false);
+    // The backend ends the session too; closing it here is harmless when it already did.
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("rdp_close", { id: "rdp:pane-1" });
+  });
+
+  it("reconnects after the socket closed, with a fresh socket and no held keys", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.keyDown(keyboard, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+    socket.closed = true;
+    act(() => socket.onClose?.());
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await settle();
+    expect(sockets.opened).toHaveLength(2);
+    const next = sockets.opened[1];
+    act(() => next.onFrame(sizeMessage(64, 32)));
+    await settle();
+    const field = screen.getByLabelText("Remote desktop keyboard") as HTMLTextAreaElement;
+    act(() => field.focus());
+    act(() => field.blur());
+    // No Shift release on the new session: it was never pressed there.
+    expect(events(next.sent)).not.toContainEqual([1, 1, 0x2a, 0, 0]);
+  });
+
+  it("shows the backend's videoClosed end as the same disconnected state", async () => {
+    await connected();
+    act(() => listeners.handlers.forEach((handler) => handler({ payload: { id: "rdp:pane-1", kind: "videoClosed" } })));
+    await settle();
+    expect(document.querySelector(".rdp-pane")?.getAttribute("data-rdp-state")).toBe("closed");
+    expect(screen.getByText(/carries the remote desktop's picture closed/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+  });
+
+  it("treats a missing ticket as an error: no socket, and Ctrl+Alt+Del sends nothing", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => (cmd === "rdp_connect" ? { id: "rdp:pane-1" } : null));
+    render(<RdpView target={target} active tabKey="pane-1" />);
+    await settle();
+    expect(sockets.opened).toEqual([]);
+    expect(document.querySelector(".rdp-pane")?.getAttribute("data-rdp-state")).toBe("error");
+    expect(screen.queryByText(/^Connected/)).toBeNull();
+    expect(screen.getByText(/could not open the connection that carries the remote desktop/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+    expect(sendRdpCtrlAltDel("rdp:pane-1")).toBe(false);
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith("rdp_close", { id: "rdp:pane-1" });
+  });
+
+  it("treats a ticket the transport refuses as the same error", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === "rdp_connect" ? { id: "rdp:pane-1", video: { port: 1, token: "rejected" } } : null,
+    );
+    render(<RdpView target={target} active tabKey="pane-1" />);
+    await settle();
+    expect(sockets.opened).toEqual([]);
+    expect(document.querySelector(".rdp-pane")?.getAttribute("data-rdp-state")).toBe("error");
+    expect(sendRdpCtrlAltDel("rdp:pane-1")).toBe(false);
+  });
+});
+
+describe("T9 verifier probes (L55)", () => {
+  it("blur releases a held Shift on the remote", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.keyDown(keyboard, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+    act(() => keyboard.blur());
+    expect(events(socket.sent).slice(-1)[0]).toEqual([1, 1, 0x2a, 0, 0]);
+  });
+
+  it("leaves Ctrl+Alt+F2 to the OS: not prevented, nothing sent", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    const pressed = fireEvent.keyDown(keyboard, { code: "F2", key: "F2", ctrlKey: true, altKey: true });
+    expect(pressed).toBe(true);
+    expect(events(socket.sent)).toEqual([]);
+  });
+
+  it("sends Pause as E1 1D then 45, pressed and released", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.keyDown(keyboard, { code: "Pause", key: "Pause" });
+    fireEvent.keyUp(keyboard, { code: "Pause", key: "Pause" });
+    expect(events(socket.sent).filter(([kind]) => kind === 1).map(([, flags, code]) => [flags, code])).toEqual([
+      [4, 0x1d],
+      [0, 0x45],
+      [5, 0x1d],
+      [1, 0x45],
+    ]);
+  });
+
+  it("sends the wheel down as -120 and right as +120", async () => {
+    const { socket, desktop, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.wheel(desktop, { clientX: 1, clientY: 1, deltaY: 100, deltaMode: 0 });
+    fireEvent.wheel(desktop, { clientX: 1, clientY: 1, deltaX: 100, deltaMode: 0 });
+    expect(events(socket.sent).filter(([kind]) => kind === 5).map(([, flags, , , delta]) => [flags, delta])).toEqual([
+      [0, -120],
+      [1, 120],
+    ]);
+  });
+
+  it("types 日 as a Unicode press and release", async () => {
+    const { socket, keyboard } = await connected();
+    act(() => keyboard.focus());
+    fireEvent.compositionEnd(keyboard, { data: "日" });
+    expect(events(socket.sent)).toEqual([
+      [2, 0, 0x65e5, 0, 0],
+      [2, 1, 0x65e5, 0, 0],
+    ]);
+  });
+
+  it("drops pointer moves while the pane does not have the keyboard", async () => {
+    const { socket, desktop } = await connected();
+    fireEvent.pointerMove(desktop, { clientX: 3, clientY: 4, pointerId: 1 });
+    await act(() => vi.advanceTimersByTimeAsync(MOVE_FLUSH_MS * 2));
+    expect(events(socket.sent)).toEqual([]);
   });
 });

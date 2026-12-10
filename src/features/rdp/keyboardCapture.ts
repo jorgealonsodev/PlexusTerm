@@ -88,7 +88,10 @@ export function toDesktop(
   return { x, y };
 }
 
-/** A desktop size to ask for: device pixels, and the scale in percent. */
+/**
+ * A desktop size to ask for: device pixels, and the scale in percent. The one shape for both the
+ * first size (`rdp_connect`'s `fit`, `rdpSession.ts`) and later resize requests.
+ */
 export interface FitSize {
   width: number;
   height: number;
