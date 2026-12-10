@@ -1579,6 +1579,8 @@ pub fn run() {
             rdp::rdp_launch_native,
             rdp::rdp_connect,
             rdp::rdp_close,
+            rdp::rdp_disconnect,
+            rdp::rdp_sign_out,
             rdp::rdp_known_hosts,
             rdp::rdp_forget_host,
             sftp_home,

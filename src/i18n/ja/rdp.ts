@@ -10,7 +10,20 @@ export const rdp: Messages<typeof en> = {
     waiting: "ホストを待っています… {seconds} 秒 (Esc でキャンセル)",
     connected: "接続しました。デスクトップは次のバージョンから描画されます。",
     closed: "リモート セッションが終了しました。",
+    signedOut: "サインアウトしました。",
+    disconnected: "切断しました。リモート セッションはサインインしたままです。",
+    signOutRefused: "サーバーがセッションを終了しなかったため、PlexusTerm は切断しました。リモート セッションはサインインしたままの可能性があります。終了するには、リモート デスクトップのスタート メニューからサインアウトしてください。",
     reconnect: "再接続",
+  },
+  tab: {
+    connecting: "接続中…",
+    connected: "接続済み",
+    reconnecting: "再接続中… {attempt} 回目",
+    failed: "接続に失敗しました",
+    closed: "未接続",
+    signOut: "サインアウト",
+    disconnect: "切断",
+    notConnected: "リモート デスクトップは接続されていません",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

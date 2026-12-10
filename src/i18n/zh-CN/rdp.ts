@@ -10,7 +10,20 @@ export const rdp: Messages<typeof en> = {
     waiting: "正在等待主机… {seconds} 秒（Esc 取消）",
     connected: "已连接。从下一个版本起将绘制桌面。",
     closed: "远程会话已结束。",
+    signedOut: "已注销。",
+    disconnected: "已断开连接。远程会话仍保持登录。",
+    signOutRefused: "服务器没有结束会话，因此 PlexusTerm 已断开连接：远程会话可能仍保持登录。要结束它，请从远程桌面的“开始”菜单注销。",
     reconnect: "重新连接",
+  },
+  tab: {
+    connecting: "正在连接…",
+    connected: "已连接",
+    reconnecting: "正在重新连接… 第 {attempt} 次尝试",
+    failed: "连接失败",
+    closed: "未连接",
+    signOut: "注销",
+    disconnect: "断开连接",
+    notConnected: "远程桌面未连接",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

@@ -13,6 +13,7 @@ import {
   isRdpError,
   MAX_PASSWORD_ATTEMPTS,
   RDP_ERROR,
+  RDP_SESSION_END,
   RDP_SESSION_EVENT,
   RDP_TRUST,
   RDP_WAITING_AFTER_MS,
@@ -22,6 +23,7 @@ import {
   rdpSessionId,
   type RdpCertificateInfo,
   type RdpError,
+  type RdpTabStatus,
 } from "./rdpSession";
 import type { PasswordStorage } from "../sessions/types";
 
@@ -35,7 +37,30 @@ type Phase =
   | { kind: "error"; error: RdpError }
   | { kind: "failed" }
   | { kind: "cancelled" }
-  | { kind: "closed" };
+  | { kind: "closed" }
+  /** Ended by the tab menu's Sign out (R14a). */
+  | { kind: "signedOut" }
+  /** Ended by the tab menu's Disconnect: the remote session stays signed in (R14a). */
+  | { kind: "disconnected" }
+  /** Sign out, but the server kept the session: the connection was closed instead (R14a). */
+  | { kind: "signOutRefused" };
+
+/** What the tab's icon shows for a phase (R14a): the prompts are part of connecting. */
+function tabStateOf(phase: Phase["kind"]): "connecting" | "connected" | "failed" | "closed" {
+  switch (phase) {
+    case "password":
+    case "trust":
+    case "connecting":
+      return "connecting";
+    case "connected":
+      return "connected";
+    case "error":
+    case "failed":
+      return "failed";
+    default:
+      return "closed";
+  }
+}
 
 interface RdpViewProps {
   target: RdpTarget;
@@ -48,6 +73,8 @@ interface RdpViewProps {
   onOpenSettings?: () => void;
   /** "Open in native client" for a tab (R15), offered when the embedded login cannot work (R6c). */
   onOpenNative?: () => void;
+  /** The connection's state changed: the tab's icon and menu follow it (R14a). */
+  onStateChange?: (status: RdpTabStatus) => void;
 }
 
 /**
@@ -55,7 +82,7 @@ interface RdpViewProps {
  * before trusting an unknown certificate, asks again for a rejected password and reports every
  * failure in the user's language. The desktop itself is drawn from slice 8 on.
  */
-export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onOpenNative }: RdpViewProps) {
+export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onOpenNative, onStateChange }: RdpViewProps) {
   const t = useT();
   const id = rdpSessionId(tabKey);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
@@ -185,7 +212,10 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     listenHere(RDP_SESSION_EVENT, ({ payload }) => {
       const end = rdpSessionEndOf(payload);
       if (!end || end.id !== id || !mounted.current) return;
-      if (end.kind === "failed" && end.error) setPhase({ kind: "error", error: end.error });
+      if (end.kind === RDP_SESSION_END.FAILED && end.error) setPhase({ kind: "error", error: end.error });
+      else if (end.kind === RDP_SESSION_END.SIGNED_OUT) setPhase({ kind: "signedOut" });
+      else if (end.kind === RDP_SESSION_END.DISCONNECTED) setPhase({ kind: "disconnected" });
+      else if (end.kind === RDP_SESSION_END.SIGN_OUT_REFUSED) setPhase({ kind: "signOutRefused" });
       else setPhase({ kind: "closed" });
     })
       .then((unlisten) => (disposed ? unlisten() : (stop = unlisten)))
@@ -195,6 +225,14 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       stop?.();
     };
   }, [id]);
+
+  // The tab's icon and its menu's Sign out and Disconnect follow the connection (R14a).
+  const tabState = tabStateOf(phase.kind);
+  useEffect(() => {
+    onStateChange?.({ state: tabState });
+    // Reported when the state changes, not when the parent passes a new callback.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabState]);
 
   // "Waiting for the host… N s (Esc cancels)" after 3 s (R14a).
   useEffect(() => {
@@ -233,7 +271,11 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       ? "connected"
       : phase.kind === "error" || phase.kind === "failed"
         ? "error"
-        : phase.kind === "closed" || phase.kind === "cancelled"
+        : phase.kind === "closed" ||
+            phase.kind === "cancelled" ||
+            phase.kind === "signedOut" ||
+            phase.kind === "disconnected" ||
+            phase.kind === "signOutRefused"
           ? "closed"
           : "connecting";
 
@@ -305,10 +347,22 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
           </div>
         </>
       )}
-      {(phase.kind === "closed" || phase.kind === "cancelled") && (
+      {(phase.kind === "closed" ||
+        phase.kind === "cancelled" ||
+        phase.kind === "signedOut" ||
+        phase.kind === "disconnected" ||
+        phase.kind === "signOutRefused") && (
         <>
           <p className="muted rdp-pane__state">
-            {phase.kind === "closed" ? t("rdp.view.closed") : t("rdp.error.cancelled")}
+            {phase.kind === "closed"
+              ? t("rdp.view.closed")
+              : phase.kind === "signedOut"
+                ? t("rdp.view.signedOut")
+                : phase.kind === "disconnected"
+                  ? t("rdp.view.disconnected")
+                  : phase.kind === "signOutRefused"
+                    ? t("rdp.view.signOutRefused")
+                    : t("rdp.error.cancelled")}
           </p>
           <div className="rdp-pane__actions">
             <button type="button" className="btn" onClick={() => void begin()}>

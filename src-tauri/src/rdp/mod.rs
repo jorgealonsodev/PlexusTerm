@@ -9,7 +9,14 @@
 //!   typed [`session::RdpError`] (an unknown or changed certificate, a rejected password, no NLA,
 //!   …); no error carries a password or a server's own text.
 //! - `rdp_close(id)`: closes or cancels it; dropping the socket is the disconnect (R14a), and the
-//!   remote session stays logged on.
+//!   remote session stays logged on. Closing a tab uses it, and tells the tab nothing.
+//! - `rdp_disconnect(id)`: the tab menu's Disconnect (R14a): the same close, then
+//!   `{ id, kind: "disconnected" }` on `rdp-session` so the tab shows it. False when not connected.
+//! - `rdp_sign_out(id)`: the tab menu's Sign out (R14a): asks the live session to end (the RDP
+//!   Shutdown Request, see [`session::drive`]); the end arrives on `rdp-session` as
+//!   `{ id, kind: "signedOut" }`, or `{ id, kind: "signOutRefused" }` when the server kept the
+//!   session (denied, or no answer within 5 s) and the connection was closed instead. False when
+//!   not connected (or already signing out).
 //! - `rdp_known_hosts()` / `rdp_forget_host(address)`: Settings → Known RDP hosts (R6, R6b).
 //!
 //! # Event `rdp-session`
@@ -17,7 +24,9 @@
 //! [`session::SESSION_EVENT`] is emitted to the window that opened the session when it ends by
 //! itself after connecting: `{ id, kind: "closed" }` when the server closed it, or
 //! `{ id, kind: "failed", error }` with a typed error. A session the user closed emits nothing
-//! (`rdp_close` already told the tab). Listen with `getCurrentWebviewWindow().listen`.
+//! (`rdp_close` already told the tab). The tab menu's actions emit `signedOut`,
+//! `signOutRefused` and `disconnected` (see above). Listen with
+//! `getCurrentWebviewWindow().listen`.
 //!
 //! # Event `rdp-native-exited`
 //!
@@ -64,7 +73,7 @@ use native::{
     CLEANUP_AFTER, ClientOs, CredentialUse, EarlyExit, NativeClientInfo, NativeError,
     NativeLaunchRequest, OnEarlyExit, SystemProbe,
 };
-use session::{RdpConnectRequest, RdpConnected, RdpError, RdpManager, SessionEvent};
+use session::{Ended, RdpConnectRequest, RdpConnected, RdpError, RdpManager, SessionEvent};
 
 /// The event a launching window gets when its native client fails at once (see the module
 /// docs).
@@ -288,19 +297,22 @@ pub async fn rdp_connect(
     let label = window.label().to_string();
     let task_app = app.clone();
     let task_id = id.clone();
+    let (sign_out_tx, sign_out_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let result = session::run(connected).await;
+        let result = session::run(connected, sign_out_rx).await;
         // A session the user closed is already out of the manager: nothing to report.
         if !task_app.state::<RdpManager>().take(&task_id) {
             return;
         }
         let event = match result {
-            Ok(()) => SessionEvent::Closed { id: task_id },
+            Ok(Ended::ByServer) => SessionEvent::Closed { id: task_id },
+            Ok(Ended::SignedOut) => SessionEvent::SignedOut { id: task_id },
+            Ok(Ended::SignOutRefused) => SessionEvent::SignOutRefused { id: task_id },
             Err(error) => SessionEvent::Failed { id: task_id, error },
         };
         let _ = task_app.emit_to(label.as_str(), session::SESSION_EVENT, &event);
     });
-    if !manager.publish(&id, task.abort_handle()) {
+    if !manager.publish(&id, task.abort_handle(), sign_out_tx) {
         task.abort();
         return Err(RdpError::Cancelled);
     }
@@ -322,6 +334,35 @@ pub fn rdp_close(id: String, manager: State<'_, RdpManager>) -> bool {
         crate::diaglog::info(&format!("rdp: session {} closed", log_id(&id)));
     }
     closed
+}
+
+/// The tab menu's Disconnect (R14a): closes the connection, the remote session stays signed in,
+/// and the tab is told (`disconnected`). False when the session was not connected.
+#[tauri::command]
+pub fn rdp_disconnect(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    id: String,
+    manager: State<'_, RdpManager>,
+) -> bool {
+    if !manager.disconnect(&id) {
+        return false;
+    }
+    crate::diaglog::info(&format!("rdp: session {} disconnected", log_id(&id)));
+    let event = SessionEvent::Disconnected { id };
+    let _ = app.emit_to(window.label(), session::SESSION_EVENT, &event);
+    true
+}
+
+/// The tab menu's Sign out (R14a): asks the live session to end; its end is reported with
+/// `signedOut`. False when the session was not connected.
+#[tauri::command]
+pub fn rdp_sign_out(id: String, manager: State<'_, RdpManager>) -> bool {
+    let asked = manager.sign_out(&id);
+    if asked {
+        crate::diaglog::info(&format!("rdp: session {} signing out", log_id(&id)));
+    }
+    asked
 }
 
 /// The session id as a log line may carry it: the webview chooses it, so control characters never

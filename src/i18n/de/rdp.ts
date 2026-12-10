@@ -10,7 +10,20 @@ export const rdp: Messages<typeof en> = {
     waiting: "Warte auf den Host… {seconds} s (Esc bricht ab)",
     connected: "Verbunden. Der Desktop wird ab der nächsten Version gezeichnet.",
     closed: "Die Remotesitzung wurde beendet.",
+    signedOut: "Abgemeldet.",
+    disconnected: "Getrennt. Die Remotesitzung bleibt angemeldet.",
+    signOutRefused: "Der Server hat die Sitzung nicht beendet, daher hat PlexusTerm die Verbindung getrennt: Die Remotesitzung ist möglicherweise noch angemeldet. Um sie zu beenden, melden Sie sich über das Startmenü des Remotedesktops ab.",
     reconnect: "Neu verbinden",
+  },
+  tab: {
+    connecting: "Verbindung wird hergestellt…",
+    connected: "Verbunden",
+    reconnecting: "Neuer Verbindungsversuch… Versuch {attempt}",
+    failed: "Verbindung fehlgeschlagen",
+    closed: "Nicht verbunden",
+    signOut: "Abmelden",
+    disconnect: "Trennen",
+    notConnected: "Der Remotedesktop ist nicht verbunden",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

@@ -3595,4 +3595,275 @@ mod embedded {
             "{err:?}"
         );
     }
+
+    // ---- the tab menu's Sign out and Disconnect (R14a)
+
+    /// A live session's loop over an in-memory stream, as `run` drives a TLS one, with the
+    /// other end as the server.
+    fn session_pair() -> (
+        TokioFramed<tokio::io::DuplexStream>,
+        TokioFramed<tokio::io::DuplexStream>,
+        ironrdp_session::ActiveStage,
+        ironrdp_session::image::DecodedImage,
+    ) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let stage = ironrdp_session::ActiveStageBuilder {
+            static_channels: Default::default(),
+            user_channel_id: 1007,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0x0001_03ea,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let image = ironrdp_session::image::DecodedImage::new(
+            ironrdp_graphics::image_processing::PixelFormat::BgrA32,
+            800,
+            600,
+        );
+        (
+            TokioFramed::new(client),
+            TokioFramed::new(server),
+            stage,
+            image,
+        )
+    }
+
+    use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+
+    /// The server's MCS Disconnect Provider Ultimatum, which ends the session.
+    fn ultimatum() -> Vec<u8> {
+        use ironrdp_pdu::mcs::{DisconnectProviderUltimatum, DisconnectReason, McsMessage};
+        use ironrdp_pdu::x224::X224;
+        ironrdp_pdu::encode_vec(&X224(McsMessage::DisconnectProviderUltimatum(
+            DisconnectProviderUltimatum::from_reason(DisconnectReason::ProviderInitiated),
+        )))
+        .unwrap()
+    }
+
+    /// The Share Data PDU the client sent in `frame` (an MCS Send Data Request on the I/O channel).
+    fn share_data_of(frame: &[u8]) -> ironrdp_pdu::rdp::headers::ShareDataPdu {
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu};
+        use ironrdp_pdu::x224::X224;
+        let X224(message) = ironrdp_pdu::decode::<X224<McsMessage<'_>>>(frame).unwrap();
+        let McsMessage::SendDataRequest(request) = message else {
+            panic!("not a Send Data Request: {message:?}");
+        };
+        assert_eq!(request.channel_id, 1003, "sent on the I/O channel");
+        let header = ironrdp_pdu::decode::<ShareControlHeader>(&request.user_data).unwrap();
+        let ShareControlPdu::Data(data) = header.share_control_pdu else {
+            panic!("not a Share Data PDU");
+        };
+        data.share_data_pdu
+    }
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    /// Sign out sends the Shutdown Request on the I/O channel, and the session ends signed out
+    /// when the server ends it.
+    #[tokio::test]
+    async fn sign_out_sends_the_shutdown_request_and_ends_when_the_server_does() {
+        let (mut client, mut server, mut stage, mut image) = session_pair();
+        let (ask, sign_out) = tokio::sync::oneshot::channel();
+        let session = tokio::spawn(async move {
+            drive(&mut client, &mut stage, &mut image, sign_out, LIMIT).await
+        });
+        ask.send(()).unwrap();
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("the shutdown request is sent at once")
+            .unwrap();
+        assert!(matches!(
+            share_data_of(&frame),
+            ironrdp_pdu::rdp::headers::ShareDataPdu::ShutdownRequest
+        ));
+        server.write_all(&ultimatum()).await.unwrap();
+        let ended = tokio::time::timeout(LIMIT, session).await.unwrap().unwrap();
+        assert_eq!(ended.unwrap(), Ended::SignedOut);
+    }
+
+    /// A server that never answers the request does not keep the tab waiting: the connection is
+    /// closed after the timeout, and the tab is told the session may still be signed in.
+    #[tokio::test]
+    async fn sign_out_closes_the_connection_when_the_server_does_not_answer() {
+        let (mut client, mut server, mut stage, mut image) = session_pair();
+        let (ask, sign_out) = tokio::sync::oneshot::channel();
+        let session = tokio::spawn(async move {
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                Duration::from_millis(50),
+            )
+            .await
+        });
+        ask.send(()).unwrap();
+        let _ = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(LIMIT, session).await.unwrap().unwrap();
+        assert_eq!(ended.unwrap(), Ended::SignOutRefused);
+    }
+
+    /// The server's Shutdown Request Denied PDU on the I/O channel.
+    fn shutdown_denied() -> Vec<u8> {
+        use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
+        use ironrdp_pdu::rdp::client_info::CompressionType;
+        use ironrdp_pdu::rdp::headers::{
+            CompressionFlags, ShareControlHeader, ShareControlPdu, ShareDataHeader, ShareDataPdu,
+            StreamPriority,
+        };
+        use ironrdp_pdu::x224::X224;
+        let header = ShareControlHeader {
+            share_control_pdu: ShareControlPdu::Data(ShareDataHeader {
+                share_data_pdu: ShareDataPdu::ShutdownDenied,
+                stream_priority: StreamPriority::Medium,
+                compression_flags: CompressionFlags::empty(),
+                compression_type: CompressionType::K8,
+            }),
+            pdu_source: 1002,
+            share_id: 0x0001_03ea,
+        };
+        let user_data = ironrdp_pdu::encode_vec(&header).unwrap();
+        ironrdp_pdu::encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
+            initiator_id: 1002,
+            channel_id: 1003,
+            user_data: user_data.into(),
+        })))
+        .unwrap()
+    }
+
+    /// A server that denies the request keeps the session signed in (MS-RDPBCGR 1.3.1.4.1): the
+    /// client ends the connection with the disconnect ultimatum and the tab is told the session
+    /// was kept, not that it signed out.
+    #[tokio::test]
+    async fn a_denied_sign_out_disconnects_and_says_the_session_was_kept() {
+        let (mut client, mut server, mut stage, mut image) = session_pair();
+        let (ask, sign_out) = tokio::sync::oneshot::channel();
+        let session = tokio::spawn(async move {
+            drive(&mut client, &mut stage, &mut image, sign_out, LIMIT).await
+        });
+        ask.send(()).unwrap();
+        let _ = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .unwrap();
+        server.write_all(&shutdown_denied()).await.unwrap();
+        let ended = tokio::time::timeout(LIMIT, session).await.unwrap().unwrap();
+        assert_eq!(ended.unwrap(), Ended::SignOutRefused);
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("the disconnect ultimatum is sent")
+            .unwrap();
+        let message = ironrdp_pdu::decode::<
+            ironrdp_pdu::x224::X224<ironrdp_pdu::mcs::McsMessage<'_>>,
+        >(&frame)
+        .unwrap()
+        .0;
+        assert!(
+            matches!(
+                message,
+                ironrdp_pdu::mcs::McsMessage::DisconnectProviderUltimatum(_)
+            ),
+            "{message:?}"
+        );
+    }
+
+    /// A server that drops the connection after the request has ended the session: that is a
+    /// sign-out, not a failure.
+    #[tokio::test]
+    async fn a_server_that_hangs_up_after_the_request_signed_out() {
+        let (mut client, mut server, mut stage, mut image) = session_pair();
+        let (ask, sign_out) = tokio::sync::oneshot::channel();
+        let session = tokio::spawn(async move {
+            drive(&mut client, &mut stage, &mut image, sign_out, LIMIT).await
+        });
+        ask.send(()).unwrap();
+        let _ = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .unwrap();
+        drop(server);
+        let ended = tokio::time::timeout(LIMIT, session).await.unwrap().unwrap();
+        assert_eq!(ended.unwrap(), Ended::SignedOut);
+    }
+
+    /// Without Sign out, the server's end is still the server's (`closed`), and a dropped request
+    /// channel (the tab went away) sends nothing.
+    #[tokio::test]
+    async fn without_sign_out_the_server_ends_the_session() {
+        let (mut client, mut server, mut stage, mut image) = session_pair();
+        let (ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+        let session = tokio::spawn(async move {
+            drive(&mut client, &mut stage, &mut image, sign_out, LIMIT).await
+        });
+        drop(ask);
+        server.write_all(&ultimatum()).await.unwrap();
+        let ended = tokio::time::timeout(LIMIT, session).await.unwrap().unwrap();
+        assert_eq!(ended.unwrap(), Ended::ByServer);
+    }
+
+    /// The manager hands Sign out to a live session only, once, and keeps its slot so the end is
+    /// reported; Disconnect ends a live session only and leaves a connecting one alone.
+    #[tokio::test]
+    async fn the_manager_signs_out_and_disconnects_live_sessions_only() {
+        let manager = RdpManager::default();
+        assert!(!manager.sign_out("tab-1"), "nothing to sign out");
+        assert!(!manager.disconnect("tab-1"), "nothing to disconnect");
+
+        let _cancel = manager.begin("tab-1").unwrap();
+        assert!(
+            !manager.sign_out("tab-1"),
+            "a connecting session is not signed out"
+        );
+        assert!(!manager.disconnect("tab-1"), "nor disconnected");
+
+        let task = tokio::spawn(std::future::pending::<()>());
+        let (ask, mut asked) = tokio::sync::oneshot::channel();
+        assert!(manager.publish("tab-1", task.abort_handle(), ask));
+        assert!(manager.sign_out("tab-1"));
+        assert!(asked.try_recv().is_ok(), "the session is asked");
+        assert!(!manager.sign_out("tab-1"), "only once");
+        assert_eq!(manager.live(), vec!["tab-1".to_string()], "the slot stays");
+
+        assert!(manager.disconnect("tab-1"));
+        assert_eq!(manager.live(), Vec::<String>::new());
+        assert!(
+            tokio::time::timeout(LIMIT, task)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled(),
+            "the session task is aborted, which drops its socket"
+        );
+        assert!(
+            !manager.disconnect("tab-1"),
+            "disconnecting twice is a no-op"
+        );
+    }
+
+    /// The tab is told how its session ended, in the shape the webview reads.
+    #[test]
+    fn session_events_name_the_menu_actions() {
+        let signed_out =
+            serde_json::to_value(SessionEvent::SignedOut { id: "rdp:t".into() }).unwrap();
+        assert_eq!(
+            signed_out,
+            serde_json::json!({ "kind": "signedOut", "id": "rdp:t" })
+        );
+        let disconnected =
+            serde_json::to_value(SessionEvent::Disconnected { id: "rdp:t".into() }).unwrap();
+        assert_eq!(
+            disconnected,
+            serde_json::json!({ "kind": "disconnected", "id": "rdp:t" })
+        );
+        let refused =
+            serde_json::to_value(SessionEvent::SignOutRefused { id: "rdp:t".into() }).unwrap();
+        assert_eq!(
+            refused,
+            serde_json::json!({ "kind": "signOutRefused", "id": "rdp:t" })
+        );
+    }
 }

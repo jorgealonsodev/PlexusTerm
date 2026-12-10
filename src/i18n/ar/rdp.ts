@@ -10,7 +10,20 @@ export const rdp: Messages<typeof en> = {
     waiting: "في انتظار المضيف… {seconds} ثانية (Esc للإلغاء)",
     connected: "تم الاتصال. سيُرسَم سطح المكتب بدءًا من الإصدار التالي.",
     closed: "انتهت الجلسة البعيدة.",
+    signedOut: "تم تسجيل الخروج.",
+    disconnected: "قُطع الاتصال. لا تزال الجلسة البعيدة مسجَّلة الدخول.",
+    signOutRefused: "لم يُنهِ الخادم الجلسة، فقطع PlexusTerm الاتصال: قد تظل الجلسة البعيدة مسجَّلة الدخول. لإنهائها، سجِّل الخروج من قائمة «ابدأ» في سطح المكتب البعيد.",
     reconnect: "إعادة الاتصال",
+  },
+  tab: {
+    connecting: "جارٍ الاتصال…",
+    connected: "متصل",
+    reconnecting: "جارٍ إعادة الاتصال… المحاولة {attempt}",
+    failed: "فشل الاتصال",
+    closed: "غير متصل",
+    signOut: "تسجيل الخروج",
+    disconnect: "قطع الاتصال",
+    notConnected: "سطح المكتب البعيد غير متصل",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

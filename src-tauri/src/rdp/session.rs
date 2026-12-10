@@ -49,11 +49,13 @@ use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_session::ActiveStage;
 use ironrdp_session::ActiveStageBuilder;
 use ironrdp_session::ActiveStageOutput;
+use ironrdp_session::GracefulDisconnectReason;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_tokio::{
     FramedWrite as _, NetworkClient, TokioFramed, connect_begin, connect_finalize, mark_as_upgraded,
 };
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -71,6 +73,9 @@ pub const SESSION_EVENT: &str = "rdp-session";
 const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// The keyring update after a successful login (as SSH's).
 const STORAGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long Sign out waits for the server to end the session after the shutdown request (R14a),
+/// before it closes the connection itself.
+pub const SIGN_OUT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The smallest and largest remote desktop side (R8); a saved size outside is clamped here too.
 const MIN_SIDE: u16 = 200;
 const MAX_SIDE: u16 = 8192;
@@ -214,6 +219,14 @@ impl From<NativeError> for RdpError {
 pub enum SessionEvent {
     /// The server closed the session, or the user signed out on the remote.
     Closed { id: String },
+    /// The user chose Sign out in the tab menu and the session ended (R14a).
+    SignedOut { id: String },
+    /// The user chose Disconnect in the tab menu: the connection is closed and the remote session
+    /// stays signed in (R14a).
+    Disconnected { id: String },
+    /// The user chose Sign out and the server kept the session (denied, or no answer in time):
+    /// the connection is closed and the remote session may still be signed in (R14a).
+    SignOutRefused { id: String },
     /// The connection failed after it was established.
     Failed { id: String, error: RdpError },
 }
@@ -236,7 +249,26 @@ pub struct RdpManager {
 
 enum Slot {
     Connecting(oneshot::Sender<()>),
-    Live(tokio::task::AbortHandle),
+    Live(Live),
+}
+
+/// A running session: its task, and the request that asks it to sign out (taken once used).
+struct Live {
+    task: tokio::task::AbortHandle,
+    sign_out: Option<oneshot::Sender<()>>,
+}
+
+/// How a live session ended without failing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// The server ended it (or the user signed out on the remote desktop itself).
+    ByServer,
+    /// The user chose Sign out, the shutdown request was sent and the server ended the session.
+    SignedOut,
+    /// The user chose Sign out and the server kept the session: it denied the request (a signed-in
+    /// user's session, MS-RDPBCGR 1.3.1.4.1) or did not end it within [`SIGN_OUT_TIMEOUT`]. The
+    /// connection was closed, and the remote session may still be signed in.
+    SignOutRefused,
 }
 
 impl RdpManager {
@@ -251,15 +283,55 @@ impl RdpManager {
         Ok(rx)
     }
 
-    /// Turns the connecting slot into a live one. False when the tab was closed meanwhile: the
-    /// caller then drops the session instead of running it.
-    pub fn publish(&self, id: &str, task: tokio::task::AbortHandle) -> bool {
+    /// Turns the connecting slot into a live one; `sign_out` is how [`Self::sign_out`] reaches the
+    /// running session. False when the tab was closed meanwhile: the caller then drops the session
+    /// instead of running it.
+    pub fn publish(
+        &self,
+        id: &str,
+        task: tokio::task::AbortHandle,
+        sign_out: oneshot::Sender<()>,
+    ) -> bool {
         let mut slots = self.lock();
         match slots.get(id) {
             Some(Slot::Connecting(_)) => {
-                slots.insert(id.to_string(), Slot::Live(task));
+                let live = Live {
+                    task,
+                    sign_out: Some(sign_out),
+                };
+                slots.insert(id.to_string(), Slot::Live(live));
                 true
             }
+            _ => false,
+        }
+    }
+
+    /// Asks the live session of `id` to sign out (R14a). The slot stays, so the session's end is
+    /// reported (`signedOut`) once it has happened. False when there is no live session, or it was
+    /// already asked.
+    pub fn sign_out(&self, id: &str) -> bool {
+        let mut slots = self.lock();
+        let Some(Slot::Live(live)) = slots.get_mut(id) else {
+            return false;
+        };
+        // A session whose task already ended dropped the receiver: nothing was asked.
+        live.sign_out.take().is_some_and(|ask| ask.send(()).is_ok())
+    }
+
+    /// Disconnects the live session of `id` (R14a): it is aborted, which drops its socket, and the
+    /// remote session stays signed in. Unlike [`Self::close`], a session still connecting is left
+    /// alone. False when there is no live session.
+    pub fn disconnect(&self, id: &str) -> bool {
+        let mut slots = self.lock();
+        if !matches!(slots.get(id), Some(Slot::Live(_))) {
+            return false;
+        }
+        match slots.remove(id) {
+            Some(Slot::Live(live)) => {
+                live.task.abort();
+                true
+            }
+            // Checked just above, under the same lock.
             _ => false,
         }
     }
@@ -277,8 +349,8 @@ impl RdpManager {
                 let _ = cancel.send(());
                 true
             }
-            Some(Slot::Live(task)) => {
-                task.abort();
+            Some(Slot::Live(live)) => {
+                live.task.abort();
                 true
             }
             None => false,
@@ -464,23 +536,88 @@ pub async fn connect(
     })
 }
 
-/// Keeps a connected session alive: every PDU is read and processed, response frames are written,
-/// and everything else (graphics, pointers, acks) is dropped until slice 8 consumes it. Returns
-/// when the server ends the session or the transport fails.
-pub async fn run(mut connected: Connected) -> Result<(), RdpError> {
+/// Keeps a connected session alive until it ends: see [`drive`]. `sign_out` is the tab menu's
+/// Sign out (R14a).
+pub async fn run(
+    mut connected: Connected,
+    sign_out: oneshot::Receiver<()>,
+) -> Result<Ended, RdpError> {
     let Connected {
         framed,
         stage,
         image,
         ..
     } = &mut connected;
+    drive(framed, stage, image, sign_out, SIGN_OUT_TIMEOUT).await
+}
+
+/// The session loop: every PDU is read and processed, response frames are written, and everything
+/// else (graphics, pointers, acks) is dropped until slice 8 consumes it. Returns when the server
+/// ends the session or the transport fails.
+///
+/// Sign out (R14a): RDP has no client-side logoff PDU, so the request IronRDP offers for a client
+/// that wants the session to end is sent, the Shutdown Request PDU (MS-RDPBCGR 1.3.1.4.1,
+/// [`ActiveStage::graceful_shutdown`]). The loop then waits up to `sign_out_timeout` for the server
+/// to end the session ([`Ended::SignedOut`]). A server that denies it (Shutdown Request Denied,
+/// which IronRDP answers with the disconnect ultimatum) or does not answer in time kept the
+/// session, and the connection is closed ([`Ended::SignOutRefused`]).
+pub(crate) async fn drive<S>(
+    framed: &mut TokioFramed<S>,
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    sign_out: oneshot::Receiver<()>,
+    sign_out_timeout: Duration,
+) -> Result<Ended, RdpError>
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    // The request until it is used (or the tab went away and dropped it).
+    let mut sign_out = Some(sign_out);
+    // Once Sign out was sent: when to stop waiting for the server.
+    let mut signing_out: Option<tokio::time::Instant> = None;
     loop {
-        let (action, frame) = framed
-            .read_pdu()
-            .await
-            .map_err(|err| RdpError::Unreachable {
-                reason: io_reason(&err).to_string(),
-            })?;
+        let read = tokio::select! {
+            // The branch only runs while the request is there, so the `expect` cannot fail.
+            asked = async { sign_out.as_mut().expect("guarded by the branch condition").await },
+                if sign_out.is_some() =>
+            {
+                sign_out = None;
+                if asked.is_ok() {
+                    let outputs = stage.graceful_shutdown().map_err(|_| RdpError::Protocol {
+                        stage: "session".to_string(),
+                    })?;
+                    for output in outputs {
+                        if let ActiveStageOutput::ResponseFrame(bytes) = output {
+                            framed
+                                .write_all(&bytes)
+                                .await
+                                .map_err(|err| RdpError::Unreachable {
+                                    reason: io_reason(&err).to_string(),
+                                })?;
+                        }
+                    }
+                    signing_out = Some(tokio::time::Instant::now() + sign_out_timeout);
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(signing_out.unwrap_or_else(tokio::time::Instant::now)),
+                if signing_out.is_some() =>
+            {
+                // The server kept the session: the connection is closed (dropped) anyway.
+                return Ok(Ended::SignOutRefused);
+            }
+            read = framed.read_pdu() => read,
+        };
+        let (action, frame) = match read {
+            Ok(read) => read,
+            // After Sign out, a server that hangs up has ended the session as asked.
+            Err(_) if signing_out.is_some() => return Ok(Ended::SignedOut),
+            Err(err) => {
+                return Err(RdpError::Unreachable {
+                    reason: io_reason(&err).to_string(),
+                });
+            }
+        };
         let received_at = framed.last_read_at();
         let outputs = stage
             .process(image, action, &frame, received_at)
@@ -497,7 +634,16 @@ pub async fn run(mut connected: Connected) -> Result<(), RdpError> {
                             reason: io_reason(&err).to_string(),
                         })?;
                 }
-                ActiveStageOutput::Terminate(_) => return Ok(()),
+                ActiveStageOutput::Terminate(reason) => {
+                    return Ok(match (signing_out.is_some(), reason) {
+                        (false, _) => Ended::ByServer,
+                        // IronRDP answers a Shutdown Request Denied with the client's own
+                        // disconnect ultimatum and reports it as user-initiated: the server kept
+                        // the signed-in session.
+                        (true, GracefulDisconnectReason::UserInitiated) => Ended::SignOutRefused,
+                        (true, _) => Ended::SignedOut,
+                    });
+                }
                 // Graphics, pointers, acks: slices 8–9.
                 _ => {}
             }

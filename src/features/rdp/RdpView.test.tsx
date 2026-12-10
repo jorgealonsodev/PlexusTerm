@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import type { RdpTarget } from "../sessions/types";
 import { RdpView } from "./RdpView";
+import type { RdpTabStatus } from "./rdpSession";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
 /** The event listeners the pane registers: a test sends an event through its handler. */
@@ -90,7 +91,12 @@ function backend({ hasSecret = false, connect = async () => ({ id: "rdp:pane-1" 
 }
 
 const renderPane = (
-  props: Partial<{ active: boolean; onOpenSettings: () => void; onOpenNative: () => void }> = {},
+  props: Partial<{
+    active: boolean;
+    onOpenSettings: () => void;
+    onOpenNative: () => void;
+    onStateChange: (status: RdpTabStatus) => void;
+  }> = {},
 ) => {
   const onOpenSettings = props.onOpenSettings ?? vi.fn();
   const onOpenNative = props.onOpenNative ?? vi.fn();
@@ -102,6 +108,7 @@ const renderPane = (
       sessionId="r1"
       onOpenSettings={onOpenSettings}
       onOpenNative={onOpenNative}
+      {...(props.onStateChange ? { onStateChange: props.onStateChange } : {})}
     />,
   );
   return { ...result, onOpenSettings, onOpenNative };
@@ -336,5 +343,90 @@ describe("an embedded RDP session (slice 7)", () => {
     expect(await screen.findByText(CONNECTED)).toBeTruthy();
     unmount();
     expect(closes).toEqual(["rdp:pane-1"]);
+  });
+
+  /** The pane's `rdp-session` listener, through which a test sends the backend's events. */
+  const sessionEvent = (payload: unknown) => {
+    const listener = listeners.registered.find((registered) => registered.event === "rdp-session");
+    expect(listener).toBeTruthy();
+    act(() => listener!.handler({ payload }));
+  };
+
+  it("shows Sign out's end, and offers to connect again (R14a)", async () => {
+    const { connects } = backend({ hasSecret: true });
+    renderPane();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    sessionEvent({ kind: "signedOut", id: "rdp:pane-1" });
+    expect(await screen.findByText("Signed out.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    expect(connects).toHaveLength(2);
+  });
+
+  it("shows Disconnect's end: the remote session is still signed in (R14a)", async () => {
+    backend({ hasSecret: true });
+    renderPane();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    sessionEvent({ kind: "disconnected", id: "rdp:pane-1" });
+    expect(await screen.findByText("Disconnected. The remote session is still signed in.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+  });
+
+  it("says when the server kept the session instead of signing out (R14a)", async () => {
+    backend({ hasSecret: true });
+    renderPane();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    sessionEvent({ kind: "signOutRefused", id: "rdp:pane-1" });
+    expect(
+      await screen.findByText(
+        "The server did not end the session, so PlexusTerm disconnected: the remote session may still be signed in. To end it, sign out from the remote desktop's Start menu.",
+      ),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
+  });
+
+  it("ignores another tab's session events", async () => {
+    backend({ hasSecret: true });
+    renderPane();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    sessionEvent({ kind: "disconnected", id: "rdp:pane-2" });
+    await settle();
+    expect(screen.getByText(CONNECTED)).toBeTruthy();
+  });
+
+  it("tells the tab bar its state: connecting, connected, failed, not connected (R14a)", async () => {
+    const states: RdpTabStatus[] = [];
+    let fail = false;
+    backend({
+      hasSecret: true,
+      connect: async () => {
+        // A connection takes a moment, so the pane is seen connecting.
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        if (fail) throw { kind: "unreachable", reason: "refused" };
+        return { id: "rdp:pane-1" };
+      },
+    });
+    renderPane({ onStateChange: (status) => states.push(status) });
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    expect(states).toEqual([{ state: "closed" }, { state: "connecting" }, { state: "connected" }]);
+    sessionEvent({ kind: "disconnected", id: "rdp:pane-1" });
+    await screen.findByText("Disconnected. The remote session is still signed in.");
+    fail = true;
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await screen.findByText(/The server could not be reached/);
+    expect(states.slice(3)).toEqual([{ state: "closed" }, { state: "connecting" }, { state: "failed" }]);
+  });
+
+  it("is not connected before a restored tab is shown, and spins at the password prompt (R14a)", async () => {
+    const states: RdpTabStatus[] = [];
+    backend({ hasSecret: false });
+    const { rerender } = renderPane({ active: false, onStateChange: (status) => states.push(status) });
+    await settle();
+    expect(states).toEqual([{ state: "closed" }]);
+    rerender(
+      <RdpView target={target} active tabKey="pane-1" sessionId="r1" onStateChange={(status) => states.push(status)} />,
+    );
+    await screen.findByLabelText("Password");
+    expect(states).toEqual([{ state: "closed" }, { state: "connecting" }]);
   });
 });

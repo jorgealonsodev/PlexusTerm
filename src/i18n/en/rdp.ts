@@ -9,7 +9,21 @@ export const rdp = {
     waiting: "Waiting for the host… {seconds} s (Esc cancels)",
     connected: "Connected. The desktop is drawn from the next version on.",
     closed: "The remote session ended.",
+    signedOut: "Signed out.",
+    disconnected: "Disconnected. The remote session is still signed in.",
+    signOutRefused: "The server did not end the session, so PlexusTerm disconnected: the remote session may still be signed in. To end it, sign out from the remote desktop's Start menu.",
     reconnect: "Reconnect",
+  },
+  /** An RDP tab in the tab bar (R14a): its icon's states and its menu's Sign out and Disconnect. */
+  tab: {
+    connecting: "Connecting…",
+    connected: "Connected",
+    reconnecting: "Reconnecting… attempt {attempt}",
+    failed: "Connection failed",
+    closed: "Not connected",
+    signOut: "Sign out",
+    disconnect: "Disconnect",
+    notConnected: "The remote desktop is not connected",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

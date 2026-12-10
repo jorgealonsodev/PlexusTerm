@@ -2,7 +2,7 @@ import { Fragment, useEffect, useRef, useState, type CSSProperties, type Pointer
 import { useT } from "../../i18n/i18n";
 import { ContextMenu, type ContextMenuItem } from "../menu/ContextMenu";
 import { ColorMenu } from "../toolbar/ColorMenu";
-import { ChevronDown, ChevronRight, Code, Share2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Code, Monitor, MonitorOff, MonitorX, Share2 } from "lucide-react";
 import { CliIcon, cliName } from "../devmode/CliIcon";
 import { titleWithoutCliMark } from "../devmode/devMode";
 import { mostUrgent, type AgentState } from "../devmode/agentState";
@@ -10,6 +10,7 @@ import { clampTabColumnWidth, TAB_COLUMN_MAX_WIDTH, TAB_COLUMN_MIN_WIDTH } from 
 import { DRAG_THRESHOLD } from "../drop/pathDrag";
 import { tabTitle, type Tab } from "./tabs";
 import { isRemoteDesktop } from "../rdp/rdpTarget";
+import type { RdpTabStatus } from "../rdp/rdpSession";
 import { groupRuns, sameGroup, type TabGroup } from "./tabGroups";
 
 /** A terminal of a DEV tab that hides some, as the column lists it; `shown`: the one on screen. */
@@ -73,6 +74,15 @@ interface TabBarProps {
   onOpenNative?: (key: string) => void;
   /** No RDP client was found (R16): "Open in native client" is greyed out, saying why. */
   nativeClientMissing?: boolean;
+  /**
+   * The connection of each RDP tab, by tab key (R14a): its icon shows it, and Sign out and
+   * Disconnect are offered only while connected. A tab missing here is not connected.
+   */
+  rdpStatus?: ReadonlyMap<string, RdpTabStatus>;
+  /** The tab menu's Sign out of a connected RDP tab (R14a); without it the menu has no such item. */
+  onRdpSignOut?: (key: string) => void;
+  /** The tab menu's Disconnect of a connected RDP tab (R14a): the remote session stays signed in. */
+  onRdpDisconnect?: (key: string) => void;
   /** Copies a tab's host address (SSH, Telnet and Mosh tabs). */
   onCopyHost?: (host: string) => void;
   /** Gives a tab a colour (null: none); without it the menu has no colour item. */
@@ -149,6 +159,29 @@ export function TabBar(props: TabBarProps) {
     if (state !== "blocked" && state !== "done") return null;
     const label = t(state === "blocked" ? "app.tabs.agentBlocked" : "app.tabs.agentDone");
     return <span className={`${place}__agent ${place}__agent--${state}`} role="img" aria-label={label} title={label} />;
+  };
+  /** An RDP tab's icon (R14a): a spinner while connecting or reconnecting, red when it failed. */
+  const rdpMark = (key: string) => {
+    const status = props.rdpStatus?.get(key) ?? { state: "closed" as const };
+    const label =
+      status.state === "reconnecting" ? t("rdp.tab.reconnecting", { attempt: status.attempt }) : t(`rdp.tab.${status.state}`);
+    const spinning = status.state === "connecting" || status.state === "reconnecting";
+    return (
+      <span className={`tab__rdp tab__rdp--${status.state}`} role="img" aria-label={label} title={label}>
+        {spinning ? (
+          <svg className="tab__busy-ring" viewBox="0 0 16 16" aria-hidden="true">
+            <circle className="tab__busy-track" cx="8" cy="8" r="6" />
+            <circle className="tab__busy-arc" cx="8" cy="8" r="6" pathLength={100} />
+          </svg>
+        ) : status.state === "failed" ? (
+          <MonitorX size={12} aria-hidden="true" />
+        ) : status.state === "connected" ? (
+          <Monitor size={12} aria-hidden="true" />
+        ) : (
+          <MonitorOff size={12} aria-hidden="true" />
+        )}
+      </span>
+    );
   };
   const folded = column && (props.collapsed ?? false);
   /** Groups fold only in the column, and only where the names can unfold them again. */
@@ -404,6 +437,9 @@ export function TabBar(props: TabBarProps) {
     // A remote desktop is not a terminal: it is never shared, nor moved yet (R5a).
     const desktop = isRemoteDesktop(tab.target);
     const notForDesktops = desktop ? { disabled: true, title: t("rdp.terminalOnly") } : {};
+    // Sign out and Disconnect act on a live connection only (R14a).
+    const notConnected =
+      props.rdpStatus?.get(key)?.state === "connected" ? {} : { disabled: true, title: t("rdp.tab.notConnected") };
     // By purpose, the most used first, parted by lines: the tab itself, how it is grouped, where it
     // leads, and closing.
     const groups: (ContextMenuItem | false | "" | null | undefined)[][] = [
@@ -435,6 +471,10 @@ export function TabBar(props: TabBarProps) {
             onSelect: () => props.onOpenNative!(key),
             ...(props.nativeClientMissing ? { disabled: true, title: t("rdp.native.error.noClient") } : {}),
           },
+        props.onRdpSignOut &&
+          desktop && { label: t("rdp.tab.signOut"), onSelect: () => props.onRdpSignOut!(key), ...notConnected },
+        props.onRdpDisconnect &&
+          desktop && { label: t("rdp.tab.disconnect"), onSelect: () => props.onRdpDisconnect!(key), ...notConnected },
         props.onCopyHost && host && { label: t("app.tabs.copyHost", { host }), onSelect: () => props.onCopyHost!(host) },
         // A tab watching another PlexusTerm's share cannot be shared: it is left by closing it.
         watching && { label: t("share.view.disconnect"), onSelect: () => onClose(key) },
@@ -594,6 +634,7 @@ export function TabBar(props: TabBarProps) {
               </>
             )}
             {column && <CliIcon cli={details?.get(tab.key)?.cli ?? null} />}
+            {isRemoteDesktop(tab.target) && n === 0 && rdpMark(tab.key)}
             {agentMark(agents?.get(tab.key) ?? (busy?.has(tab.key) ? "working" : null), "tab")}
             {logging?.has(tab.key) && (
               <span className="tab__log" role="img" aria-label={t("app.tabs.logging")} title={t("app.tabs.logging")}>

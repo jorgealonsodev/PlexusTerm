@@ -10,7 +10,20 @@ export const rdp: Messages<typeof en> = {
     waiting: "Esperando al host… {seconds} s (Esc cancela)",
     connected: "Conectado. El escritorio se dibuja a partir de la próxima versión.",
     closed: "La sesión remota terminó.",
+    signedOut: "Sesión cerrada.",
+    disconnected: "Desconectado. La sesión remota sigue iniciada.",
+    signOutRefused: "El servidor no terminó la sesión, así que PlexusTerm se desconectó: la sesión remota puede seguir iniciada. Para terminarla, cierra la sesión desde el menú Inicio del escritorio remoto.",
     reconnect: "Reconectar",
+  },
+  tab: {
+    connecting: "Conectando…",
+    connected: "Conectado",
+    reconnecting: "Reconectando… intento {attempt}",
+    failed: "La conexión falló",
+    closed: "Sin conexión",
+    signOut: "Cerrar sesión",
+    disconnect: "Desconectar",
+    notConnected: "El escritorio remoto no está conectado",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

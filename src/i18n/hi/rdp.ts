@@ -10,7 +10,20 @@ export const rdp: Messages<typeof en> = {
     waiting: "होस्ट की प्रतीक्षा… {seconds} सेकंड (Esc रद्द करें)",
     connected: "कनेक्ट हो गया। डेस्कटॉप अगले संस्करण से बनेगा।",
     closed: "रिमोट सत्र समाप्त हो गया।",
+    signedOut: "साइन आउट हो गया।",
+    disconnected: "डिस्कनेक्ट हो गया। रिमोट सत्र अब भी साइन इन है।",
+    signOutRefused: "सर्वर ने सत्र समाप्त नहीं किया, इसलिए PlexusTerm ने डिस्कनेक्ट कर दिया: रिमोट सत्र अब भी साइन इन हो सकता है। इसे समाप्त करने के लिए, रिमोट डेस्कटॉप के Start मेनू से साइन आउट करें।",
     reconnect: "फिर कनेक्ट करें",
+  },
+  tab: {
+    connecting: "कनेक्ट हो रहा है…",
+    connected: "कनेक्टेड",
+    reconnecting: "फिर कनेक्ट हो रहा है… प्रयास {attempt}",
+    failed: "कनेक्शन विफल रहा",
+    closed: "कनेक्टेड नहीं",
+    signOut: "साइन आउट",
+    disconnect: "डिस्कनेक्ट",
+    notConnected: "रिमोट डेस्कटॉप कनेक्टेड नहीं है",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

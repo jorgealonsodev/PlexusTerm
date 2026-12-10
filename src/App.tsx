@@ -141,6 +141,7 @@ import { noticeText } from "./features/share/labels";
 import { SharedView } from "./features/share/SharedView";
 import { RdpView } from "./features/rdp/RdpView";
 import { isRemoteDesktop } from "./features/rdp/rdpTarget";
+import { disconnectRdp, rdpSessionId, signOutRdp, type RdpTabStatus } from "./features/rdp/rdpSession";
 import { useNativeClient, useNativeLauncher } from "./features/rdp/useNativeLauncher";
 import { NATIVE_EXITED_EVENT, nativeExitNotice, nativeExitOf, type NativeExitNotice } from "./features/rdp/nativeExit";
 import { NativeExitToast } from "./features/rdp/NativeExitToast";
@@ -576,6 +577,10 @@ function AppContent() {
   const [notice, setNotice] = useState<string | null>(null);
   /** Opens RDP sessions in the system's RDP client (R15–R17), with the client set in Settings → Connections. */
   const nativeLauncher = useNativeLauncher(terminalSettings.settings.rdpClientPath, setNotice);
+  /** Each RDP tab's connection, as its pane reports it: the tab's icon and menu follow it (R14a). */
+  const [rdpStatus, setRdpStatus] = useState<ReadonlyMap<string, RdpTabStatus>>(() => new Map());
+  const reportRdpStatus = (key: string, status: RdpTabStatus) =>
+    setRdpStatus((current) => new Map(current).set(key, status));
   /** The native client of a session that closed right away (T5), and why. */
   const [nativeExit, setNativeExit] = useState<NativeExitNotice | null>(null);
   /** The client found (R16), asked only while an RDP session is saved or open; null greys out "Open in native client". */
@@ -3054,6 +3059,9 @@ function AppContent() {
             }
             onOpenNative={openTabNative}
             nativeClientMissing={nativeClient === null}
+            rdpStatus={rdpStatus}
+            onRdpSignOut={(key) => void signOutRdp(rdpSessionId(key)).catch(() => {})}
+            onRdpDisconnect={(key) => void disconnectRdp(rdpSessionId(key)).catch(() => {})}
             shared={sharedTabs}
             onShare={openShare}
           />
@@ -3204,6 +3212,7 @@ function AppContent() {
                                 sessionId={tab.savedId}
                                 onOpenSettings={() => setModal({ kind: "settings", section: "ssh" })}
                                 onOpenNative={() => openTabNative(tab.key)}
+                                onStateChange={(status) => reportRdpStatus(tab.key, status)}
                               />
                             </div>
                           </div>

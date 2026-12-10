@@ -1,6 +1,6 @@
 /**
  * Embedded RDP sessions (PRD slice 7): the backend commands `rdp_connect`, `rdp_close`,
- * `rdp_known_hosts` and `rdp_forget_host`, the typed errors they answer with, and the text the
+ * `rdp_sign_out`, `rdp_disconnect`, `rdp_known_hosts` and `rdp_forget_host`, the typed errors they answer with, and the text the
  * user is told (always translated, never a raw backend string). Rendering, input and resize come
  * in slices 8–9; this module only opens, reports and closes a session.
  */
@@ -90,7 +90,29 @@ export interface KnownRdpHost {
   firstSeen: number;
 }
 
-/** What a live session's window is told when it ends by itself (`SessionEvent` in session.rs). */
+/**
+ * How a live session ended (`SessionEvent` in session.rs): by itself (`closed`, `failed`), or by the
+ * tab menu's Sign out and Disconnect (R14a).
+ */
+export const RDP_SESSION_END = {
+  CLOSED: "closed",
+  FAILED: "failed",
+  SIGNED_OUT: "signedOut",
+  DISCONNECTED: "disconnected",
+  /** Sign out, but the server kept the session (denied, or no answer in 5 s): it was disconnected. */
+  SIGN_OUT_REFUSED: "signOutRefused",
+} as const;
+
+/**
+ * What an RDP tab's icon shows (R14a): connecting and reconnecting spin (the attempt number in the
+ * tooltip), failed is red, and closed is a tab that is not connected (ended, or not shown yet).
+ * Reconnecting comes with automatic reconnection (R12).
+ */
+export type RdpTabStatus =
+  | { state: "connecting" | "connected" | "failed" | "closed" }
+  | { state: "reconnecting"; attempt: number };
+
+/** What a live session's window is told when it ends (`SessionEvent` in session.rs). */
 export interface RdpSessionEnd {
   kind: string;
   id: string;
@@ -138,6 +160,22 @@ export function connectRdp(request: RdpConnectRequest): Promise<RdpConnected> {
 /** Closes (or cancels) the session of `id`; true when there was one. */
 export function closeRdp(id: string): Promise<boolean> {
   return invoke<boolean>("rdp_close", { id });
+}
+
+/**
+ * The tab menu's Sign out (R14a): asks the connected session of `id` to end; the end arrives as a
+ * `signedOut` session event. False when it was not connected.
+ */
+export function signOutRdp(id: string): Promise<boolean> {
+  return invoke<boolean>("rdp_sign_out", { id });
+}
+
+/**
+ * The tab menu's Disconnect (R14a): closes the connection of `id`, leaving the remote session
+ * signed in; a `disconnected` session event tells the tab. False when it was not connected.
+ */
+export function disconnectRdp(id: string): Promise<boolean> {
+  return invoke<boolean>("rdp_disconnect", { id });
 }
 
 /** Whether `value` is a pinned host as `rdp_known_hosts` reports it. */

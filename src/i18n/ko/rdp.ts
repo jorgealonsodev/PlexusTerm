@@ -10,7 +10,20 @@ export const rdp: Messages<typeof en> = {
     waiting: "호스트를 기다리는 중… {seconds}초 (Esc 취소)",
     connected: "연결되었습니다. 데스크톱은 다음 버전부터 그려집니다.",
     closed: "원격 세션이 종료되었습니다.",
+    signedOut: "로그아웃했습니다.",
+    disconnected: "연결을 끊었습니다. 원격 세션은 로그인된 상태로 남아 있습니다.",
+    signOutRefused: "서버가 세션을 종료하지 않아 PlexusTerm이 연결을 끊었습니다. 원격 세션은 아직 로그인된 상태일 수 있습니다. 종료하려면 원격 데스크톱의 시작 메뉴에서 로그아웃하세요.",
     reconnect: "다시 연결",
+  },
+  tab: {
+    connecting: "연결 중…",
+    connected: "연결됨",
+    reconnecting: "다시 연결 중… {attempt}번째 시도",
+    failed: "연결 실패",
+    closed: "연결되지 않음",
+    signOut: "로그아웃",
+    disconnect: "연결 끊기",
+    notConnected: "원격 데스크톱이 연결되어 있지 않습니다",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

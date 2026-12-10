@@ -2214,6 +2214,31 @@ body.is-moving-tab {
   stroke-linecap: butt;
 }
 
+/* An RDP tab's connection (R14a): connecting and reconnecting spin, connected is plain, failed is red
+   and not connected is muted. */
+.tab__rdp {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+}
+
+.tab__rdp--connecting,
+.tab__rdp--reconnecting {
+  width: 10px;
+  height: 10px;
+}
+
+.tab__rdp--failed {
+  color: var(--danger);
+}
+
+.tab__rdp--closed {
+  opacity: 0.55;
+}
+
 /* Agent states (S2): blocked waits for you, done finished while you were not looking. */
 .tab__agent,
 .tab-group__agent {
