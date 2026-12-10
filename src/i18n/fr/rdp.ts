@@ -23,7 +23,7 @@ export const rdp: Messages<typeof en> = {
     captured: "Clavier capturé — Ctrl+Alt+Origine le libère",
     capturedShort: "Clavier capturé",
     preview: "Aperçu",
-    previewDetail: "Le bureau distant intégré est un aperçu : la reconnexion automatique, l’affichage d’état et le presse-papiers partagé arrivent plus tard. Ouvrir dans le client natif reste toujours disponible.",
+    previewDetail: "Le bureau distant intégré est un aperçu : la reconnexion automatique et l’affichage d’état arrivent plus tard. Ouvrir dans le client natif reste toujours disponible.",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "La vidéo H.264 n\'a pas pu être utilisée ici : PlexusTerm s\'est connecté au bureau à distance sans elle. L\'image consomme plus de bande passante.",
   },
@@ -115,6 +115,8 @@ export const rdp: Messages<typeof en> = {
     performanceLow: "Faible bande passante",
     adminSession: "Se connecter à la session d'administration (console)",
     clipboard: "Partager le presse-papiers",
+    clipboardDetail:
+      "Le texte et les images copiés sur l’un des deux ordinateurs peuvent être collés sur l’autre tant que le bureau distant a le clavier. Les fichiers ne sont pas encore copiés. Désactivé, le presse-papiers n’est pas du tout proposé à l’ordinateur distant.",
     allowNonNla: "Autoriser les connexions sans authentification au niveau du réseau (NLA)",
     nonNlaWarning: "Sans NLA, le serveur reçoit votre mot de passe avant d'avoir prouvé qu'il le connaît : avec un nom d'utilisateur, PlexusTerm le lui envoie automatiquement via TLS ; sans nom d'utilisateur, vous le saisissez sur l'écran de connexion distant. N'activez cette option que pour des serveurs de confiance.",
     gateway: "Passerelle Bureau à distance (client natif uniquement)",

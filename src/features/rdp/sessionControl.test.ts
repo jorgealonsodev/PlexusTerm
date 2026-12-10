@@ -4,7 +4,15 @@
  * Byte for byte, because `input.rs` reads exactly this layout.
  */
 import { describe, expect, it } from "vitest";
-import { CONTROL_MESSAGE, VISIBLE_PANE, VISIBLE_PAGE_HIDDEN, ackMessage, visibilityMessage } from "./sessionControl";
+import {
+  CONTROL_MESSAGE,
+  FOCUS_PANE,
+  VISIBLE_PANE,
+  VISIBLE_PAGE_HIDDEN,
+  ackMessage,
+  focusMessage,
+  visibilityMessage,
+} from "./sessionControl";
 
 const bytes = (buffer: ArrayBuffer) => Array.from(new Uint8Array(buffer));
 
@@ -37,5 +45,14 @@ describe("visibility (P6)", () => {
     expect(bytes(visibilityMessage(false, false))).toEqual([CONTROL_MESSAGE.VISIBLE, 0]);
     expect(bytes(visibilityMessage(false, true))).toEqual([CONTROL_MESSAGE.VISIBLE, VISIBLE_PAGE_HIDDEN]);
     expect(visibilityMessage(true, false).byteLength).toBe(2);
+  });
+});
+
+describe("the pane's focus (R10)", () => {
+  it("writes kind 5 and the bit", () => {
+    expect(CONTROL_MESSAGE.FOCUS).toBe(5);
+    expect(bytes(focusMessage(true))).toEqual([CONTROL_MESSAGE.FOCUS, FOCUS_PANE]);
+    expect(bytes(focusMessage(false))).toEqual([CONTROL_MESSAGE.FOCUS, 0]);
+    expect(focusMessage(true).byteLength).toBe(2);
   });
 });

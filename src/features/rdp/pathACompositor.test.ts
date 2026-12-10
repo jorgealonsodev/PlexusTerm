@@ -644,6 +644,9 @@ describe("acknowledgements and hidden panes (P4, P6; slice 12)", () => {
   const destination = { x: 0, y: 0, width: 16, height: 16 };
   const region = { x: 0, y: 0, width: 16, height: 16 };
 
+  /** How many reports one frame got (each frame is acknowledged exactly once). */
+  const reportsOfFrameOne = (acks: FrameAck[]) => acks.filter((ack) => ack.frame === 1).length;
+
   it("acknowledges a frame when it is presented, with the stamp it carried", () => {
     const { compositor, paints, acks } = setup();
     compositor.handle(size(64, 64));
@@ -722,6 +725,25 @@ describe("acknowledgements and hidden panes (P4, P6; slice 12)", () => {
     compositor.setHidden(true);
     expect(acks.slice(-1)).toEqual([{ frame: 5, ts: 1n, presented: false }]);
     expect(acks).toContainEqual({ frame: 4, ts: 1n, presented: false });
+  });
+
+  it("closes a waiting frame once across a rapid hide, show and hide again", () => {
+    const { compositor, paints, acks } = setup();
+    compositor.handle(size(64, 64));
+    compositor.handle(create(1, 16, 16));
+    compositor.handle(h264(1, destination, [region], IDR));
+    // The frame end waits for the animation frame that would present it.
+    compositor.handle(endFrame(1));
+    expect(acks).toEqual([]);
+    // Hidden before it was shown: closed unshown, once.
+    compositor.setHidden(true);
+    expect(acks).toEqual([{ frame: 1, ts: 1n, presented: false }]);
+    // Shown and hidden again in the same breath: nothing is left to close a second time.
+    compositor.setHidden(false);
+    compositor.setHidden(true);
+    paints.run();
+    expect(acks).toEqual([{ frame: 1, ts: 1n, presented: false }]);
+    expect(reportsOfFrameOne(acks)).toBe(1);
   });
 
   it("reports a WebGL exception while decoding as a decoder error, not as a Worker error", () => {

@@ -9,7 +9,7 @@ import { secretExists } from "../sessions/secrets";
 import { listenHere } from "../windows/currentWindow";
 import { RdpTrustPrompt } from "./RdpTrustPrompt";
 import { openVideo, type VideoLink } from "./frameTransport";
-import { ackMessage, visibilityMessage } from "./sessionControl";
+import { ackMessage, focusMessage, visibilityMessage } from "./sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "./inputQueue";
 import { fitSize, KEY_ACTION, keyAction, lockStates, toDesktop, WheelAccumulator, type FitSize } from "./keyboardCapture";
 import { registerRdpPane } from "./rdpControls";
@@ -220,6 +220,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const capturedNow = useRef(false);
   /** Whether the pane is on screen: its tab is the active one and it is in view (P6). */
   const paneVisible = useRef(false);
+  /** Whether the pane last told the session it has the keyboard (R10). */
+  const focusNow = useRef(false);
   /** Whether the pane is in the window's viewport (P6, `IntersectionObserver`). */
   const intersecting = useRef(true);
   const [captured, setCaptured] = useState(false);
@@ -254,6 +256,18 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     setNotice(next);
   };
 
+  /**
+   * R10: tells the session whether the pane has the keyboard, which is when the local clipboard is
+   * shared with the remote desktop. A pane that is not the active tab's, or is scrolled out of
+   * view, has nothing to share.
+   */
+  const reportFocus = () => {
+    const focused = capturedNow.current && active && intersecting.current;
+    if (focusNow.current === focused) return;
+    focusNow.current = focused;
+    video.current?.send(focusMessage(focused));
+  };
+
   /** Takes the keyboard (R9): the badge shows, and keys go to the remote. */
   const capture = () => {
     if (capturedNow.current) return;
@@ -261,6 +275,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     locksSent.current = false;
     setCaptured(true);
     setBadge(true);
+    reportFocus();
   };
 
   /** Gives the keyboard back: every key still held is released on the remote, so none sticks. */
@@ -275,6 +290,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       setCaptured(false);
       setBadge(false);
     }
+    reportFocus();
     if (blur && keys.current && document.activeElement === keys.current) keys.current.blur();
   };
 
@@ -503,6 +519,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     if (pathAOn.current) pathA.current?.setHidden(!visible || pageHidden);
     else painter.current?.setHidden(!visible || pageHidden);
     video.current?.send(visibilityMessage(visible, pageHidden));
+    // A pane that is no longer on screen keeps no clipboard either (R10).
+    reportFocus();
   };
 
   // The pane's visibility (P6): its tab's state, whether it is in view, and the whole page's.

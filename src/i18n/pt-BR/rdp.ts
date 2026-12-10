@@ -23,7 +23,7 @@ export const rdp: Messages<typeof en> = {
     captured: "Teclado capturado — Ctrl+Alt+Home o libera",
     capturedShort: "Teclado capturado",
     preview: "Prévia",
-    previewDetail: "A área de trabalho remota integrada é uma prévia: a reconexão automática, a exibição de status e a área de transferência compartilhada ainda virão. Abrir no cliente nativo está sempre disponível.",
+    previewDetail: "A área de trabalho remota integrada é uma prévia: a reconexão automática e a exibição de status ainda virão. Abrir no cliente nativo está sempre disponível.",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "O vídeo H.264 não pôde ser usado aqui, então o PlexusTerm se conectou à área de trabalho remota sem ele. A imagem usa mais largura de banda.",
   },
@@ -115,6 +115,8 @@ export const rdp: Messages<typeof en> = {
     performanceLow: "Baixa largura de banda",
     adminSession: "Conectar à sessão de administração (console)",
     clipboard: "Compartilhar a área de transferência",
+    clipboardDetail:
+      "Texto e imagens copiados em qualquer um dos dois computadores podem ser colados no outro enquanto a área de trabalho remota estiver com o teclado. Arquivos ainda não são copiados. Desativado, a área de transferência não é oferecida ao computador remoto.",
     allowNonNla: "Permitir logins sem autenticação no nível da rede (NLA)",
     nonNlaWarning: "Sem NLA, o servidor recebe sua senha antes de provar que a conhece: com um nome de usuário, o PlexusTerm a envia automaticamente por TLS; sem ele, você a digita na tela de login remota. Ative isto apenas para servidores confiáveis.",
     gateway: "Gateway de Área de Trabalho Remota (somente cliente nativo)",

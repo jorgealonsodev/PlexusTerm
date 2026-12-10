@@ -23,7 +23,7 @@ export const rdp: Messages<typeof en> = {
     captured: "키보드 캡처됨 — Ctrl+Alt+Home으로 해제",
     capturedShort: "키보드 캡처됨",
     preview: "미리 보기",
-    previewDetail: "내장 원격 데스크톱은 미리 보기입니다. 자동 재연결, 상태 표시, 공유 클립보드는 추후 제공됩니다. 기본 클라이언트에서 열기는 언제든 사용할 수 있습니다.",
+    previewDetail: "내장 원격 데스크톱은 미리 보기입니다. 자동 재연결과 상태 표시는 추후 제공됩니다. 기본 클라이언트에서 열기는 언제든 사용할 수 있습니다.",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "여기에서는 H.264 비디오를 사용할 수 없어 PlexusTerm이 H.264 없이 원격 데스크톱에 연결했습니다. 화면이 더 많은 대역폭을 사용합니다.",
   },
@@ -115,6 +115,8 @@ export const rdp: Messages<typeof en> = {
     performanceLow: "저대역폭",
     adminSession: "관리자(콘솔) 세션에 연결",
     clipboard: "클립보드 공유",
+    clipboardDetail:
+      "두 컴퓨터 중 하나에서 복사한 텍스트와 이미지를 다른 쪽에 붙여넣을 수 있습니다. 단, 원격 데스크톱이 키보드를 가지고 있을 때만 가능합니다. 파일은 아직 복사되지 않습니다. 끄면 클립보드를 원격 컴퓨터에 전혀 제공하지 않습니다.",
     allowNonNla: "네트워크 수준 인증(NLA) 없이 로그인 허용",
     nonNlaWarning: "NLA가 없으면 서버는 암호를 알고 있음을 증명하기 전에 암호를 받습니다. 사용자 이름이 있으면 PlexusTerm이 TLS를 통해 자동으로 보내고, 없으면 원격 로그인 화면에 입력합니다. 신뢰하는 서버에서만 켜세요.",
     gateway: "RD 게이트웨이(기본 클라이언트 전용)",

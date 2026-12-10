@@ -23,7 +23,7 @@ export const rdp: Messages<typeof en> = {
     captured: "Tastatur erfasst — Strg+Alt+Pos1 gibt sie frei",
     capturedShort: "Tastatur erfasst",
     preview: "Vorschau",
-    previewDetail: "Der eingebettete Remotedesktop ist eine Vorschau: automatisches Neuverbinden, die Statusanzeige und die gemeinsame Zwischenablage folgen noch. Im nativen Client öffnen ist immer verfügbar.",
+    previewDetail: "Der eingebettete Remotedesktop ist eine Vorschau: automatisches Neuverbinden und die Statusanzeige folgen noch. Im nativen Client öffnen ist immer verfügbar.",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "H.264-Video konnte hier nicht verwendet werden, daher hat PlexusTerm den Remotedesktop ohne H.264 verbunden. Das Bild verbraucht mehr Bandbreite.",
   },
@@ -115,6 +115,8 @@ export const rdp: Messages<typeof en> = {
     performanceLow: "Geringe Bandbreite",
     adminSession: "Mit der Administratorsitzung (Konsole) verbinden",
     clipboard: "Zwischenablage teilen",
+    clipboardDetail:
+      "Text und Bilder, die auf einem der beiden Computer kopiert werden, lassen sich auf dem anderen einfügen, solange der Remotedesktop die Tastatur hat. Dateien werden noch nicht kopiert. Ausgeschaltet wird die Zwischenablage dem entfernten Computer gar nicht angeboten.",
     allowNonNla: "Anmeldungen ohne Authentifizierung auf Netzwerkebene (NLA) zulassen",
     nonNlaWarning: "Ohne NLA erhält der Server Ihr Passwort, bevor er nachgewiesen hat, dass er es kennt: Mit einem Benutzernamen sendet PlexusTerm es automatisch über TLS; ohne ihn geben Sie es auf dem Remote-Anmeldebildschirm ein. Aktivieren Sie dies nur für vertrauenswürdige Server.",
     gateway: "RD-Gateway (nur nativer Client)",

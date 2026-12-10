@@ -23,7 +23,7 @@ export const rdp: Messages<typeof en> = {
     captured: "已捕获键盘 — 按 Ctrl+Alt+Home 释放",
     capturedShort: "已捕获键盘",
     preview: "预览",
-    previewDetail: "内嵌远程桌面目前是预览版：自动重新连接、状态显示和共享剪贴板将在后续提供。随时可以使用“在本机客户端中打开”。",
+    previewDetail: "内嵌远程桌面目前是预览版：自动重新连接和状态显示将在后续提供。随时可以使用“在本机客户端中打开”。",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "此处无法使用 H.264 视频，因此 PlexusTerm 在不使用 H.264 的情况下连接了远程桌面。画面会占用更多带宽。",
   },
@@ -115,6 +115,8 @@ export const rdp: Messages<typeof en> = {
     performanceLow: "低带宽",
     adminSession: "连接到管理（控制台）会话",
     clipboard: "共享剪贴板",
+    clipboardDetail:
+      "在任意一台电脑上复制的文本和图片，都可以在另一台上粘贴，前提是远程桌面拥有键盘。文件暂时还不能复制。关闭后，剪贴板完全不会提供给远程电脑。",
     allowNonNla: "允许不使用网络级别身份验证 (NLA) 的登录",
     nonNlaWarning: "不使用 NLA 时，服务器会在证明它知道你的密码之前就收到密码：有用户名时，PlexusTerm 会通过 TLS 自动发送密码；没有用户名时，你需要在远程登录界面中输入。仅对你信任的服务器开启此选项。",
     gateway: "远程桌面网关（仅限本机客户端）",

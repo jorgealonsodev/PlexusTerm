@@ -23,7 +23,7 @@ export const rdp: Messages<typeof en> = {
     captured: "Teclado capturado — Ctrl+Alt+Inicio lo libera",
     capturedShort: "Teclado capturado",
     preview: "Vista previa",
-    previewDetail: "El escritorio remoto integrado es una vista previa: la reconexión automática, la pantalla de estado y el portapapeles compartido llegarán más adelante. Abrir en el cliente nativo está siempre disponible.",
+    previewDetail: "El escritorio remoto integrado es una vista previa: la reconexión automática y la pantalla de estado llegarán más adelante. Abrir en el cliente nativo está siempre disponible.",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "No se pudo usar el vídeo H.264 aquí, así que PlexusTerm se conectó al escritorio remoto sin él. La imagen consume más ancho de banda.",
   },
@@ -115,6 +115,8 @@ export const rdp: Messages<typeof en> = {
     performanceLow: "Ancho de banda bajo",
     adminSession: "Conectar a la sesión de administración (consola)",
     clipboard: "Compartir el portapapeles",
+    clipboardDetail:
+      "El texto y las imágenes que copies en cualquiera de los dos ordenadores se pueden pegar en el otro mientras el escritorio remoto tenga el teclado. Los archivos todavía no se copian. Si lo desactivas, el portapapeles no se ofrece al ordenador remoto.",
     allowNonNla: "Permitir inicios de sesión sin autenticación a nivel de red (NLA)",
     nonNlaWarning: "Sin NLA, el servidor recibe tu contraseña antes de demostrar que la conoce: con un nombre de usuario, PlexusTerm se la envía automáticamente por TLS; sin él, la escribes en la pantalla de inicio de sesión remota. Actívalo solo para servidores de confianza.",
     gateway: "Puerta de enlace de Escritorio remoto (solo cliente nativo)",

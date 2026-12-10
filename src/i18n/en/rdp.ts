@@ -24,7 +24,7 @@ export const rdp = {
     capturedShort: "Keyboard captured",
     preview: "Preview",
     previewDetail:
-      "The embedded remote desktop is a preview: automatic reconnection, the status display and the shared clipboard are still to come. Open in native client is always available.",
+      "The embedded remote desktop is a preview: automatic reconnection and the status display are still to come. Open in native client is always available.",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "H.264 video could not be used here, so PlexusTerm connected to the remote desktop without it. The picture uses more bandwidth.",
   },
@@ -120,6 +120,8 @@ export const rdp = {
     performanceLow: "Low bandwidth",
     adminSession: "Connect to the admin (console) session",
     clipboard: "Share the clipboard",
+    clipboardDetail:
+      "Text and images copied on either computer can be pasted on the other one while the remote desktop has the keyboard. Files are not copied yet. Turning this off does not offer the clipboard to the remote computer at all.",
     allowNonNla: "Allow logins without Network Level Authentication",
     nonNlaWarning: "Without NLA, the server gets your password before it has proven it knows it: with a user name, PlexusTerm sends it automatically over TLS; without one, you type it on the remote login screen. Turn this on only for servers you trust.",
     gateway: "RD Gateway (native client only)",

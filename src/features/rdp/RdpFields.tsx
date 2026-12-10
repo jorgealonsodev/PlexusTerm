@@ -122,6 +122,7 @@ export function RdpFields({ form, onChange }: RdpFieldsProps) {
         <input {...flag("clipboard")} />
         {t("rdp.form.clipboard")}
       </label>
+      {form.clipboard && <p className="muted">{t("rdp.form.clipboardDetail")}</p>}
       <label className="check">
         <input {...flag("allowNonNla")} />
         {t("rdp.form.allowNonNla")}
