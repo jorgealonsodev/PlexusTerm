@@ -67,6 +67,7 @@
 
 pub mod certificate;
 pub mod clipboard;
+pub mod files;
 pub mod frames;
 pub mod graphics;
 pub mod input;
@@ -95,10 +96,13 @@ use native::{
 use session::{
     Attempt, Ended, RdpConnectRequest, RdpConnected, RdpError, RdpManager, SessionEvent,
 };
-
 /// The tab's requests that may wait for the session loop; past it the socket stops reading, so
 /// the tab's own send buffer holds them.
 const CONTROL_QUEUE: usize = 64;
+
+/// How long `rdp_copy_files` waits for the remote to answer the file list it was offered (R10b):
+/// the drop's click and Ctrl+V only go when it did.
+const COPY_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The event a launching window gets when its native client fails at once (see the module
 /// docs).
@@ -326,6 +330,8 @@ pub async fn rdp_connect(
         }
     };
     let warning = connected.storage_warning.clone();
+    // R10a–R10c: the app's file commands reach the session's transfers through its slot.
+    let files = connected.files.clone();
     // P1: the session's own loopback socket, opened by this window's tab with the ticket.
     let (video, ticket) = match transport::bind(transport::app_origins()).await {
         Ok(bound) => bound,
@@ -368,7 +374,13 @@ pub async fn rdp_connect(
         )
         .await;
     });
-    if !manager.publish(&id, generation, task.abort_handle(), sign_out_tx) {
+    if !manager.publish(
+        &id,
+        generation,
+        task.abort_handle(),
+        sign_out_tx,
+        files,
+    ) {
         task.abort();
         return Err(RdpError::Cancelled);
     }
@@ -494,6 +506,105 @@ pub fn rdp_sign_out(id: String, manager: State<'_, RdpManager>) -> bool {
         crate::diaglog::info(&format!("rdp: session {} signing out", log_id(&id)));
     }
     asked
+}
+
+/// What `rdp_copy_files` reports: how much was offered, and whether the remote accepted the file
+/// list (R10b's click and Ctrl+V only go after that).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesCopied {
+    pub files: usize,
+    pub bytes: u64,
+    pub acknowledged: bool,
+}
+
+/// R10a: offers local files and folders to the remote's clipboard, as `FileGroupDescriptorW`. The
+/// remote pulls their contents with `FileContents` requests, which the session serves from disk.
+/// Only the paths given here are served, and only until the next offer or a cancel (§9).
+#[tauri::command]
+pub async fn rdp_copy_files(
+    manager: State<'_, RdpManager>,
+    id: String,
+    paths: Vec<String>,
+) -> Result<FilesCopied, files::FileFailure> {
+    let share = manager
+        .files(&id)
+        .ok_or(files::FileFailure::NotConnected)?;
+    let listed = files::collect_local(&paths)?;
+    let count = listed.len();
+    let bytes = listed.iter().map(|file| file.size).sum();
+    let acknowledged = share.offer(listed);
+    // A remote that never answers (its window is inactive, or the channel is not ready) must not
+    // hang the drop: without the acknowledgement no click or Ctrl+V is sent.
+    let accepted = tokio::time::timeout(COPY_ACK_TIMEOUT, acknowledged)
+        .await
+        .ok()
+        .and_then(|answer| answer.ok())
+        .unwrap_or(false);
+    crate::diaglog::info(&format!(
+        "rdp: session {} offered {count} local files ({bytes} bytes, acknowledged: {accepted})",
+        log_id(&id)
+    ));
+    Ok(FilesCopied {
+        files: count,
+        bytes,
+        acknowledged: accepted,
+    })
+}
+
+/// R10a–R10c: how the session's file transfer is going, and whether the remote's clipboard holds
+/// files (which is what offers **Save copied files…**).
+#[tauri::command]
+pub fn rdp_files_state(manager: State<'_, RdpManager>, id: String) -> files::FilesView {
+    match manager.files(&id) {
+        Some(share) => share.view(),
+        None => files::FilesView {
+            remote_files: false,
+            transfer: None,
+        },
+    }
+}
+
+/// R10a–R10c: cancels the running transfer. Further file requests are answered with a failure, and
+/// a download stops at once. False when the session is not live.
+#[tauri::command]
+pub fn rdp_files_cancel(manager: State<'_, RdpManager>, id: String) -> bool {
+    let Some(share) = manager.files(&id) else {
+        return false;
+    };
+    share.cancel();
+    crate::diaglog::info(&format!("rdp: session {} cancelled its file transfer", log_id(&id)));
+    true
+}
+
+/// R10c: **Save copied files…**: saves what the remote's clipboard offers into `dir`, with
+/// `FileContents` requests, showing progress. Only an explicit call here downloads anything.
+#[tauri::command]
+pub fn rdp_save_files(
+    manager: State<'_, RdpManager>,
+    id: String,
+    dir: String,
+) -> Result<(), files::FileFailure> {
+    let share = manager
+        .files(&id)
+        .ok_or(files::FileFailure::NotConnected)?;
+    let path = std::path::PathBuf::from(&dir);
+    if !path.is_absolute() {
+        return Err(files::FileFailure::NotLocal);
+    }
+    let meta = std::fs::metadata(&path).map_err(|_| files::FileFailure::Missing)?;
+    if !meta.is_dir() {
+        return Err(files::FileFailure::NotLocal);
+    }
+    if share.transfer_running() {
+        return Err(files::FileFailure::Busy);
+    }
+    share.request_save(path);
+    crate::diaglog::info(&format!(
+        "rdp: session {} saving the remote's copied files",
+        log_id(&id)
+    ));
+    Ok(())
 }
 
 /// The session id as a log line may carry it: the webview chooses it, so control characters never

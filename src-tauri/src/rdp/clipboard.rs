@@ -43,10 +43,12 @@ use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::loop_detector::{ClipboardSource, LoopDetectionConfig, LoopDetector};
 use ironrdp_cliprdr::pdu::{
     ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
-    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
-    OwnedFormatDataResponse,
+    FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId,
+    OwnedFileContentsResponse, OwnedFormatDataResponse,
 };
 use tokio::sync::mpsc as async_mpsc;
+
+use super::files::{FileShare, RemoteFile};
 
 /// The most text either way may carry (PRD §9).
 pub const TEXT_LIMIT: usize = 16 * 1024 * 1024;
@@ -223,6 +225,14 @@ pub enum Intent {
     Data(OwnedFormatDataResponse),
     /// Asks the remote for the data of a format it offers (a copy on the remote side).
     Paste(ClipboardFormatId),
+    /// R10a: offers local files to the remote as `FileGroupDescriptorW`.
+    FileCopy(Vec<FileDescriptor>),
+    /// R10a: the answer to a file contents request from the remote (a `SIZE` or a `RANGE`).
+    FileContents(OwnedFileContentsResponse),
+    /// R10c: a `FileContents` request of a download (`SIZE`, then `RANGE`).
+    FileRequest(FileContentsRequest),
+    /// R10c: the remote's files are saved into this folder; the loop starts the download.
+    SaveFiles(std::path::PathBuf),
 }
 
 /// §9: an intent never prints the data it carries.
@@ -235,6 +245,13 @@ impl std::fmt::Debug for Intent {
                 .field("bytes", &data.data().len())
                 .finish_non_exhaustive(),
             Self::Paste(format) => f.debug_tuple("Paste").field(format).finish(),
+            Self::FileCopy(files) => f.debug_tuple("FileCopy").field(&files.len()).finish(),
+            Self::FileContents(data) => f
+                .debug_struct("FileContents")
+                .field("bytes", &data.data().len())
+                .finish_non_exhaustive(),
+            Self::FileRequest(request) => f.debug_tuple("FileRequest").field(request).finish(),
+            Self::SaveFiles(_) => f.debug_tuple("SaveFiles").finish_non_exhaustive(),
         }
     }
 }
@@ -243,6 +260,9 @@ impl std::fmt::Debug for Intent {
 pub enum Request {
     /// The pane gained or lost the keyboard focus (R10: only a focused pane announces changes).
     Focus(bool),
+    /// Something was queued for the session loop while the wire was idle (a file offer, a save):
+    /// wake it, so it drains the queue instead of waiting for the next PDU.
+    Wake,
     /// The channel is ready: the clipboard may be polled from now on.
     Ready,
     /// Announce what the local clipboard offers now (the channel is being initialized).
@@ -255,6 +275,8 @@ pub enum Request {
 
 /// What the clipboard thread reports to the session loop.
 pub enum Event {
+    /// The session loop has something to write (see [`Request::Wake`]); nothing else.
+    Wake,
     /// The local clipboard offers these formats now; the list may be empty.
     Announce(Vec<ClipboardFormat>),
     /// The answer to a [`Request::Read`].
@@ -268,6 +290,8 @@ pub enum Event {
 pub struct Clipboard {
     requests: Sender<Request>,
     queue: Arc<Mutex<VecDeque<Intent>>>,
+    /// The file transfers of this session (R10a–R10c), shared with the app's commands.
+    share: Arc<FileShare>,
     events: async_mpsc::Receiver<Event>,
     /// The pane had the keyboard, as the tab last reported it.
     focused: bool,
@@ -275,20 +299,34 @@ pub struct Clipboard {
 
 impl Clipboard {
     /// Starts the clipboard thread over `system`. `None` when no thread could be started: the
-    /// session then runs without a clipboard, which is never a reason to fail a connection.
-    pub fn start(system: Box<dyn SystemClipboard>) -> Option<Self> {
+    /// session then runs without a clipboard, which is never a reason to fail a connection. The
+    /// failure is logged by kind, so a clipboard-less session is never silent about why (L70
+    /// R4-clipboard-spawn-silent-degrade).
+    pub fn start(system: Box<dyn SystemClipboard>, share: Arc<FileShare>) -> Option<Self> {
         let (requests, inbox) = std::sync::mpsc::channel();
         let (outbox, events) = async_mpsc::channel(EVENT_QUEUE);
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("rdp-clipboard".to_string())
-            .spawn(move || run(system, inbox, outbox))
-            .ok()?;
-        Some(Self {
+            .spawn(move || run(system, inbox, outbox));
+        if let Err(err) = spawned {
+            let kind = match err.kind() {
+                std::io::ErrorKind::WouldBlock => "would-block",
+                std::io::ErrorKind::OutOfMemory => "out-of-memory",
+                std::io::ErrorKind::PermissionDenied => "permission-denied",
+                _ => "failed",
+            };
+            crate::diaglog::warn(&format!("rdp: clipboard thread not started ({kind})"));
+            return None;
+        }
+        let clipboard = Self {
             requests,
-            queue: Arc::new(Mutex::new(VecDeque::new())),
+            queue: share.queue(),
+            share,
             events,
             focused: false,
-        })
+        };
+        clipboard.share.set_wake(clipboard.requests.clone());
+        Some(clipboard)
     }
 
     /// The [`CliprdrBackend`] the CLIPRDR channel drives. One per session: the channel ends with
@@ -296,9 +334,11 @@ impl Clipboard {
     pub fn backend(&self) -> Box<dyn CliprdrBackend> {
         Box::new(Backend {
             queue: self.queue.clone(),
+            share: self.share.clone(),
             requests: self.requests.clone(),
             pasting: VecDeque::new(),
             remote: Vec::new(),
+            remote_file_list: None,
             capabilities: ClipboardGeneralCapabilityFlags::empty(),
         })
     }
@@ -345,13 +385,17 @@ impl Clipboard {
 pub struct Backend {
     /// What the session loop must send, in order.
     queue: Arc<Mutex<VecDeque<Intent>>>,
+    /// The file transfers of this session (R10a–R10c).
+    share: Arc<FileShare>,
     /// The clipboard thread's requests.
     requests: Sender<Request>,
     /// The format data requests sent to the remote and not answered yet, oldest first.
     pasting: VecDeque<ClipboardFormatId>,
     /// The formats the remote's clipboard last offered (bounded; slice 13b uses them).
     remote: Vec<ClipboardFormat>,
-    /// What the remote negotiated (nothing this slice needs: no file locking, no file clipboard).
+    /// The remote's `FileGroupDescriptorW` format, when its clipboard offers files (R10c).
+    remote_file_list: Option<ClipboardFormatId>,
+    /// What the remote negotiated (file streams are what R10a–R10c need).
     capabilities: ClipboardGeneralCapabilityFlags,
 }
 
@@ -361,6 +405,7 @@ impl std::fmt::Debug for Backend {
         f.debug_struct("CliprdrBackend")
             .field("pasting", &self.pasting)
             .field("remote", &self.remote.len())
+            .field("remote_file_list", &self.remote_file_list)
             .finish_non_exhaustive()
     }
 }
@@ -411,12 +456,15 @@ impl Backend {
 
 impl CliprdrBackend for Backend {
     fn temporary_directory(&self) -> &str {
-        // Only file transfers use it, and they are slice 13b: nothing is written here.
+        // Nothing is unpacked here: a download goes to the folder the user chose (R10c).
         ""
     }
 
+    /// R10a: with the clipboard shared, files travel too (`CB_STREAM_FILECLIP_ENABLED`), which is
+    /// what makes `initiate_file_copy` and `FileContents` legal on the channel. Off, the whole
+    /// channel is not offered.
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        ClipboardGeneralCapabilityFlags::empty()
+        ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED
     }
 
     /// The channel finished its initialization: the local clipboard may now be announced and
@@ -439,11 +487,20 @@ impl CliprdrBackend for Backend {
     }
 
     /// The remote copied: this side asks for the richest format it can show, so a paste here
-    /// works (R10).
+    /// works (R10). A file list is not pasted: files are saved only when the user asks (R10c).
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
         self.remote.clear();
         self.remote
             .extend(available_formats.iter().take(REMOTE_FORMATS_MAX).cloned());
+        // R10c: the remote's clipboard holds files. The tab offers Save copied files…, and nothing
+        // is downloaded until it is chosen.
+        self.remote_file_list = available_formats.iter().find_map(|format| {
+            let name = format.name()?;
+            name.value()
+                .eq_ignore_ascii_case(FILE_LIST_FORMAT)
+                .then_some(format.id())
+        });
+        self.share.set_remote_files(self.remote_file_list.is_some());
         let Some(format) = paste_format(available_formats) else {
             return;
         };
@@ -452,6 +509,12 @@ impl CliprdrBackend for Backend {
         }
         self.pasting.push_back(format);
         self.push(Intent::Paste(format));
+    }
+
+    /// The remote answered this side's format list (R10a): an accepted file list is what a drop's
+    /// click and Ctrl+V wait for (R10b).
+    fn on_format_list_response(&mut self, ok: bool) {
+        self.share.acknowledge(ok);
     }
 
     /// The remote wants the local clipboard's data (a paste there): the thread reads it now, and
@@ -478,14 +541,80 @@ impl CliprdrBackend for Backend {
         }
     }
 
-    /// Files are slice 13b: this slice offers no file clipboard, so there is nothing to serve.
-    fn on_file_contents_request(&mut self, _request: FileContentsRequest) {}
+    /// R10a: the remote pastes the files this side offered. Only an index of the current offer, and
+    /// only a range inside that file, is served; anything else is a failure (§9).
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        let response = self.share.serve(&request);
+        self.push(Intent::FileContents(response));
+    }
 
-    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+    /// R10c: the remote answered a `FileContents` request of a download: the next one goes out, or
+    /// the transfer ends.
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        if let Some(request) = self.share.on_download_response(&response) {
+            self.push(Intent::FileRequest(request));
+        }
+    }
+
+    /// R10c: the remote's file list arrived. A download waiting for it starts now; without one it is
+    /// only remembered, so the tab can offer to save it.
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
+        let remote: Vec<RemoteFile> = files.iter().map(remote_file_of).collect();
+        let waiting = self.share.set_remote_list(remote, clip_data_id);
+        if waiting && let Some(request) = self.share.download_request() {
+            self.push(Intent::FileRequest(request));
+        }
+    }
 
     fn on_lock(&mut self, _data_id: LockDataId) {}
 
     fn on_unlock(&mut self, _data_id: LockDataId) {}
+}
+
+impl Backend {
+    /// R10c: the user chose Save copied files…, into `dir`. The remote's file list is asked for when
+    /// it is not known yet; the download then starts with its first `SIZE` request. False when a
+    /// download is already running.
+    pub fn start_save(&mut self, dir: std::path::PathBuf) -> bool {
+        if !self.share.begin_download(dir) {
+            return false;
+        }
+        if self.share.has_remote_list() {
+            if let Some(request) = self.share.download_request() {
+                self.push(Intent::FileRequest(request));
+            }
+            return true;
+        }
+        match self.remote_file_list {
+            // The clock's paste of the remote's file list: a FormatDataResponse, which the channel
+            // turns into `on_remote_file_list`.
+            Some(format) => {
+                self.push(Intent::Paste(format));
+                true
+            }
+            // The remote's clipboard stopped offering files: nothing to save.
+            None => {
+                self.share.cancel();
+                false
+            }
+        }
+    }
+}
+
+/// The `FileGroupDescriptorW` format's name on the wire (MS-RDPECLIP 1.3.1.2).
+const FILE_LIST_FORMAT: &str = "FileGroupDescriptorW";
+
+/// One file of the remote's list, as this side may save it (§9: the name stays untrusted).
+fn remote_file_of(descriptor: &FileDescriptor) -> RemoteFile {
+    use ironrdp_cliprdr::pdu::ClipboardFileAttributes;
+    RemoteFile {
+        name: descriptor.name.clone(),
+        relative: descriptor.relative_path.clone(),
+        size: descriptor.file_size.unwrap_or(0),
+        is_dir: descriptor
+            .attributes
+            .is_some_and(|attributes| attributes.contains(ClipboardFileAttributes::DIRECTORY)),
+    }
 }
 
 /// The formats a content offers the remote (a format list only, R10).
@@ -663,6 +792,9 @@ pub fn dib_encode(image: &Image) -> Option<Vec<u8>> {
 
 /// Decodes a `CF_DIB`: a `BITMAPINFOHEADER` (or `BITMAPV5HEADER`) with `BI_RGB` 24 or 32 bits a
 /// pixel, or the standard `BI_BITFIELDS` masks of 32 bits, into RGBA (R10).
+///
+/// A 32-bit `BI_RGB` DIB carries no alpha: its fourth byte is padding that Windows GDI leaves
+/// whatever it had (a Print Screen leaves zeroes), so the decoded image is always opaque (L69 A5).
 pub fn dib_decode(dib: &[u8]) -> Result<Image, Refusal> {
     let header = head_u32(dib, 0).ok_or(Failure::Malformed)?;
     // BITMAPCOREHEADER (12) is the OS/2 form, which a Windows clipboard does not send.
@@ -694,23 +826,28 @@ pub fn dib_decode(dib: &[u8]) -> Result<Image, Refusal> {
         return Err(Failure::TooLarge);
     }
     let mut offset = usize::try_from(header).map_err(|_| Failure::Malformed)?;
+    let mut opaque = bits == 32 && compression == BI_RGB;
     if compression == BI_BITFIELDS {
         if bits != 32 {
             return Err(Failure::Unsupported);
         }
-        // The three masks follow a 40-byte header (a V5 header holds them inside it).
+        // The three masks are the same offsets in every header that has them: after a 40-byte
+        // `BITMAPINFOHEADER`, and inside a `BITMAPV4HEADER`/`BITMAPV5HEADER` at 40, 44 and 48.
+        let (red, green, blue) = (
+            head_u32(dib, 40).ok_or(Failure::Malformed)?,
+            head_u32(dib, 44).ok_or(Failure::Malformed)?,
+            head_u32(dib, 48).ok_or(Failure::Malformed)?,
+        );
+        // Only the usual BGRA order: anything else is not an image this side shows.
+        if (red, green, blue) != (0x00ff_0000, 0x0000_ff00, 0x0000_00ff) {
+            return Err(Failure::Unsupported);
+        }
+        // They follow a 40-byte header, so the pixels start after them.
         if header == 40 {
             offset = offset.checked_add(12).ok_or(Failure::Malformed)?;
-            let (red, green, blue) = (
-                head_u32(dib, 40).ok_or(Failure::Malformed)?,
-                head_u32(dib, 44).ok_or(Failure::Malformed)?,
-                head_u32(dib, 48).ok_or(Failure::Malformed)?,
-            );
-            // Only the usual BGRA order: anything else is not an image this side shows.
-            if (red, green, blue) != (0x00ff_0000, 0x0000_ff00, 0x0000_00ff) {
-                return Err(Failure::Unsupported);
-            }
         }
+        // `BI_BITFIELDS` has no alpha mask either: its fourth byte is padding too.
+        opaque = true;
     }
     // Every row is padded to a multiple of 4 bytes.
     let row = (width as usize)
@@ -751,7 +888,9 @@ pub fn dib_decode(dib: &[u8]) -> Result<Image, Refusal> {
         let out = out.as_chunks_mut::<4>().0;
         if bits == 32 {
             for (pixel, to) in pixels.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
-                to.copy_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+                // L69 A5: a 32-bit DIB without an alpha mask has padding there, not transparency.
+                let alpha = if opaque { 0xff } else { pixel[3] };
+                to.copy_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
             }
         } else {
             for (pixel, to) in pixels.as_chunks::<3>().0.iter().zip(out.iter_mut()) {
@@ -871,14 +1010,36 @@ fn run(
                 // Only every few polls is the clipboard read as an image: that costs far more than
                 // the text, and a clipboard holds one or the other.
                 let image = ticks.is_multiple_of(IMAGE_EVERY);
-                if let Some(content) = read(&mut *system, image) {
-                    announce_if_changed(content, &mut detector, &mut announced, &events);
+                match read(&mut *system, image) {
+                    Some(content) => {
+                        announce_if_changed(content, &mut detector, &mut announced, &events)
+                    }
+                    // The clipboard may have been cleared: an image read is paid here only on its
+                    // own tick or when the text it held is gone, so a paste on the remote is
+                    // disabled instead of offering what it last knew (L69 A3).
+                    None if image || matches!(announced, Some(Fingerprint::Text(_))) => {
+                        match read(&mut *system, true) {
+                            Some(content) => {
+                                announce_if_changed(content, &mut detector, &mut announced, &events)
+                            }
+                            None => announce_empty(&mut announced, &events),
+                        }
+                    }
+                    None => {}
                 }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => return,
         };
         match request {
+            // R10a/R10c: a file offer or save was queued while the wire was idle. Nothing is written
+            // here; the session loop is woken (and it drains the queue).
+            Request::Wake => {
+                if events.blocking_send(Event::Wake).is_err() {
+                    return;
+                }
+                continue;
+            }
             Request::Focus(value) => {
                 focused = value;
                 if !value {
@@ -892,8 +1053,7 @@ fn run(
                     None => {
                         let _ = events.blocking_send(Event::Announce(Vec::new()));
                         announced = Some(Fingerprint::Empty);
-                    }
-                }
+                    }                }
             }
             Request::Ready => ready = true,
             Request::Announce => {
@@ -971,6 +1131,17 @@ fn announce_if_changed(
     detector.record_sync(ClipboardSource::Local, now);
     // A send that fails means the session ended; its own end is what stops this thread.
     let _ = events.blocking_send(Event::Announce(formats_of(&content)));
+}
+
+/// Announces an empty format list when the clipboard stopped offering one, so the remote's paste
+/// is disabled instead of pasting data the remote should no longer have (L69 A3). Said once.
+fn announce_empty(announced: &mut Option<Fingerprint>, events: &async_mpsc::Sender<Event>) {
+    if *announced == Some(Fingerprint::Empty) {
+        return;
+    }
+    *announced = Some(Fingerprint::Empty);
+    // A send that fails means the session ended; its own end is what stops this thread.
+    let _ = events.blocking_send(Event::Announce(Vec::new()));
 }
 
 /// A monotonic millisecond stamp for the loop detector.

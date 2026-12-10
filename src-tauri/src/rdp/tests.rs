@@ -3428,7 +3428,7 @@ mod embedded {
         let stray = tokio::spawn(std::future::pending::<()>());
         let (ask, _asked) = tokio::sync::oneshot::channel();
         assert!(
-            !manager.publish("tab-1", first.generation, stray.abort_handle(), ask),
+            !manager.publish("tab-1", first.generation, stray.abort_handle(), ask, None),
             "an old attempt cannot publish over the newer one"
         );
         assert!(
@@ -3444,7 +3444,7 @@ mod embedded {
         // Its own generation can publish, and then only its own generation removes the session.
         let task = tokio::spawn(std::future::pending::<()>());
         let (sign_out, _asked) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab-1", second.generation, task.abort_handle(), sign_out));
+        assert!(manager.publish("tab-1", second.generation, task.abort_handle(), sign_out, None));
         assert!(!manager.take("tab-1", first.generation));
         assert!(manager.take("tab-1", second.generation));
         assert_eq!(manager.live(), Vec::<String>::new());
@@ -4256,7 +4256,7 @@ mod embedded {
 
         let task = tokio::spawn(std::future::pending::<()>());
         let (ask, mut asked) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab-1", connecting.generation, task.abort_handle(), ask));
+        assert!(manager.publish("tab-1", connecting.generation, task.abort_handle(), ask, None));
         assert!(manager.sign_out("tab-1"));
         assert!(asked.try_recv().is_ok(), "the session is asked");
         assert!(!manager.sign_out("tab-1"), "only once");
@@ -4290,7 +4290,7 @@ mod embedded {
             std::future::pending::<()>().await
         });
         let (ask, _asked) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab-1", attempt.generation, task.abort_handle(), ask));
+        assert!(manager.publish("tab-1", attempt.generation, task.abort_handle(), ask, None));
         let mut running_when_told = None;
         assert!(manager.disconnect("tab-1", || {
             // Time for an aborted task to be dropped on a worker: it must not be aborted yet.
@@ -6246,7 +6246,7 @@ mod video_socket {
             |_| {},
         ));
         let (sign_out, _) = tokio::sync::oneshot::channel();
-        assert!(manager.publish(tab, generation, task.abort_handle(), sign_out));
+        assert!(manager.publish(tab, generation, task.abort_handle(), sign_out, None));
         (task, ticket, queue, dropped)
     }
 
@@ -6323,7 +6323,7 @@ mod video_socket {
             |_| {},
         ));
         let (sign_out, _) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab", generation, task.abort_handle(), sign_out));
+        assert!(manager.publish("tab", generation, task.abort_handle(), sign_out, None));
         let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
             .await
             .unwrap();
@@ -6422,7 +6422,7 @@ mod video_socket {
                 },
             ));
             let (sign_out, _) = tokio::sync::oneshot::channel();
-            assert!(manager.publish("tab", generation, task.abort_handle(), sign_out));
+            assert!(manager.publish("tab", generation, task.abort_handle(), sign_out, None));
             let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
                 .await
                 .unwrap();
@@ -6835,7 +6835,10 @@ mod session_controls {
         use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataRequest};
 
         let fake = Fake::with_text("hello");
-        let clipboard = Clipboard::start(Box::new(fake)).expect("a thread");
+        let clipboard = Clipboard::start(
+            Box::new(fake),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
         let (client, server) = tokio::io::duplex(64 * 1024);
         let mut server = TokioFramed::new(server);
         let mut channels = ironrdp_svc::StaticChannelSet::new();
@@ -10500,6 +10503,20 @@ mod clipboard {
             held.image = None;
         }
 
+        /// What a user emptying the clipboard does with Ctrl+X (nothing left to copy).
+        pub fn set_empty(&self) {
+            let mut held = self.0.lock().expect("lock");
+            held.text = None;
+            held.image = None;
+        }
+
+        /// A clipboard holding an image and no text, as a screenshot tool leaves it.
+        pub fn with_image(image: Image) -> Self {
+            let fake = Self::default();
+            fake.0.lock().expect("lock").image = Some(image);
+            fake
+        }
+
         pub fn written(&self) -> Vec<Content> {
             self.0.lock().expect("lock").written.clone()
         }
@@ -10626,7 +10643,10 @@ mod clipboard {
     #[tokio::test]
     async fn the_local_text_is_announced_and_sent_only_when_the_remote_asks() {
         let fake = Fake::with_text("hello");
-        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut clipboard = Clipboard::start(
+            Box::new(fake.clone()),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
         let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
         // The server is ready for this side's format list: that is the initialization sequence.
         let answered = channel
@@ -10667,7 +10687,10 @@ mod clipboard {
     #[tokio::test]
     async fn the_remotes_text_lands_on_the_local_clipboard() {
         let fake = Fake::default();
-        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut clipboard = Clipboard::start(
+            Box::new(fake.clone()),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
         let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
         ready(&mut channel, &mut clipboard).await;
         channel
@@ -10695,7 +10718,10 @@ mod clipboard {
     #[tokio::test]
     async fn the_remotes_image_lands_on_the_local_clipboard() {
         let fake = Fake::default();
-        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut clipboard = Clipboard::start(
+            Box::new(fake.clone()),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
         let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
         ready(&mut channel, &mut clipboard).await;
         let image = picture();
@@ -10723,7 +10749,10 @@ mod clipboard {
     #[tokio::test]
     async fn a_format_plexusterm_cannot_show_is_never_asked_for() {
         let fake = Fake::default();
-        let mut clipboard = Clipboard::start(Box::new(fake)).expect("a thread");
+        let mut clipboard = Clipboard::start(
+            Box::new(fake),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
         let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
         channel
             .process(&format_list(&[
@@ -10745,7 +10774,10 @@ mod clipboard {
     #[tokio::test]
     async fn the_remotes_own_copy_is_not_announced_back() {
         let fake = Fake::default();
-        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut clipboard = Clipboard::start(
+            Box::new(fake.clone()),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
         let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
         ready(&mut channel, &mut clipboard).await;
         channel
@@ -10876,7 +10908,10 @@ mod clipboard {
         };
 
         let fake = Fake::default();
-        let clipboard = Clipboard::start(Box::new(fake)).expect("a thread");
+        let clipboard = Clipboard::start(
+            Box::new(fake),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
         let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
         // What the server offers beyond what this side asked for is downgraded away: this side
         // never advertises file locking, so it is not negotiated either (R10: no files here).
@@ -10990,7 +11025,10 @@ mod clipboard {
     #[tokio::test]
     async fn a_change_while_focused_is_announced_once() {
         let fake = Fake::with_text("first");
-        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut clipboard = Clipboard::start(
+            Box::new(fake.clone()),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
         let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
         channel
             .process(&wire(&ClipboardPdu::MonitorReady))
@@ -11025,5 +11063,612 @@ mod clipboard {
             "announced once"
         );
         assert!(clipboard.take_intents().is_empty());
+    }
+
+    /// L69 A3 / R4-clipboard-poll-stale-empty: a clipboard with text that is cleared while the pane
+    /// has the keyboard is announced as an empty format list, so the remote's paste is disabled
+    /// instead of pasting what it last knew (the poll used to leave the stale list in place).
+    #[tokio::test]
+    async fn an_emptied_clipboard_is_announced_empty() {
+        let fake = Fake::with_text("stale");
+        let mut clipboard = Clipboard::start(
+            Box::new(fake.clone()),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        ready(&mut channel, &mut clipboard).await;
+        // The pane takes the keyboard: the clipboard it holds is already announced.
+        clipboard.focus(true);
+        fake.set_empty();
+        let clipboard::Event::Announce(formats) = next(&mut clipboard).await else {
+            panic!("the emptied clipboard is announced");
+        };
+        assert!(formats.is_empty(), "an empty format list: {formats:?}");
+        // And it is said once: the poll does not repeat it every half second.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), clipboard.next_event())
+                .await
+                .is_err(),
+            "the empty clipboard is announced once"
+        );
+    }
+
+    /// R3-local-image-path-unproved: an image copied locally reaches the wire as the `CF_DIB` a
+    /// Windows application pastes, and that DIB decodes back to the same pixels.
+    #[tokio::test]
+    async fn the_local_image_lands_on_the_wire_as_a_cf_dib() {
+        let image = picture();
+        let fake = Fake::with_image(image.clone());
+        let mut clipboard = Clipboard::start(
+            Box::new(fake),
+            std::sync::Arc::new(crate::rdp::files::FileShare::new()),
+        ).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        channel
+            .process(&wire(&ClipboardPdu::MonitorReady))
+            .expect("it decodes");
+        // Announced as the image format only, with no data.
+        let clipboard::Event::Announce(formats) = next(&mut clipboard).await else {
+            panic!("the local image is announced");
+        };
+        assert_eq!(
+            formats,
+            vec![ClipboardFormat::new(ClipboardFormatId::CF_DIB)]
+        );
+        assert!(
+            clipboard.take_intents().is_empty(),
+            "a format list carries no data"
+        );
+        // The remote pastes: the image is read now and encoded as a DIB.
+        channel
+            .process(&wire(&ClipboardPdu::FormatDataRequest(FormatDataRequest {
+                format: ClipboardFormatId::CF_DIB,
+            })))
+            .expect("it decodes");
+        let clipboard::Event::Data(data) = next(&mut clipboard).await else {
+            panic!("the image is read");
+        };
+        assert_eq!(dib_decode(data.data()).expect("a DIB"), image);
+    }
+
+    /// L69 A5 / R3-dib-alpha-padding: a 32-bit `BI_RGB` DIB from Windows GDI (a Print Screen has
+    /// no alpha) keeps its fourth byte as padding, not as transparency: the image pastes opaque.
+    #[test]
+    fn a_32_bit_rgb_dib_is_opaque() {
+        let image = picture();
+        let mut dib = dib_encode(&image).expect("it encodes");
+        for pixel in dib[40..].as_chunks_mut::<4>().0 {
+            pixel[3] = 0;
+        }
+        assert_eq!(dib_decode(&dib).expect("it decodes"), image);
+    }
+
+    /// L69 A5: a `BITMAPV5HEADER`'s `BI_BITFIELDS` masks are validated like a 40-byte header's, so
+    /// a channel order this side does not show is refused instead of decoded with the wrong colours.
+    #[test]
+    fn a_bitmapv5header_with_other_masks_is_refused() {
+        let image = picture();
+        let rgb = dib_encode(&image).expect("it encodes");
+        /// A 124-byte `BITMAPV5HEADER` `BI_BITFIELDS` DIB carrying `rgb`'s pixels.
+        fn v5(rgb: &[u8], red: u32, green: u32, blue: u32) -> Vec<u8> {
+            let mut dib = vec![0u8; 124];
+            dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&3i32.to_le_bytes());
+            dib[8..12].copy_from_slice(&2i32.to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib[16..20].copy_from_slice(&3u32.to_le_bytes());
+            dib[40..44].copy_from_slice(&red.to_le_bytes());
+            dib[44..48].copy_from_slice(&green.to_le_bytes());
+            dib[48..52].copy_from_slice(&blue.to_le_bytes());
+            dib.extend_from_slice(&rgb[40..]);
+            dib
+        }
+        let standard = v5(&rgb, 0x00ff_0000, 0x0000_ff00, 0x0000_00ff);
+        assert_eq!(dib_decode(&standard).expect("it decodes"), image);
+        let swapped = v5(&rgb, 0x0000_00ff, 0x0000_ff00, 0x00ff_0000);
+        assert_eq!(dib_decode(&swapped), Err(Failure::Unsupported));
+    }
+}
+
+/// PRD slice 13b (S15): files on the shared clipboard (R10a–R10c).
+mod files_transfer {
+    use std::fs;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ironrdp_cliprdr::pdu::{
+        Capabilities, ClipboardFileAttributes, ClipboardFormat, ClipboardFormatId,
+        ClipboardFormatName, ClipboardGeneralCapabilityFlags, ClipboardPdu, ClipboardProtocolVersion,
+        FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor,
+        FormatDataRequest, OwnedFormatDataResponse, PackedFileList,
+    };
+    use ironrdp_core::{Encode as _, IntoOwned as _};
+    use ironrdp_svc::SvcProcessor as _;
+
+    use crate::rdp::clipboard::{self, Clipboard, SystemClipboard};
+    use crate::rdp::files::{
+        self, FileFailure, FileShare, LocalFile, RemoteFile, CHUNK, MAX_NAME,
+    };
+
+    use super::clipboard::Fake;
+
+    /// A CLIPRDR PDU as it travels on the wire.
+    fn wire(pdu: &ClipboardPdu<'_>) -> Vec<u8> {
+        let mut buffer = vec![0u8; pdu.size()];
+        let written = ironrdp_core::encode(pdu, &mut buffer).expect("the PDU encodes");
+        buffer.truncate(written);
+        buffer
+    }
+
+    /// A format list with the long names both sides negotiate.
+    fn format_list(formats: &[ClipboardFormat]) -> Vec<u8> {
+        let list = ironrdp_cliprdr::pdu::FormatList::new_unicode(formats, true).expect("a format list");
+        wire(&ClipboardPdu::FormatList(list))
+    }
+
+    /// The `FileGroupDescriptorW` entry a Windows explorer sends after a copy.
+    fn file_list_format() -> ClipboardFormat {
+        ClipboardFormat::new(ClipboardFormatId::new(0xC0FE))
+            .with_name(ClipboardFormatName::FILE_LIST)
+    }
+
+    /// Any response the clipboard thread reports, within 10 s.
+    async fn next(clipboard: &mut Clipboard) -> clipboard::Event {
+        tokio::time::timeout(Duration::from_secs(10), clipboard.next_event())
+            .await
+            .expect("the clipboard thread reports within 10 s")
+            .expect("the clipboard thread is alive")
+    }
+
+    /// A channel whose server negotiated the file clipboard, ready for a copy.
+    async fn ready_channel(
+        share: &Arc<FileShare>,
+    ) -> (ironrdp_cliprdr::CliprdrClient, Clipboard) {
+        let mut clipboard =
+            Clipboard::start(Box::new(Fake::default()) as Box<dyn SystemClipboard>, share.clone())
+                .expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        channel
+            .process(&wire(&ClipboardPdu::Capabilities(Capabilities::new(
+                ClipboardProtocolVersion::V2,
+                ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+                    | ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED,
+            ))))
+            .expect("it decodes");
+        channel
+            .process(&wire(&ClipboardPdu::MonitorReady))
+            .expect("it decodes");
+        let _ = next(&mut clipboard).await;
+        clipboard.take_intents();
+        channel
+            .process(&wire(&ClipboardPdu::FormatListResponse(
+                ironrdp_cliprdr::pdu::FormatListResponse::Ok,
+            )))
+            .expect("it decodes");
+        (channel, clipboard)
+    }
+
+    /// A folder with `notes.txt` (5 bytes) and `sub/` holding `b.txt` (3 bytes).
+    fn folder() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("a scratch folder");
+        fs::write(dir.path().join("notes.txt"), b"hello").expect("a file");
+        fs::create_dir(dir.path().join("sub")).expect("a folder");
+        fs::write(dir.path().join("sub").join("b.txt"), b"abc").expect("a file");
+        dir
+    }
+
+    /// R10a: a copied folder is offered recursively, each entry at its relative `\`-path.
+    #[test]
+    fn a_folder_is_offered_with_relative_paths() {
+        let dir = folder();
+        let root = dir.path().to_str().expect("a UTF-8 path").to_string();
+        let files = files::collect_local(&[root]).expect("it lists");
+        let names: Vec<(Option<&str>, &str)> = files
+            .iter()
+            .map(|file| (file.relative.as_deref(), file.name.as_str()))
+            .collect();
+        let folder_name = dir.path().file_name().and_then(|name| name.to_str()).expect("a name");
+        assert_eq!(
+            names,
+            vec![
+                (None, folder_name),
+                (Some(folder_name), "notes.txt"),
+                (Some(folder_name), "sub"),
+                (Some(&format!("{folder_name}\\sub")), "b.txt"),
+            ]
+        );
+        let descriptors: Vec<FileDescriptor> = files.iter().map(LocalFile::descriptor).collect();
+        assert_eq!(descriptors[1].name, "notes.txt");
+        assert_eq!(
+            descriptors[1].file_size,
+            Some(5),
+            "a file carries its size"
+        );
+        assert_eq!(descriptors[1].relative_path.as_deref(), Some(folder_name));
+        assert!(
+            descriptors[2]
+                .attributes
+                .is_some_and(|attributes| attributes.contains(ClipboardFileAttributes::DIRECTORY)),
+            "a folder is named as one"
+        );
+        assert_eq!(descriptors[3].relative_path.as_deref(), Some(&format!("{folder_name}\\sub")[..]));
+    }
+
+    /// R10a §9: only absolute local paths are offered, and a link is never followed (so a copied
+    /// folder cannot pull in a file the user did not choose, nor loop).
+    #[test]
+    fn only_absolute_paths_are_offered_and_links_are_not_followed() {
+        assert_eq!(
+            files::collect_local(&["relative/notes.txt".to_string()]),
+            Err(FileFailure::NotLocal)
+        );
+        assert_eq!(
+            files::collect_local(&["".to_string()]),
+            Err(FileFailure::NotLocal)
+        );
+        assert_eq!(
+            files::collect_local(&["/does/not/exist/hopefully".to_string()]),
+            Err(FileFailure::Missing)
+        );
+        #[cfg(unix)]
+        {
+            let dir = folder();
+            std::os::unix::fs::symlink("/etc", dir.path().join("link")).expect("a link");
+            let files = files::collect_local(&[dir.path().to_str().expect("a path").to_string()])
+                .expect("it lists");
+            assert!(
+                files.iter().all(|file| file.name != "link"),
+                "the link is skipped: {:?}",
+                files.iter().map(|file| &file.name).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// R10a §9: only the files of the current offer are served, and only ranges inside them.
+    #[test]
+    fn a_size_and_a_range_come_from_the_offered_file_only() {
+        let dir = folder();
+        let notes = dir.path().join("notes.txt");
+        let share = FileShare::new();
+        let files = files::collect_local(&[notes.to_str().expect("a path").to_string()])
+            .expect("it lists");
+        share.offer(files);
+        let size = share.serve(&request(1, 0, FileContentsFlags::SIZE, 0, 8));
+        assert_eq!(size.data_as_size().expect("a size"), 5);
+        let range = share.serve(&request(2, 0, FileContentsFlags::RANGE, 1, 3));
+        assert_eq!(range.data(), b"ell");
+        // An index this side never offered, and a range past the file's end, are refused.
+        assert!(share.serve(&request(3, 4, FileContentsFlags::RANGE, 0, 3)).is_error());
+        assert!(
+            share
+                .serve(&request(4, 0, FileContentsFlags::RANGE, 5, 8))
+                .is_error(),
+            "a range that starts at the end is not data"
+        );
+        assert!(
+            share
+                .serve(&request(5, 0, FileContentsFlags::RANGE, 0, 9))
+                .is_error(),
+            "a range longer than the file is refused"
+        );
+        // Progress: the bytes served so far, and that the file did not finish.
+        let view = share.view();
+        let transfer = view.transfer.expect("the offer is a transfer");
+        assert_eq!(transfer.direction, "offer");
+        assert_eq!(transfer.files, 1);
+        assert_eq!(transfer.bytes, 5);
+        assert_eq!(transfer.bytes_done, 3);
+        assert_eq!(transfer.files_done, 0);
+        // The rest of it finishes the file.
+        share.serve(&request(6, 0, FileContentsFlags::RANGE, 3, 2));
+        let view = share.view();
+        assert_eq!(view.transfer.expect("the offer").files_done, 1);
+    }
+
+    /// R10a: cancelling answers every further request with a failure (the toast's Cancel).
+    #[test]
+    fn a_cancelled_offer_refuses_every_request() {
+        let dir = folder();
+        let notes = dir.path().join("notes.txt");
+        let share = FileShare::new();
+        let files = files::collect_local(&[notes.to_str().expect("a path").to_string()])
+            .expect("it lists");
+        share.offer(files);
+        share.cancel();
+        assert!(
+            share
+                .serve(&request(7, 0, FileContentsFlags::SIZE, 0, 8))
+                .is_error()
+        );
+        assert!(
+            share
+                .serve(&request(8, 0, FileContentsFlags::RANGE, 0, 2))
+                .is_error()
+        );
+        let view = share.view();
+        assert!(view.transfer.expect("the offer").cancelled);
+    }
+
+    /// R10a: the remote's `FileGroupDescriptorW` request is answered by the channel from the offer,
+    /// not from this side's clipboard formats, and the offer's intent is what it uses.
+    #[tokio::test]
+    async fn the_offer_travels_as_a_file_list_and_is_served_on_request() {
+        use crate::rdp::clipboard::Intent;
+
+        let dir = folder();
+        let notes = dir.path().join("notes.txt");
+        let share = Arc::new(FileShare::new());
+        let (mut channel, mut clipboard) = ready_channel(&share).await;
+        let files = files::collect_local(&[notes.to_str().expect("a path").to_string()])
+            .expect("it lists");
+        let answer = share.offer(files);
+        let intents = clipboard.take_intents();
+        let [Intent::FileCopy(descriptors)] = &intents[..] else {
+            panic!("the offer is a file copy: {intents:?}");
+        };
+        let messages = channel
+            .initiate_file_copy(descriptors.clone())
+            .expect("the file list advertises");
+        assert!(
+            !Vec::<ironrdp_svc::SvcMessage>::from(messages).is_empty(),
+            "a FormatList goes out"
+        );
+        // The remote pastes: its request for this side's file list is answered by the channel.
+        let replies = channel
+            .process(&wire(&ClipboardPdu::FormatDataRequest(FormatDataRequest {
+                format: ClipboardFormatId::new(0xC0FE),
+            })))
+            .expect("it decodes");
+        assert_eq!(replies.len(), 1, "the stored file list is the answer");
+        // The remote pulls the file: the request reaches the backend, which serves it from disk.
+        channel
+            .process(&wire(&ClipboardPdu::FileContentsRequest(request(
+                9,
+                0,
+                FileContentsFlags::SIZE,
+                0,
+                8,
+            ))))
+            .expect("it decodes");
+        let intents = clipboard.take_intents();
+        let [Intent::FileContents(size)] = &intents[..] else {
+            panic!("a SIZE answer: {intents:?}");
+        };
+        assert_eq!(size.data_as_size().expect("a size"), 5);
+        // And the format list's answer is what a drop waits for (R10b).
+        channel
+            .process(&wire(&ClipboardPdu::FormatListResponse(
+                ironrdp_cliprdr::pdu::FormatListResponse::Ok,
+            )))
+            .expect("it decodes");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), answer)
+                .await
+                .expect("the answer arrives")
+                .expect("the sender lives"),
+            "the remote accepted the file list"
+        );
+    }
+
+    /// R10c: the remote's file list is downloaded into the chosen folder with sanitized names, and
+    /// an existing file is never overwritten.
+    #[tokio::test]
+    async fn saving_the_remotes_files_uses_sanitized_names_and_never_overwrites() {
+        use crate::rdp::clipboard::Intent;
+
+        let target = tempfile::tempdir().expect("a scratch folder");
+        // A file with the name the remote offers: it must not be replaced.
+        fs::write(target.path().join("notes.txt"), b"mine").expect("a file");
+        let share = Arc::new(FileShare::new());
+        let (mut channel, mut clipboard) = ready_channel(&share).await;
+        channel
+            .process(&format_list(&[file_list_format()]))
+            .expect("it decodes");
+        assert!(share.view().remote_files, "the tab offers Save copied files…");
+        assert!(
+            clipboard.take_intents().is_empty(),
+            "nothing is downloaded until the user asks"
+        );
+        // The user chose the folder: the download asks for the remote's file list first.
+        let backend = channel
+            .downcast_backend_mut::<clipboard::Backend>()
+            .expect("the backend this side built");
+        assert!(backend.start_save(target.path().to_path_buf()));
+        let intents = clipboard.take_intents();
+        let [Intent::Paste(format)] = &intents[..] else {
+            panic!("the remote's file list is asked for: {intents:?}");
+        };
+        channel.initiate_paste(*format).expect("a request");
+        // The remote answers with a file list: `notes.txt` and `sub/b.txt`.
+        let list = PackedFileList {
+            files: vec![
+                FileDescriptor::new("notes.txt")
+                    .with_attributes(ClipboardFileAttributes::ARCHIVE)
+                    .with_file_size(5),
+                FileDescriptor::new("sub")
+                    .with_attributes(ClipboardFileAttributes::DIRECTORY),
+                FileDescriptor::new("b.txt")
+                    .with_relative_path("sub")
+                    .with_attributes(ClipboardFileAttributes::ARCHIVE)
+                    .with_file_size(3),
+            ],
+        };
+        let response = OwnedFormatDataResponse::new_file_list(&list).expect("a file list");
+        channel
+            .process(&wire(&ClipboardPdu::FormatDataResponse(response)))
+            .expect("it decodes");
+        // Then every SIZE and RANGE the download asks for is answered, as the remote would (index
+        // 1 is the folder, which is created and never pulled).
+        let contents: [&[u8]; 3] = [b"hello", b"", b"abc"];
+        for _ in 0..40 {
+            let intents = clipboard.take_intents();
+            if intents.is_empty() {
+                break;
+            }
+            for intent in intents {
+                let Intent::FileRequest(request) = intent else {
+                    panic!("only file requests: {intent:?}");
+                };
+                channel.request_file_contents(request.clone()).expect("registered");
+                let data = if request.flags.contains(FileContentsFlags::SIZE) {
+                    FileContentsResponse::new_size_response(
+                        request.stream_id,
+                        contents[request.index as usize].len() as u64,
+                    )
+                } else {
+                    let start = request.position as usize;
+                    let end = (start + request.requested_size as usize)
+                        .min(contents[request.index as usize].len());
+                    FileContentsResponse::new_data_response(
+                        request.stream_id,
+                        contents[request.index as usize][start..end].to_vec(),
+                    )
+                };
+                channel
+                    .process(&wire(&ClipboardPdu::FileContentsResponse(data.into_owned())))
+                    .expect("it decodes");
+            }
+        }
+        assert_eq!(
+            fs::read(target.path().join("notes.txt")).expect("the untouched file"),
+            b"mine",
+            "an existing file is never overwritten"
+        );
+        assert_eq!(
+            fs::read(target.path().join("notes (1).txt")).expect("the saved file"),
+            b"hello"
+        );
+        assert_eq!(
+            fs::read(target.path().join("sub").join("b.txt")).expect("the saved file"),
+            b"abc"
+        );
+        let view = share.view();
+        let transfer = view.transfer.expect("the download");
+        assert_eq!(transfer.direction, "download");
+        assert_eq!(transfer.files, 2);
+        assert_eq!(transfer.files_done, 2);
+        assert_eq!(transfer.bytes_done, 8);
+        assert_eq!(transfer.failed, None);
+    }
+
+    /// PRD §9: remote names are untrusted. Traversal, absolute paths, drive letters, device names,
+    /// control characters and names over 255 bytes are refused, and nothing is written outside.
+    #[test]
+    fn remote_names_that_escape_the_folder_are_refused() {
+        let root = std::path::Path::new("/tmp/target");
+        let remote = |name: &str, relative: Option<&str>| RemoteFile {
+            name: name.to_string(),
+            relative: relative.map(str::to_string),
+            size: 1,
+            is_dir: false,
+        };
+        for bad in ["..", ".", "", "CON", "con.txt", "NUL", "C:", "a\\b", "a/b", "a\0b", "a\u{7}b", "trailing ", "trailing."] {
+            assert_eq!(files::safe_component(bad), None, "{bad:?} is refused");
+        }
+        assert_eq!(files::safe_component(&"a".repeat(MAX_NAME + 1)), None);
+        assert_eq!(files::safe_component("notes.txt"), Some("notes.txt"));
+        assert_eq!(files::destination(root, &remote("passwd", Some(".."))), None);
+        assert_eq!(files::destination(root, &remote("passwd", Some("/etc"))), None);
+        assert_eq!(
+            files::destination(root, &remote("notes.txt", Some("sub"))),
+            Some(root.join("sub").join("notes.txt"))
+        );
+    }
+
+    /// R10c: cancelling a download stops it immediately, and says so.
+    #[tokio::test]
+    async fn a_cancelled_download_stops() {
+        let target = tempfile::tempdir().expect("a scratch folder");
+        let share = Arc::new(FileShare::new());
+        let (mut channel, _clipboard) = ready_channel(&share).await;
+        channel
+            .process(&format_list(&[file_list_format()]))
+            .expect("it decodes");
+        assert!(!share.set_remote_list(
+            vec![RemoteFile {
+                name: "notes.txt".to_string(),
+                relative: None,
+                size: 5,
+                is_dir: false,
+            }],
+            None
+        ));
+        share.begin_download(target.path().to_path_buf());
+        assert!(share.download_request().is_some(), "it starts with a SIZE");
+        share.cancel();
+        assert!(
+            share.download_request().is_none(),
+            "nothing more is asked for"
+        );
+        let view = share.view();
+        assert!(view.transfer.expect("the download").cancelled);
+    }
+
+    /// R10a/R10c: an offer or a save queued while the wire is idle wakes the session loop, so it is
+    /// written at once instead of waiting for the remote's next PDU.
+    #[tokio::test]
+    async fn a_queued_transfer_wakes_the_session_loop() {
+        use crate::rdp::clipboard::Event;
+
+        let dir = folder();
+        let notes = dir.path().join("notes.txt");
+        let share = Arc::new(FileShare::new());
+        let (mut channel, mut clipboard) = ready_channel(&share).await;
+        let files = files::collect_local(&[notes.to_str().expect("a path").to_string()])
+            .expect("it lists");
+        let _answer = share.offer(files);
+        assert!(
+            matches!(next(&mut clipboard).await, Event::Wake),
+            "the offer wakes the loop"
+        );
+        // The drain the wake causes is what writes the file list.
+        let intents = clipboard.take_intents();
+        assert!(matches!(intents[..], [crate::rdp::clipboard::Intent::FileCopy(_)]));
+        let target = tempfile::tempdir().expect("a scratch folder");
+        share.request_save(target.path().to_path_buf());
+        assert!(
+            matches!(next(&mut clipboard).await, Event::Wake),
+            "the save wakes the loop"
+        );
+        assert!(matches!(
+            clipboard.take_intents()[..],
+            [crate::rdp::clipboard::Intent::SaveFiles(_)]
+        ));
+        channel.initiate_copy(&[]).expect("the channel still works");
+    }
+
+    /// R10a: the size and range requests a test sends, by their wire fields.
+    fn request(
+        stream: u32,
+        index: i32,
+        flags: FileContentsFlags,
+        position: u64,
+        size: u32,
+    ) -> FileContentsRequest {
+        FileContentsRequest {
+            stream_id: stream,
+            index,
+            flags,
+            position,
+            requested_size: size,
+            data_id: None,
+        }
+    }
+
+    /// PRD §9: the chunk a `RANGE` answers with is bounded, whatever the remote asks for.
+    #[test]
+    fn a_range_is_answered_in_chunks() {
+        let dir = tempfile::tempdir().expect("a scratch folder");
+        let big = dir.path().join("big.bin");
+        fs::write(&big, vec![7u8; CHUNK as usize + 10]).expect("a file");
+        let share = FileShare::new();
+        let files = files::collect_local(&[big.to_str().expect("a path").to_string()])
+            .expect("it lists");
+        share.offer(files);
+        let answer = share.serve(&request(1, 0, FileContentsFlags::RANGE, 0, u32::MAX));
+        assert_eq!(answer.data().len(), CHUNK as usize, "a chunk, not the file");
+        let rest = share.serve(&request(2, 0, FileContentsFlags::RANGE, u64::from(CHUNK), 10));
+        assert_eq!(rest.data().len(), 10);
     }
 }

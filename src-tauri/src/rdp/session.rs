@@ -94,6 +94,7 @@ use zeroize::Zeroizing;
 
 use super::certificate::{self, Presented};
 use super::clipboard::{self, Clipboard, SystemClipboard};
+use super::files::FileShare;
 use super::frames;
 use super::graphics::{self, GfxReply, Graphics, GraphicsFailure};
 use super::input::{self, Control, DesktopRequest};
@@ -361,6 +362,8 @@ struct Live {
     generation: u64,
     task: tokio::task::AbortHandle,
     sign_out: Option<oneshot::Sender<()>>,
+    /// The file transfers of its shared clipboard (R10a–R10c), when it shares one.
+    files: Option<Arc<FileShare>>,
 }
 
 /// How a live session ended without failing.
@@ -393,14 +396,16 @@ impl RdpManager {
     }
 
     /// Turns `generation`'s connecting slot into a live one; `sign_out` is how [`Self::sign_out`]
-    /// reaches the running session. False when the tab was closed meanwhile, or the slot already
-    /// belongs to a newer attempt: the caller then drops the session instead of running it.
+    /// reaches the running session, and `files` what its file commands reach (R10a–R10c). False
+    /// when the tab was closed meanwhile, or the slot already belongs to a newer attempt: the caller
+    /// then drops the session instead of running it.
     pub fn publish(
         &self,
         id: &str,
         generation: u64,
         task: tokio::task::AbortHandle,
         sign_out: oneshot::Sender<()>,
+        files: Option<Arc<FileShare>>,
     ) -> bool {
         let mut slots = self.lock();
         match slots.get(id) {
@@ -412,11 +417,21 @@ impl RdpManager {
                     generation,
                     task,
                     sign_out: Some(sign_out),
+                    files,
                 };
                 slots.insert(id.to_string(), Slot::Live(live));
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The file transfers of the live session of `id` (R10a–R10c): `None` when it is not live, or
+    /// does not share its clipboard.
+    pub fn files(&self, id: &str) -> Option<Arc<FileShare>> {
+        match self.lock().get(id) {
+            Some(Slot::Live(live)) => live.files.clone(),
+            _ => None,
         }
     }
 
@@ -510,6 +525,9 @@ pub struct Connected {
     pub storage_warning: Option<String>,
     /// The shared clipboard (R10), when the session shares it.
     pub clipboard: Option<Clipboard>,
+    /// The file transfers of the shared clipboard (R10a–R10c), when it is shared: what the app's
+    /// `rdp_copy_files`, `rdp_save_files` and `rdp_files_state` reach while the session is live.
+    pub files: Option<Arc<FileShare>>,
     /// What the server negotiated that input, redraws and reactivation need.
     pub negotiated: Negotiated,
 }
@@ -634,9 +652,11 @@ pub async fn connect(
     // R10: the shared clipboard is a static channel of its own, offered only when the session
     // shares it (off, the server never sees a clipboard and this side announces nothing).
     let mut clipboard = None;
-    if let Some((bridged, channel)) = clipboard_channel(&conn, local) {
+    let mut files = None;
+    if let Some((bridged, channel, share)) = clipboard_channel(&conn, local) {
         connector.attach_static_channel(channel);
         clipboard = Some(bridged);
+        files = Some(share);
     }
 
     let mut framed = TokioFramed::new(stream);
@@ -721,6 +741,7 @@ pub async fn connect(
         // The channel itself went with the connector; the session loop reaches it through the
         // active stage, and this is what it drives ([`Clipboard::backend`]).
         clipboard,
+        files,
         negotiated,
     })
 }
@@ -730,17 +751,19 @@ pub async fn connect(
 /// cannot be started (a session without a clipboard is better than no session).
 ///
 /// The channel is attached to the connector and the clipboard is handed to the session loop, which
-/// is what reports its events and sends the intents the channel's callbacks queue.
+/// is what reports its events and sends the intents the channel's callbacks queue. The third value
+/// is the state the app's file commands share with it (R10a–R10c).
 pub fn clipboard_channel(
     conn: &Connection,
     local: Option<Box<dyn SystemClipboard>>,
-) -> Option<(Clipboard, ironrdp_cliprdr::CliprdrClient)> {
+) -> Option<(Clipboard, ironrdp_cliprdr::CliprdrClient, Arc<FileShare>)> {
     if !conn.clipboard() {
         return None;
     }
-    let clipboard = Clipboard::start(local?)?;
+    let share = Arc::new(FileShare::new());
+    let clipboard = Clipboard::start(local?, share.clone())?;
     let channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
-    Some((clipboard, channel))
+    Some((clipboard, channel, share))
 }
 
 /// Keeps a connected session alive until it ends: see [`drive`]. `sign_out` is the tab menu's
@@ -1067,6 +1090,9 @@ pub fn clipboard_event(
             clipboard.push(clipboard::Intent::Copy(formats))
         }
         Some(clipboard::Event::Data(data)) => clipboard.push(clipboard::Intent::Data(data)),
+        // R10a/R10c: the wake itself carries nothing: what it announced is already queued, and the
+        // drain below writes it (which is the point of waking the loop).
+        Some(clipboard::Event::Wake) => {}
         Some(clipboard::Event::Failed(failure)) => {
             crate::diaglog::warn(&format!("rdp: clipboard failed ({})", failure.kind()));
         }
@@ -1082,6 +1108,10 @@ pub fn clipboard_event(
 /// R10: the intents the CLIPRDR channel's callbacks queued are written now, in the order they were
 /// produced. A clipboard that cannot be written (the server never joined the channel, a PDU that
 /// does not encode) is logged by kind and dropped: it is never a reason to end the session.
+///
+/// R10c: a download the user asked for arrives as an intent too ([`clipboard::Intent::SaveFiles`]),
+/// and starting it queues its first request, so the drain loops until nothing is left (bounded, in
+/// case a transfer kept producing).
 pub fn clipboard_pending(
     stage: &mut ActiveStage,
     controls: &mut Controls,
@@ -1089,46 +1119,71 @@ pub fn clipboard_pending(
     let Some(clipboard) = controls.clipboard.as_mut() else {
         return Ok(Vec::new());
     };
-    let intents = clipboard.take_intents();
-    if intents.is_empty() {
-        return Ok(Vec::new());
-    }
-    let messages: Vec<ironrdp_svc::SvcMessage> = {
-        let Some(processor) = stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>()
-        else {
-            crate::diaglog::warn("rdp: clipboard has no channel");
-            return Ok(Vec::new());
-        };
-        let mut messages = Vec::new();
-        for intent in intents {
-            let encoded = match intent {
-                clipboard::Intent::Copy(formats) => processor.initiate_copy(&formats),
-                clipboard::Intent::Paste(format) => processor.initiate_paste(format),
-                clipboard::Intent::Data(data) => processor.submit_format_data(data),
+    let mut written: Vec<Vec<u8>> = Vec::new();
+    // A session's clipboard cannot produce this many in one drain; the bound only keeps a broken
+    // transfer from looping here forever.
+    for _ in 0..DRAIN_ROUNDS {
+        let intents = clipboard.take_intents();
+        if intents.is_empty() {
+            break;
+        }
+        let messages: Vec<ironrdp_svc::SvcMessage> = {
+            let Some(processor) = stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>()
+            else {
+                crate::diaglog::warn("rdp: clipboard has no channel");
+                return Ok(written);
             };
-            match encoded {
-                Ok(encoded) => messages.extend(Vec::<ironrdp_svc::SvcMessage>::from(encoded)),
-                // A channel the server has not completed (no FormatListResponse yet) refuses
-                // these: the log carries the kind, never the clipboard.
-                Err(_) => crate::diaglog::warn("rdp: clipboard message refused"),
+            let mut messages = Vec::new();
+            for intent in intents {
+                let encoded = match intent {
+                    clipboard::Intent::Copy(formats) => processor.initiate_copy(&formats),
+                    clipboard::Intent::Paste(format) => processor.initiate_paste(format),
+                    clipboard::Intent::Data(data) => processor.submit_format_data(data),
+                    clipboard::Intent::FileCopy(files) => processor.initiate_file_copy(files),
+                    clipboard::Intent::FileContents(data) => processor.submit_file_contents(data),
+                    clipboard::Intent::FileRequest(request) => {
+                        processor.request_file_contents(request)
+                    }
+                    // R10c: the user chose Save copied files…: the download starts here, and the
+                    // callbacks queue its first request for the next round of this drain.
+                    clipboard::Intent::SaveFiles(dir) => {
+                        match processor.downcast_backend_mut::<clipboard::Backend>() {
+                            Some(backend) => {
+                                backend.start_save(dir);
+                            }
+                            None => crate::diaglog::warn("rdp: clipboard has no file backend"),
+                        }
+                        continue;
+                    }
+                };
+                match encoded {
+                    Ok(encoded) => messages.extend(Vec::<ironrdp_svc::SvcMessage>::from(encoded)),
+                    // A channel the server has not completed (no FormatListResponse yet) or does
+                    // not take files refuses these: the log carries the kind, never the clipboard.
+                    Err(_) => crate::diaglog::warn("rdp: clipboard message refused"),
+                }
+            }
+            messages
+        };
+        if messages.is_empty() {
+            continue;
+        }
+        let ready = stage.process_svc_processor_messages(ironrdp_svc::SvcProcessorMessages::<
+            ironrdp_cliprdr::CliprdrClient,
+        >::new(messages));
+        match ready {
+            Ok(bytes) => written.push(bytes),
+            Err(_) => {
+                crate::diaglog::warn("rdp: clipboard is not on the wire");
+                return Ok(written);
             }
         }
-        messages
-    };
-    if messages.is_empty() {
-        return Ok(Vec::new());
     }
-    let ready = stage.process_svc_processor_messages(ironrdp_svc::SvcProcessorMessages::<
-        ironrdp_cliprdr::CliprdrClient,
-    >::new(messages));
-    match ready {
-        Ok(bytes) => Ok(vec![bytes]),
-        Err(_) => {
-            crate::diaglog::warn("rdp: clipboard is not on the wire");
-            Ok(Vec::new())
-        }
-    }
+    Ok(written)
 }
+
+/// How many rounds one drain may take (see [`clipboard_pending`]).
+const DRAIN_ROUNDS: usize = 64;
 
 /// P4, P6: what the tab's visibility report becomes, the frames to write to the server.
 pub fn visibility(
