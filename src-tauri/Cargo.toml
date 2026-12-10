@@ -63,8 +63,24 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 tauri-plugin-global-shortcut = "=2.4.1"
 # ZMODEM (`rz`/`sz`) file transfers inside a terminal session: a sans-IO sender and receiver.
 zmodem2 = "=0.7.3"
+# Embedded RDP sessions (MIT/Apache-2.0), behind `src/rdp/`. Without ironrdp-tokio's
+# reqwest/Kerberos features: CredSSP is NTLM-only, so it makes no network request of its own.
+ironrdp-tls = { version = "0.3.0", default-features = false, features = ["rustls"] }
+ironrdp-connector = "0.12.0"
+ironrdp-session = "0.13.0"
+ironrdp-tokio = { version = "0.12.0", default-features = false }
+ironrdp-pdu = "0.11.0"
+# `PixelFormat` for the session's decoded desktop surface (slice 8 paints it).
+ironrdp-graphics = "0.11.0"
+# The leaf certificate the TLS upgrade returns: its subject, issuer, validity and SPKI (R6, R6a).
+x509-cert = { version = "0.3.0", default-features = false, features = ["std"] }
+# The RDP TLS upgrade: accept any certificate (the SPKI pin is the gate) and read its leaf, to
+# compute the pin before CredSSP runs. Same rustls as the rest of the app.
+tokio-rustls = "0.26"
 
 [dev-dependencies]
+# Self-signed certificates for the RDP TLS and pinning tests, generated in memory (no key file).
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 # A real relay for the sharing end-to-end tests.
 plexusterm-relay = { git = "https://github.com/jorgealonsodev/plexusterm-relay", rev = "5b330608fbfa3b4625826f6f3c0b42f0aec583eb" }
 
