@@ -4853,14 +4853,47 @@ mod path_b {
                     .collect(),
             ),
             GfxReply::Failed(error) => panic!("the pipeline failed: {error:?}"),
+            GfxReply::Resized { .. } => unreachable!("skipped by `next`"),
         }
     }
 
+    /// The next reply, past the output sizes the thread reports.
     async fn next(replies: &mut tokio::sync::mpsc::UnboundedReceiver<GfxReply>) -> GfxReply {
-        tokio::time::timeout(LIMIT, replies.recv())
-            .await
-            .expect("a reply in time")
-            .expect("the thread is running")
+        loop {
+            match tokio::time::timeout(LIMIT, replies.recv())
+                .await
+                .expect("a reply in time")
+                .expect("the thread is running")
+            {
+                GfxReply::Resized { .. } => {}
+                reply => return reply,
+            }
+        }
+    }
+
+    /// R8: a ResetGraphics (the answer to a Display Control resize, with no reactivation) tells
+    /// the session loop the output's new size.
+    #[tokio::test]
+    async fn a_reset_graphics_reports_the_new_size_to_the_session() {
+        let mut run = running((1024, 768));
+        run.forwarder.start(5).unwrap();
+        let _ = next(&mut run.replies).await;
+        let reset = GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width: 1920,
+            height: 1080,
+            monitors: vec![],
+        });
+        let data = payload(&[confirm(), reset]);
+        run.forwarder.process(5, &data).unwrap();
+        loop {
+            let reply = tokio::time::timeout(LIMIT, run.replies.recv());
+            let reply = reply.await.unwrap();
+            if let Some(GfxReply::Resized { width, height }) = reply {
+                assert_eq!((width, height), (1920, 1080));
+                break;
+            }
+            assert!(reply.is_some(), "the thread ended without the size");
+        }
     }
 
     use ironrdp_dvc::DvcProcessor as _;
@@ -5029,7 +5062,7 @@ mod path_b {
         loop {
             match next(&mut run.replies).await {
                 GfxReply::Failed(error) => return error,
-                GfxReply::Send { .. } => {}
+                GfxReply::Send { .. } | GfxReply::Resized { .. } => {}
             }
         }
     }
@@ -5082,7 +5115,7 @@ mod path_b {
         match next(&mut run.replies).await {
             GfxReply::Failed(RdpError::Protocol { stage }) => assert_eq!(stage, "graphics"),
             GfxReply::Failed(other) => panic!("{other:?}"),
-            GfxReply::Send { .. } => panic!("a reply to garbage"),
+            _ => panic!("a reply to garbage"),
         }
         assert!(
             tokio::time::timeout(LIMIT, run.replies.recv())
@@ -5135,7 +5168,7 @@ mod path_b {
         match next(&mut run.replies).await {
             GfxReply::Failed(RdpError::Protocol { stage }) => assert_eq!(stage, "graphics"),
             GfxReply::Failed(other) => panic!("{other:?}"),
-            GfxReply::Send { .. } => panic!("a reply to dropped data"),
+            _ => panic!("a reply to dropped data"),
         }
     }
 
@@ -6344,6 +6377,82 @@ mod session_controls {
         .unwrap();
         assert_eq!(written.len(), 1, "a Refresh Rect for the whole desktop");
         assert_eq!(sink.0.lock().unwrap().len(), 1, "nothing drawn locally");
+    }
+
+    /// R8: after the graphics output grows (ResetGraphics, no reactivation), input reaches its
+    /// new area unclamped and a resync asks the server to redraw all of it.
+    #[tokio::test]
+    async fn input_and_resync_follow_a_graphics_resize() {
+        use crate::rdp::graphics::GfxReply;
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPdu};
+        use ironrdp_pdu::x224::X224;
+        let (mut client, mut server, mut stage, mut image) = stage_pair(false);
+        let (mut controls, tx) = controls_with(InputFlags::FASTPATH_INPUT);
+        controls.refresh_rect = true;
+        let (replies, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut graphics = Graphics {
+            replies: Some(receiver),
+            ..Graphics::discard()
+        };
+        let resized = GfxReply::Resized {
+            width: 1920,
+            height: 1080,
+        };
+        replies.send(resized).unwrap();
+        // An acknowledgement after it: once it is written, the size was taken (same channel).
+        let ack = GfxReply::Send {
+            channel_id: 5,
+            messages: vec![Box::new(ironrdp_egfx::pdu::GfxPdu::CacheImportOffer(
+                ironrdp_egfx::pdu::CacheImportOfferPdu {
+                    cache_entries: vec![],
+                },
+            ))],
+        };
+        replies.send(ack).unwrap();
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            let ended = drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut graphics,
+                &mut controls,
+            );
+            ended.await
+        });
+        let mut read = async || {
+            tokio::time::timeout(LIMIT, server.read_pdu())
+                .await
+                .unwrap()
+        };
+        read().await.unwrap();
+        let moved = InputEvent::Move { x: 1900, y: 1000 };
+        tx.send(Control::Input(vec![moved])).await.unwrap();
+        let (_, frame) = read().await.unwrap();
+        let input = ironrdp_pdu::decode::<FastPathInput>(&frame).unwrap();
+        let FastPathInputEvent::MouseEvent(mouse) = &input.input_events()[0] else {
+            panic!("not a mouse event");
+        };
+        assert_eq!((mouse.x_position, mouse.y_position), (1900, 1000));
+        tx.send(Control::Resync).await.unwrap();
+        let (_, frame) = read().await.unwrap();
+        session.abort();
+        let X224(message) = ironrdp_pdu::decode::<X224<McsMessage<'_>>>(&frame).unwrap();
+        let McsMessage::SendDataRequest(request) = message else {
+            panic!("not a Send Data Request");
+        };
+        let header = ironrdp_pdu::decode::<ShareControlHeader>(&request.user_data).unwrap();
+        let ShareControlPdu::Data(data) = header.share_control_pdu else {
+            panic!("not a Share Data PDU");
+        };
+        let ShareDataPdu::RefreshRectangle(pdu) = data.share_data_pdu else {
+            panic!("not a Refresh Rect PDU");
+        };
+        let area = &pdu.areas_to_refresh[0];
+        assert_eq!((area.right, area.bottom), (1919, 1079));
     }
 
     /// A Server Deactivate All PDU followed by a new activation gives the desktop the size the

@@ -741,6 +741,9 @@ pub struct Controls {
     pub asked: Option<DesktopRequest>,
     /// The desktop is drawn by legacy bitmap updates, so the session's image holds all of it.
     pub legacy: bool,
+    /// The graphics output's size after a `ResetGraphics` (R8), which the session's image does not
+    /// follow: input and redraws cover it. `None` until then, or after a reactivation.
+    pub desktop: Option<(u16, u16)>,
 }
 
 impl Controls {
@@ -754,6 +757,7 @@ impl Controls {
             pending_resize: None,
             asked: None,
             legacy: false,
+            desktop: None,
         }
     }
 
@@ -769,6 +773,7 @@ impl Controls {
             pending_resize: None,
             asked: None,
             legacy: false,
+            desktop: None,
         }
     }
 }
@@ -794,7 +799,7 @@ pub fn apply_control(
     match control {
         Control::Input(events) => {
             let events = input::coalesce_moves(&events);
-            let desktop = (image.width(), image.height());
+            let desktop = controls.desktop.unwrap_or((image.width(), image.height()));
             if input::takes_fast_path(controls.input_flags) {
                 let events = input::to_fast_path(&events, desktop, controls.input_flags);
                 let outputs = stage
@@ -844,6 +849,7 @@ pub fn apply_control(
                 }
                 return Ok(Vec::new());
             }
+            let (width, height) = controls.desktop.unwrap_or((width, height));
             stage
                 .request_full_redraw(
                     width,
@@ -909,6 +915,7 @@ pub fn apply_activation(
     controls.suppress_output = *suppress_output_support;
     // The server chose the size: a later request for the old one is sent again.
     controls.asked = None;
+    controls.desktop = None;
     graphics
         .sink
         .send(frames::size_message(graphics.clock.now_ns(), width, height));
@@ -1026,6 +1033,10 @@ where
                             })?;
                     }
                     Some(GfxReply::Failed(error)) => return Err(error),
+                    Some(GfxReply::Resized { width, height }) => {
+                        let side = |side: u16| side.clamp(MIN_SIDE, MAX_SIDE);
+                        controls.desktop = Some((side(width), side(height)));
+                    }
                     // The thread ended without failing: nothing more will come.
                     None => graphics.replies = None,
                 }

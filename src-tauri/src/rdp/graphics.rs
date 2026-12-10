@@ -91,6 +91,8 @@ pub enum GfxReply {
     },
     /// The pipeline failed or a limit was crossed: the session ends with this error.
     Failed(RdpError),
+    /// A `ResetGraphics` gave the output this size (within §9): input and redraws cover it.
+    Resized { width: u16, height: u16 },
 }
 
 /// The dynamic channel processor the session registers for EGFX: it forwards every message to the
@@ -461,6 +463,7 @@ pub fn run(
             }
             output = (width, height);
             sink.send(frames::size_message(clock.now_ns(), width, height));
+            let _ = replies.send(GfxReply::Resized { width, height });
         }
         let updates = client.drain_output();
         if updates.is_empty() {
