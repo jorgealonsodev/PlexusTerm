@@ -289,3 +289,36 @@ describe("the surface uploader (P7)", () => {
     expect(painter.handle(rectsMessage([{ x: 0, y: 0, width: 1, height: 1 }]))).toBe(false);
   });
 });
+
+describe("hidden panes (P6, slice 12)", () => {
+  it("keeps the pixels while hidden but draws nothing until it is shown", () => {
+    const { painter, paints, gl } = uploader();
+    painter.handle(sizeMessage(64, 64));
+    painter.handle(rectsMessage([{ x: 0, y: 0, width: 8, height: 8 }]));
+    paints.run();
+    expect(gl.drawArrays).toHaveBeenCalledTimes(1);
+    painter.setHidden(true);
+    painter.handle(rectsMessage([{ x: 8, y: 8, width: 8, height: 8 }]));
+    paints.run();
+    // The pixels reached the texture, and no animation frame drew the desktop.
+    expect(gl.texSubImage2D).toHaveBeenCalledTimes(2);
+    expect(gl.drawArrays).toHaveBeenCalledTimes(1);
+    // Shown again: it is drawn at once from the texture it kept.
+    painter.setHidden(false);
+    paints.run();
+    expect(gl.drawArrays).toHaveBeenCalledTimes(2);
+    // Setting the same state again draws nothing more.
+    painter.setHidden(false);
+    painter.setHidden(false);
+    expect(paints.request).toHaveBeenCalledTimes(3);
+  });
+
+  it("draws nothing more once disposed, shown or not", () => {
+    const { painter, paints, gl } = uploader();
+    painter.handle(sizeMessage(64, 64));
+    painter.dispose();
+    painter.setHidden(false);
+    paints.run();
+    expect(gl.drawArrays).not.toHaveBeenCalled();
+  });
+});

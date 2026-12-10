@@ -57,7 +57,11 @@ export const PATH_A_LIMITS = {
   MAX_SIDE: 8192,
   /** All live surfaces together (pixels of 4 bytes). */
   MAX_SURFACE_BYTES: 256 * 1024 * 1024,
-  /** Cache slots: a 16-bit id, bounded as the backend bounds them. */
+  /**
+   * Cache slots: the first and the last id `path_a.rs` keeps (`slot == 0 || slot > SMALL_CACHE_SLOTS`
+   * is dropped there), so both sides take 1..=4096 and nothing else.
+   */
+  MIN_CACHE_SLOT: 1,
   MAX_CACHE_SLOTS: 4096,
   /** All cache slots together. */
   MAX_CACHE_BYTES: 16 * 1024 * 1024,
@@ -301,6 +305,11 @@ class Reader {
 function side(value: number): number {
   if (value < 1 || value > PATH_A_LIMITS.MAX_SIDE) throw new Malformed("side out of range");
   return value;
+}
+
+/** Whether a cache slot is one the backend sends (`path_a.rs`: 1..=4,096). */
+export function cacheSlotInRange(slot: number): boolean {
+  return Number.isInteger(slot) && slot >= PATH_A_LIMITS.MIN_CACHE_SLOT && slot <= PATH_A_LIMITS.MAX_CACHE_SLOTS;
 }
 
 /** A surface id of the header: an EGFX surface id is 16 bits. */

@@ -20,14 +20,21 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 const channels = vi.hoisted(() => ({
-  opened: [] as { ticket: unknown; onFrame: (message: ArrayBuffer) => void; closed: boolean }[],
+  opened: [] as {
+    ticket: unknown;
+    onFrame: (message: ArrayBuffer) => void;
+    sent: ArrayBuffer[];
+    closed: boolean;
+  }[],
 }));
 vi.mock("./frameTransport", () => ({
   openVideo: (ticket: unknown, handlers: { onFrame: (message: ArrayBuffer) => void }) => {
-    const socket = { ticket, onFrame: handlers.onFrame, closed: false };
+    const socket = { ticket, onFrame: handlers.onFrame, sent: [] as ArrayBuffer[], closed: false };
     channels.opened.push(socket);
     return {
-      send: () => {},
+      send: (message: ArrayBuffer) => {
+        if (!socket.closed) socket.sent.push(message);
+      },
       close: () => {
         socket.closed = true;
       },
@@ -55,23 +62,36 @@ const renderers = vi.hoisted(() => ({
     codec: string;
     frames: ArrayBuffer[];
     disposed: number;
-    events: { onPresent?: () => void; onError?: (error: { kind: string; width?: number; height?: number; max?: number }) => void };
+    hidden: boolean[];
+    events: {
+      onPresent?: () => void;
+      onError?: (error: { kind: string; width?: number; height?: number; max?: number }) => void;
+      onAck?: (ack: { frame: number; ts: bigint; presented: boolean }) => void;
+    };
   }[],
 }));
 vi.mock("./pathARenderer", () => ({
   createPathARenderer: (options: {
     codec: string;
-    events: { onPresent?: () => void; onError?: (error: { kind: string }) => void };
+    events: {
+      onPresent?: () => void;
+      onError?: (error: { kind: string }) => void;
+      onAck?: (ack: { frame: number; ts: bigint; presented: boolean }) => void;
+    };
   }) => {
     const renderer = {
       codec: options.codec,
       frames: [] as ArrayBuffer[],
       disposed: 0,
+      hidden: [] as boolean[],
       size: { width: 0, height: 0 },
       events: options.events,
       handle(message: ArrayBuffer) {
         renderer.frames.push(message);
         return true;
+      },
+      setHidden(hidden: boolean) {
+        renderer.hidden.push(hidden);
       },
       dispose() {
         renderer.disposed += 1;
@@ -263,5 +283,52 @@ describe("Path A in a tab (slice 11)", () => {
     await settle();
     expect(connects[0].webCodecsH264).toBeUndefined();
     expect(renderers.made).toHaveLength(0);
+  });
+});
+
+describe("acknowledgements and hidden panes in a tab (P4, P6; slice 12)", () => {
+  it("writes every acknowledgement of the renderer on the session's socket, with its stamp", async () => {
+    backend();
+    renderPane();
+    await settle();
+    act(() => channels.opened[0].onFrame(frame()));
+    expect(renderers.made).toHaveLength(1);
+    act(() => renderers.made[0].events.onAck?.({ frame: 12, ts: 34n, presented: true }));
+    const acks = channels.opened[0].sent.filter((message) => new Uint8Array(message)[0] === 3);
+    expect(acks).toHaveLength(1);
+    expect(Array.from(new Uint8Array(acks[0]))).toEqual([3, 12, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0]);
+  });
+
+  it("tells the session the pane is on screen, and that it went away and came back", async () => {
+    backend();
+    const { rerender } = renderPane();
+    await settle();
+    // The first report of a connected pane: on screen, the page as it is.
+    expect(Array.from(new Uint8Array(channels.opened[0].sent[0]))).toEqual([4, 1]);
+    // Another tab is shown: the pane is hidden, and so is the compositor's painting.
+    rerender(<RdpView target={target} active={false} tabKey="pane-1" sessionId="r1" />);
+    await settle();
+    const hidden = channels.opened[0].sent[channels.opened[0].sent.length - 1]!;
+    expect(Array.from(new Uint8Array(hidden))).toEqual([4, 0]);
+    expect(renderers.made[0].hidden[renderers.made[0].hidden.length - 1]).toBe(true);
+    // Back on screen: the session resumes, and the compositor paints again.
+    rerender(<RdpView target={target} active tabKey="pane-1" sessionId="r1" />);
+    await settle();
+    const shown = channels.opened[0].sent[channels.opened[0].sent.length - 1]!;
+    expect(Array.from(new Uint8Array(shown))).toEqual([4, 1]);
+    expect(renderers.made[0].hidden[renderers.made[0].hidden.length - 1]).toBe(false);
+  });
+
+  it("says the whole page is hidden when the document is", async () => {
+    backend();
+    renderPane();
+    await settle();
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    const sent = channels.opened[0].sent[channels.opened[0].sent.length - 1]!;
+    expect(Array.from(new Uint8Array(sent))).toEqual([4, 3]);
+    hidden.mockRestore();
   });
 });

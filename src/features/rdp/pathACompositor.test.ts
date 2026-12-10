@@ -8,7 +8,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { GL } from "./surfaceUploader";
 import type { DecoderEvents, DecoderHandle, DecodedFrame } from "./h264Decoder";
-import { COMPOSITOR_ERROR, PathACompositor, type CompositorError } from "./pathACompositor";
+import { COMPOSITOR_ERROR, HELD_ACKS_MAX, PathACompositor, type CompositorError, type FrameAck } from "./pathACompositor";
 
 const HEADER = 13;
 
@@ -214,6 +214,8 @@ interface FakeDecoder {
   events: DecoderEvents;
   chunks: { type: string; timestamp: number; data: Uint8Array }[];
   closed: number;
+  /** What `decodeQueueSize()` says: P4 holds acknowledgements back while it is over its bound. */
+  queueSize: number;
   emitFrame(frame: DecodedFrame): void;
   emitError(): void;
 }
@@ -226,6 +228,7 @@ function decoders() {
       events,
       chunks: [],
       closed: 0,
+      queueSize: 0,
       emitFrame: (frame) => events.onFrame(frame),
       emitError: () => events.onError(),
     };
@@ -236,6 +239,7 @@ function decoders() {
       close: () => {
         fake.closed += 1;
       },
+      decodeQueueSize: () => fake.queueSize,
     };
   });
   return { made, factory };
@@ -253,6 +257,7 @@ function setup(maxTextureSize?: number) {
   const decoded = decoders();
   const presented = vi.fn();
   const sizes = vi.fn();
+  const acks: FrameAck[] = [];
   const compositor = new PathACompositor(mock.gl as unknown as GL, {
     requestFrame: paints.request,
     decoder: decoded.factory,
@@ -260,8 +265,9 @@ function setup(maxTextureSize?: number) {
     onError: (error) => errors.push(error),
     onPresent: presented,
     onSize: sizes,
+    onAck: (ack) => acks.push(ack),
   });
-  return { ...mock, paints, compositor, errors, decoded, presented, sizes };
+  return { ...mock, paints, compositor, errors, decoded, presented, sizes, acks };
 }
 
 describe("surfaces and presentation (PRD §8.1)", () => {
@@ -402,18 +408,32 @@ describe("surfaces and presentation (PRD §8.1)", () => {
     paints.run();
   });
 
-  it("refuses a cache store over the slot budget instead of holding it (PRD §9)", () => {
+  it("refuses a cache store over the byte budget instead of holding it (PRD §9)", () => {
     const { compositor, errors, draws } = setup();
     compositor.handle(size(8192, 8192));
     compositor.handle(create(1, 8192, 8192));
-    // 8192 × 8192 × 4 is 256 MiB: far over the cache's own 16 MiB.
-    compositor.handle(toCache(1, 0, { x: 0, y: 0, width: 4096, height: 4096 }));
+    // 8192 × 8192 × 4 is 256 MiB: far over the cache's own 16 MiB, so the slot stays empty.
+    compositor.handle(toCache(1, 1, { x: 0, y: 0, width: 4096, height: 4096 }));
     expect(errors).toEqual([]);
-    compositor.handle(fromCache(1, 0, [[0, 0]]));
+    compositor.handle(fromCache(1, 1, [[0, 0]]));
     expect(draws).toHaveLength(0);
-    // The slot is an id of 16 bits the backend bounds: past it the message is refused.
-    compositor.handle(toCache(1, 4096, { x: 0, y: 0, width: 4, height: 4 }));
-    expect(errors).toEqual([{ kind: COMPOSITOR_ERROR.PROTOCOL }]);
+  });
+
+  it("takes the cache slots the backend sends (1..=4096) and refuses every other (A1)", () => {
+    const { compositor, errors, draws } = setup();
+    compositor.handle(size(64, 64));
+    compositor.handle(create(1, 8, 8));
+    // `path_a.rs` keeps 1..=4096 (`slot == 0 || slot > SMALL_CACHE_SLOTS` is dropped there).
+    expect(compositor.handle(toCache(1, 1, { x: 0, y: 0, width: 4, height: 4 }))).toBe(true);
+    expect(compositor.handle(toCache(1, 4096, { x: 0, y: 0, width: 4, height: 4 }))).toBe(true);
+    expect(compositor.handle(fromCache(1, 4096, [[0, 0]]))).toBe(true);
+    expect(draws).toHaveLength(3);
+    expect(errors).toEqual([]);
+    expect(compositor.handle(toCache(1, 0, { x: 0, y: 0, width: 4, height: 4 }))).toBe(false);
+    expect(compositor.handle(toCache(1, 4097, { x: 0, y: 0, width: 4, height: 4 }))).toBe(false);
+    expect(compositor.handle(fromCache(1, 0, [[0, 0]]))).toBe(false);
+    expect(compositor.handle(evict(0))).toBe(false);
+    expect(errors).toEqual([{ kind: COMPOSITOR_ERROR.PROTOCOL }, { kind: COMPOSITOR_ERROR.PROTOCOL }, { kind: COMPOSITOR_ERROR.PROTOCOL }, { kind: COMPOSITOR_ERROR.PROTOCOL }]);
   });
 
   it("refuses more surface pixels than the session may hold (PRD §9)", () => {
@@ -443,9 +463,9 @@ describe("surfaces and presentation (PRD §8.1)", () => {
     compositor.handle(create(1, 10, 10));
     // A rectangle that leaves its surface, and a point whose rectangle would.
     expect(compositor.handle(fill(1, [0, 0, 0], [{ x: 8, y: 0, width: 4, height: 4 }]))).toBe(false);
-    expect(compositor.handle(fromCache(1, 0, [[0, 0]]))).toBe(true);
-    compositor.handle(toCache(1, 0, { x: 0, y: 0, width: 4, height: 4 }));
-    expect(compositor.handle(fromCache(1, 0, [[8, 8]]))).toBe(false);
+    expect(compositor.handle(fromCache(1, 1, [[0, 0]]))).toBe(true);
+    compositor.handle(toCache(1, 1, { x: 0, y: 0, width: 4, height: 4 }));
+    expect(compositor.handle(fromCache(1, 1, [[8, 8]]))).toBe(false);
     expect(errors.every((error) => error.kind === COMPOSITOR_ERROR.PROTOCOL)).toBe(true);
     expect(errors.length).toBeGreaterThanOrEqual(4);
     // Only the cache store drew anything: a refused operation draws nothing.
@@ -506,7 +526,11 @@ describe("H.264 decoding (P2, P3)", () => {
     paints.run();
   });
 
-  it("drops every chunk until an IDR after the session dropped paint messages (kind 6)", () => {
+  it("keeps decoding after the session dropped paints: it gates each stream itself (A2)", () => {
+    // transport.rs gates the H.264 streams it dropped chunks for, per surface: a surface whose
+    // chunks were dropped gets none until one with an IDR. Every chunk that reaches the tab is
+    // therefore decodable in order, so kind 6 gates nothing here: a blanket gate would also drop
+    // the good chunks of surfaces that lost nothing.
     const { compositor, decoded } = setup();
     compositor.handle(size(640, 480));
     compositor.handle(create(1, 64, 64));
@@ -514,9 +538,14 @@ describe("H.264 decoding (P2, P3)", () => {
     expect(decoded.made[0].chunks).toHaveLength(1);
     compositor.handle(dropped(4));
     compositor.handle(h264(1, destination, [region], P_FRAME));
-    expect(decoded.made[0].chunks).toHaveLength(1);
-    compositor.handle(h264(1, destination, [region], IDR));
     expect(decoded.made[0].chunks).toHaveLength(2);
+    // The tab's own gate is the one the protocol needs: a created surface starts at an IDR.
+    compositor.handle(create(2, 64, 64));
+    compositor.handle(h264(2, destination, [region], P_FRAME));
+    expect(decoded.made).toHaveLength(1);
+    compositor.handle(h264(2, destination, [region], IDR));
+    expect(decoded.made).toHaveLength(2);
+    expect(decoded.made[1].chunks).toHaveLength(1);
   });
 
   it("decodes each surface with its own decoder, and closes it when the surface goes", () => {
@@ -608,5 +637,132 @@ describe("H.264 decoding (P2, P3)", () => {
     expect(gl.deleteTexture.mock.calls.length).toBeGreaterThanOrEqual(3);
     expect(gl.deleteProgram).toHaveBeenCalledTimes(1);
     expect(compositor.handle(size(64, 64))).toBe(false);
+  });
+});
+
+describe("acknowledgements and hidden panes (P4, P6; slice 12)", () => {
+  const destination = { x: 0, y: 0, width: 16, height: 16 };
+  const region = { x: 0, y: 0, width: 16, height: 16 };
+
+  it("acknowledges a frame when it is presented, with the stamp it carried", () => {
+    const { compositor, paints, acks } = setup();
+    compositor.handle(size(64, 64));
+    compositor.handle(create(1, 16, 16));
+    compositor.handle(endFrame(7));
+    expect(acks).toEqual([]);
+    paints.run();
+    expect(acks).toEqual([{ frame: 7, ts: 1n, presented: true }]);
+    // Two frame ends before one animation frame: only the newest was shown, and both are closed.
+    compositor.handle(endFrame(8));
+    compositor.handle(endFrame(9));
+    expect(acks).toEqual([
+      { frame: 7, ts: 1n, presented: true },
+      { frame: 8, ts: 1n, presented: false },
+    ]);
+    paints.run();
+    expect(acks.slice(2)).toEqual([{ frame: 9, ts: 1n, presented: true }]);
+  });
+
+  it("holds acknowledgements back while the decoders are behind, then sends them in order", () => {
+    const { compositor, paints, acks, decoded } = setup();
+    compositor.handle(size(64, 64));
+    compositor.handle(create(1, 16, 16));
+    compositor.handle(h264(1, destination, [region], IDR));
+    // Three pictures wait in the decoder (P4's "more than two"): nothing is acknowledged yet.
+    decoded.made[0].queueSize = 3;
+    compositor.handle(endFrame(1));
+    compositor.handle(endFrame(2));
+    paints.run();
+    expect(acks).toEqual([]);
+    // The queue drains: the waiting reports go out, oldest first.
+    decoded.made[0].queueSize = 0;
+    decoded.made[0].emitFrame({ displayWidth: 16, displayHeight: 16, close: vi.fn() });
+    expect(acks).toEqual([
+      { frame: 1, ts: 1n, presented: false },
+      { frame: 2, ts: 1n, presented: true },
+    ]);
+  });
+
+  it("stops painting while hidden, keeps acknowledging, and resumes at an IDR", () => {
+    const { compositor, paints, acks, decoded, draws } = setup();
+    compositor.handle(size(64, 64));
+    compositor.handle(create(1, 16, 16));
+    compositor.handle(h264(1, destination, [region], IDR));
+    compositor.handle(endFrame(1));
+    paints.run();
+    expect(acks).toHaveLength(1);
+    // Hidden: a frame end is closed unshown at once and no animation frame is asked for.
+    compositor.setHidden(true);
+    compositor.handle(endFrame(2));
+    expect(acks.slice(1)).toEqual([{ frame: 2, ts: 1n, presented: false }]);
+    compositor.handle(endFrame(3));
+    expect(acks.slice(2)).toEqual([{ frame: 3, ts: 1n, presented: false }]);
+    const paintsBefore = paints.request.mock.calls.length;
+    compositor.handle(endFrame(4));
+    expect(paints.request.mock.calls.length).toBe(paintsBefore);
+    // Chunks are still decoded while hidden (nothing is drawn, and the frame is closed).
+    compositor.handle(h264(1, destination, [region], P_FRAME));
+    expect(decoded.made[0].chunks).toHaveLength(2);
+    const picture = { displayWidth: 16, displayHeight: 16, close: vi.fn() };
+    decoded.made[0].emitFrame(picture);
+    expect(picture.close).toHaveBeenCalledTimes(1);
+    // Its pixels reached their surface, but the canvas was never painted while hidden.
+    expect(draws.filter((draw) => draw.framebuffer === null)).toHaveLength(1);
+    // Shown again: the desktop is painted again, and chunks are dropped until an IDR.
+    compositor.setHidden(false);
+    paints.run();
+    expect(draws.filter((draw) => draw.framebuffer === null)).toHaveLength(2);
+    compositor.handle(h264(1, destination, [region], P_FRAME));
+    expect(decoded.made[0].chunks).toHaveLength(2);
+    compositor.handle(h264(1, destination, [region], IDR));
+    expect(decoded.made[0].chunks).toHaveLength(3);
+    // A frame end waiting when the pane goes away is closed unshown, and so is frame 4 (it was
+    // waiting when frame 5 replaced it).
+    compositor.handle(endFrame(5));
+    compositor.setHidden(true);
+    expect(acks.slice(-1)).toEqual([{ frame: 5, ts: 1n, presented: false }]);
+    expect(acks).toContainEqual({ frame: 4, ts: 1n, presented: false });
+  });
+
+  it("reports a WebGL exception while decoding as a decoder error, not as a Worker error", () => {
+    const { compositor, gl, errors, decoded } = setup();
+    compositor.handle(size(64, 64));
+    compositor.handle(create(1, 16, 16));
+    compositor.handle(h264(1, destination, [region], IDR));
+    gl.texImage2D.mockImplementation(() => {
+      throw new Error("GL_INVALID_OPERATION");
+    });
+    const picture = { displayWidth: 16, displayHeight: 16, close: vi.fn() };
+    expect(() => decoded.made[0].emitFrame(picture)).not.toThrow();
+    expect(errors).toEqual([{ kind: COMPOSITOR_ERROR.DECODER }]);
+    // The frame still held a decoder buffer, and the surface waits for an IDR again.
+    expect(picture.close).toHaveBeenCalledTimes(1);
+    expect(decoded.made[0].closed).toBe(1);
+  });
+
+  it("gates nothing on the session's dropped-frames message, which gates its own streams (A2)", () => {
+    const { compositor, decoded } = setup();
+    compositor.handle(size(64, 64));
+    compositor.handle(create(1, 16, 16));
+    compositor.handle(h264(1, destination, [region], IDR));
+    compositor.handle(dropped(9));
+    compositor.handle(h264(1, destination, [region], P_FRAME));
+    expect(decoded.made[0].chunks).toHaveLength(2);
+  });
+});
+
+describe("acknowledgement pacing stays bounded (P4, slice 12)", () => {
+  it("never holds more reports than its cap: a decoder that stopped draining still gets acks", () => {
+    const { compositor, acks, decoded } = setup();
+    compositor.handle(size(64, 64));
+    compositor.handle(create(1, 16, 16));
+    compositor.handle(h264(1, { x: 0, y: 0, width: 16, height: 16 }, [{ x: 0, y: 0, width: 16, height: 16 }], IDR));
+    decoded.made[0].queueSize = 9;
+    // More frames than the cap can hold while the decoder never drains.
+    for (let frame = 0; frame <= HELD_ACKS_MAX + 10; frame += 1) compositor.handle(endFrame(frame));
+    // Every frame but the newest is closed unshown; past the cap the oldest reports go anyway.
+    expect(acks).toHaveLength(10);
+    expect(acks[0]).toEqual({ frame: 0, ts: 1n, presented: false });
+    expect(acks[acks.length - 1]).toEqual({ frame: 9, ts: 1n, presented: false });
   });
 });

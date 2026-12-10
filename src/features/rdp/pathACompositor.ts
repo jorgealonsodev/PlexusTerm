@@ -7,21 +7,39 @@
  *   under every surface (a server without the graphics pipeline draws only there);
  * - **surfaces**: one texture and framebuffer per EGFX surface, each with its placement on the
  *   output, its own H.264 decoder and its own IDR gate; at most 8192 a side and 256 MiB together;
- * - **cache slots**: one texture per stored tile, at most 4096 slots and 16 MiB, kept across a
- *   reset, as the protocol says.
+ * - **cache slots**: one texture per stored tile, at most 4096 slots (1..=4096, as the backend
+ *   keeps them) and 16 MiB, kept across a reset, as the protocol says.
  *
  * P3's rules: every chunk is decoded, in order, and a chunk is dropped only before an IDR (at the
- * start, after a reset or a surface's creation, after `KIND_DROPPED`, and after a decoder error).
- * Nothing calls `flush()` or `reset()`. A decoded picture is blitted into its surface's texture as
- * soon as it arrives (the frame is closed in the same call) and the desktop is composited once per
- * animation frame, so a burst of EGFX frames costs one presentation.
+ * start, after a reset or a surface's creation, and after a decoder error). Nothing calls `flush()`
+ * or `reset()`. A decoded picture is blitted into its surface's texture as soon as it arrives (the
+ * frame is closed in the same call) and the desktop is composited once per animation frame, so a
+ * burst of EGFX frames costs one presentation.
+ *
+ * # Presentation-paced acknowledgements (P4, slice 12)
+ *
+ * Every frame end is reported through `onAck` when the frame is **closed**: presented, or replaced
+ * by a newer frame before the animation frame that would have shown it. While more than
+ * {@link ACK_DECODE_QUEUE} pictures wait in the decoders, the reports are held back, which is what
+ * slows the server down; they go out as the queue drains, so a slow tab never stalls it either.
+ * Frames the session dropped itself are acknowledged by the session, so nothing here counts them.
+ * Past {@link HELD_ACKS_MAX} waiting reports the oldest are sent anyway: a decoder that never
+ * drains must not turn pacing into a stalled server.
+ *
+ * # Hidden panes (P6)
+ *
+ * While hidden, painting stops at once (no animation frame is asked for) but chunks are still
+ * decoded and closed, and every frame end is acknowledged straight away: the server never waits
+ * for a picture nobody sees. Shown again, the compositor paints what it has and waits for an IDR
+ * before decoding more (`setHidden`), because the session suppressed the desktop meanwhile.
  *
  * A malformed or over-limit message, an operation on a surface, slot or rectangle that does not
- * exist, and a broken decoder are reported through `onError`, never thrown: the caller closes the
- * session (or reconnects on Path B), and the app stays up.
+ * exist, a broken decoder and a WebGL exception while blitting are reported through `onError`,
+ * never thrown: the caller closes the session (or reconnects on Path B), and the app stays up.
  */
 import { annexBHasIdr, createH264Decoder, type DecoderEvents, type DecoderFactory, type DecodedFrame, type DecoderHandle } from "./h264Decoder";
 import {
+  cacheSlotInRange,
   PATH_A_LIMITS,
   parsePathAMessage,
   type WirePixelRect,
@@ -50,6 +68,19 @@ export interface CompositorError {
   max?: number;
 }
 
+/** A frame the tab closed (P4): its id, the session's stamp, and whether it was shown. */
+export interface FrameAck {
+  frame: number;
+  ts: bigint;
+  presented: boolean;
+}
+
+/** Above this many pictures waiting in the decoders, acknowledgements are held back (P4). */
+export const ACK_DECODE_QUEUE = 2;
+
+/** The reports that may wait for the decoders: past it the oldest are sent, never dropped (P4). */
+export const HELD_ACKS_MAX = 256;
+
 export interface CompositorOptions {
   /** Schedules the next presentation; `requestAnimationFrame` by default. */
   requestFrame?: RequestFrame;
@@ -62,6 +93,8 @@ export interface CompositorOptions {
   onPresent?: () => void;
   /** The desktop's size changed: the pane maps its pointer with it. */
   onSize?: (width: number, height: number) => void;
+  /** A frame was closed: presented, or replaced before it was shown (P4). */
+  onAck?: (ack: FrameAck) => void;
 }
 
 /** A texture with the framebuffer that draws into it. */
@@ -146,6 +179,7 @@ export class PathACompositor {
   private readonly onError: (error: CompositorError) => void;
   private readonly onPresent: () => void;
   private readonly onSize: (width: number, height: number) => void;
+  private readonly onAck: (ack: FrameAck) => void;
   private readonly program: WebGLProgram | null;
   private readonly quad: WebGLBuffer | null;
   private readonly uniforms: Record<string, WebGLUniformLocation | null> = {};
@@ -163,6 +197,12 @@ export class PathACompositor {
   private paintQueued = false;
   private disposed = false;
   private decoderErrorReported = false;
+  /** The pane is hidden (another tab, out of view): painting stops, acknowledgements go on (P6). */
+  private hidden = false;
+  /** The newest frame end waiting for the animation frame that shows it (P4). */
+  private pendingFrame: { frame: number; ts: bigint } | null = null;
+  /** Acknowledgements held back while the decoders are behind (P4). */
+  private readonly heldAcks: FrameAck[] = [];
 
   constructor(gl: GL, options: CompositorOptions = {}) {
     this.gl = gl;
@@ -172,6 +212,7 @@ export class PathACompositor {
     this.onError = options.onError ?? (() => {});
     this.onPresent = options.onPresent ?? (() => {});
     this.onSize = options.onSize ?? (() => {});
+    this.onAck = options.onAck ?? (() => {});
     const max = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
     this.maxTextureSize = Math.min(max, PATH_A_LIMITS.MAX_SIDE);
     this.program = this.createProgram();
@@ -218,20 +259,42 @@ export class PathACompositor {
       case "h264":
         return this.decode(message);
       case "operation":
-        return this.operate(message.operation);
+        return this.operate(message.operation, message.ts);
       case "dropped":
-        // The session dropped paints and asked for the picture again: resume at the next IDR (P3).
-        for (const surface of this.surfaces.values()) surface.awaitingIdr = true;
+        // The session dropped paints and asked the server for the picture again (P1). It gates
+        // the H.264 streams itself, per surface: a surface whose chunks it dropped gets none
+        // until one with an IDR (transport.rs), so every chunk that arrives here is decodable in
+        // order. A surface is gated only where Rust says it must be, and nothing here needs to
+        // know which ones were: a blanket gate would drop good chunks of surfaces that lost
+        // nothing.
         return true;
       default:
         return this.refuse();
     }
   }
 
+  /**
+   * The pane is hidden or shown again (P6). Hidden: painting stops at once, and the frames that
+   * were waiting to be shown are acknowledged unshown. Shown: the desktop is painted again, and
+   * chunks are dropped until an IDR arrives, because the session stopped drawing meanwhile.
+   */
+  setHidden(hidden: boolean): void {
+    if (this.disposed || this.hidden === hidden) return;
+    this.hidden = hidden;
+    if (hidden) {
+      this.closePendingFrame(false);
+      return;
+    }
+    for (const surface of this.surfaces.values()) surface.awaitingIdr = true;
+    this.queuePaint();
+  }
+
   /** Frees every texture, buffer and decoder; nothing is painted afterwards. */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.heldAcks.length = 0;
+    this.pendingFrame = null;
     for (const id of [...this.surfaces.keys()]) this.deleteSurface(id);
     for (const slot of [...this.cache.keys()]) this.deleteSlot(slot);
     this.dropTile(this.output);
@@ -347,7 +410,7 @@ export class PathACompositor {
   }
 
   /** One surface, cache or frame operation. */
-  private operate(operation: SurfaceOperation): boolean {
+  private operate(operation: SurfaceOperation, ts: bigint): boolean {
     switch (operation.op) {
       case "reset": {
         for (const id of [...this.surfaces.keys()]) this.deleteSurface(id);
@@ -375,11 +438,20 @@ export class PathACompositor {
       case "fromCache":
         return this.paste(operation.surface, operation.slot, operation.points);
       case "evict": {
-        if (operation.slot >= PATH_A_LIMITS.MAX_CACHE_SLOTS) return this.refuse();
+        if (!cacheSlotInRange(operation.slot)) return this.refuse();
         this.deleteSlot(operation.slot);
         return true;
       }
       case "endFrame":
+        // P4: the frame is acknowledged when it is shown, or when a newer one replaces it first.
+        if (this.hidden) {
+          // Nothing is painted while hidden, so the frame is closed unshown straight away and the
+          // server keeps sending: acknowledgements never stop (P6).
+          this.emitAck({ frame: operation.frame, ts, presented: false });
+          return true;
+        }
+        this.closePendingFrame(false);
+        this.pendingFrame = { frame: operation.frame, ts };
         this.queuePaint();
         return true;
       default:
@@ -464,11 +536,18 @@ export class PathACompositor {
           },
         );
       }
+      if (!this.hidden) this.queuePaint();
+      // A picture leaving the decoder frees the queue it was pacing (P4).
+      this.flushAcks();
+    } catch {
+      // A window that throws while blitting cannot show this stream: it is a decoder failure for
+      // the session, which reconnects on Path B (§8.1, P3), never a Worker error that would look
+      // like a window without WebGL.
+      this.onDecoderError(surface);
     } finally {
       // A frame holds a decoder buffer: it is closed as soon as it is drawn (P3).
       frame.close();
     }
-    this.queuePaint();
   }
 
   private onDecoderError(surface: Surface): void {
@@ -530,7 +609,7 @@ export class PathACompositor {
   }
 
   private store(surfaceId: number, slot: number, rect: WireRect): boolean {
-    if (slot >= PATH_A_LIMITS.MAX_CACHE_SLOTS) return this.refuse();
+    if (!cacheSlotInRange(slot)) return this.refuse();
     const surface = this.surfaces.get(surfaceId);
     if (!surface) return this.refuse();
     if (!within(rect, surface.width, surface.height)) return this.refuse();
@@ -561,7 +640,7 @@ export class PathACompositor {
   }
 
   private paste(surfaceId: number, slot: number, points: { x: number; y: number }[]): boolean {
-    if (slot >= PATH_A_LIMITS.MAX_CACHE_SLOTS) return this.refuse();
+    if (!cacheSlotInRange(slot)) return this.refuse();
     const surface = this.surfaces.get(surfaceId);
     const tile = this.cache.get(slot);
     if (!surface) return this.refuse();
@@ -623,7 +702,7 @@ export class PathACompositor {
 
   /** One presentation per animation frame: the desktop, then every mapped surface over it. */
   private queuePaint(): void {
-    if (this.paintQueued || this.disposed) return;
+    if (this.paintQueued || this.disposed || this.hidden) return;
     this.paintQueued = true;
     this.requestFrame(() => {
       this.paintQueued = false;
@@ -631,8 +710,47 @@ export class PathACompositor {
     });
   }
 
+  /** The frames closed but not shown yet, reported as unshown: a newer frame replaced them. */
+  private closePendingFrame(presented: boolean): void {
+    const pending = this.pendingFrame;
+    if (!pending) return;
+    this.pendingFrame = null;
+    this.emitAck({ ...pending, presented });
+  }
+
+  /**
+   * P4: a frame closed, shown or not. While the decoders hold more than {@link ACK_DECODE_QUEUE}
+   * pictures, the report waits here, which is what slows the server down; the frames are reported
+   * in the order they were closed as the queue drains.
+   */
+  private emitAck(ack: FrameAck): void {
+    this.heldAcks.push(ack);
+    while (this.heldAcks.length > HELD_ACKS_MAX) {
+      const oldest = this.heldAcks.shift();
+      if (!oldest) break;
+      this.onAck(oldest);
+    }
+    this.flushAcks();
+  }
+
+  private flushAcks(): void {
+    while (this.heldAcks.length > 0 && this.decodeQueueSize() <= ACK_DECODE_QUEUE) {
+      const ack = this.heldAcks.shift();
+      if (ack) this.onAck(ack);
+    }
+  }
+
+  /** The pictures waiting in every surface's decoder (P4: `decodeQueueSize`). */
+  private decodeQueueSize(): number {
+    let waiting = 0;
+    for (const surface of this.surfaces.values()) {
+      waiting += surface.decoder?.decodeQueueSize?.() ?? 0;
+    }
+    return waiting;
+  }
+
   private present(): void {
-    if (this.disposed || !this.program) return;
+    if (this.disposed || this.hidden || !this.program) return;
     const output = this.output;
     if (!output) return;
     const gl = this.gl;
@@ -657,6 +775,8 @@ export class PathACompositor {
       });
     }
     this.onPresent();
+    // The frames this presentation shows are closed, so the server is told (P4).
+    this.closePendingFrame(true);
   }
 
   // --- resources ----------------------------------------------------------------------------

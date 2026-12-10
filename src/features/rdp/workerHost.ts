@@ -11,6 +11,7 @@ import type { GL } from "./surfaceUploader";
 /** What the Worker builds; a test supplies a stand-in. */
 export interface WorkerCompositor {
   handle(buffer: ArrayBuffer): boolean;
+  setHidden(hidden: boolean): void;
   dispose(): void;
 }
 
@@ -83,7 +84,20 @@ export function createVideoWorker(
           onSize: (width, height) => post({ type: WORKER_MESSAGE.SIZE, width, height }),
           onPresent: () => post({ type: WORKER_MESSAGE.PRESENTED }),
           onError: (error) => post({ type: WORKER_MESSAGE.ERROR, ...error }),
+          onAck: (ack) =>
+            post({
+              type: WORKER_MESSAGE.ACK,
+              frame: ack.frame,
+              presented: ack.presented,
+              ts: ack.ts,
+            }),
         });
+        return;
+      }
+      if (type === WORKER_MESSAGE.VISIBILITY) {
+        const hidden = (data as { hidden?: unknown }).hidden;
+        if (typeof hidden !== "boolean") return;
+        compositor?.setHidden(hidden);
         return;
       }
       if (type !== WORKER_MESSAGE.FRAME) return;

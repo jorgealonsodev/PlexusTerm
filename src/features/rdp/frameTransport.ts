@@ -6,10 +6,10 @@
  * WebSocket won (2.2–36× the throughput; see docs/rdp-prd.md §7 P1). `rdp_connect` returns a ticket,
  * `{ port, token }`; the pane opens `ws://127.0.0.1:<port>/<token>`, receives the desktop's frame
  * messages on it as `ArrayBuffer`s and sends its input and resize requests back
- * (`inputQueue.ts`). The backend accepts one client per session, with this token and the app's
- * own origin, and closes the socket when the session ends.
+ * (`inputQueue.ts`), plus its frame acknowledgements and its visibility (`sessionControl.ts`). The
+ * backend accepts one client per session, with this token and the app's own origin, and closes the
+ * socket when the session ends.
  */
-
 /** Where the session's socket listens (`Ticket` in transport.rs). */
 export interface VideoTicket {
   port: number;

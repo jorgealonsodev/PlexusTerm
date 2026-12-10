@@ -33,6 +33,11 @@ export interface DecoderEvents {
 export interface DecoderHandle {
   decode(chunk: DecodeChunk): void;
   close(): void;
+  /**
+   * The pictures waiting to be decoded (WebCodecs' `decodeQueueSize`), when the decoder says: P4
+   * holds the frame acknowledgements back while it is over its bound.
+   */
+  decodeQueueSize?(): number;
 }
 
 /** Builds the decoder of one surface; the compositor takes one that can be replaced in tests. */
@@ -106,6 +111,14 @@ export function createH264Decoder(
         configured.close();
       } catch {
         // Already closed, or the window took it away.
+      }
+    },
+    decodeQueueSize(): number {
+      try {
+        return configured.decodeQueueSize;
+      } catch {
+        // A closed decoder holds nothing.
+        return 0;
       }
     },
   };

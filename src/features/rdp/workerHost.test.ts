@@ -12,11 +12,15 @@ import type { GL } from "./surfaceUploader";
 /** A compositor stand-in: records the messages it got and the events it reports. */
 function fakeCompositor() {
   const handled: ArrayBuffer[] = [];
+  const hidden: boolean[] = [];
   let disposed = 0;
   let options: CompositorOptions = {};
   return {
     get handled() {
       return handled;
+    },
+    get hidden() {
+      return hidden;
     },
     get disposed() {
       return disposed;
@@ -30,6 +34,9 @@ function fakeCompositor() {
         handle: (buffer: ArrayBuffer) => {
           handled.push(buffer);
           return true;
+        },
+        setHidden: (value: boolean) => {
+          hidden.push(value);
         },
         dispose: () => {
           disposed += 1;
@@ -106,5 +113,26 @@ describe("the Path A Worker (P2, slice 11)", () => {
     expect(compositor.disposed).toBe(2);
     host.onMessage({ type: WORKER_MESSAGE.FRAME, message: new ArrayBuffer(4) });
     expect(compositor.handled).toEqual([]);
+  });
+});
+
+describe("the Worker's slice 12 controls (P4, P6)", () => {
+  it("forwards the pane's visibility to the compositor and its acknowledgements to the tab", () => {
+    const { compositor, host, init, posted } = setup();
+    init();
+    host.onMessage({ type: WORKER_MESSAGE.VISIBILITY, hidden: true });
+    host.onMessage({ type: WORKER_MESSAGE.VISIBILITY, hidden: false });
+    // Anything else is not a visibility message: nothing is told to the compositor.
+    host.onMessage({ type: WORKER_MESSAGE.VISIBILITY, hidden: "yes" });
+    host.onMessage({ type: WORKER_MESSAGE.VISIBILITY });
+    expect(compositor.hidden).toEqual([true, false]);
+    compositor.options.onAck?.({ frame: 9, ts: 42n, presented: true });
+    expect(posted).toEqual([{ type: WORKER_MESSAGE.ACK, frame: 9, presented: true, ts: 42n }]);
+  });
+
+  it("ignores a visibility message before the compositor exists", () => {
+    const { host, compositor } = setup();
+    host.onMessage({ type: WORKER_MESSAGE.VISIBILITY, hidden: true });
+    expect(compositor.hidden).toEqual([]);
   });
 });

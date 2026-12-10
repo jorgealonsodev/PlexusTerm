@@ -145,6 +145,8 @@ export class SurfaceUploader {
   private paintQueued = false;
   private disposed = false;
   private lastFailure: SurfaceFailure | null = null;
+  /** The pane is hidden (P6): the desktop is still uploaded, but never drawn until it is shown. */
+  private hidden = false;
 
   constructor(gl: GL, requestFrame: RequestFrame = (paint) => requestAnimationFrame(paint)) {
     this.gl = gl;
@@ -229,6 +231,16 @@ export class SurfaceUploader {
     this.gl.deleteBuffer(this.quad);
   }
 
+  /**
+   * The pane is hidden or shown again (P6). Hidden, the desktop is still uploaded into its texture
+   * (so nothing is lost) but no animation frame draws it; shown, it is drawn again at once.
+   */
+  setHidden(hidden: boolean): void {
+    if (this.disposed || this.hidden === hidden) return;
+    this.hidden = hidden;
+    if (!hidden) this.queuePaint();
+  }
+
   /** One paint per animation frame, whatever arrived meanwhile. */
   private queuePaint(): void {
     if (this.paintQueued) return;
@@ -240,7 +252,7 @@ export class SurfaceUploader {
   }
 
   private paint(): void {
-    if (this.disposed || !this.program) return;
+    if (this.disposed || this.hidden || !this.program) return;
     const gl = this.gl;
     gl.viewport(0, 0, this.width, this.height);
     gl.useProgram(this.program);

@@ -7,7 +7,7 @@
  * same compositor on the main thread, so Path A still works where the browser only lacks the
  * offscreen canvas.
  */
-import { PathACompositor, type CompositorError, type CompositorOptions } from "./pathACompositor";
+import { PathACompositor, type CompositorError, type CompositorOptions, type FrameAck } from "./pathACompositor";
 import type { DecoderFactory } from "./h264Decoder";
 import type { GL, RequestFrame } from "./surfaceUploader";
 
@@ -17,10 +17,14 @@ export const WORKER_MESSAGE = {
   INIT: "init",
   /** tab → Worker: one desktop message (`frames.rs`). */
   FRAME: "frame",
+  /** tab → Worker: the pane is hidden, or shown again (P6). */
+  VISIBILITY: "visibility",
   /** Worker → tab: the desktop's size, for the pointer. */
   SIZE: "size",
   /** Worker → tab: a desktop frame is on the canvas. */
   PRESENTED: "presented",
+  /** Worker → tab: a frame was closed, shown or not (P4). */
+  ACK: "ack",
   /** Worker → tab: why the Worker cannot draw (the session or the pane acts on it). */
   ERROR: "error",
 } as const;
@@ -42,6 +46,8 @@ export interface DesktopRenderer {
    * the Worker is gone); a message the compositor refuses is reported through `onError`.
    */
   handle(message: ArrayBuffer): boolean;
+  /** The pane is hidden, or shown again: painting stops and restarts, acknowledgements go on. */
+  setHidden(hidden: boolean): void;
   dispose(): void;
 }
 
@@ -49,6 +55,8 @@ export interface RendererEvents {
   onSize?(width: number, height: number): void;
   onPresent?(): void;
   onError?(error: CompositorError): void;
+  /** A frame was closed: presented, or replaced before it was shown (P4). */
+  onAck?(ack: FrameAck): void;
 }
 
 export interface PathARendererOptions {
@@ -84,7 +92,9 @@ function defaultWorker(): PathAWorkerLike | null {
 }
 
 /** Reads a reply of the Worker; null when it is not one this version sends. */
-function readReply(data: unknown): { type: string; width?: number; height?: number; kind?: string } | null {
+function readReply(
+  data: unknown,
+): { type: string; width?: number; height?: number; kind?: string; frame?: number; presented?: boolean; ts?: bigint } | null {
   if (typeof data !== "object" || data === null) return null;
   const message = data as Record<string, unknown>;
   if (typeof message.type !== "string") return null;
@@ -93,6 +103,9 @@ function readReply(data: unknown): { type: string; width?: number; height?: numb
     ...(typeof message.width === "number" ? { width: message.width } : {}),
     ...(typeof message.height === "number" ? { height: message.height } : {}),
     ...(typeof message.kind === "string" ? { kind: message.kind } : {}),
+    ...(typeof message.frame === "number" ? { frame: message.frame } : {}),
+    ...(typeof message.presented === "boolean" ? { presented: message.presented } : {}),
+    ...(typeof message.ts === "bigint" ? { ts: message.ts } : {}),
   };
 }
 
@@ -169,6 +182,14 @@ function workerRenderer(
       events.onPresent?.();
       return;
     }
+    if (reply.type === WORKER_MESSAGE.ACK && typeof reply.frame === "number") {
+      events.onAck?.({
+        frame: reply.frame,
+        ts: reply.ts ?? 0n,
+        presented: reply.presented === true,
+      });
+      return;
+    }
     if (reply.type === WORKER_MESSAGE.ERROR) {
       events.onError?.({ kind: reply.kind ?? "protocol" });
     }
@@ -186,6 +207,14 @@ function workerRenderer(
         // A detached buffer or a Worker that is gone: the session ends with an error (§9).
         events.onError?.({ kind: "protocol" });
         return false;
+      }
+    },
+    setHidden(hidden: boolean): void {
+      if (disposed) return;
+      try {
+        worker.postMessage({ type: WORKER_MESSAGE.VISIBILITY, hidden });
+      } catch {
+        // A Worker that is gone draws nothing; the session ends with the socket.
       }
     },
     dispose(): void {
@@ -211,6 +240,7 @@ function compositorRenderer(gl: GL, options: PathARendererOptions, events: Rende
     ...(events.onError ? { onError: events.onError } : {}),
     ...(events.onPresent ? { onPresent: events.onPresent } : {}),
     ...(events.onSize ? { onSize: events.onSize } : {}),
+    ...(events.onAck ? { onAck: events.onAck } : {}),
   };
   const compositor = new PathACompositor(gl, compositorOptions);
   return {
@@ -218,6 +248,7 @@ function compositorRenderer(gl: GL, options: PathARendererOptions, events: Rende
       return compositor.size;
     },
     handle: (message) => compositor.handle(message),
+    setHidden: (hidden) => compositor.setHidden(hidden),
     dispose: () => compositor.dispose(),
   };
 }

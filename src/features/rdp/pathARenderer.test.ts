@@ -221,9 +221,39 @@ describe("the Worker message names (slice 11)", () => {
     expect(WORKER_MESSAGE).toEqual({
       INIT: "init",
       FRAME: "frame",
+      VISIBILITY: "visibility",
       SIZE: "size",
       PRESENTED: "presented",
+      ACK: "ack",
       ERROR: "error",
     });
+  });
+});
+
+describe("the renderer's slice 12 controls (P4, P6)", () => {
+  it("sends the pane's visibility to the Worker and its acknowledgements to the pane", () => {
+    const fake = fakeWorker();
+    const events = { onAck: vi.fn() };
+    const renderer = createPathARenderer({
+      canvas: transferableCanvas() as unknown as HTMLCanvasElement,
+      codec: "avc1.42E01E",
+      events,
+      createWorker: () => fake.worker,
+    })!;
+    renderer.setHidden(true);
+    renderer.setHidden(false);
+    expect(fake.posted.slice(1)).toEqual([
+      { message: { type: WORKER_MESSAGE.VISIBILITY, hidden: true }, transfer: undefined },
+      { message: { type: WORKER_MESSAGE.VISIBILITY, hidden: false }, transfer: undefined },
+    ]);
+    fake.reply({ type: WORKER_MESSAGE.ACK, frame: 4, presented: false, ts: 9n });
+    expect(events.onAck).toHaveBeenCalledWith({ frame: 4, ts: 9n, presented: false });
+    // A reply without a frame id is not an acknowledgement (an older Worker's message).
+    fake.reply({ type: WORKER_MESSAGE.ACK });
+    expect(events.onAck).toHaveBeenCalledTimes(1);
+    renderer.dispose();
+    renderer.setHidden(true);
+    renderer.handle(MESSAGE());
+    expect(fake.posted).toHaveLength(3);
   });
 });

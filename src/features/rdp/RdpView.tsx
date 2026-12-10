@@ -9,6 +9,7 @@ import { secretExists } from "../sessions/secrets";
 import { listenHere } from "../windows/currentWindow";
 import { RdpTrustPrompt } from "./RdpTrustPrompt";
 import { openVideo, type VideoLink } from "./frameTransport";
+import { ackMessage, visibilityMessage } from "./sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "./inputQueue";
 import { fitSize, KEY_ACTION, keyAction, lockStates, toDesktop, WheelAccumulator, type FitSize } from "./keyboardCapture";
 import { registerRdpPane } from "./rdpControls";
@@ -217,6 +218,10 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const queue = useRef<InputQueue | null>(null);
   /** Whether the pane has the keyboard (R9): what the handlers read, `captured` what renders. */
   const capturedNow = useRef(false);
+  /** Whether the pane is on screen: its tab is the active one and it is in view (P6). */
+  const paneVisible = useRef(false);
+  /** Whether the pane is in the window's viewport (P6, `IntersectionObserver`). */
+  const intersecting = useRef(true);
   const [captured, setCaptured] = useState(false);
   /** The badge's first 3 s; then only the lock icon shows. */
   const [badge, setBadge] = useState(false);
@@ -406,9 +411,15 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
           showDrawing(true);
         },
         onError: (error) => rendererFailed(mine, error),
+        // P4: every closed frame is acknowledged on the session's socket, with its stamp echoed.
+        onAck: (ack) => {
+          if (!mounted.current || mine !== generation.current) return;
+          video.current?.send(ackMessage(ack.frame, ack.ts));
+        },
       },
     });
     pathA.current = renderer;
+    renderer?.setHidden(!paneVisible.current || globalThis.document?.hidden === true);
     const waiting = pendingPathA.current;
     pendingPathA.current = [];
     if (renderer) for (const message of waiting) renderer.handle(message);
@@ -479,6 +490,44 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connectedNow, fits]);
+
+  /**
+   * P6: tells the session whether the pane is on screen, and stops or resumes painting. A hidden
+   * pane keeps decoding and acknowledging its frames, so the server is never left waiting; a
+   * hidden page suppresses the output at once, a hidden pane after 2 s (Rust's side).
+   */
+  const reportVisibility = () => {
+    const visible = active && intersecting.current;
+    paneVisible.current = visible;
+    const pageHidden = typeof document !== "undefined" && document.hidden === true;
+    if (pathAOn.current) pathA.current?.setHidden(!visible || pageHidden);
+    else painter.current?.setHidden(!visible || pageHidden);
+    video.current?.send(visibilityMessage(visible, pageHidden));
+  };
+
+  // The pane's visibility (P6): its tab's state, whether it is in view, and the whole page's.
+  useEffect(() => {
+    if (phase.kind !== "connected") return;
+    const element = pane.current;
+    const observer =
+      typeof IntersectionObserver === "undefined"
+        ? null
+        : new IntersectionObserver((entries) => {
+            const entry = entries[entries.length - 1];
+            if (!entry) return;
+            intersecting.current = entry.isIntersecting && entry.intersectionRatio > 0;
+            reportVisibility();
+          });
+    if (element) observer?.observe(element);
+    globalThis.document?.addEventListener?.("visibilitychange", reportVisibility);
+    reportVisibility();
+    return () => {
+      observer?.disconnect();
+      globalThis.document?.removeEventListener?.("visibilitychange", reportVisibility);
+    };
+    // A new session reports its own visibility; the tab's state is read, not a dependency.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase.kind, active, canvasEpoch]);
 
   /** The desktop pixel under the pointer, or null outside the picture (or before a size). */
   const pointAt = (event: { clientX: number; clientY: number }) => {
@@ -742,6 +791,11 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       }
       video.current = link;
       queue.current = new InputQueue((message) => link.send(message));
+      // P6: the session is told at once whether the pane is on screen (a restored tab may not be).
+      intersecting.current = true;
+      const pageHidden = typeof document !== "undefined" && document.hidden === true;
+      paneVisible.current = active;
+      link.send(visibilityMessage(active, pageHidden));
       setPhase({
         kind: "connected",
         ...(connected.storageWarning ? { warning: connected.storageWarning } : {}),
