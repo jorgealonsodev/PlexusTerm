@@ -66,6 +66,7 @@
 //! session ran), emits nothing; a launch that fails returns its error instead.
 
 pub mod certificate;
+pub mod clipboard;
 pub mod frames;
 pub mod graphics;
 pub mod input;
@@ -303,7 +304,12 @@ pub async fn rdp_connect(
         address_of(&request)
     ));
     // The connect future owns the sockets: dropping it (Escape, or the tab closed) disconnects.
-    let mut connecting = Box::pin(session::connect(&request, &secrets, &path));
+    // R10: the session shares this computer's clipboard only when its own switch is on, and the
+    // clipboard plugin is only read from the session's clipboard thread.
+    let local =
+        Some(Box::new(clipboard::AppClipboard::new(app.clone()))
+            as Box<dyn clipboard::SystemClipboard>);
+    let mut connecting = Box::pin(session::connect(&request, &secrets, &path, local));
     let connected = tokio::select! {
         result = &mut connecting => result,
         _ = cancel => Err(RdpError::Cancelled),

@@ -3665,6 +3665,7 @@ mod embedded {
                 ),
                 &secrets,
                 &store_path,
+                None,
             )
             .await
             .err()
@@ -3712,6 +3713,7 @@ mod embedded {
                 ),
                 &secrets,
                 &store_path,
+                None,
             )
             .await
             .err()
@@ -3757,6 +3759,7 @@ mod embedded {
             &request("tab-right-12", target("127.0.0.1", port, false), Some("pw")),
             &secrets,
             &store_path,
+            None,
         )
         .await
         .map(|_| ());
@@ -3784,6 +3787,7 @@ mod embedded {
             &request("tab-pin", target("127.0.0.1", port, false), Some("pw")),
             &secrets,
             &store_path,
+            None,
         )
         .await
         .err()
@@ -3812,7 +3816,9 @@ mod embedded {
         let mut accepted = request("tab-pin", target("127.0.0.1", port, false), Some("pw"));
         accepted.trusted_fingerprint = Some(server.fingerprint.clone());
         accepted.trust = Trust::Always;
-        let _ = connect(&accepted, &secrets, &store_path).await.map(|_| ());
+        let _ = connect(&accepted, &secrets, &store_path, None)
+            .await
+            .map(|_| ());
         let seen = tokio::time::timeout(Duration::from_secs(5), server.after_handshake)
             .await
             .unwrap()
@@ -3841,7 +3847,7 @@ mod embedded {
         remembered(&store_path, &address, "AA:BB:CC");
         let mut asked = request("tab-changed", target("127.0.0.1", port, false), Some("pw"));
         asked.trusted_fingerprint = Some(server.fingerprint.clone());
-        let err = connect(&asked, &secrets, &store_path)
+        let err = connect(&asked, &secrets, &store_path, None)
             .await
             .err()
             .expect("a changed key never connects");
@@ -3913,6 +3919,7 @@ mod embedded {
             &request("tab-nla", anonymous_target("127.0.0.1", port), None),
             &secrets,
             &dir.path().join("rdp_known_hosts.json"),
+            None,
         )
         .await
         .err()
@@ -3966,6 +3973,7 @@ mod embedded {
             &request("tab-rdp-sec", target("127.0.0.1", port, false), Some("pw")),
             &secrets,
             &dir.path().join("rdp_known_hosts.json"),
+            None,
         )
         .await
         .err()
@@ -6692,6 +6700,7 @@ mod session_controls {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use ironrdp_cliprdr::pdu::ClipboardPdu;
     use ironrdp_connector::DesktopSize;
     use ironrdp_connector::connection_activation::ConnectionActivationState;
     use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
@@ -6773,6 +6782,165 @@ mod session_controls {
             stage,
             image,
         )
+    }
+
+    const CLIPRDR: u16 = 1005;
+
+    /// The CLIPRDR PDUs in a frame the client wrote: every channel PDU of the static channel, in
+    /// order.
+    fn cliprdr_from_client(frame: &[u8], mut visit: impl FnMut(ClipboardPdu<'_>)) {
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::x224::X224;
+        let X224(McsMessage::SendDataRequest(request)) =
+            ironrdp_pdu::decode::<X224<McsMessage<'_>>>(frame).expect("a Send Data Request")
+        else {
+            panic!("not a Send Data Request");
+        };
+        assert_eq!(request.channel_id, CLIPRDR, "on the CLIPRDR static channel");
+        let mut rest: &[u8] = &request.user_data;
+        while rest.len() >= 8 {
+            // The channel PDU header is 8 bytes, and its length does not count itself.
+            let length = u32::from_le_bytes(rest[0..4].try_into().expect("four bytes")) as usize;
+            assert!(
+                length + 8 <= rest.len(),
+                "a channel PDU of {length} bytes in {}",
+                rest.len()
+            );
+            visit(ironrdp_pdu::decode(&rest[8..length + 8]).expect("a CLIPRDR PDU"));
+            rest = &rest[length + 8..];
+        }
+        assert!(rest.is_empty(), "no trailing bytes");
+    }
+
+    /// The server's CLIPRDR PDU on the CLIPRDR static channel.
+    fn cliprdr_from_server(pdu: ClipboardPdu<'static>) -> Vec<u8> {
+        ironrdp_svc::server_encode_svc_messages(
+            vec![
+                ironrdp_svc::SvcMessage::from(pdu)
+                    .with_flags(ironrdp_svc::ChannelFlags::SHOW_PROTOCOL),
+            ],
+            CLIPRDR,
+            1002,
+        )
+        .expect("a server PDU")
+    }
+
+    /// R10: the local clipboard reaches the server as the CLIPRDR initialization batch (this side's
+    /// capabilities, the temporary directory and the format list — never the data), and the text
+    /// travels only when the remote asks for it.
+    #[tokio::test]
+    async fn the_local_clipboard_reaches_the_server() {
+        use super::clipboard::Fake;
+        use crate::rdp::clipboard::Clipboard;
+        use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataRequest};
+
+        let fake = Fake::with_text("hello");
+        let clipboard = Clipboard::start(Box::new(fake)).expect("a thread");
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut server = TokioFramed::new(server);
+        let mut channels = ironrdp_svc::StaticChannelSet::new();
+        channels.insert(ironrdp_cliprdr::CliprdrClient::new(clipboard.backend()));
+        channels.attach_channel_id(
+            std::any::TypeId::of::<ironrdp_cliprdr::CliprdrClient>(),
+            CLIPRDR,
+        );
+        let mut stage = ironrdp_session::ActiveStageBuilder {
+            static_channels: channels,
+            user_channel_id: USER,
+            io_channel_id: IO,
+            message_channel_id: None,
+            share_id: 0x0001_03ea,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let mut image = ironrdp_session::image::DecodedImage::new(
+            ironrdp_graphics::image_processing::PixelFormat::BgrA32,
+            800,
+            600,
+        );
+        let mut client = TokioFramed::new(client);
+        let mut controls = Controls::none();
+        controls.clipboard = Some(clipboard);
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+                &mut controls,
+            )
+            .await
+        });
+
+        // The server's initialization: it is ready for this side's clipboard.
+        server
+            .write_all(&cliprdr_from_server(ClipboardPdu::MonitorReady))
+            .await
+            .unwrap();
+        let mut capabilities = false;
+        let mut formats = Vec::new();
+        let mut data = 0;
+        // The initialization batch is three PDUs, each in its own frame.
+        for _ in 0..3 {
+            let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+                .await
+                .expect("the clipboard reaches the server")
+                .unwrap();
+            cliprdr_from_client(&frame, |pdu| match pdu {
+                ClipboardPdu::Capabilities(_) => capabilities = true,
+                ClipboardPdu::FormatList(list) => {
+                    formats = list.get_formats(true).expect("a format list");
+                }
+                ClipboardPdu::FormatDataResponse(_) => data += 1,
+                _ => {}
+            });
+        }
+        assert!(
+            capabilities,
+            "the initialization batch has this side's capabilities"
+        );
+        assert_eq!(
+            formats,
+            vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)],
+            "the format list says what the clipboard offers"
+        );
+        assert_eq!(data, 0, "a format list carries no data");
+
+        // The server accepts the list, which completes the channel (MS-RDPECLIP 3.1.5.2.2): a
+        // paste is answered only once it has.
+        server
+            .write_all(&cliprdr_from_server(ClipboardPdu::FormatListResponse(
+                ironrdp_cliprdr::pdu::FormatListResponse::Ok,
+            )))
+            .await
+            .unwrap();
+
+        // The remote pastes: now the text goes.
+        server
+            .write_all(&cliprdr_from_server(ClipboardPdu::FormatDataRequest(
+                FormatDataRequest {
+                    format: ClipboardFormatId::CF_UNICODETEXT,
+                },
+            )))
+            .await
+            .unwrap();
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("the text reaches the server")
+            .unwrap();
+        let mut text = None;
+        cliprdr_from_client(&frame, |pdu| {
+            if let ClipboardPdu::FormatDataResponse(response) = pdu {
+                text = Some(response.to_unicode_string().expect("UTF-16 text"));
+            }
+        });
+        assert_eq!(text.as_deref(), Some("hello"));
+        session.abort();
     }
 
     fn controls_with(flags: InputFlags) -> (Controls, tokio::sync::mpsc::Sender<Control>) {
@@ -7668,11 +7836,76 @@ mod pacing {
         assert_eq!(acks.pending(), MAX_PENDING);
         assert!(
             acks.acknowledge(0, None, 0).is_none(),
-            "the oldest were forgotten"
+            "the oldest were evicted"
         );
         assert!(
             acks.acknowledge(frames[frames.len() - 1], None, 0)
                 .is_some()
+        );
+    }
+
+    /// L68: the bound must never lose an id the server waits for. A frame pushed out of the waits
+    /// is acknowledged there and then, so every reported frame is either acknowledged by the tab or
+    /// by the bound: exactly once, never silently dropped.
+    #[test]
+    fn the_bound_never_loses_an_id_the_server_waits_for() {
+        let mut acks = Acks::default();
+        let over = 10u32;
+        let frames: Vec<u32> = (0..MAX_PENDING as u32 + over).collect();
+        let evicted = acks.frames(1, &frames);
+        assert_eq!(
+            evicted.len(),
+            over as usize,
+            "every frame past the bound is acknowledged as it is evicted"
+        );
+        assert_eq!(
+            evicted.iter().map(|ack| ack.frame_id).collect::<Vec<u32>>(),
+            (0..over).collect::<Vec<u32>>(),
+            "the oldest waits, in the order they arrived"
+        );
+        for ack in &evicted {
+            assert_eq!(
+                ack.queue_depth,
+                QueueDepth::AvailableBytes(MAX_PENDING as u32),
+                "the bound is full"
+            );
+        }
+        // Every other frame is still waiting, and every id of the batch is accounted for exactly
+        // once: acknowledged now, or waiting for the tab.
+        let mut acknowledged: Vec<u32> = evicted.iter().map(|ack| ack.frame_id).collect();
+        for frame in &frames[over as usize..] {
+            assert!(
+                acks.acknowledge(*frame, None, 0).is_some(),
+                "frame {frame} still waits"
+            );
+            acknowledged.push(*frame);
+        }
+        acknowledged.sort_unstable();
+        assert_eq!(acknowledged, frames, "no id was lost");
+        assert_eq!(acks.pending(), 0);
+    }
+
+    /// L68: reports that arrive before the session loop knows their frames stay bounded, and one
+    /// that is remembered is still acknowledged when its frame is reported.
+    #[test]
+    fn early_reports_stay_bounded() {
+        let mut acks = Acks::default();
+        assert!(acks.closed_early(7));
+        let acked = acks.frames(1, &[7]);
+        assert_eq!(
+            acked.iter().map(|ack| ack.frame_id).collect::<Vec<u32>>(),
+            vec![7],
+            "the frame closed before it was known is acknowledged"
+        );
+        assert_eq!(acks.early(), 0);
+        // A flood of reports for frames that never come cannot grow the set without end.
+        for frame in 0..MAX_PENDING as u32 * 3 {
+            let _ = acks.closed_early(1_000_000 + frame);
+        }
+        assert!(
+            acks.early() <= MAX_PENDING,
+            "bounded at {MAX_PENDING}: {} remembered",
+            acks.early()
         );
     }
 }
@@ -10222,5 +10455,575 @@ mod path_a {
             }
         }
         assert!(messages > 20_000, "{messages} messages checked");
+    }
+}
+
+/// PRD slice 13 (S14): the shared clipboard (R10), text and images both ways, and the §9 limits.
+mod clipboard {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use ironrdp_cliprdr::pdu::{
+        ClipboardFormat, ClipboardFormatId, ClipboardPdu, FormatDataRequest, FormatDataResponse,
+        FormatList,
+    };
+    use ironrdp_core::Encode as _;
+    use ironrdp_svc::SvcProcessor as _;
+
+    use crate::rdp::clipboard::{
+        self, Clipboard, Content, Failure, Image, SystemClipboard, TEXT_LIMIT, content_of,
+        dib_decode, dib_encode, formats_of, paste_format,
+    };
+    use crate::rdp::input::{self, Control, ControlError};
+
+    /// A clipboard these tests control, and the writes PlexusTerm made on it.
+    #[derive(Clone, Default)]
+    pub struct Fake(Arc<Mutex<Held>>);
+
+    #[derive(Default)]
+    pub struct Held {
+        text: Option<String>,
+        image: Option<Image>,
+        written: Vec<Content>,
+    }
+
+    impl Fake {
+        pub fn with_text(text: &str) -> Self {
+            let fake = Self::default();
+            fake.set_text(text);
+            fake
+        }
+
+        pub fn set_text(&self, text: &str) {
+            let mut held = self.0.lock().expect("lock");
+            held.text = Some(text.to_string());
+            held.image = None;
+        }
+
+        pub fn written(&self) -> Vec<Content> {
+            self.0.lock().expect("lock").written.clone()
+        }
+    }
+
+    impl SystemClipboard for Fake {
+        fn read_text(&mut self) -> Option<String> {
+            self.0.lock().expect("lock").text.clone()
+        }
+
+        fn read_image(&mut self) -> Option<Image> {
+            self.0.lock().expect("lock").image.clone()
+        }
+
+        /// Writes what it is given, as the OS clipboard would: reading it back is what the loop
+        /// detection and the change poll see.
+        fn write_text(&mut self, text: &str) -> bool {
+            let mut held = self.0.lock().expect("lock");
+            held.text = Some(text.to_string());
+            held.image = None;
+            held.written.push(Content::Text(text.to_string()));
+            true
+        }
+
+        fn write_image(&mut self, image: &Image) -> bool {
+            let mut held = self.0.lock().expect("lock");
+            held.text = None;
+            held.image = Some(image.clone());
+            held.written.push(Content::Image(image.clone()));
+            true
+        }
+    }
+
+    /// A CLIPRDR PDU as it travels on the wire (the session decodes exactly this).
+    fn wire(pdu: &ClipboardPdu<'_>) -> Vec<u8> {
+        let mut buffer = vec![0u8; pdu.size()];
+        let written = ironrdp_core::encode(pdu, &mut buffer).expect("the PDU encodes");
+        buffer.truncate(written);
+        buffer
+    }
+
+    /// A format list with the long names the channel negotiates (`USE_LONG_FORMAT_NAMES`), which
+    /// is the flavor both sides then encode and decode.
+    fn format_list(formats: &[ClipboardFormat]) -> Vec<u8> {
+        let list = FormatList::new_unicode(formats, true).expect("a format list");
+        wire(&ClipboardPdu::FormatList(list))
+    }
+
+    /// The next event the clipboard thread reports.
+    async fn next(clipboard: &mut Clipboard) -> clipboard::Event {
+        tokio::time::timeout(Duration::from_secs(10), clipboard.next_event())
+            .await
+            .expect("the clipboard thread reports within 10 s")
+            .expect("the clipboard thread is alive")
+    }
+
+    /// Puts the channel where the server accepted this side's format list (`Ready`), which is
+    /// what a paste on either side needs.
+    async fn ready(channel: &mut ironrdp_cliprdr::CliprdrClient, clipboard: &mut Clipboard) {
+        channel
+            .process(&wire(&ClipboardPdu::MonitorReady))
+            .expect("it decodes");
+        let _ = next(clipboard).await;
+        clipboard.take_intents();
+        channel
+            .process(&wire(&ClipboardPdu::FormatListResponse(
+                ironrdp_cliprdr::pdu::FormatListResponse::Ok,
+            )))
+            .expect("it decodes");
+    }
+
+    /// Waits for a condition the clipboard thread reaches on its own.
+    async fn eventually(mut reached: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if reached() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the clipboard never got there");
+    }
+
+    /// A pattern image whose pixels are all different, so a row or channel swap shows.
+    fn picture() -> Image {
+        Image {
+            rgba: vec![
+                1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, // the top row
+                10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255, // the bottom row
+            ],
+            width: 3,
+            height: 2,
+        }
+    }
+
+    /// R10: an image goes on the wire as the `CF_DIB` a Windows application reads: a
+    /// `BITMAPINFOHEADER`, 32 bits a pixel, `BI_RGB`, bottom-up, BGRA.
+    #[test]
+    fn the_dib_is_what_a_windows_application_reads() {
+        let image = picture();
+        let dib = dib_encode(&image).expect("it encodes");
+        assert_eq!(dib.len(), 40 + image.rgba.len());
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 3);
+        assert_eq!(
+            i32::from_le_bytes(dib[8..12].try_into().unwrap()),
+            2,
+            "a positive height means the rows are bottom-up"
+        );
+        assert_eq!(u16::from_le_bytes(dib[12..14].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        assert_eq!(
+            u32::from_le_bytes(dib[16..20].try_into().unwrap()),
+            0,
+            "BI_RGB"
+        );
+        // The DIB's first row of pixels is the picture's last one, in BGRA.
+        assert_eq!(&dib[40..44], &[12, 11, 10, 0xff]);
+        assert_eq!(&dib[40 + 12..40 + 16], &[3, 2, 1, 0xff]);
+        assert_eq!(dib_decode(&dib).expect("it decodes"), image);
+    }
+
+    /// R10: a text copied locally is announced as a format list and nothing else: its data only
+    /// travels when the remote asks for it (delayed rendering).
+    #[tokio::test]
+    async fn the_local_text_is_announced_and_sent_only_when_the_remote_asks() {
+        let fake = Fake::with_text("hello");
+        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        // The server is ready for this side's format list: that is the initialization sequence.
+        let answered = channel
+            .process(&wire(&ClipboardPdu::MonitorReady))
+            .expect("it decodes");
+        assert!(
+            answered.is_empty(),
+            "nothing is sent until the thread has read the clipboard"
+        );
+        let clipboard::Event::Announce(formats) = next(&mut clipboard).await else {
+            panic!("the local clipboard is announced");
+        };
+        assert_eq!(
+            formats,
+            vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+        );
+        assert!(
+            clipboard.take_intents().is_empty(),
+            "a format list carries no data"
+        );
+        assert!(
+            fake.written().is_empty(),
+            "nothing touched the local clipboard"
+        );
+        // The remote pastes: now, and only now, the text is read.
+        channel
+            .process(&wire(&ClipboardPdu::FormatDataRequest(FormatDataRequest {
+                format: ClipboardFormatId::CF_UNICODETEXT,
+            })))
+            .expect("it decodes");
+        let clipboard::Event::Data(data) = next(&mut clipboard).await else {
+            panic!("the text is read");
+        };
+        assert_eq!(data.to_unicode_string().expect("UTF-16 text"), "hello");
+    }
+
+    /// R10: text copied on the remote lands on the local clipboard.
+    #[tokio::test]
+    async fn the_remotes_text_lands_on_the_local_clipboard() {
+        let fake = Fake::default();
+        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        ready(&mut channel, &mut clipboard).await;
+        channel
+            .process(&format_list(&[ClipboardFormat::new(
+                ClipboardFormatId::CF_UNICODETEXT,
+            )]))
+            .expect("it decodes");
+        // What the session loop does with the intent: ask the remote for the data.
+        let intents = clipboard.take_intents();
+        let [clipboard::Intent::Paste(format)] = &intents[..] else {
+            panic!("the remote's text is pasted here: {intents:?}");
+        };
+        assert_eq!(*format, ClipboardFormatId::CF_UNICODETEXT);
+        channel.initiate_paste(*format).expect("a request");
+        channel
+            .process(&wire(&ClipboardPdu::FormatDataResponse(
+                FormatDataResponse::new_unicode_string("hola"),
+            )))
+            .expect("it decodes");
+        eventually(|| !fake.written().is_empty()).await;
+        assert_eq!(fake.written(), vec![Content::Text("hola".to_string())]);
+    }
+
+    /// R10: an image copied on the remote lands on the local clipboard as RGBA pixels.
+    #[tokio::test]
+    async fn the_remotes_image_lands_on_the_local_clipboard() {
+        let fake = Fake::default();
+        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        ready(&mut channel, &mut clipboard).await;
+        let image = picture();
+        channel
+            .process(&format_list(&[ClipboardFormat::new(
+                ClipboardFormatId::CF_DIB,
+            )]))
+            .expect("it decodes");
+        let intents = clipboard.take_intents();
+        let [clipboard::Intent::Paste(format)] = &intents[..] else {
+            panic!("the remote's image is pasted here: {intents:?}");
+        };
+        assert_eq!(*format, ClipboardFormatId::CF_DIB);
+        channel.initiate_paste(*format).expect("a request");
+        channel
+            .process(&wire(&ClipboardPdu::FormatDataResponse(
+                FormatDataResponse::new_data(dib_encode(&image).expect("it encodes")),
+            )))
+            .expect("it decodes");
+        eventually(|| !fake.written().is_empty()).await;
+        assert_eq!(fake.written(), vec![Content::Image(image)]);
+    }
+
+    /// R10: what this side cannot show is never asked for, so a server cannot push anything else.
+    #[tokio::test]
+    async fn a_format_plexusterm_cannot_show_is_never_asked_for() {
+        let fake = Fake::default();
+        let mut clipboard = Clipboard::start(Box::new(fake)).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        channel
+            .process(&format_list(&[
+                ClipboardFormat::new(ClipboardFormatId::CF_HDROP),
+                ClipboardFormat::new(ClipboardFormatId::CF_METAFILEPICT),
+                ClipboardFormat::new(ClipboardFormatId::CF_ENHMETAFILE),
+            ]))
+            .expect("it decodes");
+        assert!(clipboard.take_intents().is_empty(), "no paste is asked for");
+        assert_eq!(paste_format(&[]), None);
+        assert_eq!(
+            paste_format(&[ClipboardFormat::new(ClipboardFormatId::CF_DIBV5)]),
+            Some(ClipboardFormatId::CF_DIBV5)
+        );
+    }
+
+    /// R10: a clipboard copied on the remote is not announced straight back to it, and a change
+    /// made here while the pane has the keyboard is.
+    #[tokio::test]
+    async fn the_remotes_own_copy_is_not_announced_back() {
+        let fake = Fake::default();
+        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        ready(&mut channel, &mut clipboard).await;
+        channel
+            .process(&format_list(&[ClipboardFormat::new(
+                ClipboardFormatId::CF_UNICODETEXT,
+            )]))
+            .expect("it decodes");
+        let intents = clipboard.take_intents();
+        let [clipboard::Intent::Paste(format)] = &intents[..] else {
+            panic!("the remote's text is pasted here");
+        };
+        channel.initiate_paste(*format).expect("a request");
+        channel
+            .process(&wire(&ClipboardPdu::FormatDataResponse(
+                FormatDataResponse::new_unicode_string("copied over there"),
+            )))
+            .expect("it decodes");
+        eventually(|| !fake.written().is_empty()).await;
+        // The pane gains the keyboard: the clipboard it holds is the remote's own copy.
+        clipboard.focus(true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), clipboard.next_event())
+                .await
+                .is_err(),
+            "the echo is not announced"
+        );
+        // A copy made here, while focused, is.
+        fake.set_text("copied here");
+        clipboard.focus(false);
+        clipboard.focus(true);
+        let clipboard::Event::Announce(formats) = next(&mut clipboard).await else {
+            panic!("the local clipboard is announced");
+        };
+        assert_eq!(
+            formats,
+            vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+        );
+    }
+
+    /// PRD §9: text over the cap is refused, and so is a DIB or a PNG that does not decode.
+    #[test]
+    fn the_section_limits_refuse_what_does_not_fit() {
+        let over = vec![0x41u8; TEXT_LIMIT + 2];
+        assert_eq!(
+            content_of(ClipboardFormatId::CF_UNICODETEXT, &over),
+            Err(Failure::TooLarge)
+        );
+        assert!(
+            content_of(ClipboardFormatId::CF_DIB, &[0xff; 20]).is_err(),
+            "a header that makes no sense is refused"
+        );
+        assert!(matches!(
+            content_of(ClipboardFormatId::new(0xC001), b"\x89PNG\r\n\x1a\nnope"),
+            Err(Failure::Malformed)
+        ));
+        // An odd number of bytes is not UTF-16: nothing to show, not a panic.
+        assert_eq!(
+            content_of(ClipboardFormatId::CF_UNICODETEXT, &[0x41]),
+            Ok(None)
+        );
+        assert_eq!(
+            content_of(ClipboardFormatId::CF_UNICODETEXT, &[0x00, 0x00]),
+            Ok(None),
+            "an empty text says nothing new"
+        );
+    }
+
+    /// PRD §9: the formats PlexusTerm offers depend on what is on the clipboard, and the ones the
+    /// remote may not send are refused by their shape.
+    #[test]
+    fn the_dib_decoder_refuses_what_it_cannot_draw() {
+        let image = picture();
+        let dib = dib_encode(&image).expect("it encodes");
+        // A header that declares more pixels than it carries.
+        assert_eq!(dib_decode(&dib[..30]), Err(Failure::Malformed));
+        // 16 bits a pixel is not something this side shows.
+        let mut sixteen = dib.clone();
+        sixteen[14..16].copy_from_slice(&16u16.to_le_bytes());
+        assert_eq!(dib_decode(&sixteen), Err(Failure::Unsupported));
+        // A side over 8192 pixels.
+        let mut huge = dib.clone();
+        huge[4..8].copy_from_slice(&9000i32.to_le_bytes());
+        assert_eq!(dib_decode(&huge), Err(Failure::TooLarge));
+        // A compressed form that is not BI_RGB or BI_BITFIELDS.
+        let mut compressed = dib.clone();
+        compressed[16..20].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(dib_decode(&compressed), Err(Failure::Unsupported));
+        // A palette of a header too old to be a bitmap here.
+        let mut os2 = dib.clone();
+        os2[0..4].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(dib_decode(&os2), Err(Failure::Unsupported));
+        assert_eq!(
+            formats_of(&Content::Image(image)),
+            vec![ClipboardFormat::new(ClipboardFormatId::CF_DIB)]
+        );
+    }
+
+    /// R10: an image the remote offers as PNG (a format of its own) is decoded too.
+    #[test]
+    fn a_png_is_decoded_to_rgba() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("a PNG header");
+            writer
+                .write_image_data(&[1, 2, 3, 4, 5, 6])
+                .expect("pixel data");
+        }
+        let decoded = content_of(ClipboardFormatId::new(0xC0DE), &bytes).expect("it decodes");
+        assert_eq!(
+            decoded,
+            Some(Content::Image(Image {
+                rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
+                width: 2,
+                height: 1,
+            }))
+        );
+    }
+
+    /// R10: the backend keeps what the remote offered (what a paste chooses among) and what it
+    /// negotiated, and prints neither its content nor a path.
+    #[tokio::test]
+    async fn the_backend_remembers_what_the_remote_offered() {
+        use ironrdp_cliprdr::pdu::{
+            Capabilities, ClipboardGeneralCapabilityFlags, ClipboardProtocolVersion,
+        };
+
+        let fake = Fake::default();
+        let clipboard = Clipboard::start(Box::new(fake)).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        // What the server offers beyond what this side asked for is downgraded away: this side
+        // never advertises file locking, so it is not negotiated either (R10: no files here).
+        let flags = ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+            | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA;
+        channel
+            .process(&wire(&ClipboardPdu::Capabilities(Capabilities::new(
+                ClipboardProtocolVersion::V2,
+                flags,
+            ))))
+            .expect("it decodes");
+        channel
+            .process(&format_list(&[
+                ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+                ClipboardFormat::new(ClipboardFormatId::CF_DIB),
+            ]))
+            .expect("it decodes");
+        let backend = channel
+            .downcast_backend::<clipboard::Backend>()
+            .expect("the backend this side built");
+        assert_eq!(backend.remote_formats().len(), 2);
+        assert_eq!(
+            backend.pasting().len(),
+            1,
+            "one paste is waiting for its answer"
+        );
+        assert!(
+            backend
+                .negotiated()
+                .contains(ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES),
+            "long format names, which this side does offer"
+        );
+        assert!(
+            !backend.negotiated().contains(flags),
+            "nothing this side did not offer"
+        );
+        assert!(!format!("{backend:?}").contains('/'), "no path is printed");
+    }
+
+    /// PRD §9: clipboard contents never reach a log through a debug print, and a refusal is a code.
+    #[test]
+    fn clipboard_contents_never_reach_a_debug_print() {
+        let text = "the passphrase of the vault";
+        let content = Content::Text(text.to_string());
+        let printed = format!("{content:?}");
+        assert!(
+            !printed.contains("vault"),
+            "the text is not printed: {printed}"
+        );
+        let image = picture();
+        let printed = format!("{image:?}");
+        assert!(
+            !printed.contains("12, 11, 10"),
+            "the pixels are not printed"
+        );
+        let intent = clipboard::Intent::Data(FormatDataResponse::new_unicode_string(text));
+        let printed = format!("{intent:?}");
+        assert!(!printed.contains("vault"), "the data is not printed");
+        let refusal = Failure::TooLarge;
+        assert_eq!(refusal.kind(), "too-large");
+    }
+
+    /// R10: the pane's focus is its own message on the video socket, and nothing else is accepted.
+    #[test]
+    fn the_focus_message_is_read_from_the_wire() {
+        assert_eq!(
+            input::parse_message(&[5, 1]),
+            Ok(Control::ClipboardFocus { focused: true })
+        );
+        assert_eq!(
+            input::parse_message(&[5, 0]),
+            Ok(Control::ClipboardFocus { focused: false })
+        );
+        assert_eq!(input::parse_message(&[5]), Err(ControlError::Malformed));
+        assert_eq!(input::parse_message(&[5, 2]), Err(ControlError::Malformed));
+        assert_eq!(
+            input::parse_message(&[5, 1, 0]),
+            Err(ControlError::Malformed)
+        );
+    }
+
+    /// R10: the session shares its clipboard only when the session's switch is on, and off the
+    /// channel is never offered.
+    #[test]
+    fn the_channel_is_offered_only_when_the_session_shares_it() {
+        let connection = |clipboard: bool| {
+            serde_json::from_value::<crate::rdp::native::NativeTarget>(serde_json::json!({
+                "host": "desk.example",
+                "clipboard": clipboard,
+            }))
+            .expect("a target")
+            .validate()
+            .expect("a connection")
+        };
+        let local = || Some(Box::new(Fake::default()) as Box<dyn SystemClipboard>);
+        assert!(
+            crate::rdp::session::clipboard_channel(&connection(false), local()).is_none(),
+            "off: no channel, so the server never sees a clipboard"
+        );
+        assert!(
+            crate::rdp::session::clipboard_channel(&connection(true), local()).is_some(),
+            "on: the channel is offered"
+        );
+        assert!(
+            crate::rdp::session::clipboard_channel(&connection(true), None).is_none(),
+            "no clipboard to bridge: nothing is offered"
+        );
+    }
+
+    /// PRD slice 13 carried item (L68): the poll of a focused clipboard announces a change once.
+    #[tokio::test]
+    async fn a_change_while_focused_is_announced_once() {
+        let fake = Fake::with_text("first");
+        let mut clipboard = Clipboard::start(Box::new(fake.clone())).expect("a thread");
+        let mut channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+        channel
+            .process(&wire(&ClipboardPdu::MonitorReady))
+            .expect("it decodes");
+        let _ = next(&mut clipboard).await;
+        clipboard.take_intents();
+        channel
+            .process(&wire(&ClipboardPdu::FormatListResponse(
+                ironrdp_cliprdr::pdu::FormatListResponse::Ok,
+            )))
+            .expect("it decodes");
+        clipboard.focus(true);
+        // Nothing changed: the focus announcement is the clipboard the remote already knows.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), clipboard.next_event())
+                .await
+                .is_err(),
+            "the same clipboard is not announced twice"
+        );
+        fake.set_text("second");
+        let clipboard::Event::Announce(formats) = next(&mut clipboard).await else {
+            panic!("the change is announced");
+        };
+        assert_eq!(
+            formats,
+            vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), clipboard.next_event())
+                .await
+                .is_err(),
+            "announced once"
+        );
+        assert!(clipboard.take_intents().is_empty());
     }
 }

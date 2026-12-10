@@ -860,6 +860,12 @@ impl Connection {
         self.resolution == Resolution::Fit
     }
 
+    /// Whether the session shares its clipboard with the remote desktop (R10): off, the CLIPRDR
+    /// channel is never offered.
+    pub fn clipboard(&self) -> bool {
+        self.clipboard
+    }
+
     /// The scale factor to ask for, 100 % when the session follows the screen.
     pub fn desktop_scale_factor(&self) -> u32 {
         u32::from(self.scale.unwrap_or(100))

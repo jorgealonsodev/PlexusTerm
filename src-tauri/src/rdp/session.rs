@@ -93,6 +93,7 @@ use tokio_rustls::rustls;
 use zeroize::Zeroizing;
 
 use super::certificate::{self, Presented};
+use super::clipboard::{self, Clipboard, SystemClipboard};
 use super::frames;
 use super::graphics::{self, GfxReply, Graphics, GraphicsFailure};
 use super::input::{self, Control, DesktopRequest};
@@ -507,6 +508,8 @@ pub struct Connected {
     pub image: DecodedImage,
     pub pipeline: graphics::Pipeline,
     pub storage_warning: Option<String>,
+    /// The shared clipboard (R10), when the session shares it.
+    pub clipboard: Option<Clipboard>,
     /// What the server negotiated that input, redraws and reactivation need.
     pub negotiated: Negotiated,
 }
@@ -576,10 +579,14 @@ pub fn pin_decision(
 
 /// Opens the session of `request` and stops before the active stage: TCP, negotiation, TLS, the pin
 /// check, then CredSSP. Any failure is a typed [`RdpError`].
+///
+/// `local` is the OS clipboard the session may share (R10); it is only used, and the CLIPRDR
+/// channel only offered, when the session has its `clipboard` switch on.
 pub async fn connect(
     request: &RdpConnectRequest,
     secrets: &SharedSecrets,
     known_hosts_path: &Path,
+    local: Option<Box<dyn SystemClipboard>>,
 ) -> Result<Connected, RdpError> {
     let conn = request.target.validate()?;
     let address = conn.address();
@@ -624,6 +631,13 @@ pub async fn connect(
             .with_dynamic_channel(forwarder)
             .with_dynamic_channel(display),
     );
+    // R10: the shared clipboard is a static channel of its own, offered only when the session
+    // shares it (off, the server never sees a clipboard and this side announces nothing).
+    let mut clipboard = None;
+    if let Some((bridged, channel)) = clipboard_channel(&conn, local) {
+        connector.attach_static_channel(channel);
+        clipboard = Some(bridged);
+    }
 
     let mut framed = TokioFramed::new(stream);
     let upgrade = connect_begin(&mut framed, &mut connector)
@@ -704,8 +718,29 @@ pub async fn connect(
         image,
         pipeline,
         storage_warning,
+        // The channel itself went with the connector; the session loop reaches it through the
+        // active stage, and this is what it drives ([`Clipboard::backend`]).
+        clipboard,
         negotiated,
     })
+}
+
+/// The CLIPRDR channel of a session (R10), with the clipboard it bridges: `None` when the session
+/// does not share its clipboard (the channel is then never offered) or when the clipboard thread
+/// cannot be started (a session without a clipboard is better than no session).
+///
+/// The channel is attached to the connector and the clipboard is handed to the session loop, which
+/// is what reports its events and sends the intents the channel's callbacks queue.
+pub fn clipboard_channel(
+    conn: &Connection,
+    local: Option<Box<dyn SystemClipboard>>,
+) -> Option<(Clipboard, ironrdp_cliprdr::CliprdrClient)> {
+    if !conn.clipboard() {
+        return None;
+    }
+    let clipboard = Clipboard::start(local?)?;
+    let channel = ironrdp_cliprdr::CliprdrClient::new(clipboard.backend());
+    Some((clipboard, channel))
 }
 
 /// Keeps a connected session alive until it ends: see [`drive`]. `sign_out` is the tab menu's
@@ -723,10 +758,12 @@ pub async fn run(
         mut image,
         pipeline,
         negotiated,
+        clipboard,
         ..
     } = connected;
     let mut controls = Controls::new(controls, negotiated);
     controls.path_a = pipeline.path() == graphics::VideoPath::A;
+    controls.clipboard = clipboard;
     let clock = graphics::Clock::start();
     let desktop = (image.width(), image.height());
     sink.send(frames::size_message(clock.now_ns(), desktop.0, desktop.1));
@@ -789,6 +826,9 @@ pub struct Controls {
     /// How long a hidden pane waits before its output is suppressed ([`HIDE_DELAY`]; tests make it
     /// shorter).
     pub hide_delay: Duration,
+    /// The shared clipboard (R10), when the session shares it: its events are sent to the remote
+    /// and the intents its callbacks queued are written from [`clipboard_pending`].
+    pub clipboard: Option<Clipboard>,
 }
 
 impl Controls {
@@ -810,6 +850,7 @@ impl Controls {
             suppressed: false,
             suppress_at: None,
             hide_delay: HIDE_DELAY,
+            clipboard: None,
         }
     }
 
@@ -833,6 +874,7 @@ impl Controls {
             suppressed: false,
             suppress_at: None,
             hide_delay: HIDE_DELAY,
+            clipboard: None,
         }
     }
 
@@ -967,6 +1009,14 @@ pub fn apply_control(
                 )
                 .map_err(|_| control_error("redraw"))
         }
+        // R10: the pane has, or lost, the keyboard focus. A focused pane announces its clipboard
+        // and watches it for changes; a pane without it announces nothing.
+        Control::ClipboardFocus { focused } => {
+            if let Some(clipboard) = controls.clipboard.as_mut() {
+                clipboard.focus(focused);
+            }
+            Ok(Vec::new())
+        }
         // Path A: a surface waited out both of its IDR timeouts, so the tab's H.264 stream can
         // never resume: Path B, whose decoder IronRDP drives, is tried instead (P3, §8.1).
         Control::Stalled => Err(graphics::fail(GraphicsFailure::PathAKeyFrame)),
@@ -998,6 +1048,85 @@ pub fn apply_control(
             visible,
             document_hidden,
         } => visibility(stage, image, controls, visible, document_hidden),
+    }
+}
+
+/// R10: what the clipboard thread reported becomes what the channel writes (a format list, the
+/// data the remote asked for, or a refusal), followed by whatever the channel's callbacks queued
+/// meanwhile. A clipboard failure is logged by kind and never ends the session.
+pub fn clipboard_event(
+    stage: &mut ActiveStage,
+    controls: &mut Controls,
+    event: Option<clipboard::Event>,
+) -> Result<Vec<Vec<u8>>, RdpError> {
+    let Some(clipboard) = controls.clipboard.as_mut() else {
+        return Ok(Vec::new());
+    };
+    match event {
+        Some(clipboard::Event::Announce(formats)) => {
+            clipboard.push(clipboard::Intent::Copy(formats))
+        }
+        Some(clipboard::Event::Data(data)) => clipboard.push(clipboard::Intent::Data(data)),
+        Some(clipboard::Event::Failed(failure)) => {
+            crate::diaglog::warn(&format!("rdp: clipboard failed ({})", failure.kind()));
+        }
+        // The clipboard thread ended: the session keeps running without a clipboard.
+        None => {
+            controls.clipboard = None;
+            return Ok(Vec::new());
+        }
+    }
+    clipboard_pending(stage, controls)
+}
+
+/// R10: the intents the CLIPRDR channel's callbacks queued are written now, in the order they were
+/// produced. A clipboard that cannot be written (the server never joined the channel, a PDU that
+/// does not encode) is logged by kind and dropped: it is never a reason to end the session.
+pub fn clipboard_pending(
+    stage: &mut ActiveStage,
+    controls: &mut Controls,
+) -> Result<Vec<Vec<u8>>, RdpError> {
+    let Some(clipboard) = controls.clipboard.as_mut() else {
+        return Ok(Vec::new());
+    };
+    let intents = clipboard.take_intents();
+    if intents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let messages: Vec<ironrdp_svc::SvcMessage> = {
+        let Some(processor) = stage.get_svc_processor_mut::<ironrdp_cliprdr::CliprdrClient>()
+        else {
+            crate::diaglog::warn("rdp: clipboard has no channel");
+            return Ok(Vec::new());
+        };
+        let mut messages = Vec::new();
+        for intent in intents {
+            let encoded = match intent {
+                clipboard::Intent::Copy(formats) => processor.initiate_copy(&formats),
+                clipboard::Intent::Paste(format) => processor.initiate_paste(format),
+                clipboard::Intent::Data(data) => processor.submit_format_data(data),
+            };
+            match encoded {
+                Ok(encoded) => messages.extend(Vec::<ironrdp_svc::SvcMessage>::from(encoded)),
+                // A channel the server has not completed (no FormatListResponse yet) refuses
+                // these: the log carries the kind, never the clipboard.
+                Err(_) => crate::diaglog::warn("rdp: clipboard message refused"),
+            }
+        }
+        messages
+    };
+    if messages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ready = stage.process_svc_processor_messages(ironrdp_svc::SvcProcessorMessages::<
+        ironrdp_cliprdr::CliprdrClient,
+    >::new(messages));
+    match ready {
+        Ok(bytes) => Ok(vec![bytes]),
+        Err(_) => {
+            crate::diaglog::warn("rdp: clipboard is not on the wire");
+            Ok(Vec::new())
+        }
     }
 }
 
@@ -1284,6 +1413,22 @@ where
                 }
                 continue;
             }
+            // R10: the clipboard thread reported something (the local clipboard changed, the data
+            // the remote asked for is ready). The branch only runs while the clipboard is there,
+            // so the `expect` cannot fail.
+            event = async { controls.clipboard.as_mut().expect("guarded by the branch condition").next_event().await },
+                if controls.clipboard.is_some() =>
+            {
+                for bytes in clipboard_event(stage, controls, event)? {
+                    framed
+                        .write_all(&bytes)
+                        .await
+                        .map_err(|err| RdpError::Unreachable {
+                            reason: io_reason(&err).to_string(),
+                        })?;
+                }
+                continue;
+            }
             _ = tokio::time::sleep_until(controls.suppress_at.unwrap_or_else(tokio::time::Instant::now)),
                 if controls.suppress_at.is_some() =>
             {
@@ -1350,6 +1495,16 @@ where
                 // Graphics are sent below, once per update; the pointer is the tab's own.
                 _ => {}
             }
+        }
+        // R10: what the CLIPRDR channel asked while this PDU was processed (the remote copied, or
+        // wants a format this side holds) goes out with the rest of this round.
+        for bytes in clipboard_pending(stage, controls)? {
+            framed
+                .write_all(&bytes)
+                .await
+                .map_err(|err| RdpError::Unreachable {
+                    reason: io_reason(&err).to_string(),
+                })?;
         }
         let damage = stage.take_damage_regions();
         if !damage.is_empty() {

@@ -23,7 +23,8 @@ use ironrdp_egfx::pdu::{FrameAcknowledgePdu, QueueDepth};
 
 /// The frames that may wait for their acknowledgement. A tab acknowledges every frame it closed,
 /// and the transport acknowledges every one it dropped, so this is only a guard against a tab that
-/// stopped doing either: past it the oldest wait is forgotten rather than grown without bound.
+/// stopped doing either: past it the oldest wait is acknowledged here rather than grown without
+/// bound, so an id the server waits for is never simply forgotten.
 pub const MAX_PENDING: usize = 4096;
 
 /// Path A's acknowledgements (see the module docs).
@@ -49,25 +50,29 @@ pub struct Acks {
 impl Acks {
     /// Frames `frames` were finished by the graphics thread on channel `channel_id`; they wait for
     /// the tab to close them. A frame already reported closed (see [`Self::acknowledge`]) is
-    /// acknowledged now, in the order its frame id has.
+    /// acknowledged now, in the order its frame id has, and so is a frame the bound pushed out of
+    /// the waits ([`MAX_PENDING`]): the server's window keeps moving however far behind the tab is.
     pub fn frames(&mut self, channel_id: u32, frames: &[u32]) -> Vec<FrameAcknowledgePdu> {
         self.channel = Some(channel_id);
-        let mut closed_early = Vec::new();
+        let mut now = Vec::new();
         for frame_id in frames {
             self.total_decoded = self.total_decoded.wrapping_add(1);
             self.newest = Some(*frame_id);
             if self.early.remove(frame_id) {
-                closed_early.push(*frame_id);
+                now.push(*frame_id);
                 continue;
             }
             self.pending.push_back(*frame_id);
             if self.pending.len() > MAX_PENDING {
-                self.pending.pop_front();
+                // Evicted, not forgotten: the tab is not acknowledging, and this frame may be one
+                // the server is still waiting for.
+                if let Some(evicted) = self.pending.pop_front() {
+                    now.push(evicted);
+                }
             }
         }
         // After every frame of this batch is known, so `queue_depth` counts them all.
-        closed_early
-            .into_iter()
+        now.into_iter()
             .map(|frame_id| FrameAcknowledgePdu {
                 queue_depth: self.queue_depth(),
                 frame_id,
@@ -109,7 +114,9 @@ impl Acks {
     }
 
     /// P4: a frame was closed before it was known (see [`Self::acknowledge`]). True when it was
-    /// remembered, false when it is a second report of an older frame.
+    /// remembered, false when it is a second report of an older frame. Bounded like the waits: an
+    /// id that never arrives is dropped past [`MAX_PENDING`], and if it does arrive it is
+    /// acknowledged when the bound evicts it ([`Self::frames`]).
     pub fn closed_early(&mut self, frame_id: u32) -> bool {
         if self.newest.is_some_and(|newest| frame_id <= newest) {
             return false;

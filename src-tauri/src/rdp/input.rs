@@ -9,6 +9,7 @@
 //! resize:     [u8 2][u16 width][u16 height][u16 scale %]
 //! ack:        [u8 3][u32 frame id][u64 ts_ns]      (the END_FRAME stamp, echoed back: P4)
 //! visibility: [u8 4][u8 flags]                     (1 the pane is visible, 2 the page is hidden)
+//! focus:      [u8 5][u8 flags]                     (1 the pane has the keyboard focus: R10)
 //! ```
 //!
 //! The tab acknowledges every EGFX frame it **closed**, presented or not (P4): a frame it painted
@@ -21,6 +22,9 @@
 //! The visibility message says the pane is hidden (its tab is not the active one, or it scrolled
 //! out of view) and whether the whole page is hidden: with the page hidden, the session suppresses
 //! its output at once, and after a delay when only the pane is (P6).
+//!
+//! The focus message says whether the pane has the keyboard: only then is the local clipboard
+//! announced to the remote desktop and watched for changes (R10, [`super::clipboard`]).
 //!
 //! | kind | event | flags | a, b, c |
 //! |---|---|---|---|
@@ -58,6 +62,10 @@ pub const MSG_VISIBLE: u8 = 4;
 pub const VISIBLE_PANE: u8 = 1;
 /// [`MSG_VISIBLE`]: the whole page is hidden (`document.hidden`).
 pub const VISIBLE_PAGE_HIDDEN: u8 = 2;
+/// The pane has (or lost) the keyboard focus (R10): `[u8 flags]`.
+pub const MSG_FOCUS: u8 = 5;
+/// [`MSG_FOCUS`]: the pane holds the keyboard focus.
+pub const FOCUS_PANE: u8 = 1;
 /// The bytes of one event.
 pub const EVENT_LEN: usize = 8;
 /// The most events one message may carry: the tab flushes far more often than this fills.
@@ -153,6 +161,11 @@ pub enum Control {
         visible: bool,
         document_hidden: bool,
     },
+    /// The pane has, or lost, the keyboard focus (R10): the local clipboard is announced and
+    /// watched for changes only while it has it.
+    ClipboardFocus {
+        focused: bool,
+    },
     /// The transport dropped frames the tab was too slow to take: the whole desktop must be
     /// sent again (see [`super::transport::FrameQueue`]).
     Resync,
@@ -195,6 +208,15 @@ pub fn parse_message(bytes: &[u8]) -> Result<Control, ControlError> {
             Ok(Control::Ack {
                 frame_id: u32::from_le_bytes([f0, f1, f2, f3]),
                 ts_ns: u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]),
+            })
+        }
+        MSG_FOCUS => {
+            let [flags] = <[u8; 1]>::try_from(body).map_err(|_| ControlError::Malformed)?;
+            if flags & !FOCUS_PANE != 0 {
+                return Err(ControlError::Malformed);
+            }
+            Ok(Control::ClipboardFocus {
+                focused: flags & FOCUS_PANE != 0,
             })
         }
         MSG_VISIBLE => {
