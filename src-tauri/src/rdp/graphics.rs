@@ -21,6 +21,13 @@
 //! advertises therefore says AVC is disabled ([`advertised_capabilities`]), so the server uses the
 //! other codecs and the session always draws.
 //!
+//! # Path A (slice 10)
+//!
+//! A session whose tab reported that WebCodecs decodes H.264 ([`video_path`]) runs
+//! [`super::path_a`] on this thread instead ([`run_a`]): it advertises AVC420 and forwards the
+//! bitstream to the tab. Until the tab's decoder exists (slice 11) the tab never reports it, so
+//! every session takes Path B.
+//!
 //! # Limits (PRD §9)
 //!
 //! A surface or graphics output larger than [`MAX_SIDE`] on a side, a pipeline error, or more than
@@ -56,6 +63,7 @@ use tokio::sync::mpsc::{
 };
 
 use super::frames::{self, MAX_SIDE, PixelOrder, Rect, RectsMessage};
+use super::path_a::{PathA, Processed};
 use super::session::RdpError;
 use super::transport::FrameSink;
 
@@ -226,6 +234,9 @@ pub enum GraphicsFailure {
     Thread,
     /// A reply of the graphics thread could not be encoded for the channel.
     Reply,
+    /// Path A met what it cannot hand to the tab (AVC444, RemoteFX, the Alpha codec, a scaled
+    /// output): the tab connects again on Path B (PRD §8.1).
+    PathA,
 }
 
 impl GraphicsFailure {
@@ -238,6 +249,7 @@ impl GraphicsFailure {
             Self::Legacy => "legacy decoder error",
             Self::Thread => "thread not started",
             Self::Reply => "reply not encodable",
+            Self::PathA => "not supported on path A",
         }
     }
 
@@ -246,10 +258,15 @@ impl GraphicsFailure {
         format!("rdp: graphics failed ({})", self.as_str())
     }
 
-    /// The error the session ends with: the tab shows the graphics text for every kind.
+    /// The error the session ends with: the tab shows the graphics text for every kind, except
+    /// a Path A failure (stage `pathA`), on which the tab connects again on Path B.
     pub fn error(self) -> RdpError {
+        let stage = match self {
+            Self::PathA => "pathA",
+            _ => "graphics",
+        };
         RdpError::Protocol {
-            stage: "graphics".to_string(),
+            stage: stage.to_string(),
         }
     }
 }
@@ -320,6 +337,7 @@ pub struct Pipeline {
     queued: Arc<AtomicUsize>,
     replies: UnboundedSender<GfxReply>,
     receiver: UnboundedReceiver<GfxReply>,
+    path: VideoPath,
 }
 
 /// The graphics channel's data the forwarder may hand the graphics thread before the thread has
@@ -327,18 +345,47 @@ pub struct Pipeline {
 /// the forwarder never blocks the session loop (P5) and never queues without bound.
 pub const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 
-/// A forwarder to register on the dynamic channel, and the pipeline it feeds.
+/// Which delivery path a session's graphics pipeline takes (PRD §8.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPath {
+    /// The tab decodes H.264 on the GPU (WebCodecs); Rust forwards the bitstream
+    /// ([`super::path_a`]).
+    A,
+    /// Rust decodes everything and sends rectangles (IronRDP's `GraphicsPipelineClient`).
+    B,
+}
+
+/// The path of a new session (PRD §8.1): A exactly when the tab reported that WebCodecs decodes
+/// H.264 (`VideoDecoder.isConfigSupported`), else B. A session that started on A and fails on it
+/// ends with the `pathA` error ([`GraphicsFailure::PathA`]); the tab then connects again
+/// without the flag, so B is used. Software decoding over budget (16 ms p95) is measured by the
+/// tab, which does the same.
+pub fn video_path(web_codecs_h264: bool) -> VideoPath {
+    if web_codecs_h264 {
+        VideoPath::A
+    } else {
+        VideoPath::B
+    }
+}
+
+/// A forwarder to register on the dynamic channel, and the pipeline it feeds (Path B, tests).
+#[cfg(test)]
 pub fn channel() -> (GfxForwarder, Pipeline) {
-    with_budget(MAX_QUEUED_BYTES)
+    with_budget(MAX_QUEUED_BYTES, VideoPath::B)
+}
+
+/// [`channel`] for the session's path.
+pub fn channel_for(path: VideoPath) -> (GfxForwarder, Pipeline) {
+    with_budget(MAX_QUEUED_BYTES, path)
 }
 
 /// [`channel`] with another byte budget (tests).
 #[cfg(test)]
 pub fn channel_with_budget(budget: usize) -> (GfxForwarder, Pipeline) {
-    with_budget(budget)
+    with_budget(budget, VideoPath::B)
 }
 
-fn with_budget(budget: usize) -> (GfxForwarder, Pipeline) {
+fn with_budget(budget: usize, path: VideoPath) -> (GfxForwarder, Pipeline) {
     let (tx, rx) = mpsc::channel();
     let (replies, receiver) = unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
@@ -356,6 +403,7 @@ fn with_budget(budget: usize) -> (GfxForwarder, Pipeline) {
             queued,
             replies,
             receiver,
+            path,
         },
     )
 }
@@ -374,10 +422,14 @@ impl Pipeline {
             queued,
             replies,
             receiver,
+            path,
         } = self;
         std::thread::Builder::new()
             .name("rdp-graphics".to_string())
-            .spawn(move || run(&input, &queued, &replies, sink.as_ref(), clock, desktop))?;
+            .spawn(move || match path {
+                VideoPath::A => run_a(&input, &queued, &replies, sink.as_ref(), clock),
+                VideoPath::B => run(&input, &queued, &replies, sink.as_ref(), clock, desktop),
+            })?;
         Ok(receiver)
     }
 }
@@ -471,6 +523,67 @@ pub fn run(
         }
         if let Some(message) = egfx_frame(updates, output, clock.now_ns()) {
             sink.send(message);
+        }
+    }
+}
+
+/// Path A's graphics thread ([`super::path_a`]): every message is processed in order; the
+/// processor sends the frame messages itself, and its replies (capabilities, frame
+/// acknowledgements) and output sizes go back to the session. Its first failure ends the session.
+pub fn run_a(
+    input: &mpsc::Receiver<GfxInput>,
+    queued: &AtomicUsize,
+    replies: &UnboundedSender<GfxReply>,
+    sink: &dyn FrameSink,
+    clock: Clock,
+) {
+    let mut processor: Option<PathA> = None;
+    while let Ok(message) = input.recv() {
+        let (channel_id, result) = match message {
+            GfxInput::Start(channel_id) => {
+                let fresh = processor.insert(PathA::new());
+                (
+                    channel_id,
+                    Ok(Processed {
+                        replies: fresh.start(),
+                        resized: None,
+                    }),
+                )
+            }
+            GfxInput::Data(channel_id, payload) => {
+                let result = processor
+                    .as_mut()
+                    .map(|processor| processor.process(&payload, sink, clock.now_ns()));
+                queued.fetch_sub(payload.len(), Ordering::AcqRel);
+                match result {
+                    Some(result) => (channel_id, result),
+                    None => continue,
+                }
+            }
+            GfxInput::Close(_) => {
+                processor = None;
+                continue;
+            }
+        };
+        let processed = match result {
+            Ok(processed) => processed,
+            Err(kind) => {
+                let _ = replies.send(GfxReply::Failed(fail(kind)));
+                return;
+            }
+        };
+        if let Some((width, height)) = processed.resized {
+            let _ = replies.send(GfxReply::Resized { width, height });
+        }
+        if !processed.replies.is_empty()
+            && replies
+                .send(GfxReply::Send {
+                    channel_id,
+                    messages: processed.replies,
+                })
+                .is_err()
+        {
+            return;
         }
     }
 }

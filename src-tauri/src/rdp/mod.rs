@@ -10,7 +10,9 @@
 //!   ([`input`]). The request carries the tab's `id`, the target, the pane's size when the session
 //!   fits its window (`fit: { width, height, scale }`), an optional typed password or saved
 //!   session, the fingerprint the user
-//!   accepted (with `trust: "once" | "always"`) and where to save a typed password. A failure is a
+//!   accepted (with `trust: "once" | "always"`), where to save a typed password and
+//!   `webCodecsH264`: true when the tab's WebCodecs decodes H.264, which puts the session on Path A
+//!   ([`graphics::video_path`], [`path_a`]; absent or false: Path B). A failure is a
 //!   typed [`session::RdpError`] (an unknown or changed certificate, a rejected password, no NLA,
 //!   …); no error carries a password or a server's own text.
 //! - `rdp_close(id)`: closes or cancels it; dropping the socket is the disconnect (R14a), and the
@@ -69,6 +71,7 @@ pub mod graphics;
 pub mod input;
 pub mod known_hosts;
 pub mod native;
+pub mod path_a;
 pub mod session;
 pub mod transport;
 #[cfg(windows)]

@@ -8,6 +8,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   RDP_BAD_CREDENTIALS,
   RDP_ERROR,
+  connectRdp,
   isAccountUnavailable,
   isRdpError,
   knownRdpHosts,
@@ -113,6 +114,35 @@ describe("RDP session ids and the end event", () => {
     });
     expect(rdpSessionEndOf({ id: "rdp:1" })).toBeNull();
     expect(rdpSessionEndOf("closed")).toBeNull();
+  });
+});
+
+describe("The video path flag (PRD §8.1, slice 10)", () => {
+  const target = { type: "rdp", host: "win.example" } as Parameters<typeof connectRdp>[0]["target"];
+  const bodyOf = () => (vi.mocked(invoke).mock.calls[0][1] as { request: Record<string, unknown> }).request;
+
+  it("asks for Path B unless the tab says WebCodecs decodes H.264 (absent means false)", async () => {
+    await connectRdp({ id: "rdp:t", target });
+    await connectRdp({ id: "rdp:t", target, webCodecsH264: false });
+    expect(invoke).toHaveBeenCalledWith("rdp_connect", expect.anything());
+    for (const [, args] of vi.mocked(invoke).mock.calls) {
+      expect((args as { request: Record<string, unknown> }).request).not.toHaveProperty("webCodecsH264");
+    }
+  });
+
+  it("carries the tab's WebCodecs report when there is one (Path A)", async () => {
+    await connectRdp({ id: "rdp:t", target, webCodecsH264: true });
+    expect(bodyOf().webCodecsH264).toBe(true);
+  });
+
+  it("PRESERVE: the rest of the request is unchanged", async () => {
+    await connectRdp({ id: "rdp:t", target, password: "pw", fit: { width: 800, height: 600, scale: 100 } });
+    expect(bodyOf()).toEqual({
+      id: "rdp:t",
+      target,
+      password: "pw",
+      fit: { width: 800, height: 600, scale: 100 },
+    });
   });
 });
 

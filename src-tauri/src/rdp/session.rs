@@ -145,6 +145,10 @@ pub struct RdpConnectRequest {
     /// instead of a default. Ignored for a fixed resolution.
     #[serde(default)]
     pub fit: Option<FitSize>,
+    /// The tab's WebCodecs decodes H.264 (`VideoDecoder.isConfigSupported`): the session takes
+    /// Path A (PRD §8.1, [`graphics::video_path`]). Absent or false: Path B, with no H.264.
+    #[serde(default)]
+    pub web_codecs_h264: bool,
 }
 
 /// The pane's size in device pixels and the window's scale (`devicePixelRatio` × 100).
@@ -601,7 +605,8 @@ pub async fn connect(
     })?;
     let mut connector = ClientConnector::new(config, client_addr);
     // The graphics pipeline (EGFX) runs on its own thread; the channel only forwards to it (P5).
-    let (forwarder, pipeline) = graphics::channel();
+    let (forwarder, pipeline) =
+        graphics::channel_for(graphics::video_path(request.web_codecs_h264));
     // Display Control resizes the desktop to the pane (R8); its capabilities need no answer.
     let display = DisplayControlClient::new(|_| Ok(Vec::new()));
     connector.attach_static_channel(

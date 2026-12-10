@@ -2910,6 +2910,7 @@ mod embedded {
             trust: Trust::Once,
             storage: None,
             fit: None,
+            web_codecs_h264: false,
         }
     }
 
@@ -6276,9 +6277,13 @@ mod video_socket {
 
     /// R3-001/R4-001: a session that ends by itself is announced (its slot released, the tab
     /// told how it ended) while its socket is still open, for every end: the tab never sees the
-    /// socket close before the reason.
-    #[tokio::test]
+    /// socket close before the reason. bf194b9 review: the announcement itself sends a frame to
+    /// the tab and waits until the tab received it, which only works while the socket is open; a
+    /// queue closed before the announcement drops the frame and the tab sees the close instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_end_is_announced_before_the_socket_closes() {
+        use crate::rdp::transport::FrameSink as _;
+        const MARKER: [u8; 3] = [frames::KIND_RECTS, 0xAB, 0xCD];
         use crate::rdp::session::{Ended, RdpError, RdpManager};
         let ends: Vec<Result<Ended, RdpError>> = vec![
             Ok(Ended::ByServer),
@@ -6298,6 +6303,8 @@ mod video_socket {
             let announced = std::sync::Arc::new(std::sync::Mutex::new(None));
             let record = announced.clone();
             let generation = attempt.generation;
+            // What the tab received first, once the announcement sent its frame.
+            let (received_tx, received_rx) = std::sync::mpsc::channel::<bool>();
             let task = tokio::spawn(crate::rdp::supervise(
                 move |_sink, _controls| async move {
                     let _ = finished.await;
@@ -6308,10 +6315,21 @@ mod video_socket {
                 "tab".to_string(),
                 move || releasing.take("tab", generation),
                 move |event| {
+                    let queue_then = watched_queue.try_next();
+                    // The tab can still receive: a frame sent now reaches it.
+                    watched_queue.send(MARKER.to_vec());
+                    // `block_in_place` hands this worker's queued tasks (the socket's writer,
+                    // just woken) to another thread while the announcement waits.
+                    let reached = tokio::task::block_in_place(|| {
+                        received_rx
+                            .recv_timeout(Duration::from_secs(3))
+                            .unwrap_or(false)
+                    });
                     *record.lock().unwrap() = Some((
                         format!("{event:?}"),
-                        watched_queue.try_next(),
+                        queue_then,
                         watched_manager.live().is_empty(),
+                        reached,
                     ));
                 },
             ));
@@ -6320,9 +6338,25 @@ mod video_socket {
             let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
                 .await
                 .unwrap();
+            let reader = tokio::spawn(async move {
+                let first = tokio::time::timeout(LIMIT, tab.next()).await.ok().flatten();
+                let got_marker = matches!(
+                    &first,
+                    Some(Ok(Message::Binary(bytes))) if bytes.as_ref() == MARKER
+                );
+                let _ = received_tx.send(got_marker);
+                if !got_marker {
+                    return first.map(|message| format!("{message:?}"));
+                }
+                // After the announcement, the socket closes.
+                match tokio::time::timeout(LIMIT, tab.next()).await.unwrap() {
+                    None | Some(Err(_)) | Some(Ok(Message::Close(_))) => None,
+                    Some(Ok(other)) => Some(format!("unexpected {other:?}")),
+                }
+            });
             finish.send(()).unwrap();
             let event = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
-            let (told, queue_then, released) = announced
+            let (told, queue_then, released, reached) = announced
                 .lock()
                 .unwrap()
                 .take()
@@ -6333,10 +6367,12 @@ mod video_socket {
                 "the socket was closed before the tab was told"
             );
             assert!(released, "the slot was still taken when the tab was told");
-            match tokio::time::timeout(LIMIT, tab.next()).await.unwrap() {
-                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {}
-                Some(Ok(other)) => panic!("unexpected {other:?}"),
-            }
+            let after = tokio::time::timeout(LIMIT, reader).await.unwrap().unwrap();
+            assert!(
+                reached,
+                "the tab could not receive when the end was announced: {after:?}"
+            );
+            assert_eq!(after, None);
         }
     }
 
@@ -6387,6 +6423,133 @@ mod video_socket {
                 accepted.err().and_then(|err| err.raw_os_error()),
                 Some(code)
             );
+        }
+    }
+
+    /// bf194b9 review: an accept error that is neither one connection's nor a known shortage
+    /// (no error number, or one `accept` is not known to return for a single connection) ends
+    /// the socket with that error instead of being retried forever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unknown_accept_error_ends_the_socket() {
+        let unknown = [
+            || std::io::Error::other("unknown"),
+            || std::io::Error::from_raw_os_error(libc::EIO),
+            || std::io::Error::from(std::io::ErrorKind::Unsupported),
+        ];
+        for make in unknown {
+            let expected = make();
+            let (server, _ticket) = bind(origins()).await.unwrap();
+            let accepted = tokio::time::timeout(LIMIT, server.accept_after_failures(vec![make()]))
+                .await
+                .unwrap_or_else(|_| panic!("{expected:?} was retried"));
+            let err = accepted.err().expect("the socket ended");
+            assert_eq!(err.kind(), expected.kind());
+            assert_eq!(err.raw_os_error(), expected.raw_os_error());
+        }
+    }
+
+    /// bf194b9 review: the known shortages (descriptors, buffers, memory) and one connection's
+    /// failures are classified as such, on their error numbers.
+    #[cfg(unix)]
+    #[test]
+    fn accept_errors_are_classified_by_their_number() {
+        use crate::rdp::transport::{AcceptFailure, accept_failure};
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert_eq!(
+                accept_failure(&std::io::Error::from_raw_os_error(code)),
+                AcceptFailure::Resources,
+                "errno {code}"
+            );
+        }
+        assert_eq!(
+            accept_failure(&std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+            AcceptFailure::Resources
+        );
+        // accept(2) reports a pending network error of the new connection (Linux), and a
+        // firewall's refusal, for that connection only.
+        for code in [
+            libc::ECONNABORTED,
+            libc::EINTR,
+            libc::EAGAIN,
+            libc::EPROTO,
+            libc::EPERM,
+            libc::ENETDOWN,
+            libc::ENETUNREACH,
+            libc::EHOSTUNREACH,
+            libc::EHOSTDOWN,
+            libc::ENOPROTOOPT,
+            libc::EOPNOTSUPP,
+        ] {
+            assert_eq!(
+                accept_failure(&std::io::Error::from_raw_os_error(code)),
+                AcceptFailure::Connection,
+                "errno {code}"
+            );
+        }
+        for code in [
+            libc::EBADF,
+            libc::ENOTSOCK,
+            libc::EINVAL,
+            libc::EFAULT,
+            libc::EIO,
+        ] {
+            assert_eq!(
+                accept_failure(&std::io::Error::from_raw_os_error(code)),
+                AcceptFailure::Listener,
+                "errno {code}"
+            );
+        }
+    }
+
+    /// bf194b9 review: a connection failure that repeats on every accept does not spin: after the
+    /// first, each one pauses, doubling up to a second.
+    #[tokio::test]
+    async fn a_persistent_connection_failure_does_not_spin() {
+        let (server, _ticket) = bind(origins()).await.unwrap();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepting = tokio::spawn(
+            server.accept_failing_forever(std::io::ErrorKind::ConnectionAborted, calls.clone()),
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        accepting.abort();
+        let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
+        // 0, 0, 50, 150, 350 ms: five accepts in half a second, not thousands.
+        assert!((2..=8).contains(&calls), "{calls} accepts in 500 ms");
+    }
+
+    /// bf194b9 review: a failure that persists is logged at most once per doubling of its count,
+    /// so it cannot flood the diagnostic log; the pause never exceeds a second; a taken
+    /// connection starts afresh.
+    #[test]
+    fn failed_accepts_are_paced_and_logged_sparingly() {
+        use crate::rdp::transport::{AcceptFailure, AcceptRetry, Retry};
+        for failure in [AcceptFailure::Connection, AcceptFailure::Resources] {
+            let mut retry = AcceptRetry::default();
+            let outcomes: Vec<Retry> = (0..1000).map(|_| retry.failed(failure)).collect();
+            let logged = outcomes.iter().filter(|retry| retry.log).count();
+            assert!(
+                logged <= 11,
+                "{failure:?}: {logged} lines for 1000 failures"
+            );
+            assert!(outcomes[0].log, "the first failure is logged");
+            assert!(
+                outcomes[1..].iter().all(|retry| {
+                    retry.pause.is_some_and(|pause| {
+                        pause > Duration::ZERO && pause <= Duration::from_secs(1)
+                    })
+                }),
+                "{failure:?}: every repeated failure pauses, at most 1 s"
+            );
+            assert_eq!(outcomes[999].pause, Some(Duration::from_secs(1)));
+            retry.succeeded();
+            let next = retry.failed(failure);
+            assert!(next.log, "a new run of failures is logged");
+            if failure == AcceptFailure::Connection {
+                assert_eq!(next.pause, None, "one aborted connection does not pause");
+            } else {
+                assert_eq!(next.pause, Some(Duration::from_millis(50)));
+            }
         }
     }
 
@@ -7018,5 +7181,1249 @@ mod session_controls {
                 scale: 125,
             }
         );
+    }
+}
+
+/// PRD slice 10 (S11): Path A, the EGFX processor that forwards H.264 to the tab (§8.1).
+mod path_a {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use ironrdp_egfx::pdu::{
+        Avc420Region, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags,
+        CapabilitiesV81Flags, CapabilitySet, Codec1Type, Codec2Type, Color, CreateSurfacePdu,
+        DeleteSurfacePdu, EndFramePdu, EvictCacheEntryPdu, GfxPdu, MapSurfaceToOutputPdu,
+        PixelFormat, Point as GfxPoint, QueueDepth, ResetGraphicsPdu, SolidFillPdu, StartFramePdu,
+        SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu, WireToSurface2Pdu,
+        encode_avc420_bitmap_stream,
+    };
+    use ironrdp_pdu::geometry::ExclusiveRectangle;
+
+    use crate::rdp::frames::{self, Point, Rect, op};
+    use crate::rdp::graphics::{self, Clock, GfxReply, GraphicsFailure, VideoPath};
+    use crate::rdp::path_a::PathA;
+    use crate::rdp::session::RdpError;
+    use crate::rdp::transport::{FrameQueue, FrameSink, Next};
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    /// Annex B: an SPS, a PPS and an IDR slice header (contents are opaque to Rust).
+    const ANNEX_B: &[u8] = &[
+        0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65,
+        0x88, 0x84, 0x00,
+    ];
+
+    /// The frame messages a sink received, as the tab would.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<Vec<u8>>>);
+
+    impl FrameSink for Recorder {
+        fn send(&self, frame: Vec<u8>) {
+            self.0.lock().unwrap().push(frame);
+        }
+    }
+
+    impl Recorder {
+        fn take(&self) -> Vec<Vec<u8>> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn exclusive(left: u16, top: u16, right: u16, bottom: u16) -> ExclusiveRectangle {
+        ExclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// A tiny reader of the wire, as the tab's would be.
+    struct Reader<'a> {
+        bytes: &'a [u8],
+        at: usize,
+    }
+
+    impl Reader<'_> {
+        fn u8(&mut self) -> u8 {
+            self.at += 1;
+            self.bytes[self.at - 1]
+        }
+        fn u16(&mut self) -> u16 {
+            self.at += 2;
+            u16::from_le_bytes(self.bytes[self.at - 2..self.at].try_into().unwrap())
+        }
+        fn u32(&mut self) -> u32 {
+            self.at += 4;
+            u32::from_le_bytes(self.bytes[self.at - 4..self.at].try_into().unwrap())
+        }
+        fn rect(&mut self) -> Rect {
+            rect(self.u16(), self.u16(), self.u16(), self.u16())
+        }
+        fn point(&mut self) -> Point {
+            Point {
+                x: self.u16(),
+                y: self.u16(),
+            }
+        }
+        fn rest(&self) -> &[u8] {
+            &self.bytes[self.at..]
+        }
+    }
+
+    /// What one Path A message says.
+    #[derive(Debug, PartialEq)]
+    enum Wire {
+        Avc {
+            surface: u32,
+            destination: Rect,
+            regions: Vec<Rect>,
+            annex_b: Vec<u8>,
+        },
+        Pixels {
+            surface: u32,
+            rects: Vec<(Rect, Vec<u8>)>,
+        },
+        Reset(u16, u16),
+        Create(u32, u16, u16),
+        Delete(u32),
+        Map(u32, Point),
+        Fill {
+            surface: u32,
+            bgra: [u8; 4],
+            rects: Vec<Rect>,
+        },
+        Copy {
+            surface: u32,
+            source: u16,
+            rect: Rect,
+            points: Vec<Point>,
+        },
+        ToCache {
+            surface: u32,
+            slot: u16,
+            rect: Rect,
+        },
+        FromCache {
+            surface: u32,
+            slot: u16,
+            points: Vec<Point>,
+        },
+        Evict(u16),
+        EndFrame(u32),
+        Other(u8),
+    }
+
+    fn read(message: &[u8]) -> Wire {
+        let kind = message[0];
+        let surface = u32::from_le_bytes(message[1..5].try_into().unwrap());
+        let mut r = Reader {
+            bytes: message,
+            at: frames::HEADER_LEN,
+        };
+        let points = |r: &mut Reader| (0..r.u16()).map(|_| r.point()).collect::<Vec<_>>();
+        let wire = match kind {
+            frames::KIND_AVC420 => {
+                let destination = r.rect();
+                let regions = (0..r.u16()).map(|_| r.rect()).collect();
+                let length = r.u32() as usize;
+                assert_eq!(r.rest().len(), length, "the length covers the rest");
+                Wire::Avc {
+                    surface,
+                    destination,
+                    regions,
+                    annex_b: r.rest().to_vec(),
+                }
+            }
+            frames::KIND_SURFACE_RECTS => {
+                let mut rects = Vec::new();
+                for _ in 0..r.u32() {
+                    let rect = r.rect();
+                    let len = usize::from(rect.width) * usize::from(rect.height) * 4;
+                    rects.push((rect, r.rest()[..len].to_vec()));
+                    r.at += len;
+                }
+                Wire::Pixels { surface, rects }
+            }
+            frames::KIND_SURFACE => match r.u8() {
+                op::RESET => Wire::Reset(r.u16(), r.u16()),
+                op::CREATE => Wire::Create(surface, r.u16(), r.u16()),
+                op::DELETE => Wire::Delete(surface),
+                op::MAP => Wire::Map(surface, r.point()),
+                op::FILL => {
+                    let bgra = [r.u8(), r.u8(), r.u8(), r.u8()];
+                    let rects = (0..r.u16()).map(|_| r.rect()).collect();
+                    Wire::Fill {
+                        surface,
+                        bgra,
+                        rects,
+                    }
+                }
+                op::COPY => Wire::Copy {
+                    surface,
+                    source: r.u16(),
+                    rect: r.rect(),
+                    points: points(&mut r),
+                },
+                op::TO_CACHE => Wire::ToCache {
+                    surface,
+                    slot: r.u16(),
+                    rect: r.rect(),
+                },
+                op::FROM_CACHE => Wire::FromCache {
+                    surface,
+                    slot: r.u16(),
+                    points: points(&mut r),
+                },
+                op::EVICT => Wire::Evict(r.u16()),
+                op::END_FRAME => Wire::EndFrame(r.u32()),
+                other => Wire::Other(other),
+            },
+            other => return Wire::Other(other),
+        };
+        assert!(
+            r.rest().is_empty() || kind == frames::KIND_AVC420,
+            "{wire:?}: trailing bytes"
+        );
+        wire
+    }
+
+    /// Server PDUs as one graphics channel message (ZGFX, uncompressed).
+    fn payload(pdus: &[GfxPdu]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for pdu in pdus {
+            bytes.extend(ironrdp_pdu::encode_vec(pdu).unwrap());
+        }
+        ironrdp_graphics::zgfx::wrap_uncompressed(&bytes)
+    }
+
+    fn pdus_of(messages: &[ironrdp_dvc::DvcMessage]) -> Vec<GfxPdu> {
+        messages
+            .iter()
+            .map(|message| {
+                let bytes = ironrdp_pdu::encode_vec(message.as_ref()).unwrap();
+                ironrdp_pdu::decode::<GfxPdu>(&bytes).unwrap()
+            })
+            .collect()
+    }
+
+    fn confirm_v81() -> GfxPdu {
+        GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+        }))
+    }
+
+    fn reset(width: u32, height: u32) -> GfxPdu {
+        GfxPdu::ResetGraphics(ResetGraphicsPdu {
+            width,
+            height,
+            monitors: vec![],
+        })
+    }
+
+    fn create(surface_id: u16, width: u16, height: u16) -> GfxPdu {
+        GfxPdu::CreateSurface(CreateSurfacePdu {
+            surface_id,
+            width,
+            height,
+            pixel_format: PixelFormat::XRgb,
+        })
+    }
+
+    fn start(frame_id: u32) -> GfxPdu {
+        GfxPdu::StartFrame(StartFramePdu {
+            timestamp: Timestamp {
+                milliseconds: 0,
+                seconds: 0,
+                minutes: 0,
+                hours: 0,
+            },
+            frame_id,
+        })
+    }
+
+    fn end(frame_id: u32) -> GfxPdu {
+        GfxPdu::EndFrame(EndFramePdu { frame_id })
+    }
+
+    fn wire1(
+        surface_id: u16,
+        codec_id: Codec1Type,
+        dest: ExclusiveRectangle,
+        data: Vec<u8>,
+    ) -> GfxPdu {
+        GfxPdu::WireToSurface1(WireToSurface1Pdu {
+            surface_id,
+            codec_id,
+            pixel_format: PixelFormat::XRgb,
+            destination_rectangle: dest,
+            bitmap_data: data,
+        })
+    }
+
+    fn avc420(regions: &[Avc420Region], h264: &[u8]) -> Vec<u8> {
+        encode_avc420_bitmap_stream(regions, h264)
+    }
+
+    /// A processor past capabilities, with the output and surface 1 (`width` × `height`) mapped
+    /// at the origin, and what that sent.
+    fn ready(width: u16, height: u16) -> (PathA, Recorder) {
+        let mut path = PathA::new();
+        let sink = Recorder::default();
+        let _ = path.start();
+        path.process(
+            &payload(&[
+                confirm_v81(),
+                reset(u32::from(width), u32::from(height)),
+                create(1, width, height),
+                GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                    surface_id: 1,
+                    output_origin_x: 0,
+                    output_origin_y: 0,
+                }),
+            ]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        sink.take();
+        (path, sink)
+    }
+
+    fn wires(sink: &Recorder) -> Vec<Wire> {
+        sink.take().iter().map(|message| read(message)).collect()
+    }
+
+    // ---- the path decision (§8.1)
+
+    /// §8.1: Path A exactly when the tab's WebCodecs decodes H.264; otherwise (and by default,
+    /// until slice 11's decoder exists) Path B.
+    #[test]
+    fn the_path_follows_the_tabs_webcodecs_report() {
+        assert_eq!(graphics::video_path(true), VideoPath::A);
+        assert_eq!(graphics::video_path(false), VideoPath::B);
+        let request = |extra: serde_json::Value| {
+            let mut json = serde_json::json!({
+                "id": "tab",
+                "target": { "host": "example.test", "port": 3389 },
+            });
+            json.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<crate::rdp::session::RdpConnectRequest>(json).unwrap()
+        };
+        assert!(
+            !request(serde_json::json!({})).web_codecs_h264,
+            "absent: Path B"
+        );
+        assert!(!request(serde_json::json!({ "webCodecsH264": false })).web_codecs_h264);
+        assert!(request(serde_json::json!({ "webCodecsH264": true })).web_codecs_h264);
+    }
+
+    /// R7: Path A advertises V8.1 with AVC420 (and V8 as the fallback without AVC), never a set
+    /// that implies AVC444 (every V10 without `AVC_DISABLED`).
+    #[test]
+    fn path_a_advertises_v8_1_with_avc420_only() {
+        let mut path = PathA::new();
+        let pdus = pdus_of(&path.start());
+        let [GfxPdu::CapabilitiesAdvertise(advertise)] = pdus.as_slice() else {
+            panic!("{pdus:?}");
+        };
+        let sets: Vec<CapabilitySet> = advertise
+            .0
+            .iter()
+            .map(|raw| raw.parsed().unwrap().expect("a known version"))
+            .collect();
+        assert_eq!(
+            sets,
+            vec![
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+                },
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+            ]
+        );
+        assert_eq!(PathA::capabilities(), sets);
+    }
+
+    /// R7/§8.1: the session's thread advertises per path: no AVC on B (L3), AVC420 on A.
+    #[tokio::test]
+    async fn each_path_advertises_its_own_capabilities() {
+        use ironrdp_dvc::DvcProcessor as _;
+        for (path, avc) in [(VideoPath::A, true), (VideoPath::B, false)] {
+            let (mut forwarder, pipeline) = graphics::channel_for(path);
+            let (tx, _frames) = mpsc::channel::<Vec<u8>>();
+            struct ToChannel(Mutex<mpsc::Sender<Vec<u8>>>);
+            impl FrameSink for ToChannel {
+                fn send(&self, frame: Vec<u8>) {
+                    let _ = self.0.lock().unwrap().send(frame);
+                }
+            }
+            let mut replies = pipeline
+                .spawn(
+                    Arc::new(ToChannel(Mutex::new(tx))),
+                    Clock::start(),
+                    (64, 32),
+                )
+                .unwrap();
+            forwarder.start(7).unwrap();
+            let reply = tokio::time::timeout(LIMIT, replies.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let GfxReply::Send {
+                channel_id,
+                messages,
+            } = reply
+            else {
+                panic!("not a reply");
+            };
+            assert_eq!(channel_id, 7);
+            let pdus = pdus_of(&messages);
+            let [GfxPdu::CapabilitiesAdvertise(advertise)] = pdus.as_slice() else {
+                panic!("{pdus:?}");
+            };
+            let offers_avc420 = advertise.0.iter().any(|raw| {
+                matches!(
+                    raw.parsed().unwrap(),
+                    Some(CapabilitySet::V8_1 { flags }) if flags.contains(CapabilitiesV81Flags::AVC420_ENABLED)
+                )
+            });
+            assert_eq!(offers_avc420, avc, "{path:?}");
+        }
+    }
+
+    // ---- H.264 passthrough
+
+    /// §8.1: an AVC420 update reaches the tab as its Annex B bitstream and region rectangles,
+    /// byte for byte, on its surface; nothing is decoded in Rust. The frame ends with its id and
+    /// is acknowledged (P4 for this slice: at its end, as Path B).
+    #[test]
+    fn an_avc420_update_is_forwarded_without_decoding() {
+        let (mut path, sink) = ready(1920, 1080);
+        let regions = [
+            Avc420Region::new(0, 0, 64, 32, 22, 100),
+            Avc420Region::new(100, 200, 164, 216, 22, 100),
+        ];
+        let processed = path
+            .process(
+                &payload(&[
+                    start(9),
+                    wire1(
+                        1,
+                        Codec1Type::Avc420,
+                        exclusive(0, 0, 164, 216),
+                        avc420(&regions, ANNEX_B),
+                    ),
+                    end(9),
+                ]),
+                &sink,
+                42,
+            )
+            .unwrap();
+        assert_eq!(
+            wires(&sink),
+            vec![
+                Wire::Avc {
+                    surface: 1,
+                    destination: rect(0, 0, 164, 216),
+                    regions: vec![rect(0, 0, 64, 32), rect(100, 200, 64, 16)],
+                    annex_b: ANNEX_B.to_vec(),
+                },
+                Wire::EndFrame(9),
+            ]
+        );
+        let acks = pdus_of(&processed.replies);
+        assert!(
+            matches!(
+                acks.as_slice(),
+                [GfxPdu::FrameAcknowledge(ack)]
+                    if ack.frame_id == 9 && ack.total_frames_decoded == 1
+                        && ack.queue_depth == QueueDepth::Unavailable
+            ),
+            "{acks:?}"
+        );
+    }
+
+    /// The messages carry the P1 header: the session clock's stamp.
+    #[test]
+    fn path_a_messages_carry_the_stamp() {
+        let (mut path, sink) = ready(64, 64);
+        path.process(&payload(&[start(1), end(1)]), &sink, 0x0102_0304_0506_0708)
+            .unwrap();
+        let messages = sink.take();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            u64::from_le_bytes(messages[0][5..13].try_into().unwrap()),
+            0x0102_0304_0506_0708
+        );
+    }
+
+    /// MS-RDPEGFX specifies Annex B; a stream in AVC format (length-prefixed, as earlier IronRDP
+    /// servers sent) is converted, so the tab's decoder always gets Annex B with no description.
+    #[test]
+    fn an_avc_format_stream_reaches_the_tab_as_annex_b() {
+        let (mut path, sink) = ready(64, 64);
+        let avc = [0, 0, 0, 3, 0x67, 0x42, 0xC0, 0, 0, 0, 2, 0x65, 0x88];
+        path.process(
+            &payload(&[wire1(
+                1,
+                Codec1Type::Avc420,
+                exclusive(0, 0, 16, 16),
+                avc420(&[Avc420Region::new(0, 0, 16, 16, 22, 100)], &avc),
+            )]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        let chunks = wires(&sink);
+        let [Wire::Avc { annex_b, .. }] = chunks.as_slice() else {
+            panic!("one chunk: {chunks:?}");
+        };
+        assert_eq!(
+            annex_b,
+            &vec![0, 0, 0, 1, 0x67, 0x42, 0xC0, 0, 0, 0, 1, 0x65, 0x88]
+        );
+    }
+
+    /// §9: regions are clipped to their surface and empty ones dropped; a chunk without regions
+    /// paints its destination; a chunk whose regions all fall outside is still sent (every chunk
+    /// is decoded, P3) but paints nothing.
+    #[test]
+    fn avc_regions_stay_inside_their_surface() {
+        let (mut path, sink) = ready(100, 50);
+        let chunk = |regions: &[Avc420Region]| {
+            wire1(
+                1,
+                Codec1Type::Avc420,
+                exclusive(0, 0, 100, 50),
+                avc420(regions, ANNEX_B),
+            )
+        };
+        path.process(
+            &payload(&[
+                chunk(&[
+                    Avc420Region::new(90, 40, 120, 60, 22, 100),
+                    Avc420Region::new(10, 10, 10, 20, 22, 100),
+                ]),
+                chunk(&[]),
+                chunk(&[Avc420Region::new(100, 0, 200, 10, 22, 100)]),
+            ]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        let regions: Vec<Vec<Rect>> = wires(&sink)
+            .into_iter()
+            .map(|wire| match wire {
+                Wire::Avc { regions, .. } => regions,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            regions,
+            vec![
+                vec![rect(90, 40, 10, 10)],
+                vec![rect(0, 0, 100, 50)],
+                vec![]
+            ]
+        );
+    }
+
+    /// §9: an H.264 update the session cannot keep within its rules ends the session with the
+    /// graphics error: an unknown surface, an inverted destination, a truncated metablock, more
+    /// regions than the wire allows. An empty bitstream is skipped.
+    #[test]
+    fn a_malformed_avc_update_ends_the_session() {
+        let many: Vec<Avc420Region> = (0..=frames::MAX_AVC_REGIONS)
+            .map(|_| Avc420Region::new(0, 0, 1, 1, 22, 100))
+            .collect();
+        let cases = [
+            wire1(
+                2,
+                Codec1Type::Avc420,
+                exclusive(0, 0, 8, 8),
+                avc420(&[], ANNEX_B),
+            ),
+            wire1(
+                1,
+                Codec1Type::Avc420,
+                exclusive(8, 0, 4, 8),
+                avc420(&[], ANNEX_B),
+            ),
+            wire1(
+                1,
+                Codec1Type::Avc420,
+                exclusive(0, 0, 8, 8),
+                vec![5, 0, 0, 0, 1, 2],
+            ),
+            wire1(
+                1,
+                Codec1Type::Avc420,
+                exclusive(0, 0, 8, 8),
+                avc420(&many, ANNEX_B),
+            ),
+        ];
+        for case in cases {
+            let (mut path, sink) = ready(64, 64);
+            let result = path.process(&payload(&[case]), &sink, 1);
+            assert_eq!(result.err(), Some(GraphicsFailure::Decoder));
+            assert!(sink.take().is_empty(), "nothing reached the tab");
+        }
+        let (mut path, sink) = ready(64, 64);
+        path.process(
+            &payload(&[wire1(
+                1,
+                Codec1Type::Avc420,
+                exclusive(0, 0, 8, 8),
+                avc420(&[], &[]),
+            )]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        assert!(sink.take().is_empty());
+    }
+
+    // ---- the other codecs stay on the CPU (Path B's decoders)
+
+    /// §8.1: ClearCodec, Planar and uncompressed updates are decoded in Rust and sent as BGRA
+    /// rectangles for their surface.
+    #[test]
+    fn other_codecs_are_decoded_in_rust() {
+        let (mut path, sink) = ready(64, 64);
+        // ClearCodec, residual only: 2×1 of BGR (0x10, 0x20, 0x30).
+        let clear = vec![
+            0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0x20, 0x30, 2,
+        ];
+        // Planar, raw RGB: 1×2, red then green.
+        let rgb = [0xFF, 0, 0, 0, 0xFF, 0];
+        let mut planar = vec![0; 64];
+        let written = ironrdp_graphics::rdp6::BitmapStreamEncoder::new(1, 2)
+            .encode_bitmap::<ironrdp_graphics::rdp6::RgbChannels>(&rgb, &mut planar, false)
+            .unwrap();
+        planar.truncate(written);
+        // Uncompressed XRGB: the X byte is not alpha.
+        let raw = vec![1, 2, 3, 0, 4, 5, 6, 7];
+        path.process(
+            &payload(&[
+                wire1(1, Codec1Type::ClearCodec, exclusive(4, 4, 6, 5), clear),
+                wire1(1, Codec1Type::Planar, exclusive(10, 10, 11, 12), planar),
+                wire1(1, Codec1Type::Uncompressed, exclusive(0, 0, 2, 1), raw),
+            ]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            wires(&sink),
+            vec![
+                Wire::Pixels {
+                    surface: 1,
+                    rects: vec![(
+                        rect(4, 4, 2, 1),
+                        vec![0x10, 0x20, 0x30, 0xFF, 0x10, 0x20, 0x30, 0xFF]
+                    )],
+                },
+                Wire::Pixels {
+                    surface: 1,
+                    rects: vec![(rect(10, 10, 1, 2), vec![0, 0, 0xFF, 0xFF, 0, 0xFF, 0, 0xFF])],
+                },
+                Wire::Pixels {
+                    surface: 1,
+                    rects: vec![(rect(0, 0, 2, 1), vec![1, 2, 3, 0xFF, 4, 5, 6, 0xFF])],
+                },
+            ]
+        );
+    }
+
+    /// §9: a decoded update outside its surface is dropped before it is decoded (a hostile size
+    /// never allocates), and an update to an unknown surface ends the session (as Path B).
+    #[test]
+    fn decoded_updates_stay_inside_their_surface() {
+        let (mut path, sink) = ready(64, 64);
+        path.process(
+            &payload(&[wire1(
+                1,
+                Codec1Type::Uncompressed,
+                exclusive(60, 60, 0xFFFF, 0xFFFF),
+                vec![0; 16],
+            )]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        assert!(sink.take().is_empty());
+        let unknown = path.process(
+            &payload(&[GfxPdu::WireToSurface2(WireToSurface2Pdu {
+                surface_id: 9,
+                codec_id: Codec2Type::RemoteFxProgressive,
+                codec_context_id: 1,
+                pixel_format: PixelFormat::XRgb,
+                bitmap_data: vec![1, 2, 3],
+            })]),
+            &sink,
+            1,
+        );
+        assert_eq!(unknown.err(), Some(GraphicsFailure::Decoder));
+    }
+
+    /// A Progressive update the decoder cannot read is dropped, as Path B does; the session goes
+    /// on.
+    #[test]
+    fn an_unreadable_progressive_update_is_dropped() {
+        let (mut path, sink) = ready(64, 64);
+        let result = path.process(
+            &payload(&[GfxPdu::WireToSurface2(WireToSurface2Pdu {
+                surface_id: 1,
+                codec_id: Codec2Type::RemoteFxProgressive,
+                codec_context_id: 1,
+                pixel_format: PixelFormat::XRgb,
+                bitmap_data: vec![1, 2, 3],
+            })]),
+            &sink,
+            1,
+        );
+        assert!(result.is_ok());
+        assert!(sink.take().is_empty());
+    }
+
+    // ---- surfaces, cache and frames: the tab composites (§8.1, slice 11)
+
+    /// The output, surfaces and their placement reach the tab as operations; a ResetGraphics
+    /// also tells the session its new size (R8).
+    #[test]
+    fn surfaces_reach_the_tab() {
+        let mut path = PathA::new();
+        let sink = Recorder::default();
+        let _ = path.start();
+        let processed = path
+            .process(
+                &payload(&[
+                    confirm_v81(),
+                    reset(1024, 768),
+                    create(3, 300, 200),
+                    GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                        surface_id: 3,
+                        output_origin_x: 10,
+                        output_origin_y: 20,
+                    }),
+                    GfxPdu::DeleteSurface(DeleteSurfacePdu { surface_id: 3 }),
+                ]),
+                &sink,
+                1,
+            )
+            .unwrap();
+        assert_eq!(processed.resized, Some((1024, 768)));
+        assert_eq!(
+            wires(&sink),
+            vec![
+                Wire::Reset(1024, 768),
+                Wire::Create(3, 300, 200),
+                Wire::Map(3, Point { x: 10, y: 20 }),
+                Wire::Delete(3),
+            ]
+        );
+        assert!(matches!(
+            path.negotiated(),
+            Some(CapabilitySet::V8_1 { .. })
+        ));
+    }
+
+    /// Fills, copies and the bitmap cache reach the tab as operations, each kept inside its
+    /// surface (§9): what falls outside, an unknown surface or slot is dropped.
+    #[test]
+    fn surface_and_cache_operations_reach_the_tab() {
+        let (mut path, sink) = ready(100, 100);
+        let point = |x, y| GfxPoint { x, y };
+        path.process(
+            &payload(&[
+                create(2, 50, 50),
+                GfxPdu::SolidFill(SolidFillPdu {
+                    surface_id: 1,
+                    fill_pixel: Color {
+                        b: 1,
+                        g: 2,
+                        r: 3,
+                        xa: 0,
+                    },
+                    rectangles: vec![
+                        exclusive(0, 0, 10, 10),
+                        exclusive(95, 95, 120, 120),
+                        exclusive(5, 5, 5, 9),
+                    ],
+                }),
+                GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                    source_surface_id: 1,
+                    destination_surface_id: 2,
+                    source_rectangle: exclusive(0, 0, 20, 20),
+                    destination_points: vec![point(0, 0), point(40, 40), point(30, 30)],
+                }),
+                GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                    surface_id: 1,
+                    cache_key: 7,
+                    cache_slot: 5,
+                    source_rectangle: exclusive(0, 0, 16, 16),
+                }),
+                GfxPdu::CacheToSurface(CacheToSurfacePdu {
+                    cache_slot: 5,
+                    surface_id: 2,
+                    destination_points: vec![point(34, 34), point(35, 35)],
+                }),
+                GfxPdu::EvictCacheEntry(EvictCacheEntryPdu { cache_slot: 5 }),
+                // Dropped: an unknown surface, slot 0, a slot past the small cache, an empty slot.
+                GfxPdu::SolidFill(SolidFillPdu {
+                    surface_id: 8,
+                    fill_pixel: Color {
+                        b: 0,
+                        g: 0,
+                        r: 0,
+                        xa: 0,
+                    },
+                    rectangles: vec![exclusive(0, 0, 1, 1)],
+                }),
+                GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                    surface_id: 1,
+                    cache_key: 1,
+                    cache_slot: 0,
+                    source_rectangle: exclusive(0, 0, 1, 1),
+                }),
+                GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                    surface_id: 1,
+                    cache_key: 1,
+                    cache_slot: 4097,
+                    source_rectangle: exclusive(0, 0, 1, 1),
+                }),
+                GfxPdu::CacheToSurface(CacheToSurfacePdu {
+                    cache_slot: 6,
+                    surface_id: 1,
+                    destination_points: vec![point(0, 0)],
+                }),
+                GfxPdu::EvictCacheEntry(EvictCacheEntryPdu { cache_slot: 6 }),
+            ]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            wires(&sink),
+            vec![
+                Wire::Create(2, 50, 50),
+                Wire::Fill {
+                    surface: 1,
+                    bgra: [1, 2, 3, 0xFF],
+                    rects: vec![rect(0, 0, 10, 10), rect(95, 95, 5, 5)],
+                },
+                Wire::Copy {
+                    surface: 2,
+                    source: 1,
+                    rect: rect(0, 0, 20, 20),
+                    points: vec![Point { x: 0, y: 0 }, Point { x: 30, y: 30 }],
+                },
+                Wire::ToCache {
+                    surface: 1,
+                    slot: 5,
+                    rect: rect(0, 0, 16, 16),
+                },
+                Wire::FromCache {
+                    surface: 2,
+                    slot: 5,
+                    points: vec![Point { x: 34, y: 34 }],
+                },
+                Wire::Evict(5),
+            ]
+        );
+    }
+
+    /// §9: the cache the tab holds is bounded by the negotiated cache (16 MiB with the small
+    /// cache): a tile that would pass it is not stored, and a replaced tile gives its bytes back.
+    #[test]
+    fn the_tabs_cache_is_bounded() {
+        let (mut path, sink) = ready(1024, 1024);
+        let to_cache = |slot: u16| {
+            GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                surface_id: 1,
+                cache_key: 1,
+                cache_slot: slot,
+                source_rectangle: exclusive(0, 0, 1024, 1024),
+            })
+        };
+        // 4 MiB each: four fit in 16 MiB, the fifth does not, a replacement does.
+        path.process(
+            &payload(&[
+                to_cache(1),
+                to_cache(2),
+                to_cache(3),
+                to_cache(4),
+                to_cache(5),
+                to_cache(4),
+            ]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        let slots: Vec<u16> = wires(&sink)
+            .into_iter()
+            .map(|wire| match wire {
+                Wire::ToCache { slot, .. } => slot,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(slots, vec![1, 2, 3, 4, 4]);
+    }
+
+    /// §9: surfaces over 8192 pixels a side, or over 256 MiB together, and an output over 8192
+    /// end the session with the graphics error.
+    #[test]
+    fn surface_limits_end_the_session() {
+        let fails = |pdus: Vec<GfxPdu>, kind: GraphicsFailure| {
+            let (mut path, sink) = ready(64, 64);
+            assert_eq!(path.process(&payload(&pdus), &sink, 1).err(), Some(kind));
+        };
+        fails(vec![create(2, 8193, 10)], GraphicsFailure::Surface);
+        fails(
+            vec![create(2, 8192, 8192), create(3, 8192, 8192)],
+            GraphicsFailure::Surface,
+        );
+        fails(vec![reset(8193, 100)], GraphicsFailure::Output);
+        fails(vec![reset(0, 100)], GraphicsFailure::Output);
+        // A surface re-created with the same id gives its bytes back first: three 256 MiB
+        // surfaces in turn (with the 64×64 one replaced) stay within the budget.
+        let (mut path, sink) = ready(64, 64);
+        let again: Vec<GfxPdu> = (0..3).map(|_| create(1, 8192, 8192)).collect();
+        assert!(path.process(&payload(&again), &sink, 1).is_ok());
+    }
+
+    /// Frames are acknowledged at their end, counting every frame (P4 for this slice; pacing by
+    /// presentation is slice 12).
+    #[test]
+    fn every_frame_is_acknowledged_at_its_end() {
+        let (mut path, sink) = ready(64, 64);
+        let processed = path
+            .process(&payload(&[start(1), end(1), start(2), end(2)]), &sink, 1)
+            .unwrap();
+        let acks: Vec<(u32, u32)> = pdus_of(&processed.replies)
+            .into_iter()
+            .map(|pdu| match pdu {
+                GfxPdu::FrameAcknowledge(ack) => (ack.frame_id, ack.total_frames_decoded),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(acks, vec![(1, 1), (2, 2)]);
+        assert_eq!(wires(&sink), vec![Wire::EndFrame(1), Wire::EndFrame(2)]);
+    }
+
+    /// ZGFX-compressed messages are read as the server sends them (the history spans messages).
+    #[test]
+    fn compressed_messages_are_read() {
+        use ironrdp_graphics::zgfx::{CompressionMode, Compressor, compress_and_wrap_egfx};
+        let (mut path, sink) = ready(64, 64);
+        let mut compressor = Compressor::new();
+        let bytes = ironrdp_pdu::encode_vec(&wire1(
+            1,
+            Codec1Type::Avc420,
+            exclusive(0, 0, 16, 16),
+            avc420(&[Avc420Region::new(0, 0, 16, 16, 22, 100)], ANNEX_B),
+        ))
+        .unwrap();
+        for _ in 0..2 {
+            let message =
+                compress_and_wrap_egfx(&bytes, &mut compressor, CompressionMode::Always).unwrap();
+            path.process(&message, &sink, 1).unwrap();
+        }
+        let chunks = wires(&sink);
+        assert_eq!(chunks.len(), 2);
+        assert!(
+            chunks
+                .iter()
+                .all(|wire| matches!(wire, Wire::Avc { annex_b, .. } if annex_b == ANNEX_B))
+        );
+    }
+
+    // ---- fallback (§8.1)
+
+    /// §8.1 "Path A fails at runtime": what Path A cannot hand to the tab (AVC444, which V8.1
+    /// never allows, RemoteFX, the Alpha codec, a scaled output) ends the session with the
+    /// `pathA` error, on which the tab connects again on Path B.
+    #[test]
+    fn what_path_a_cannot_forward_falls_back_to_path_b() {
+        let cases = [
+            wire1(1, Codec1Type::Avc444, exclusive(0, 0, 8, 8), vec![0; 16]),
+            wire1(1, Codec1Type::Avc444v2, exclusive(0, 0, 8, 8), vec![0; 16]),
+            wire1(1, Codec1Type::RemoteFx, exclusive(0, 0, 8, 8), vec![0; 16]),
+            wire1(1, Codec1Type::Alpha, exclusive(0, 0, 8, 8), vec![0; 16]),
+            GfxPdu::MapSurfaceToScaledOutput(ironrdp_egfx::pdu::MapSurfaceToScaledOutputPdu {
+                surface_id: 1,
+                output_origin_x: 0,
+                output_origin_y: 0,
+                target_width: 32,
+                target_height: 32,
+            }),
+        ];
+        for case in cases {
+            let (mut path, sink) = ready(64, 64);
+            let result = path.process(&payload(&[case]), &sink, 1);
+            assert_eq!(result.err(), Some(GraphicsFailure::PathA));
+            assert!(sink.take().is_empty());
+        }
+        assert!(matches!(
+            GraphicsFailure::PathA.error(),
+            RdpError::Protocol { stage } if stage == "pathA"
+        ));
+        assert!(matches!(
+            GraphicsFailure::Decoder.error(),
+            RdpError::Protocol { stage } if stage == "graphics"
+        ));
+        // Logged by kind only: no bitstream byte, no address.
+        assert_eq!(
+            GraphicsFailure::PathA.log_line(),
+            "rdp: graphics failed (not supported on path A)"
+        );
+    }
+
+    /// A message that is not ZGFX, or whose PDUs do not decode, ends the session (as Path B).
+    #[test]
+    fn a_malformed_message_ends_the_session() {
+        for bad in [
+            vec![0xE0, 1, 2, 3],
+            ironrdp_graphics::zgfx::wrap_uncompressed(&[1, 2, 3]),
+        ] {
+            let (mut path, sink) = ready(64, 64);
+            assert_eq!(
+                path.process(&bad, &sink, 1).err(),
+                Some(GraphicsFailure::Decoder)
+            );
+        }
+    }
+
+    /// Path A on its thread: the session gets the processor's acknowledgements and the output's
+    /// new size, and a failure ends it with its error.
+    #[tokio::test]
+    async fn path_a_runs_on_the_graphics_thread() {
+        use ironrdp_dvc::DvcProcessor as _;
+        let (mut forwarder, pipeline) = graphics::channel_for(VideoPath::A);
+        let sink = Arc::new(Recorder::default());
+        let mut replies = pipeline
+            .spawn(sink.clone(), Clock::start(), (64, 32))
+            .unwrap();
+        forwarder.start(4).unwrap();
+        forwarder
+            .process(
+                4,
+                &payload(&[
+                    confirm_v81(),
+                    reset(640, 480),
+                    create(1, 64, 64),
+                    start(1),
+                    end(1),
+                ]),
+            )
+            .unwrap();
+        forwarder
+            .process(
+                4,
+                &payload(&[wire1(1, Codec1Type::Avc444, exclusive(0, 0, 8, 8), vec![])]),
+            )
+            .unwrap();
+        let mut seen = Vec::new();
+        loop {
+            match tokio::time::timeout(LIMIT, replies.recv()).await.unwrap() {
+                Some(GfxReply::Send { messages, .. }) => {
+                    seen.extend(pdus_of(&messages).into_iter().map(|pdu| format!("{pdu:?}")));
+                }
+                Some(GfxReply::Resized { width, height }) => seen.push(format!("{width}x{height}")),
+                Some(GfxReply::Failed(error)) => {
+                    assert!(matches!(error, RdpError::Protocol { stage } if stage == "pathA"));
+                    break;
+                }
+                None => panic!("the thread ended without the failure"),
+            }
+        }
+        assert!(
+            seen.iter()
+                .any(|line| line.starts_with("CapabilitiesAdvertise")),
+            "{seen:?}"
+        );
+        assert!(seen.contains(&"640x480".to_string()), "{seen:?}");
+        assert!(
+            seen.iter().any(|line| line.starts_with("FrameAcknowledge")),
+            "{seen:?}"
+        );
+        let frames: Vec<Wire> = sink.take().iter().map(|message| read(message)).collect();
+        assert_eq!(
+            frames,
+            vec![
+                Wire::Reset(640, 480),
+                Wire::Create(1, 64, 64),
+                Wire::EndFrame(1)
+            ]
+        );
+    }
+
+    /// PRD §8.1/§9: the router never panics, whatever arrives: random bytes, random PDUs'
+    /// bytes, and valid messages with bytes changed (a deterministic stand-in for `cargo-fuzz`).
+    #[test]
+    fn the_router_survives_random_input() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let valid = payload(&[
+            start(1),
+            wire1(
+                1,
+                Codec1Type::Avc420,
+                exclusive(0, 0, 16, 16),
+                avc420(&[Avc420Region::new(0, 0, 16, 16, 22, 100)], ANNEX_B),
+            ),
+            wire1(
+                1,
+                Codec1Type::Uncompressed,
+                exclusive(0, 0, 2, 1),
+                vec![0; 8],
+            ),
+            GfxPdu::SolidFill(SolidFillPdu {
+                surface_id: 1,
+                fill_pixel: Color {
+                    b: 0,
+                    g: 0,
+                    r: 0,
+                    xa: 0,
+                },
+                rectangles: vec![exclusive(0, 0, 4, 4)],
+            }),
+            GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                surface_id: 1,
+                cache_key: 1,
+                cache_slot: 1,
+                source_rectangle: exclusive(0, 0, 4, 4),
+            }),
+            create(2, 32, 32),
+            end(1),
+        ]);
+        for round in 0..3000 {
+            let (mut path, sink) = ready(64, 64);
+            let input = match round % 3 {
+                0 => (0..next() % 256).map(|_| next() as u8).collect(),
+                1 => {
+                    let raw: Vec<u8> = (0..next() % 256).map(|_| next() as u8).collect();
+                    ironrdp_graphics::zgfx::wrap_uncompressed(&raw)
+                }
+                _ => {
+                    let mut changed = valid.clone();
+                    for _ in 0..1 + next() % 4 {
+                        let at = (next() as usize) % changed.len();
+                        changed[at] = next() as u8;
+                    }
+                    changed
+                }
+            };
+            let _ = path.process(&input, &sink, 1);
+            for message in sink.take() {
+                assert!(message.len() >= frames::HEADER_LEN);
+            }
+        }
+    }
+
+    // ---- the wire's bounds
+
+    /// The H.264 message refuses what it cannot carry within its bounds.
+    #[test]
+    fn the_avc_message_is_bounded() {
+        let one = [rect(0, 0, 1, 1)];
+        assert!(
+            frames::avc420_message(1, 1, rect(0, 0, 1, 1), &one, &[]).is_none(),
+            "no bytes"
+        );
+        let big = vec![0u8; frames::MAX_AVC_BYTES + 1];
+        assert!(frames::avc420_message(1, 1, rect(0, 0, 1, 1), &one, &big).is_none());
+        let at_limit = vec![0u8; frames::MAX_AVC_BYTES];
+        assert!(frames::avc420_message(1, 1, rect(0, 0, 1, 1), &one, &at_limit).is_some());
+        let many = vec![rect(0, 0, 1, 1); frames::MAX_AVC_REGIONS + 1];
+        assert!(frames::avc420_message(1, 1, rect(0, 0, 1, 1), &many, &[1]).is_none());
+        let most = vec![rect(0, 0, 1, 1); frames::MAX_AVC_REGIONS];
+        let message = frames::avc420_message(1, 1, rect(0, 0, 1, 1), &most, &[1]).unwrap();
+        assert_eq!(
+            message.len(),
+            frames::HEADER_LEN + 8 + 2 + 8 * frames::MAX_AVC_REGIONS + 4 + 1
+        );
+        assert!(frames::avc420_message(1, 1, rect(0, 0, 0, 1), &one, &[1]).is_none());
+        assert!(
+            frames::avc420_message(1, 1, rect(0, 0, 1, 1), &[rect(0, 0, 1, 0)], &[1]).is_none()
+        );
+        assert!(
+            frames::avc420_message(1, 1, rect(0, 0, 1, 1), &[], &[1]).is_some(),
+            "no region: decoded, nothing painted"
+        );
+    }
+
+    /// Operations without anything to do are not sent, and every count fits its field.
+    #[test]
+    fn surface_operations_are_bounded() {
+        let p = Point { x: 0, y: 0 };
+        assert!(frames::fill_message(1, 1, [0; 3], &[]).is_none());
+        assert!(frames::fill_message(1, 1, [0; 3], &[rect(0, 0, 0, 1)]).is_none());
+        assert!(frames::fill_message(1, 1, [0; 3], &vec![rect(0, 0, 1, 1); 65_536]).is_none());
+        assert!(frames::fill_message(1, 1, [0; 3], &vec![rect(0, 0, 1, 1); 65_535]).is_some());
+        assert!(frames::copy_message(1, 1, 2, rect(0, 0, 1, 1), &[]).is_none());
+        assert!(frames::copy_message(1, 1, 2, rect(0, 0, 0, 1), &[p]).is_none());
+        assert!(frames::copy_message(1, 1, 2, rect(0, 0, 1, 1), &vec![p; 65_536]).is_none());
+        assert!(frames::from_cache_message(1, 1, 3, &[]).is_none());
+        assert!(frames::to_cache_message(1, 1, 3, rect(0, 0, 1, 0)).is_none());
+    }
+
+    /// When the tab falls behind, the queue keeps every operation later ones depend on (the
+    /// output, surfaces, placement, cache, frame ends) and drops paint messages (P1: the session
+    /// then asks for the whole desktop again).
+    #[test]
+    fn a_full_queue_keeps_the_state_the_tab_needs() {
+        let keep = [
+            frames::reset_message(1, 64, 64),
+            frames::create_message(1, 1, 64, 64),
+            frames::delete_message(1, 2),
+            frames::map_message(1, 1, Point { x: 0, y: 0 }),
+            frames::to_cache_message(1, 1, 3, rect(0, 0, 8, 8)).unwrap(),
+            frames::evict_message(1, 3),
+            frames::end_frame_message(1, 7),
+            frames::size_message(1, 64, 64),
+        ];
+        let paint = [
+            frames::avc420_message(1, 1, rect(0, 0, 8, 8), &[rect(0, 0, 8, 8)], ANNEX_B).unwrap(),
+            frames::fill_message(1, 1, [0; 3], &[rect(0, 0, 8, 8)]).unwrap(),
+            frames::copy_message(1, 1, 1, rect(0, 0, 8, 8), &[Point { x: 8, y: 8 }]).unwrap(),
+            frames::from_cache_message(1, 1, 3, &[Point { x: 8, y: 8 }]).unwrap(),
+        ];
+        assert!(keep.iter().all(|message| frames::keeps(message)));
+        assert!(paint.iter().all(|message| !frames::keeps(message)));
+        let budget: usize = keep.iter().chain(&paint).map(Vec::len).sum();
+        let queue = FrameQueue::new(budget);
+        for (state, painted) in keep.iter().zip(paint.iter().cycle()) {
+            queue.send(state.clone());
+            queue.send(painted.clone());
+        }
+        // Past the budget: the paint waiting is dropped, the state kept, a resync asked for.
+        queue.send(vec![frames::KIND_AVC420; budget]);
+        let mut kept = Vec::new();
+        while let Some(next) = queue.try_next() {
+            match next {
+                Next::Frame(frame) => kept.push(frame),
+                Next::Resync => break,
+                Next::Closed => panic!("closed"),
+            }
+        }
+        assert_eq!(kept, keep.to_vec());
     }
 }

@@ -583,6 +583,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
             : {}),
           ...(options.storage ? { storage: options.storage } : {}),
           ...(fit ? { fit } : {}),
+          // PRD §8.1: Path A waits for the WebCodecs decoder (slice 11); until then, Path B.
+          webCodecsH264: false,
         });
       if (!mounted.current || mine !== generation.current) return;
       // The password (and what to do with it) was used: nothing keeps it in the webview.

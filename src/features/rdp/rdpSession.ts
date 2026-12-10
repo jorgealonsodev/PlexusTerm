@@ -97,6 +97,12 @@ export interface RdpConnectRequest {
   /** The pane's measured size, when the session fits its window (R8). */
   /** The pane's size for a session that fits its window (R8). */
   fit?: FitSize;
+  /**
+   * The tab's WebCodecs decodes H.264, so the backend may send the bitstream for the GPU to decode
+   * (PRD §8.1, Path A). Sent only when true; absent or false is Path B (no H.264), which every
+   * tab uses until the WebCodecs decoder exists (slice 11).
+   */
+  webCodecsH264?: boolean;
 }
 
 /** A pinned RDP host, as Settings → Known RDP hosts lists it (R6). */
@@ -176,6 +182,8 @@ export function connectRdp(request: RdpConnectRequest): Promise<RdpConnected> {
     ...(request.trust ? { trust: request.trust } : {}),
     ...(request.storage ? { storage: request.storage } : {}),
     ...(request.fit ? { fit: request.fit } : {}),
+    // Absent means false (Path B) to the backend, like every other optional field here.
+    ...(request.webCodecsH264 === true ? { webCodecsH264: true } : {}),
   };
   return invoke<RdpConnected>("rdp_connect", { request: body });
 }

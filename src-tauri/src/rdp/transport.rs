@@ -22,8 +22,9 @@
 //!   is refused with `403` before the upgrade. Handshakes run side by side, so a local process
 //!   that connects and sends nothing cannot delay the tab; when too many wait, the ones that
 //!   sent the fewest bytes are dropped first, so idle ones go before the tab's request in flight. A
-//!   failed accept of one connection is logged and passed over (pausing when the system is short
-//!   of descriptors or memory); only a listener that cannot be used ends the socket. Once one
+//!   failed accept of one connection is passed over, and a shortage of descriptors, buffers or
+//!   memory waits; failures in a row pause longer each time and are logged sparingly
+//!   ([`AcceptRetry`]). Any other accept error ends the socket. Once one
 //!   client is in, the listener and the other pending handshakes are dropped: a second client
 //!   cannot connect at all.
 //! - [`serve`] writes frames and reads input until the session ends ([`FrameQueue::close`]) or
@@ -57,7 +58,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, 
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use super::frames::KIND_SIZE;
+use super::frames;
 use super::input::{Control, parse_message};
 
 /// Takes a session's frame messages. Sending never blocks the pipeline.
@@ -177,15 +178,14 @@ impl FrameSink for FrameQueue {
         if state.closed {
             return;
         }
-        let size = frame.first() == Some(&KIND_SIZE);
+        let kept = frames::keeps(&frame);
         if !state.frames.is_empty() && state.bytes.saturating_add(frame.len()) > self.budget {
-            // The tab is behind: drop the waiting rectangles, keep the surface's size.
-            state
-                .frames
-                .retain(|waiting| waiting.first() == Some(&KIND_SIZE));
+            // The tab is behind: drop the waiting paint messages, keep the surface's size and
+            // (Path A) the operations later ones depend on.
+            state.frames.retain(|waiting| frames::keeps(waiting));
             state.bytes = state.frames.iter().map(Vec::len).sum();
             state.stale = true;
-            if !size {
+            if !kept {
                 drop(state);
                 self.ready.notify_one();
                 return;
@@ -287,16 +287,20 @@ impl Listen for TcpListener {
     }
 }
 
-/// A listener whose first accepts fail with `failures`, in order (tests).
+/// A listener whose first accepts fail with `failures`, in order, then every one with `forever`
+/// when set; `calls` counts the accepts (tests).
 #[cfg(test)]
 struct Failing {
     listener: TcpListener,
     failures: Mutex<VecDeque<std::io::Error>>,
+    forever: Option<std::io::ErrorKind>,
+    calls: Arc<AtomicUsize>,
 }
 
 #[cfg(test)]
 impl Listen for Failing {
     async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
         let failure = self
             .failures
             .lock()
@@ -305,13 +309,18 @@ impl Listen for Failing {
         if let Some(err) = failure {
             return Err(err);
         }
+        if let Some(kind) = self.forever {
+            // Yield, as a real failing accept returns through the reactor.
+            tokio::task::yield_now().await;
+            return Err(std::io::Error::from(kind));
+        }
         self.listener.accept().await
     }
 }
 
 /// What an accept failure means for the session's socket.
-#[derive(Debug, PartialEq, Eq)]
-enum AcceptFailure {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AcceptFailure {
     /// One connection failed (aborted before it was taken, reset…): take the next one.
     Connection,
     /// The system is short of something (descriptors, buffers, memory): pause, then go on.
@@ -320,8 +329,16 @@ enum AcceptFailure {
     Listener,
 }
 
-fn accept_failure(err: &std::io::Error) -> AcceptFailure {
+///
+/// Only failures known to be transient are retried: an error number `accept` returns for one
+/// connection, or for a shortage of descriptors, buffers or memory ([`by_number`]). Any other
+/// error number, and an error without one that is not a connection's, is the listener's: the
+/// socket ends with it rather than retrying something that may never succeed.
+pub(super) fn accept_failure(err: &std::io::Error) -> AcceptFailure {
     use std::io::ErrorKind;
+    if let Some(code) = err.raw_os_error() {
+        return by_number(code);
+    }
     match err.kind() {
         ErrorKind::ConnectionAborted
         | ErrorKind::ConnectionReset
@@ -331,25 +348,108 @@ fn accept_failure(err: &std::io::Error) -> AcceptFailure {
         | ErrorKind::TimedOut
         | ErrorKind::BrokenPipe
         | ErrorKind::NotConnected => AcceptFailure::Connection,
-        ErrorKind::InvalidInput => AcceptFailure::Listener,
-        _ if unusable_listener(err) => AcceptFailure::Listener,
-        _ => AcceptFailure::Resources,
+        ErrorKind::OutOfMemory => AcceptFailure::Resources,
+        _ => AcceptFailure::Listener,
     }
 }
 
-/// A bad, closed or non-socket descriptor: no accept will ever work.
+/// `accept(2)`'s error numbers. A shortage of descriptors, buffers or memory passes; one
+/// connection's failure (aborted, interrupted, a firewall's refusal, and the pending network
+/// errors Linux reports for the new connection, which its manual says to retry) is passed over;
+/// anything else (a bad, closed or non-socket descriptor, or an error `accept` is not known to
+/// return) is the listener's.
 #[cfg(unix)]
-fn unusable_listener(err: &std::io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EFAULT)
-    )
+fn by_number(code: i32) -> AcceptFailure {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if code == libc::ENONET {
+        return AcceptFailure::Connection;
+    }
+    match code {
+        libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => AcceptFailure::Resources,
+        libc::ECONNABORTED
+        | libc::ECONNRESET
+        | libc::EINTR
+        | libc::EAGAIN
+        | libc::ETIMEDOUT
+        | libc::EPROTO
+        | libc::EPERM
+        | libc::ENETDOWN
+        | libc::ENETUNREACH
+        | libc::EHOSTUNREACH
+        | libc::EHOSTDOWN
+        | libc::ENOPROTOOPT
+        | libc::EOPNOTSUPP => AcceptFailure::Connection,
+        // EWOULDBLOCK is EAGAIN on the platforms PlexusTerm runs on, but not by definition.
+        code if code == libc::EWOULDBLOCK => AcceptFailure::Connection,
+        _ => AcceptFailure::Listener,
+    }
 }
 
-/// `WSAEBADF`, `WSAEFAULT`, `WSAEINVAL`, `WSAENOTSOCK`.
+/// Winsock's: `WSAEMFILE`, `WSAENOBUFS` and the out-of-memory errors are shortages;
+/// `WSAEINTR`, `WSAEWOULDBLOCK`, `WSAENETDOWN`, `WSAECONNABORTED`, `WSAECONNRESET` and
+/// `WSAETIMEDOUT` one connection's; anything else (`WSAEBADF`, `WSAENOTSOCK`, `WSAEINVAL`, …)
+/// the listener's.
 #[cfg(not(unix))]
-fn unusable_listener(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(10009 | 10014 | 10022 | 10038))
+fn by_number(code: i32) -> AcceptFailure {
+    match code {
+        8 | 14 | 10024 | 10055 => AcceptFailure::Resources,
+        10004 | 10035 | 10050 | 10053 | 10054 | 10060 => AcceptFailure::Connection,
+        _ => AcceptFailure::Listener,
+    }
+}
+
+/// What to do after a failed accept: pause before the next one, and whether to log it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Retry {
+    pub pause: Option<Duration>,
+    pub log: bool,
+}
+
+/// The pacing of failed accepts (see [`VideoServer::accept`]): one aborted connection is
+/// passed over at once, but failures in a row pause, from [`ACCEPT_BACKOFF`] doubling up to
+/// [`ACCEPT_BACKOFF_MAX`] (a shortage pauses from the first), so a failure that persists cannot
+/// spin. It is logged on the 1st, 2nd, 4th, 8th… failure in a row, so it cannot flood the log.
+#[derive(Debug)]
+pub(super) struct AcceptRetry {
+    backoff: Duration,
+    /// Failures since the last connection taken.
+    failures: u32,
+}
+
+impl Default for AcceptRetry {
+    fn default() -> Self {
+        Self {
+            backoff: ACCEPT_BACKOFF,
+            failures: 0,
+        }
+    }
+}
+
+impl AcceptRetry {
+    /// A connection was taken: the next failure starts afresh.
+    pub fn succeeded(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A failure that is not the listener's own (the listener's ends the socket).
+    pub fn failed(&mut self, failure: AcceptFailure) -> Retry {
+        self.failures = self.failures.saturating_add(1);
+        let log = self.failures.is_power_of_two();
+        if failure == AcceptFailure::Connection && self.failures == 1 {
+            return Retry { pause: None, log };
+        }
+        let pause = self.backoff;
+        self.backoff = self.backoff.saturating_mul(2).min(ACCEPT_BACKOFF_MAX);
+        Retry {
+            pause: Some(pause),
+            log,
+        }
+    }
+
+    /// Failures since the last connection taken.
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
 }
 
 /// A handshake that is waiting: how to drop it, and how much its client has sent.
@@ -422,9 +522,9 @@ impl VideoServer {
     /// local process that connects and sends nothing never holds the tab back. At most
     /// [`MAX_PENDING_HANDSHAKES`] wait at once; past it the one whose client has sent the fewest
     /// bytes is dropped (the oldest of those), so connections that send nothing go before the
-    /// tab's, which sends its whole request at once. A failed accept of one connection is logged
-    /// and passed over (after a pause, doubling from [`ACCEPT_BACKOFF`], when the system is short
-    /// of descriptors or memory); only a listener that cannot be used at all is an error. On
+    /// tab's, which sends its whole request at once. A failed accept of one connection, or a
+    /// shortage of descriptors, buffers or memory, is passed over, paced by [`AcceptRetry`];
+    /// any other accept error ([`accept_failure`]) is returned. On
     /// return the listener and every other pending handshake are dropped, so no second client
     /// can connect.
     pub async fn accept(self) -> std::io::Result<VideoSocket> {
@@ -440,6 +540,25 @@ impl VideoServer {
         let listener = Failing {
             listener: self.listener,
             failures: Mutex::new(failures.into()),
+            forever: None,
+            calls: Arc::default(),
+        };
+        accept_on(listener, self.path.into(), self.origins.into()).await
+    }
+
+    /// [`Self::accept`] on a listener whose every accept fails with `kind`; `calls` counts them
+    /// (tests).
+    #[cfg(test)]
+    pub async fn accept_failing_forever(
+        self,
+        kind: std::io::ErrorKind,
+        calls: Arc<AtomicUsize>,
+    ) -> std::io::Result<VideoSocket> {
+        let listener = Failing {
+            listener: self.listener,
+            failures: Mutex::default(),
+            forever: Some(kind),
+            calls,
         };
         accept_on(listener, self.path.into(), self.origins.into()).await
     }
@@ -456,7 +575,7 @@ async fn accept_on(
     // Aborted on drop: returning ends every handshake still pending.
     let mut pending = tokio::task::JoinSet::new();
     let mut waiting: Vec<Waiting> = Vec::new();
-    let mut backoff = ACCEPT_BACKOFF;
+    let mut retry = AcceptRetry::default();
     // While set, no connection is taken: the system was short of resources (see above).
     let mut paused: Option<tokio::time::Instant> = None;
     loop {
@@ -464,23 +583,27 @@ async fn accept_on(
             accepted = listener.accept(), if paused.is_none() => {
                 let (tcp, peer) = match accepted {
                     Ok(accepted) => {
-                        backoff = ACCEPT_BACKOFF;
+                        retry.succeeded();
                         accepted
                     }
                     Err(err) => {
                         // The error is the system's own; it carries no token.
                         let failure = accept_failure(&err);
-                        crate::diaglog::warn(&format!(
-                            "rdp: video socket: a connection could not be accepted ({failure:?}): {err}"
-                        ));
-                        match failure {
-                            AcceptFailure::Connection => {}
-                            AcceptFailure::Resources => {
-                                paused = Some(tokio::time::Instant::now() + backoff);
-                                backoff = backoff.saturating_mul(2).min(ACCEPT_BACKOFF_MAX);
-                            }
-                            AcceptFailure::Listener => return Err(err),
+                        if failure == AcceptFailure::Listener {
+                            crate::diaglog::warn(&format!(
+                                "rdp: video socket: the listener failed: {err}"
+                            ));
+                            return Err(err);
                         }
+                        let Retry { pause, log } = retry.failed(failure);
+                        if log {
+                            crate::diaglog::warn(&format!(
+                                "rdp: video socket: a connection could not be accepted \
+                                 ({failure:?}, {} in a row): {err}",
+                                retry.failures()
+                            ));
+                        }
+                        paused = pause.map(|pause| tokio::time::Instant::now() + pause);
                         continue;
                     }
                 };
