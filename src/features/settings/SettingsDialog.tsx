@@ -102,6 +102,7 @@ import type { ToolbarLayout } from "../toolbar/toolbarLayout";
 import { ICON_PACKS, isIconPack } from "../files/iconPacks";
 import { diagnosticLogDefaultDir } from "../diagnostics/useDiagnosticLog";
 import { HighlightRulesEditor } from "./HighlightRulesEditor";
+import { KnownRdpHosts } from "./KnownRdpHosts";
 import { RdpClientField } from "./RdpClientField";
 import { PopupCommandsEditor } from "../popup/PopupCommandsEditor";
 import { cleanPopupCommands } from "../popup/popupCommands";
@@ -1885,6 +1886,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
             </div>
             <h3 className="settings__group">{t("settings.groups.rdpClient")}</h3>
             <RdpClientField value={rdpClientPath} onChange={setRdpClientPath} active={section === "ssh"} />
+            <h3 className="settings__group">{t("rdp.knownHosts.title")}</h3>
+            <KnownRdpHosts active={section === "ssh"} />
           </div>
 
           <div {...panel("files")}>

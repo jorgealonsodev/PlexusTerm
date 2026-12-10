@@ -18,6 +18,23 @@ function submit(password: string) {
 }
 
 describe("PasswordPrompt", () => {
+  it("shows why the last password failed when the caller says so (a remote desktop, R6c)", () => {
+    render(
+      <PasswordPrompt
+        label="u@h"
+        error="The user name or password is incorrect."
+        onSubmit={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    expect(screen.getByRole("alert").textContent).toBe("The user name or password is incorrect.");
+  });
+
+  it("shows no error line for a first password (SSH, quick connect)", () => {
+    render(<PasswordPrompt label="u@h" onSubmit={() => {}} onCancel={() => {}} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("has no keyring checkbox when the session cannot be saved (quick connect)", () => {
     const onSubmit = vi.fn();
     render(<PasswordPrompt label="u@h" onSubmit={onSubmit} onCancel={() => {}} />);

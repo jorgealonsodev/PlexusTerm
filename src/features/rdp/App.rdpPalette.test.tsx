@@ -41,7 +41,6 @@ const rdpTab = { source: { sessionId: "r1" }, layout: { kind: "pane", id: "pane-
 const localTab = { source: { target: { type: "local" } }, layout: { kind: "pane", id: "pane-1" }, focused: "pane-1", panes: {} };
 const FREERDP = { label: "FreeRDP", path: "/usr/bin/xfreerdp3" };
 const NO_CLIENT = "No RDP client found. Install FreeRDP 3 (xfreerdp3) or set a client in Settings → Connections.";
-const NOT_YET = "Remote desktop connections are not available in this version yet.";
 
 const settle = (ms = 20) => act(() => new Promise((resolve) => setTimeout(resolve, ms)));
 const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c === cmd);
@@ -49,6 +48,8 @@ const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c ==
 /** Starts with the saved RDP session "build box" and these tabs restored from tabs.json, this client found. */
 async function start(tabs: unknown[], active = 0, client: unknown = null) {
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+    if (cmd === "secret_exists") return true;
+    if (cmd === "rdp_connect") return { id: "rdp:test" };
     if (cmd === "rdp_native_client") return client;
     if (cmd === "rdp_launch_native") return { client: FREERDP, credentials: "passed" };
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true });
@@ -57,7 +58,8 @@ async function start(tabs: unknown[], active = 0, client: unknown = null) {
     return cmd.endsWith("_list") ? [] : null;
   });
   render(<App />);
-  if (tabs.includes(rdpTab)) await screen.findByText(NOT_YET);
+  // The tab connects only when it is shown (R4): the pane is there either way.
+  if (tabs[active] === rdpTab) await screen.findByRole("status", { name: /^Remote desktop / });
   await settle();
 }
 

@@ -1293,6 +1293,106 @@ textarea::placeholder {
   font-weight: 600;
 }
 
+/* The embedded session's state (slice 7): connecting, connected, waiting, failed, closed. */
+.rdp-pane__state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  max-width: 520px;
+}
+
+.rdp-pane__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+}
+
+@keyframes rdp-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.rdp-pane__spinner {
+  animation: rdp-spin 1s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rdp-pane__spinner {
+    animation: none;
+  }
+}
+
+/* The first connection to a host without a pin (R6a). */
+.rdp-trust {
+  max-width: 560px;
+}
+
+.rdp-trust__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rdp-trust__facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 12px;
+  margin: 8px 0;
+  text-align: start;
+}
+
+.rdp-trust__facts dt {
+  color: var(--muted);
+}
+
+.rdp-trust__facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.rdp-trust__fingerprint {
+  font-family: var(--mono, monospace);
+  font-size: 0.85em;
+}
+
+/* Settings → Known RDP hosts (R6, R6b). */
+.known-hosts__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.known-hosts__host {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  justify-content: space-between;
+}
+
+.known-hosts__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.known-hosts__address {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.known-hosts__fingerprint {
+  font-family: var(--mono, monospace);
+  font-size: 0.8em;
+  overflow-wrap: anywhere;
+}
+
 .tree-row__label {
   flex: 1;
   overflow: hidden;

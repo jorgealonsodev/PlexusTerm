@@ -4,6 +4,8 @@ import { useT } from "../../i18n/i18n";
 
 interface PasswordPromptProps {
   label: string;
+  /** Why the last password did not work, shown above the field (a remote desktop, R6c). */
+  error?: string;
   /** Offers "Save password in the system keyring" (saved sessions only), ticked when `initial`. */
   remember?: { initial: boolean };
   /** `remember` is true only when the checkbox was offered, usable and ticked. */
@@ -12,7 +14,7 @@ interface PasswordPromptProps {
   onCancel: () => void;
 }
 
-export function PasswordPrompt({ label, remember, onSubmit, onCancel }: PasswordPromptProps) {
+export function PasswordPrompt({ label, error, remember, onSubmit, onCancel }: PasswordPromptProps) {
   const t = useT();
   const [password, setPassword] = useState("");
   const [save, setSave] = useState(remember?.initial ?? false);
@@ -27,6 +29,11 @@ export function PasswordPrompt({ label, remember, onSubmit, onCancel }: Password
     <div className="overlay" onKeyDown={(e) => e.key === "Escape" && onCancel()}>
       <form className="dialog" onSubmit={submit} aria-labelledby="pw-title">
         <h2 id="pw-title">{t("sessions.password.title", { label })}</h2>
+        {error && (
+          <p className="form-error" role="alert">
+            {error}
+          </p>
+        )}
         <label className="field">
           {t("common.password")}
           <input

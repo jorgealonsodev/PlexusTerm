@@ -3197,7 +3197,14 @@ function AppContent() {
                         return (
                           <div className="pane-stack">
                             <div className="pane-stack__desktop">
-                              <RdpView target={tab.target} active={active} />
+                              <RdpView
+                                target={tab.target}
+                                active={active}
+                                tabKey={tab.key}
+                                sessionId={tab.savedId}
+                                onOpenSettings={() => setModal({ kind: "settings", section: "ssh" })}
+                                onOpenNative={() => openTabNative(tab.key)}
+                              />
                             </div>
                           </div>
                         );

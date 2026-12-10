@@ -54,11 +54,15 @@ const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c ==
 const NOT_FOR_DESKTOPS = "Not available for remote desktops";
 
 const localTab = { source: { target: { type: "local" } }, layout: { kind: "pane", id: "pane-1" }, focused: "pane-1", panes: {} };
-const NOT_YET = "Remote desktop connections are not available in this version yet.";
+// Slice 7 connects the tab: with a saved password the backend is asked for the session, so
+// the pane reports the connection instead of the old "not available yet" placeholder.
+const CONNECTED = "Connected. The desktop is drawn from the next version on.";
 
 /** Starts with the saved RDP session "build box" and these tabs restored from tabs.json (none: no tab). */
 async function start(tabs: unknown[] = [rdpTab], active = 0, client: unknown = null) {
   vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+    if (cmd === "secret_exists") return true;
+    if (cmd === "rdp_connect") return { id: "rdp:test" };
     if (cmd === "rdp_native_client") return client;
     if (cmd === "rdp_launch_native") return { client, credentials: "passed" };
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true });
@@ -68,7 +72,8 @@ async function start(tabs: unknown[] = [rdpTab], active = 0, client: unknown = n
     return cmd.endsWith("_list") ? [] : null;
   });
   render(<App />);
-  if (tabs.includes(rdpTab)) await screen.findByText(NOT_YET);
+  // The tab connects only when it is shown (R4): the pane is there either way.
+  if (tabs[active] === rdpTab) await screen.findByRole("status", { name: /^Remote desktop / });
   await settle();
 }
 /** The backend calls made so far that open a terminal, an SSH connection or a file browser (tests expect none). */
@@ -197,7 +202,7 @@ describe("a saved RDP session opened from the app (R2, R5)", () => {
   it("opens a remote desktop tab from the sessions panel, with no terminal, SSH connection or password prompt", async () => {
     await start([]);
     fireEvent.doubleClick(await showSessions());
-    expect(await screen.findByText(NOT_YET)).toBeTruthy();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
     expect(tabTitles()[tabTitles().length - 1]).toContain("rdp CORP\\admin@10.0.0.7");
     expect(document.querySelectorAll(".rdp-pane")).toHaveLength(1);
     // Only the startup local terminal: none was started for the desktop.
@@ -209,7 +214,7 @@ describe("a saved RDP session opened from the app (R2, R5)", () => {
   it("opens a remote desktop tab from the palette, with no terminal, SSH connection or password prompt", async () => {
     await start([]);
     await choose("build box");
-    expect(await screen.findByText(NOT_YET)).toBeTruthy();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
     expect(tabTitles()[tabTitles().length - 1]).toContain("rdp CORP\\admin@10.0.0.7");
     expect(screen.getAllByTestId("terminal")).toHaveLength(1);
     expect(terminalCalls()).toEqual([]);
@@ -274,7 +279,11 @@ describe("quick connect and the palette for RDP (R3b)", () => {
     expect(protocol.value).toBe("rdp");
     fireEvent.change(screen.getByLabelText("Address"), { target: { value: "LAB\\ops@win7:3390" } });
     fireEvent.click(screen.getByText("Connect"));
-    expect(await screen.findByText(NOT_YET)).toBeTruthy();
+    // An unsaved RDP session has no saved password: the tab asks for one (R6/R6c).
+    const label = await screen.findByLabelText("Password");
+    fireEvent.change(label, { target: { value: "pw" } });
+    fireEvent.click(screen.getByText("Connect", { selector: "button[type=submit]" }));
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
     expect(screen.getByRole("status", { name: "Remote desktop LAB\\ops@win7:3390" })).toBeTruthy();
     const titles = [...document.querySelectorAll(".tabbar [role=tab]")].map((tab) => tab.textContent);
     expect(titles[titles.length - 1]).toContain("rdp LAB\\ops@win7:3390");

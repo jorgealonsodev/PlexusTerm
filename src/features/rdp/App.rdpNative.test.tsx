@@ -45,7 +45,7 @@ afterEach(() => {
 });
 
 const FREERDP = { label: "FreeRDP", path: "/usr/bin/xfreerdp3" };
-const NOT_YET = "Remote desktop connections are not available in this version yet.";
+const CONNECTED = "Connected. The desktop is drawn from the next version on.";
 const NO_CLIENT = "No RDP client found. Install FreeRDP 3 (xfreerdp3) or set a client in Settings → Connections.";
 /** R15's notice; the NLA explanation belongs to the early-exit notice now (T5). */
 const OPENED_FREERDP = "Opened in FreeRDP";
@@ -91,12 +91,14 @@ async function start(
     if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true, rdpClientPath: clientPath });
     if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders, sessions });
     if (cmd === "tabs_state_load") return tabs.length ? JSON.stringify({ version: 1, active: 0, tabs }) : null;
+    if (cmd === "secret_exists") return true;
+    if (cmd === "rdp_connect") return { id: "rdp:test" };
     if (cmd === "rdp_native_client") return client;
     if (cmd === "rdp_launch_native") return launch((args as { request: Record<string, unknown> }).request);
     return cmd.endsWith("_list") ? [] : null;
   });
   render(<App />);
-  if (tabs.length) await screen.findByText(NOT_YET);
+  if (tabs[0] === rdpTab) await screen.findByText(CONNECTED);
   await settle();
 }
 
@@ -160,7 +162,7 @@ describe("a native-mode RDP session (R15)", () => {
       throw { kind: "noClient" };
     }, { client: null });
     fireEvent.doubleClick(await showSessions());
-    expect(await screen.findByText(NOT_YET)).toBeTruthy();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
     expect(rdpPanes()).toBe(1);
     expect(notice()).toBe(`build box opened in a PlexusTerm tab. ${NO_CLIENT}`);
   });

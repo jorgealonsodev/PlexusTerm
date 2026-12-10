@@ -2,9 +2,72 @@
 export const rdp = {
   /** Shown on terminal-only features (Share, Open in new window, macros…) for a remote desktop tab. */
   terminalOnly: "Not available for remote desktops",
+  /** The embedded session: connecting, connected, closed (PRD slice 7; the desktop is slice 8). */
   view: {
     label: "Remote desktop {address}",
-    notYet: "Remote desktop connections are not available in this version yet.",
+    connecting: "Connecting…",
+    waiting: "Waiting for the host… {seconds} s (Esc cancels)",
+    connected: "Connected. The desktop is drawn from the next version on.",
+    closed: "The remote session ended.",
+    reconnect: "Reconnect",
+  },
+  /** The first connection to a host without a pin (R6a). */
+  trust: {
+    title: "The certificate of {address} is not known yet",
+    body: "PlexusTerm remembers the certificate key of every host it connects to. This is the first connection to this one: check the details before trusting it.",
+    subject: "Subject",
+    issuer: "Issuer",
+    validity: "Validity",
+    validityRange: "{from} to {to}",
+    fingerprint: "SHA-256 fingerprint of the public key",
+    selfSigned: "The certificate is self-signed, as the one a Windows RDP server creates for itself.",
+    notSelfSigned: "The certificate is issued by another authority.",
+    once: "Connect once",
+    always: "Trust and connect",
+  },
+  /** Why a connection failed (R6, R6b, R6c). */
+  error: {
+    invalidField: "A setting of this session cannot be used to connect: edit the session to correct it.",
+    passwordRequired: "The password is needed to connect: type it when PlexusTerm asks for it.",
+    usernameRequired: "Network Level Authentication needs a user name: set one in the session.",
+    certificateChanged:
+      "The server's certificate key changed. Old fingerprint: {old}. New fingerprint: {new}. If the server was reinstalled or its certificate regenerated, forget the pin in Settings → Known RDP hosts and connect again.",
+    authFailed: "The user name or password is incorrect.",
+    accountUnavailable:
+      "The server refused this account ({status}): it may be locked, expired or disabled. Try the native client.",
+    nlaNotAvailable: "The server does not offer Network Level Authentication. If you trust it, turn on “{setting}” in this session.",
+    standardSecurityOnly: "The server only offers standard RDP security, which PlexusTerm refuses: use another RDP client.",
+    protocol: "The RDP negotiation failed.",
+    unreachable: "The server could not be reached: {reason}.",
+    tls: "The secure connection could not be established: the server's TLS settings may be too old, or the connection was cut.",
+    certificateUnreadable: "The server's certificate cannot be read, so it cannot be pinned.",
+    knownHosts:
+      "The list of known RDP hosts cannot be read or written. Fix or remove rdp_known_hosts.json in the PlexusTerm settings folder.",
+    alreadyOpen: "This remote desktop is already connected.",
+    cancelled: "The connection was cancelled.",
+    generic: "The remote desktop could not be opened.",
+    loginFailed: "Login failed.",
+    reason: {
+      refused: "the server refused the connection",
+      timeout: "the server did not answer in time",
+      dns: "the host could not be found",
+      unreachable: "the host is not reachable",
+      closed: "the connection was closed",
+      failed: "the connection failed",
+    },
+  },
+  /** Settings → Known RDP hosts (R6, R6b). */
+  knownHosts: {
+    title: "Known RDP hosts",
+    help: "The certificate key of each host is remembered the first time it is trusted; a changed key is refused until it is forgotten here.",
+    empty: "No RDP host is trusted yet.",
+    fingerprint: "Public key fingerprint",
+    subject: "Certificate subject",
+    firstSeen: "First trusted",
+    forget: "Forget",
+    forgotten: "Forgotten: the next connection asks again.",
+    forgetFailed: "The pin could not be forgotten.",
+    loadFailed: "The known RDP hosts could not be read.",
   },
   form: {
     host: "Remote host",

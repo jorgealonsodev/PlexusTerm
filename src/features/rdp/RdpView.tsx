@@ -1,18 +1,349 @@
-import { Monitor } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { CircleAlert, CircleCheck, Loader2, Monitor } from "lucide-react";
 import { useT } from "../../i18n/i18n";
 import { rdpAddress, type RdpTarget } from "../sessions/types";
+import { PasswordPrompt } from "../sessions/PasswordPrompt";
+import { storageFor } from "../sessions/passwordFlow";
+import { secretExists } from "../sessions/secrets";
+import { listenHere } from "../windows/currentWindow";
+import { RdpTrustPrompt } from "./RdpTrustPrompt";
+import {
+  closeRdp,
+  connectRdp,
+  isRdpError,
+  MAX_PASSWORD_ATTEMPTS,
+  RDP_ERROR,
+  RDP_SESSION_EVENT,
+  RDP_TRUST,
+  RDP_WAITING_AFTER_MS,
+  rdpErrorOf,
+  rdpErrorText,
+  rdpSessionEndOf,
+  rdpSessionId,
+  type RdpCertificateInfo,
+  type RdpError,
+} from "./rdpSession";
+import type { PasswordStorage } from "../sessions/types";
+
+/** Where a tab's embedded session is (PRD slice 7): it does not paint the desktop until slice 8. */
+type Phase =
+  | { kind: "idle" }
+  | { kind: "password"; rejected: boolean }
+  | { kind: "trust"; fingerprint: string; certificate: RdpCertificateInfo }
+  | { kind: "connecting" }
+  | { kind: "connected"; warning?: string }
+  | { kind: "error"; error: RdpError }
+  | { kind: "failed" }
+  | { kind: "cancelled" }
+  | { kind: "closed" };
+
+interface RdpViewProps {
+  target: RdpTarget;
+  active: boolean;
+  /** The tab's key: the connection id (`rdpSessionId`) and what a reconnect replaces. */
+  tabKey: string;
+  /** The saved session, whose password the backend may use and save (R18). */
+  sessionId?: string;
+  /** Opens Settings → Connections, where a pinned host is forgotten (R6b). */
+  onOpenSettings?: () => void;
+  /** "Open in native client" for a tab (R15), offered when the embedded login cannot work (R6c). */
+  onOpenNative?: () => void;
+}
 
 /**
- * The pane of a remote desktop tab. Until the embedded client ships (RDP slice 7), it names the
- * desktop and says it cannot connect yet; it never starts a terminal or a connection.
+ * A remote desktop tab's session (R6–R6c, R14a): it connects when the tab is first shown, asks
+ * before trusting an unknown certificate, asks again for a rejected password and reports every
+ * failure in the user's language. The desktop itself is drawn from slice 8 on.
  */
-export function RdpView({ target, active }: { target: RdpTarget; active: boolean }) {
+export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onOpenNative }: RdpViewProps) {
   const t = useT();
+  const id = rdpSessionId(tabKey);
+  const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+  const [waited, setWaited] = useState(0);
+  const [hadSecret, setHadSecret] = useState(false);
+  const attempts = useRef(0);
+  const started = useRef(false);
+  const mounted = useRef(true);
+  /**
+   * What the current attempt was made with, so accepting a certificate can retry it (R6a): the
+   * prompt appears after the password was typed, and the retry must not lose it. Kept only for
+   * the attempt: cleared once it connects.
+   */
+  const attempt = useRef<{ password?: string; storage?: PasswordStorage; useSaved?: boolean }>({});
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      // Closing the tab disconnects without asking; the remote session stays logged on (R14a).
+      void closeRdp(id);
+    };
+  }, [id]);
+
+  /** Opens the session with the given password/trust; every failure is turned into a phase. */
+  const connect = async (options: {
+    password?: string;
+    storage?: PasswordStorage;
+    useSaved?: boolean;
+    trustedFingerprint?: string;
+    trustOnce?: boolean;
+  }) => {
+    if (!mounted.current) return;
+    if (!options.trustedFingerprint) {
+      attempt.current = {
+        ...(options.password ? { password: options.password } : {}),
+        ...(options.storage ? { storage: options.storage } : {}),
+        ...(options.useSaved ? { useSaved: true } : {}),
+      };
+    }
+    setPhase({ kind: "connecting" });
+    setWaited(0);
+    try {
+      const connected = await connectRdp({
+        id,
+        target,
+        ...(options.useSaved && sessionId ? { sessionId } : {}),
+        ...(options.password ? { password: options.password } : {}),
+        ...(options.trustedFingerprint
+          ? {
+              trustedFingerprint: options.trustedFingerprint,
+              trust: options.trustOnce ? RDP_TRUST.ONCE : RDP_TRUST.ALWAYS,
+            }
+          : {}),
+        ...(options.storage ? { storage: options.storage } : {}),
+      });
+      if (!mounted.current) return;
+      // The password (and what to do with it) was used: nothing keeps it in the webview.
+      attempt.current = {};
+      setPhase({
+        kind: "connected",
+        ...(connected.storageWarning ? { warning: connected.storageWarning } : {}),
+      });
+    } catch (err) {
+      if (!mounted.current) return;
+      const error = rdpErrorOf(err);
+      if (!error) {
+        setPhase({ kind: "closed" });
+        return;
+      }
+      if (isRdpError(err, RDP_ERROR.CANCELLED)) {
+        setPhase({ kind: "cancelled" });
+        return;
+      }
+      if (error.kind === RDP_ERROR.UNKNOWN_HOST && error.fingerprint && error.certificate) {
+        setPhase({ kind: "trust", fingerprint: error.fingerprint, certificate: error.certificate });
+        return;
+      }
+      if (error.kind === RDP_ERROR.PASSWORD_REQUIRED && target.username) {
+        // A saved password could not be used: ask for one, like a first login.
+        setPhase({ kind: "password", rejected: false });
+        return;
+      }
+      if (error.kind === RDP_ERROR.AUTH_FAILED && target.username) {
+        // R6c: the prompt reopens with the sentence above it; nothing was stored.
+        attempts.current += 1;
+        if (attempts.current >= MAX_PASSWORD_ATTEMPTS) {
+          setPhase({ kind: "failed" });
+          return;
+        }
+        setPhase({ kind: "password", rejected: true });
+        return;
+      }
+      setPhase({ kind: "error", error });
+    }
+  };
+
+  /** The first attempt of the tab: the saved password when there is one, else the prompt. */
+  const begin = async () => {
+    const saved = sessionId && target.username ? await secretExists(sessionId) : false;
+    if (!mounted.current) return;
+    setHadSecret(saved);
+    if (saved) {
+      void connect({ useSaved: true });
+      return;
+    }
+    if (target.username) {
+      setPhase({ kind: "password", rejected: false });
+      return;
+    }
+    // No user name: NLA cannot run, and only a session allowing TLS without it connects.
+    void connect({});
+  };
+
+  // Restored tabs connect lazily: only when the tab is first shown (R4).
+  useEffect(() => {
+    if (!active || started.current) return;
+    started.current = true;
+    void begin();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
+  // The session ended by itself after connecting (the server closed it, or it failed).
+  useEffect(() => {
+    let stop: (() => void) | undefined;
+    let disposed = false;
+    listenHere(RDP_SESSION_EVENT, ({ payload }) => {
+      const end = rdpSessionEndOf(payload);
+      if (!end || end.id !== id || !mounted.current) return;
+      if (end.kind === "failed" && end.error) setPhase({ kind: "error", error: end.error });
+      else setPhase({ kind: "closed" });
+    })
+      .then((unlisten) => (disposed ? unlisten() : (stop = unlisten)))
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [id]);
+
+  // "Waiting for the host… N s (Esc cancels)" after 3 s (R14a).
+  useEffect(() => {
+    if (phase.kind !== "connecting") return;
+    const startedAt = Date.now();
+    const timer = setInterval(() => setWaited(Math.floor((Date.now() - startedAt) / 1000)), 500);
+    return () => clearInterval(timer);
+  }, [phase.kind]);
+
+  const cancel = () => {
+    void closeRdp(id);
+    attempt.current = {};
+    setPhase({ kind: "cancelled" });
+  };
+
+  // Escape cancels a connection that is still being made (R14a).
+  useEffect(() => {
+    if (phase.kind !== "connecting" && phase.kind !== "trust") return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") cancel();
+    };
+    globalThis.addEventListener("keydown", onKey);
+    return () => globalThis.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase.kind]);
+
+  const address = rdpAddress(target);
+  /** `host:port`, the address the pin is stored under: what the trust prompt names (R6a). */
+  const hostAddress = rdpAddress({ host: target.host, port: target.port }, true);
+  const endpoint = sessionId
+    ? { id: sessionId, username: target.username ?? "", host: target.host, port: target.port }
+    : null;
+
+  const state =
+    phase.kind === "connected"
+      ? "connected"
+      : phase.kind === "error" || phase.kind === "failed"
+        ? "error"
+        : phase.kind === "closed" || phase.kind === "cancelled"
+          ? "closed"
+          : "connecting";
+
   return (
-    <div className="rdp-pane" hidden={!active} role="status" aria-label={t("rdp.view.label", { address: rdpAddress(target) })}>
+    <div
+      className="rdp-pane"
+      hidden={!active}
+      role="status"
+      aria-live="polite"
+      data-rdp-state={state}
+      aria-label={t("rdp.view.label", { address })}
+    >
       <Monitor size={32} aria-hidden="true" />
-      <p className="rdp-pane__address" dir="auto">{rdpAddress(target)}</p>
-      <p className="muted">{t("rdp.view.notYet")}</p>
+      <p className="rdp-pane__address" dir="auto">
+        {address}
+      </p>
+      {phase.kind === "connecting" && (
+        <p className="muted rdp-pane__state">
+          <Loader2 size={14} className="rdp-pane__spinner" aria-hidden="true" />
+          {waited * 1000 >= RDP_WAITING_AFTER_MS
+            ? t("rdp.view.waiting", { seconds: waited })
+            : t("rdp.view.connecting")}
+        </p>
+      )}
+      {phase.kind === "connected" && (
+        <>
+          <p className="muted rdp-pane__state">
+            <CircleCheck size={14} aria-hidden="true" /> {t("rdp.view.connected")}
+          </p>
+          {phase.warning && <p className="form-error">{phase.warning}</p>}
+        </>
+      )}
+      {phase.kind === "error" && (
+        <>
+          <p className="form-error rdp-pane__state">
+            <CircleAlert size={14} aria-hidden="true" /> {rdpErrorText(phase.error)}
+          </p>
+          <div className="rdp-pane__actions">
+            <button type="button" className="btn" onClick={() => void begin()}>
+              {t("rdp.view.reconnect")}
+            </button>
+            {phase.error.kind === RDP_ERROR.CERTIFICATE_CHANGED && onOpenSettings && (
+              <button type="button" className="btn" onClick={onOpenSettings}>
+                {t("rdp.knownHosts.title")}
+              </button>
+            )}
+            {phase.error.kind === RDP_ERROR.ACCOUNT_UNAVAILABLE && onOpenNative && (
+              <button type="button" className="btn" onClick={onOpenNative}>
+                {t("rdp.native.open")}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+      {phase.kind === "failed" && (
+        <>
+          <p className="form-error rdp-pane__state">
+            <CircleAlert size={14} aria-hidden="true" /> {t("rdp.error.loginFailed")}
+          </p>
+          <div className="rdp-pane__actions">
+            <button type="button" className="btn" onClick={() => void begin()}>
+              {t("rdp.view.reconnect")}
+            </button>
+            {onOpenNative && (
+              <button type="button" className="btn" onClick={onOpenNative}>
+                {t("rdp.native.open")}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+      {(phase.kind === "closed" || phase.kind === "cancelled") && (
+        <>
+          <p className="muted rdp-pane__state">
+            {phase.kind === "closed" ? t("rdp.view.closed") : t("rdp.error.cancelled")}
+          </p>
+          <div className="rdp-pane__actions">
+            <button type="button" className="btn" onClick={() => void begin()}>
+              {t("rdp.view.reconnect")}
+            </button>
+          </div>
+        </>
+      )}
+      {phase.kind === "password" && (
+        <PasswordPrompt
+          label={address}
+          {...(phase.rejected ? { error: t("rdp.error.authFailed") } : {})}
+          remember={endpoint && target.username ? { initial: hadSecret } : undefined}
+          onSubmit={(password, remember) => {
+            setHadSecret(remember === true);
+            void connect({
+              password,
+              ...(endpoint ? { storage: storageFor(endpoint, remember, hadSecret) } : {}),
+            });
+          }}
+          onCancel={cancel}
+        />
+      )}
+      {phase.kind === "trust" && (
+        <RdpTrustPrompt
+          address={hostAddress}
+          certificate={phase.certificate}
+          fingerprint={phase.fingerprint}
+          onTrust={() => void connect({ ...attempt.current, trustedFingerprint: phase.fingerprint })}
+          onOnce={() =>
+            void connect({ ...attempt.current, trustedFingerprint: phase.fingerprint, trustOnce: true })
+          }
+          onCancel={cancel}
+        />
+      )}
     </div>
   );
 }
