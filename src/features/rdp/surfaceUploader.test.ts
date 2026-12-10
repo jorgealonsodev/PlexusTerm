@@ -4,7 +4,14 @@
  * frame, and malformed or out-of-surface data never uploaded (PRD §9).
  */
 import { describe, expect, it, vi } from "vitest";
-import { FRAME_KIND, MAX_SURFACE_SIDE, parseFrame, SurfaceUploader, type GL } from "./surfaceUploader";
+import {
+  FRAME_KIND,
+  MAX_SURFACE_SIDE,
+  parseFrame,
+  SURFACE_FAILURE,
+  SurfaceUploader,
+  type GL,
+} from "./surfaceUploader";
 
 /** A WebGL context that records what it is asked to do. */
 function mockGl(maxTextureSize = 16384) {
@@ -240,6 +247,34 @@ describe("the surface uploader (P7)", () => {
     expect(painter.handle(whole.slice(0, whole.byteLength - 4))).toBe(false);
     expect(gl.texSubImage2D).not.toHaveBeenCalled();
     expect(paints.request).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a size the graphics card cannot hold instead of swallowing it (R3-002)", () => {
+    const { gl, painter } = uploader(4096);
+    expect(painter.failure).toBeNull();
+    expect(painter.handle(sizeMessage(5000, 10))).toBe(false);
+    expect(painter.failure).toEqual({ kind: SURFACE_FAILURE.TOO_LARGE, width: 5000, height: 10, max: 4096 });
+    expect(gl.texImage2D).not.toHaveBeenCalled();
+    // A size that fits clears it.
+    expect(painter.handle(sizeMessage(4096, 10))).toBe(true);
+    expect(painter.failure).toBeNull();
+    // An empty size is malformed, not too large.
+    expect(painter.handle(sizeMessage(0, 10))).toBe(false);
+    expect(painter.failure).toBeNull();
+  });
+
+  it("refuses every message when its shaders do not build (R3-003)", () => {
+    for (const broken of ["compile", "link"] as const) {
+      const mock = mockGl();
+      if (broken === "compile") mock.gl.getShaderParameter.mockReturnValue(false);
+      else mock.gl.getProgramParameter.mockReturnValue(false);
+      const paints = frames();
+      const painter = new SurfaceUploader(mock.gl as unknown as GL, paints.request);
+      expect(painter.handle(sizeMessage(10, 10)), broken).toBe(false);
+      expect(painter.failure, broken).toEqual({ kind: SURFACE_FAILURE.NO_PROGRAM });
+      expect(mock.gl.texImage2D, broken).not.toHaveBeenCalled();
+      expect(paints.request, broken).not.toHaveBeenCalled();
+    }
   });
 
   it("frees its GL objects and stops painting when disposed", () => {

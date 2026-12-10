@@ -11,6 +11,8 @@ export const rdp: Messages<typeof en> = {
     connected: "Verbunden. Warte auf den Desktop…",
     desktop: "Remotedesktop",
     noWebgl: "Dieses Fenster kann den Remotedesktop nicht zeichnen: WebGL ist nicht verfügbar. Die Sitzung bleibt verbunden; verwenden Sie „Im nativen Client öffnen“, um sie zu sehen.",
+    tooLarge: "Dieses Fenster kann keinen Desktop mit {width}×{height} zeichnen: Die Grafikkarte erlaubt höchstens {max} Pixel pro Seite. Die Sitzung bleibt verbunden; verwenden Sie „Im nativen Client öffnen“, um sie zu sehen.",
+    contextLost: "Die Grafikkarte wurde zurückgesetzt, daher können Teile des Remotedesktops fehlen: Sie erscheinen wieder, sobald sie sich auf dem Remotecomputer ändern.",
     closed: "Die Remotesitzung wurde beendet.",
     signedOut: "Abgemeldet.",
     disconnected: "Getrennt. Die Remotesitzung bleibt angemeldet.",

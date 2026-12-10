@@ -23,16 +23,20 @@
 //!
 //! # Limits (PRD §9)
 //!
-//! A surface or graphics output larger than [`MAX_SIDE`] on a side, or a pipeline error, ends the
-//! session with an error ([`GfxReply::Failed`]); nothing panics. IronRDP's compositor bounds the
-//! pixels held by all surfaces and cache slots together to 256 MiB. Rectangles outside the output
-//! are dropped by [`super::frames`].
+//! A surface or graphics output larger than [`MAX_SIDE`] on a side, a pipeline error, or more than
+//! [`MAX_QUEUED_BYTES`] waiting for the graphics thread ends the session with the graphics error
+//! ([`GfxReply::Failed`]), logged by its kind only ([`GraphicsFailure`]); nothing panics. IronRDP's
+//! compositor bounds the pixels held by all surfaces and cache slots together to 256 MiB.
+//! Rectangles outside the output are dropped by [`super::frames`], and no message reserves more
+//! than its surface's pixels.
 //!
 //! # Legacy graphics
 //!
 //! Servers without EGFX send bitmap updates, which `ActiveStage` decodes into the session's image;
-//! [`legacy_frame`] turns one update's damage into one message, coalesced.
+//! [`legacy_frame`] turns one update's damage into one message, clipped to the image and then
+//! coalesced.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -47,7 +51,9 @@ use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::PduResult;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_session::image::DecodedImage;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{
+    UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
+};
 
 use super::frames::{self, MAX_SIDE, PixelOrder, Rect, RectsMessage};
 use super::session::RdpError;
@@ -88,9 +94,17 @@ pub enum GfxReply {
 }
 
 /// The dynamic channel processor the session registers for EGFX: it forwards every message to the
-/// graphics thread and answers nothing itself (P5).
+/// graphics thread and answers nothing itself (P5). The data waiting for the thread is bounded by
+/// a byte budget ([`MAX_QUEUED_BYTES`]); past it, the data is dropped and the session ends with
+/// the graphics error, sent on the reply channel (unbounded, so this never blocks).
 pub struct GfxForwarder {
     input: mpsc::Sender<GfxInput>,
+    /// The bytes forwarded and not processed yet; the graphics thread decrements it.
+    queued: Arc<AtomicUsize>,
+    budget: usize,
+    replies: WeakUnboundedSender<GfxReply>,
+    /// The budget was exceeded: the session is ending, and nothing more is forwarded.
+    over_budget: bool,
 }
 
 impl GfxForwarder {
@@ -99,6 +113,31 @@ impl GfxForwarder {
             .send(message)
             .map_err(|_| ironrdp_pdu::pdu_other_err!("the graphics thread has ended"))?;
         Ok(Vec::new())
+    }
+
+    /// Forwards `payload` if it fits the budget; otherwise ends the session (once) and drops it.
+    fn forward_data(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        if self.over_budget {
+            return Ok(Vec::new());
+        }
+        let len = payload.len();
+        let before = self.queued.fetch_add(len, Ordering::AcqRel);
+        if before
+            .checked_add(len)
+            .is_none_or(|total| total > self.budget)
+        {
+            self.queued.fetch_sub(len, Ordering::AcqRel);
+            self.over_budget = true;
+            let Some(replies) = self.replies.upgrade() else {
+                return Err(ironrdp_pdu::pdu_other_err!("the graphics thread has ended"));
+            };
+            let _ = replies.send(GfxReply::Failed(fail(GraphicsFailure::Queue)));
+            return Ok(Vec::new());
+        }
+        self.forward(GfxInput::Data(channel_id, payload.to_vec()))
+            .inspect_err(|_| {
+                self.queued.fetch_sub(len, Ordering::AcqRel);
+            })
     }
 }
 
@@ -122,7 +161,7 @@ impl DvcProcessor for GfxForwarder {
     }
 
     fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
-        self.forward(GfxInput::Data(channel_id, payload.to_vec()))
+        self.forward_data(channel_id, payload)
     }
 
     fn close(&mut self, channel_id: u32) {
@@ -167,8 +206,60 @@ pub fn advertised_capabilities() -> Vec<CapabilitySet> {
     ]
 }
 
+/// Why the graphics ended the session. Only this kind is logged ([`GraphicsFailure::log_line`]):
+/// never pixels, addresses or credentials (PRD §9 diagnostics).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsFailure {
+    /// The EGFX pipeline could not decode what the server sent.
+    Decoder,
+    /// A surface over [`MAX_SIDE`] on a side.
+    Surface,
+    /// A graphics output over [`MAX_SIDE`] on a side.
+    Output,
+    /// More than [`MAX_QUEUED_BYTES`] waiting for the graphics thread.
+    Queue,
+    /// A legacy (fast-path) picture could not be decoded.
+    Legacy,
+    /// The graphics thread could not be started.
+    Thread,
+    /// A reply of the graphics thread could not be encoded for the channel.
+    Reply,
+}
+
+impl GraphicsFailure {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Decoder => "decoder error",
+            Self::Surface => "surface over 8192 pixels",
+            Self::Output => "output over 8192 pixels",
+            Self::Queue => "queue over 64 MiB",
+            Self::Legacy => "legacy decoder error",
+            Self::Thread => "thread not started",
+            Self::Reply => "reply not encodable",
+        }
+    }
+
+    /// The diagnostic log's line for this failure.
+    pub fn log_line(self) -> String {
+        format!("rdp: graphics failed ({})", self.as_str())
+    }
+
+    /// The error the session ends with: the tab shows the graphics text for every kind.
+    pub fn error(self) -> RdpError {
+        RdpError::Protocol {
+            stage: "graphics".to_string(),
+        }
+    }
+}
+
+/// Logs `kind` and returns the error the session ends with.
+pub fn fail(kind: GraphicsFailure) -> RdpError {
+    crate::diaglog::warn(&kind.log_line());
+    kind.error()
+}
+
 /// What the pipeline's handler noticed that ends the session (a limit crossed).
-type Violation = Arc<Mutex<Option<&'static str>>>;
+type Violation = Arc<Mutex<Option<GraphicsFailure>>>;
 
 /// The handler of the pipeline: the capabilities above, and the §9 size limits.
 struct OutputHandler {
@@ -176,7 +267,7 @@ struct OutputHandler {
 }
 
 impl OutputHandler {
-    fn refuse(&self, what: &'static str) {
+    fn refuse(&self, what: GraphicsFailure) {
         let mut violation = self.violation.lock().unwrap_or_else(|err| err.into_inner());
         violation.get_or_insert(what);
     }
@@ -189,13 +280,13 @@ impl GraphicsPipelineHandler for OutputHandler {
 
     fn on_reset_graphics(&mut self, width: u32, height: u32) {
         if width > u32::from(MAX_SIDE) || height > u32::from(MAX_SIDE) {
-            self.refuse("output");
+            self.refuse(GraphicsFailure::Output);
         }
     }
 
     fn on_surface_created(&mut self, surface: &Surface) {
         if surface.width > MAX_SIDE || surface.height > MAX_SIDE {
-            self.refuse("surface");
+            self.refuse(GraphicsFailure::Surface);
         }
     }
 }
@@ -223,12 +314,48 @@ impl Graphics {
 /// The receiving end of the forwarder, until the session starts its thread.
 pub struct Pipeline {
     input: mpsc::Receiver<GfxInput>,
+    /// The bytes forwarded and not processed yet, which the thread gives back.
+    queued: Arc<AtomicUsize>,
+    replies: UnboundedSender<GfxReply>,
+    receiver: UnboundedReceiver<GfxReply>,
 }
+
+/// The graphics channel's data the forwarder may hand the graphics thread before the thread has
+/// processed it. Past it, the session ends with the graphics error ([`GraphicsFailure::Queue`]):
+/// the forwarder never blocks the session loop (P5) and never queues without bound.
+pub const MAX_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 
 /// A forwarder to register on the dynamic channel, and the pipeline it feeds.
 pub fn channel() -> (GfxForwarder, Pipeline) {
+    with_budget(MAX_QUEUED_BYTES)
+}
+
+/// [`channel`] with another byte budget (tests).
+#[cfg(test)]
+pub fn channel_with_budget(budget: usize) -> (GfxForwarder, Pipeline) {
+    with_budget(budget)
+}
+
+fn with_budget(budget: usize) -> (GfxForwarder, Pipeline) {
     let (tx, rx) = mpsc::channel();
-    (GfxForwarder { input: tx }, Pipeline { input: rx })
+    let (replies, receiver) = unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    (
+        GfxForwarder {
+            input: tx,
+            queued: queued.clone(),
+            budget,
+            // Weak: the reply channel still closes when the graphics thread ends.
+            replies: replies.downgrade(),
+            over_budget: false,
+        },
+        Pipeline {
+            input: rx,
+            queued,
+            replies,
+            receiver,
+        },
+    )
 }
 
 impl Pipeline {
@@ -240,11 +367,15 @@ impl Pipeline {
         clock: Clock,
         desktop: (u16, u16),
     ) -> std::io::Result<UnboundedReceiver<GfxReply>> {
-        let (replies, receiver) = unbounded_channel();
-        let input = self.input;
+        let Pipeline {
+            input,
+            queued,
+            replies,
+            receiver,
+        } = self;
         std::thread::Builder::new()
             .name("rdp-graphics".to_string())
-            .spawn(move || run(&input, &replies, sink.as_ref(), clock, desktop))?;
+            .spawn(move || run(&input, &queued, &replies, sink.as_ref(), clock, desktop))?;
         Ok(receiver)
     }
 }
@@ -259,17 +390,12 @@ fn new_client(violation: &Violation) -> GraphicsPipelineClient {
     )
 }
 
-/// The protocol error a failed pipeline ends the session with.
-fn graphics_error() -> RdpError {
-    RdpError::Protocol {
-        stage: "graphics".to_string(),
-    }
-}
-
 /// The graphics thread: every message is processed in order, replies go back to the session, and
-/// each completed frame's output regions become one message.
+/// each completed frame's output regions become one message. The bytes of each data message are
+/// given back to the forwarder's budget once processed.
 pub fn run(
     input: &mpsc::Receiver<GfxInput>,
+    queued: &AtomicUsize,
     replies: &UnboundedSender<GfxReply>,
     sink: &dyn FrameSink,
     clock: Clock,
@@ -284,10 +410,17 @@ pub fn run(
                 let fresh = client.insert(new_client(&violation));
                 (channel_id, fresh.start(channel_id))
             }
-            GfxInput::Data(channel_id, payload) => match client.as_mut() {
-                Some(client) => (channel_id, client.process(channel_id, &payload)),
-                None => continue,
-            },
+            GfxInput::Data(channel_id, payload) => {
+                let result = client
+                    .as_mut()
+                    .map(|client| client.process(channel_id, &payload));
+                // Processed (or ignored): the bytes leave the queue's budget.
+                queued.fetch_sub(payload.len(), Ordering::AcqRel);
+                match result {
+                    Some(result) => (channel_id, result),
+                    None => continue,
+                }
+            }
             GfxInput::Close(channel_id) => {
                 if let Some(mut closed) = client.take() {
                     closed.close(channel_id);
@@ -298,7 +431,7 @@ pub fn run(
         let messages = match result {
             Ok(messages) => messages,
             Err(_) => {
-                let _ = replies.send(GfxReply::Failed(graphics_error()));
+                let _ = replies.send(GfxReply::Failed(fail(GraphicsFailure::Decoder)));
                 return;
             }
         };
@@ -313,12 +446,9 @@ pub fn run(
             // The session loop is gone.
             return;
         }
-        let refused = violation
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .is_some();
-        if refused {
-            let _ = replies.send(GfxReply::Failed(graphics_error()));
+        let refused = *violation.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(kind) = refused {
+            let _ = replies.send(GfxReply::Failed(fail(kind)));
             return;
         }
         let Some(client) = client.as_mut() else {
@@ -326,7 +456,7 @@ pub fn run(
         };
         if let Some((width, height)) = client.take_output_reset() {
             if width > MAX_SIDE || height > MAX_SIDE {
-                let _ = replies.send(GfxReply::Failed(graphics_error()));
+                let _ = replies.send(GfxReply::Failed(fail(GraphicsFailure::Output)));
                 return;
             }
             output = (width, height);
@@ -379,13 +509,25 @@ pub fn legacy_frame(
     ts_ns: u64,
 ) -> Option<Vec<u8>> {
     let order = order_of(image.pixel_format())?;
-    let rects: Vec<Rect> = regions.iter().filter_map(Rect::from_inclusive).collect();
-    let rects = frames::coalesce(&rects);
+    let surface = (image.width(), image.height());
+    // Clipped before coalescing (B1): a merge with damage outside the image would be dropped
+    // whole, or be as large as a hostile server likes.
+    let rects: Vec<Rect> = regions
+        .iter()
+        .filter_map(Rect::from_inclusive)
+        .filter_map(|rect| rect.clip(surface.0, surface.1))
+        .collect();
+    let mut rects = frames::coalesce(&rects);
+    // Overlapping rectangles repeat pixels: more than the surface's area is sent as one bounding
+    // box, so a message never carries more pixels than the surface holds.
+    let area: u64 = rects.iter().map(Rect::area).sum();
+    if area > u64::from(surface.0) * u64::from(surface.1) {
+        rects = frames::bounding_box(&rects).into_iter().collect();
+    }
     let capacity = rects
         .iter()
-        .map(|rect| usize::try_from(rect.area()).unwrap_or(0).saturating_mul(4))
+        .map(|rect| usize::from(rect.width) * usize::from(rect.height) * 4)
         .sum();
-    let surface = (image.width(), image.height());
     let mut message = RectsMessage::new(ts_ns, surface, capacity);
     for rect in rects {
         message.push_from_image(rect, image.data(), image.stride(), order);

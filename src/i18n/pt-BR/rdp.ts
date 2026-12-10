@@ -11,6 +11,8 @@ export const rdp: Messages<typeof en> = {
     connected: "Conectado. Aguardando a área de trabalho…",
     desktop: "Área de trabalho remota",
     noWebgl: "Esta janela não consegue desenhar a área de trabalho remota: o WebGL não está disponível. A sessão continua conectada; use Abrir no cliente nativo para vê-la.",
+    tooLarge: "Esta janela não consegue desenhar uma área de trabalho de {width}×{height}: a placa de vídeo permite no máximo {max} pixels por lado. A sessão continua conectada; use Abrir no cliente nativo para vê-la.",
+    contextLost: "A placa de vídeo foi reiniciada, então partes da área de trabalho remota podem estar faltando: elas voltam conforme mudam no computador remoto.",
     closed: "A sessão remota terminou.",
     signedOut: "Sessão encerrada.",
     disconnected: "Desconectado. A sessão remota continua aberta.",

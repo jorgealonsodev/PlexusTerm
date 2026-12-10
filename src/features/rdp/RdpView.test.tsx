@@ -452,13 +452,18 @@ describe("an embedded RDP session (slice 7)", () => {
     });
     renderPane({ onStateChange: (status) => states.push(status) });
     expect(await screen.findByText(CONNECTED)).toBeTruthy();
-    expect(states).toEqual([{ state: "closed" }, { state: "connecting" }, { state: "connected" }]);
+    // The state is reported by an effect after the render that shows the text: wait for it.
+    await waitFor(() =>
+      expect(states).toEqual([{ state: "closed" }, { state: "connecting" }, { state: "connected" }]),
+    );
     sessionEvent({ kind: "disconnected", id: "rdp:pane-1" });
     await screen.findByText("Disconnected. The remote session is still signed in.");
     fail = true;
     fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
     await screen.findByText(/The server could not be reached/);
-    expect(states.slice(3)).toEqual([{ state: "closed" }, { state: "connecting" }, { state: "failed" }]);
+    await waitFor(() =>
+      expect(states.slice(3)).toEqual([{ state: "closed" }, { state: "connecting" }, { state: "failed" }]),
+    );
   });
 
   it("is not connected before a restored tab is shown, and spins at the password prompt (R14a)", async () => {

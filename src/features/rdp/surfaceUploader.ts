@@ -23,6 +23,28 @@ const RECT_HEADER_LEN = 8;
 /** The largest surface side (PRD §9). */
 export const MAX_SURFACE_SIDE = 8192;
 
+/** Why the painter cannot draw (`SurfaceUploader.failure`); the pane says so instead of a blank. */
+export const SURFACE_FAILURE = {
+  /** The surface is larger than the graphics card's `MAX_TEXTURE_SIZE` (R3-002). */
+  TOO_LARGE: "tooLarge",
+  /** The shaders did not compile or link: nothing can be drawn (R3-003). */
+  NO_PROGRAM: "noProgram",
+} as const;
+
+export interface TooLargeFailure {
+  kind: typeof SURFACE_FAILURE.TOO_LARGE;
+  width: number;
+  height: number;
+  /** The largest side this window can draw. */
+  max: number;
+}
+
+export interface NoProgramFailure {
+  kind: typeof SURFACE_FAILURE.NO_PROGRAM;
+}
+
+export type SurfaceFailure = TooLargeFailure | NoProgramFailure;
+
 /** One rectangle of a frame: where it goes and where its pixels start in the message. */
 export interface FrameRect {
   x: number;
@@ -122,6 +144,7 @@ export class SurfaceUploader {
   private height = 0;
   private paintQueued = false;
   private disposed = false;
+  private lastFailure: SurfaceFailure | null = null;
 
   constructor(gl: GL, requestFrame: RequestFrame = (paint) => requestAnimationFrame(paint)) {
     this.gl = gl;
@@ -146,18 +169,36 @@ export class SurfaceUploader {
     return { width: this.width, height: this.height };
   }
 
+  /** Why the last messages could not be drawn, or null: a size too large, or no shaders. */
+  get failure(): SurfaceFailure | null {
+    return this.lastFailure;
+  }
+
   /**
    * Applies one message. False when it is malformed or cannot be applied (rectangles before any
-   * size, a size over the limits); a rectangle outside the surface is skipped on its own.
+   * size, a size over the limits, no shaders); a rectangle outside the surface is skipped on its
+   * own. A size too large for this window, or shaders that did not build, also set `failure`.
    */
   handle(buffer: ArrayBuffer): boolean {
     if (this.disposed) return false;
+    if (!this.program) {
+      this.lastFailure = { kind: SURFACE_FAILURE.NO_PROGRAM };
+      return false;
+    }
     const frame = parseFrame(buffer);
     if (!frame) return false;
     const gl = this.gl;
     if (frame.kind === FRAME_KIND.SIZE) {
+      if (frame.width < 1 || frame.height < 1) return false;
       const limit = Math.min(MAX_SURFACE_SIDE, Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0);
-      if (frame.width < 1 || frame.height < 1 || frame.width > limit || frame.height > limit) return false;
+      if (frame.width > limit || frame.height > limit) {
+        this.lastFailure = { kind: SURFACE_FAILURE.TOO_LARGE, width: frame.width, height: frame.height, max: limit };
+        // The old texture is not this surface: its rectangles are refused until a size fits.
+        this.width = 0;
+        this.height = 0;
+        return false;
+      }
+      this.lastFailure = null;
       this.width = frame.width;
       this.height = frame.height;
       gl.bindTexture(gl.TEXTURE_2D, this.texture);

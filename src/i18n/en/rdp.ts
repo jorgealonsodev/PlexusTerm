@@ -10,6 +10,8 @@ export const rdp = {
     connected: "Connected. Waiting for the desktop…",
     desktop: "Remote desktop",
     noWebgl: "This window cannot draw the remote desktop: WebGL is not available. The session stays connected; use Open in native client to see it.",
+    tooLarge: "This window cannot draw a {width}×{height} desktop: the graphics card allows at most {max} pixels on a side. The session stays connected; use Open in native client to see it.",
+    contextLost: "The graphics card was reset, so parts of the remote desktop may be missing: they come back as they change on the remote computer.",
     closed: "The remote session ended.",
     signedOut: "Signed out.",
     disconnected: "Disconnected. The remote session is still signed in.",

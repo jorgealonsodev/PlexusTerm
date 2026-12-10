@@ -11,6 +11,8 @@ export const rdp: Messages<typeof en> = {
     connected: "Connecté. En attente du bureau…",
     desktop: "Bureau à distance",
     noWebgl: "Cette fenêtre ne peut pas dessiner le bureau à distance : WebGL n'est pas disponible. La session reste connectée ; utilisez Ouvrir dans le client natif pour la voir.",
+    tooLarge: "Cette fenêtre ne peut pas dessiner un bureau de {width}×{height} : la carte graphique accepte au plus {max} pixels de côté. La session reste connectée ; utilisez Ouvrir dans le client natif pour la voir.",
+    contextLost: "La carte graphique a été réinitialisée : des parties du bureau à distance peuvent manquer et reviennent à mesure qu'elles changent sur l'ordinateur distant.",
     closed: "La session distante est terminée.",
     signedOut: "Déconnecté de la session.",
     disconnected: "Déconnecté. La session distante reste ouverte.",

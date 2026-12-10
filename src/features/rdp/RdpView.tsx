@@ -8,7 +8,7 @@ import { secretExists } from "../sessions/secrets";
 import { listenHere } from "../windows/currentWindow";
 import { RdpTrustPrompt } from "./RdpTrustPrompt";
 import { openFrameChannel } from "./frameTransport";
-import { SurfaceUploader } from "./surfaceUploader";
+import { FRAME_KIND, SURFACE_FAILURE, SurfaceUploader, type TooLargeFailure } from "./surfaceUploader";
 import {
   closeRdp,
   connectRdp,
@@ -46,6 +46,23 @@ type Phase =
   | { kind: "disconnected" }
   /** Sign out, but the server kept the session: the connection was closed instead (R14a). */
   | { kind: "signOutRefused" };
+
+/** Why a connected pane cannot show (all of) the desktop. */
+const DRAW_NOTICE = {
+  /** No WebGL, or its shaders did not build: nothing can be drawn (R3-003). */
+  NO_WEBGL: "noWebgl",
+  /** The desktop is larger than this window's textures (R3-002). */
+  TOO_LARGE: "tooLarge",
+  /** The WebGL context was lost: parts of the picture are missing until they change (R4-002). */
+  CONTEXT_LOST: "contextLost",
+} as const;
+
+type DrawNotice =
+  | { kind: typeof DRAW_NOTICE.NO_WEBGL }
+  | { kind: typeof DRAW_NOTICE.CONTEXT_LOST }
+  | (Omit<TooLargeFailure, "kind"> & { kind: typeof DRAW_NOTICE.TOO_LARGE });
+
+const GL_OPTIONS: WebGLContextAttributes = { alpha: false, antialias: false, depth: false, stencil: false };
 
 /** What the tab's icon shows for a phase (R14a): the prompts are part of connecting. */
 function tabStateOf(phase: Phase["kind"]): "connecting" | "connected" | "failed" | "closed" {
@@ -110,8 +127,12 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const painter = useRef<SurfaceUploader | null>(null);
   /** Whether the current session has painted (its first frame arrived). */
   const [drawing, setDrawing] = useState(false);
-  /** This window cannot paint (no WebGL): the session still runs, the pane says why it is blank. */
-  const [noWebgl, setNoWebgl] = useState(false);
+  /** Why the pane cannot show (all of) the desktop: the session still runs, the pane says why. */
+  const [notice, setNotice] = useState<DrawNotice | null>(null);
+  /** The WebGL context is lost: frames are dropped until it is restored. */
+  const contextLost = useRef(false);
+  /** The session's last size message that was applied, replayed into a rebuilt painter. */
+  const lastSize = useRef<ArrayBuffer | null>(null);
 
   useEffect(() => {
     mounted.current = true;
@@ -124,19 +145,61 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     };
   }, [id]);
 
+  // A lost WebGL context (driver reset, sleep) drops the painter; a restored one gets a new painter
+  // at the session's size. No backend command redraws the whole desktop, so the pane says the
+  // picture comes back as it changes (R4-002).
+  useEffect(() => {
+    const element = canvas.current;
+    if (!element) return;
+    const onLost = (event: Event) => {
+      // Asks the browser to restore the context.
+      event.preventDefault();
+      contextLost.current = true;
+      painter.current?.dispose();
+      painter.current = null;
+      if (mounted.current) setNotice({ kind: DRAW_NOTICE.CONTEXT_LOST });
+    };
+    const onRestored = () => {
+      contextLost.current = false;
+      const gl = element.getContext("webgl", GL_OPTIONS);
+      if (!gl || !mounted.current) return;
+      painter.current = new SurfaceUploader(gl);
+      if (lastSize.current) painter.current.handle(lastSize.current);
+    };
+    element.addEventListener("webglcontextlost", onLost);
+    element.addEventListener("webglcontextrestored", onRestored);
+    return () => {
+      element.removeEventListener("webglcontextlost", onLost);
+      element.removeEventListener("webglcontextrestored", onRestored);
+    };
+  }, []);
+
   /** Paints one frame message of the attempt `mine`; frames of an older attempt are ignored. */
   const paint = (mine: number, message: ArrayBuffer) => {
-    if (!mounted.current || mine !== generation.current) return;
+    if (!mounted.current || mine !== generation.current || contextLost.current) return;
     if (!painter.current) {
-      const gl =
-        canvas.current?.getContext("webgl", { alpha: false, antialias: false, depth: false, stencil: false }) ?? null;
+      const gl = canvas.current?.getContext("webgl", GL_OPTIONS) ?? null;
       if (!gl) {
-        setNoWebgl(true);
+        setNotice({ kind: DRAW_NOTICE.NO_WEBGL });
         return;
       }
       painter.current = new SurfaceUploader(gl);
     }
-    if (painter.current.handle(message)) setDrawing(true);
+    if (painter.current.handle(message)) {
+      if (message.byteLength > 0 && new DataView(message).getUint8(0) === FRAME_KIND.SIZE) {
+        lastSize.current = message;
+      }
+      setDrawing(true);
+      return;
+    }
+    const failure = painter.current.failure;
+    if (failure?.kind === SURFACE_FAILURE.NO_PROGRAM) {
+      setNotice({ kind: DRAW_NOTICE.NO_WEBGL });
+    } else if (failure?.kind === SURFACE_FAILURE.TOO_LARGE) {
+      lastSize.current = null;
+      setDrawing(false);
+      setNotice({ kind: DRAW_NOTICE.TOO_LARGE, width: failure.width, height: failure.height, max: failure.max });
+    }
   };
 
   /** Opens the session with the given password/trust; every failure is turned into a phase. */
@@ -160,6 +223,9 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     setPhase({ kind: "connecting" });
     setWaited(0);
     setDrawing(false);
+    lastSize.current = null;
+    // A new session starts with its own picture; a window without WebGL still has none.
+    setNotice((current) => (current?.kind === DRAW_NOTICE.NO_WEBGL ? current : null));
     const frames = openFrameChannel((message) => paint(mine, message));
     try {
       const connected = await connectRdp(
@@ -359,7 +425,15 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
               <CircleCheck size={14} aria-hidden="true" /> {t("rdp.view.connected")}
             </p>
           )}
-          {noWebgl && <p className="form-error rdp-pane__state">{t("rdp.view.noWebgl")}</p>}
+          {notice?.kind === DRAW_NOTICE.NO_WEBGL && <p className="form-error rdp-pane__state">{t("rdp.view.noWebgl")}</p>}
+          {notice?.kind === DRAW_NOTICE.TOO_LARGE && (
+            <p className="form-error rdp-pane__state">
+              {t("rdp.view.tooLarge", { width: notice.width, height: notice.height, max: notice.max })}
+            </p>
+          )}
+          {notice?.kind === DRAW_NOTICE.CONTEXT_LOST && (
+            <p className="form-error rdp-pane__notice">{t("rdp.view.contextLost")}</p>
+          )}
           {phase.warning && <p className="form-error rdp-pane__notice">{phase.warning}</p>}
         </>
       )}

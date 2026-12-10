@@ -38,11 +38,17 @@ const target: RdpTarget = {
 };
 
 /** A WebGL context recording uploads and draws; every other call is a no-op. */
-function fakeGl() {
+function fakeGl(overrides: Record<string, unknown> = {}) {
   const texImage2D = vi.fn();
   const texSubImage2D = vi.fn();
   const gl = new Proxy(
-    { canvas: { width: 0, height: 0 }, texImage2D, texSubImage2D, getParameter: () => 16384 } as Record<string, unknown>,
+    {
+      canvas: { width: 0, height: 0 },
+      texImage2D,
+      texSubImage2D,
+      getParameter: () => 16384,
+      ...overrides,
+    } as Record<string, unknown>,
     {
       get: (object, key: string) =>
         key in object ? object[key] : key.toUpperCase() === key ? 1 : () => (key.startsWith("get") ? true : {}),
@@ -129,6 +135,65 @@ describe("painting the remote desktop (slice 8)", () => {
     expect(gl.texImage2D).not.toHaveBeenCalled();
     act(() => channels.opened[1].onFrame(sizeMessage(64, 32)));
     expect(gl.texImage2D).toHaveBeenCalledTimes(1);
+  });
+
+  it("says so when the desktop is larger than the graphics card's textures (R3-002)", async () => {
+    gl = fakeGl({ getParameter: () => 4096 });
+    render(<RdpView target={{ ...target, username: undefined }} active tabKey="pane-1" />);
+    await settle();
+    act(() => channels.opened[0].onFrame(sizeMessage(5000, 10)));
+    expect(
+      screen.getByText(
+        "This window cannot draw a 5000×10 desktop: the graphics card allows at most 4096 pixels on a side. The session stays connected; use Open in native client to see it.",
+      ),
+    ).toBeTruthy();
+    expect((screen.getByLabelText("Remote desktop") as HTMLCanvasElement).hidden).toBe(true);
+  });
+
+  it("shows the no-WebGL notice when the painter's shaders do not build (R3-003)", async () => {
+    gl = fakeGl({ getShaderParameter: () => false });
+    render(<RdpView target={{ ...target, username: undefined }} active tabKey="pane-1" />);
+    await settle();
+    act(() => {
+      channels.opened[0].onFrame(sizeMessage(64, 32));
+      channels.opened[0].onFrame(oneRect());
+    });
+    expect(screen.getByText(/WebGL is not available/)).toBeTruthy();
+    expect(gl.texImage2D).not.toHaveBeenCalled();
+    expect((screen.getByLabelText("Remote desktop") as HTMLCanvasElement).hidden).toBe(true);
+  });
+
+  it("drops the painter when the WebGL context is lost and rebuilds it when restored (R4-002)", async () => {
+    render(<RdpView target={{ ...target, username: undefined }} active tabKey="pane-1" />);
+    await settle();
+    const desktop = screen.getByLabelText("Remote desktop") as HTMLCanvasElement;
+    act(() => {
+      channels.opened[0].onFrame(sizeMessage(64, 32));
+      channels.opened[0].onFrame(oneRect());
+    });
+    expect(gl.texSubImage2D).toHaveBeenCalledTimes(1);
+
+    const lost = new Event("webglcontextlost", { cancelable: true });
+    act(() => {
+      desktop.dispatchEvent(lost);
+    });
+    expect(lost.defaultPrevented).toBe(true);
+    const notice =
+      "The graphics card was reset, so parts of the remote desktop may be missing: they come back as they change on the remote computer.";
+    expect(screen.getByText(notice)).toBeTruthy();
+    act(() => channels.opened[0].onFrame(oneRect()));
+    expect(gl.texSubImage2D).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      desktop.dispatchEvent(new Event("webglcontextrestored"));
+    });
+    // A new painter at the session's size, so the next change is drawn.
+    expect(gl.texImage2D).toHaveBeenCalledTimes(2);
+    expect(gl.texImage2D.mock.calls[1].slice(3, 5)).toEqual([64, 32]);
+    act(() => channels.opened[0].onFrame(oneRect()));
+    expect(gl.texSubImage2D).toHaveBeenCalledTimes(2);
+    expect(desktop.hidden).toBe(false);
+    expect(screen.getByText(notice)).toBeTruthy();
   });
 
   it("says so when the window cannot draw, and stays connected", async () => {

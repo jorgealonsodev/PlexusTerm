@@ -11,6 +11,8 @@ export const rdp: Messages<typeof en> = {
     connected: "已连接。正在等待桌面…",
     desktop: "远程桌面",
     noWebgl: "此窗口无法绘制远程桌面：WebGL 不可用。会话仍保持连接；请使用“在本机客户端中打开”查看。",
+    tooLarge: "此窗口无法绘制 {width}×{height} 的桌面：显卡每边最多支持 {max} 像素。会话仍保持连接；请使用“在本机客户端中打开”查看。",
+    contextLost: "显卡已重置，远程桌面的部分内容可能缺失：它们会在远程计算机上发生变化时恢复显示。",
     closed: "远程会话已结束。",
     signedOut: "已注销。",
     disconnected: "已断开连接。远程会话仍保持登录。",

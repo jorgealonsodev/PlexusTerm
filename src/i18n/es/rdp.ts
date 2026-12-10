@@ -11,6 +11,8 @@ export const rdp: Messages<typeof en> = {
     connected: "Conectado. Esperando al escritorio…",
     desktop: "Escritorio remoto",
     noWebgl: "Esta ventana no puede dibujar el escritorio remoto: WebGL no está disponible. La sesión sigue conectada; usa Abrir en el cliente nativo para verla.",
+    tooLarge: "Esta ventana no puede dibujar un escritorio de {width}×{height}: la tarjeta gráfica admite como máximo {max} píxeles por lado. La sesión sigue conectada; usa Abrir en el cliente nativo para verla.",
+    contextLost: "La tarjeta gráfica se reinició, así que pueden faltar partes del escritorio remoto: vuelven a medida que cambian en el equipo remoto.",
     closed: "La sesión remota terminó.",
     signedOut: "Sesión cerrada.",
     disconnected: "Desconectado. La sesión remota sigue iniciada.",

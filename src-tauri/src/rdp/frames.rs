@@ -72,6 +72,28 @@ impl Rect {
         self.right() <= u32::from(width) && self.bottom() <= u32::from(height)
     }
 
+    /// The part of the rectangle inside a `width` × `height` surface; `None` when nothing is.
+    pub fn clip(&self, width: u16, height: u16) -> Option<Rect> {
+        if self.x >= width || self.y >= height {
+            return None;
+        }
+        // Both edges are capped by the surface's, which is a u16.
+        let right = self.right().min(u32::from(width));
+        let bottom = self.bottom().min(u32::from(height));
+        let rect = Rect {
+            x: self.x,
+            y: self.y,
+            width: u16::try_from(right - u32::from(self.x)).ok()?,
+            height: u16::try_from(bottom - u32::from(self.y)).ok()?,
+        };
+        (!rect.is_empty()).then_some(rect)
+    }
+
+    /// The pixel bytes of a `width` × `height` surface (4 bytes per pixel).
+    pub fn surface_bytes(width: u16, height: u16) -> usize {
+        usize::from(width) * usize::from(height) * 4
+    }
+
     /// Whether `other` lies inside this rectangle.
     pub fn contains(&self, other: &Rect) -> bool {
         self.x <= other.x
@@ -157,7 +179,10 @@ pub struct RectsMessage {
 
 impl RectsMessage {
     /// A message for a `surface` = (width, height) surface; `capacity` is the pixel bytes expected.
+    /// The reservation never exceeds the surface's own pixels (PRD §9): a larger message grows as
+    /// rectangles are actually added.
     pub fn new(ts_ns: u64, surface: (u16, u16), capacity: usize) -> Self {
+        let capacity = capacity.min(Rect::surface_bytes(surface.0, surface.1));
         let mut buf = header(KIND_RECTS, ts_ns, 4 + capacity);
         buf.extend_from_slice(&0u32.to_le_bytes());
         Self {
@@ -261,7 +286,8 @@ impl RectsMessage {
 /// The legacy path's damage, coalesced: rectangles inside another are dropped, two are merged when
 /// their bounding box is no larger than both together (overlapping or side by side), and more than
 /// [`MAX_LEGACY_RECTS`] become their bounding box. The pixels come from the full image, so a merged
-/// rectangle is always correct.
+/// rectangle is always correct. Callers clip the rectangles to the image first
+/// ([`Rect::clip`]): a merge with one outside it would be dropped whole, or be huge.
 pub fn coalesce(rects: &[Rect]) -> Vec<Rect> {
     let rects: Vec<Rect> = rects
         .iter()
@@ -289,14 +315,16 @@ fn worth_merging(a: &Rect, b: &Rect) -> bool {
 }
 
 /// The smallest rectangle holding every one of `rects`.
-fn bounding_box(rects: &[Rect]) -> Option<Rect> {
+pub fn bounding_box(rects: &[Rect]) -> Option<Rect> {
     let (first, rest) = rects.split_first()?;
     Some(rest.iter().fold(*first, |acc, rect| acc.union(rect)))
 }
 
-/// One EGFX frame's regions without the ones another region of the same frame covers. The
-/// compositor reads every region's pixels at the end of the frame, so covered ones carry the same
-/// pixels again: dropping them never changes what is drawn.
+/// The regions drained from the compositor (one EGFX frame, or several drained together, in order)
+/// without the ones a **later** region covers: the tab paints them in order, so a covered one would
+/// be painted over anyway. A region covered only by an earlier one is kept: the earlier region may
+/// come from an earlier frame and hold older pixels, so dropping the later one would lose newer
+/// pixels (B2).
 pub fn drop_covered<T>(regions: Vec<(Rect, T)>) -> Vec<(Rect, T)> {
     if regions.len() > MAX_COVER_CHECK {
         return regions;
@@ -306,10 +334,10 @@ pub fn drop_covered<T>(regions: Vec<(Rect, T)>) -> Vec<(Rect, T)> {
         .into_iter()
         .enumerate()
         .filter(|(index, (rect, _))| {
-            !rects.iter().enumerate().any(|(other, cover)| {
-                // Of two equal rectangles, the later one is kept.
-                other != *index && cover.contains(rect) && (cover != rect || other > *index)
-            })
+            !rects
+                .iter()
+                .enumerate()
+                .any(|(other, cover)| other > *index && cover.contains(rect))
         })
         .map(|(_, region)| region)
         .collect()

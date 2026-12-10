@@ -1305,11 +1305,16 @@ textarea::placeholder {
   display: none;
 }
 
-/* A keyring warning over the desktop, at its foot. */
+/* A keyring warning or a lost graphics context over the desktop, at its foot. */
 .rdp-pane--desktop .rdp-pane__notice {
   position: absolute;
   bottom: 8px;
   margin: 0;
+}
+
+/* Both at once: the second sits above the first. */
+.rdp-pane--desktop .rdp-pane__notice + .rdp-pane__notice {
+  bottom: 40px;
 }
 
 .rdp-pane__address {

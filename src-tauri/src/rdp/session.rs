@@ -70,7 +70,7 @@ use zeroize::Zeroizing;
 
 use super::certificate::{self, Presented};
 use super::frames;
-use super::graphics::{self, GfxReply, Graphics};
+use super::graphics::{self, GfxReply, Graphics, GraphicsFailure};
 use super::known_hosts::{self, KnownHost, KnownHosts};
 use super::native::{Connection, NativeError, NativeTarget, Password, password_endpoint};
 use super::transport::FrameSink;
@@ -622,9 +622,7 @@ pub async fn run(
     sink.send(frames::size_message(clock.now_ns(), desktop.0, desktop.1));
     let replies = pipeline
         .spawn(sink.clone(), clock, desktop)
-        .map_err(|_| RdpError::Protocol {
-            stage: "graphics".to_string(),
-        })?;
+        .map_err(|_| graphics::fail(GraphicsFailure::Thread))?;
     let mut graphics = Graphics {
         sink,
         replies: Some(replies),
@@ -734,9 +732,7 @@ where
         let received_at = framed.last_read_at();
         let outputs = stage
             .process(image, action, &frame, received_at)
-            .map_err(|_| RdpError::Protocol {
-                stage: "session".to_string(),
-            })?;
+            .map_err(|err| process_error(action, &err))?;
         for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(bytes) => {
@@ -770,6 +766,25 @@ where
     }
 }
 
+/// The error a PDU the active stage could not process ends the session with. A fast-path PDU
+/// carries only the legacy picture (bitmaps, surface bits, pointer and palette), so its failure is
+/// a picture the session cannot draw: the graphics error, logged by kind (R4-003). Anything else is
+/// the session's protocol error.
+fn process_error(action: ironrdp_pdu::Action, err: &ironrdp_session::SessionError) -> RdpError {
+    let picture = action == ironrdp_pdu::Action::FastPath
+        || matches!(
+            err.kind(),
+            ironrdp_session::SessionErrorKind::InvalidBitmapSourceLength
+        );
+    if picture {
+        graphics::fail(GraphicsFailure::Legacy)
+    } else {
+        RdpError::Protocol {
+            stage: "session".to_string(),
+        }
+    }
+}
+
 /// The graphics thread's replies, encoded for its dynamic channel on the TCP connection (no
 /// multitransport tunnel is ever negotiated).
 fn encode_graphics_replies(
@@ -777,9 +792,7 @@ fn encode_graphics_replies(
     channel_id: u32,
     messages: Vec<ironrdp_dvc::DvcMessage>,
 ) -> Result<Vec<u8>, RdpError> {
-    let protocol = || RdpError::Protocol {
-        stage: "graphics".to_string(),
-    };
+    let protocol = || graphics::fail(GraphicsFailure::Reply);
     let messages =
         ironrdp_dvc::encode_dvc_messages(channel_id, messages, ironrdp_svc::ChannelFlags::empty())
             .map_err(|_| protocol())?;

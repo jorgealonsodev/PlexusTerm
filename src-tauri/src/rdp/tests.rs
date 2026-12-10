@@ -3727,6 +3727,45 @@ mod embedded {
                 "the TLS 1.2 handshake itself fails ({allow_non_nla}): {err:?}"
             );
         }
+
+        // Positive control: the same TLS 1.2-only server signing with the right key completes the
+        // handshake and reads CredSSP, so the empty reads above mean "refused", not "TLS 1.2 never
+        // works".
+        let builder = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
+            &tokio_rustls::rustls::version::TLS12,
+        ]);
+        let config = builder
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    pinned.der().to_vec(),
+                )],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+                ),
+            )
+            .unwrap();
+        let (port, after_handshake) = accept_fake_client(config).await;
+        remembered(
+            &store_path,
+            &format!("127.0.0.1:{port}"),
+            &fingerprint_of(pinned.der().as_ref()),
+        );
+        let _ = connect(
+            &request("tab-right-12", target("127.0.0.1", port, false), Some("pw")),
+            &secrets,
+            &store_path,
+        )
+        .await
+        .map(|_| ());
+        let seen = tokio::time::timeout(Duration::from_secs(5), after_handshake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !seen.is_empty(),
+            "the right key over TLS 1.2 did not reach CredSSP"
+        );
     }
 
     /// R6's acceptance criterion: with an unpinned certificate the pin check refuses **before**
@@ -4291,6 +4330,131 @@ mod embedded {
             other => panic!("{other:?}"),
         }
     }
+
+    /// R3-004: what the graphics thread answers reaches the server, as a DRDYNVC Data PDU for the
+    /// graphics channel on the DRDYNVC static channel.
+    #[tokio::test]
+    async fn graphics_replies_reach_the_server_as_dynamic_channel_data() {
+        use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};
+        use ironrdp_egfx::pdu::{FrameAcknowledgePdu, GfxPdu, QueueDepth};
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::x224::X224;
+        const DRDYNVC: u16 = 1004;
+        let (mut client, mut server, _, mut image) = session_pair();
+        let mut channels = ironrdp_svc::StaticChannelSet::new();
+        channels.insert(ironrdp_dvc::DrdynvcClient::new());
+        channels.attach_channel_id(
+            std::any::TypeId::of::<ironrdp_dvc::DrdynvcClient>(),
+            DRDYNVC,
+        );
+        let mut stage = ironrdp_session::ActiveStageBuilder {
+            static_channels: channels,
+            user_channel_id: 1007,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0x0001_03ea,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let (replies, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut graphics = Graphics {
+            replies: Some(receiver),
+            ..Graphics::discard()
+        };
+        let ack = GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+            queue_depth: QueueDepth::Unavailable,
+            frame_id: 7,
+            total_frames_decoded: 1,
+        });
+        replies
+            .send(crate::rdp::graphics::GfxReply::Send {
+                channel_id: 5,
+                messages: vec![Box::new(ack.clone())],
+            })
+            .unwrap();
+        let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+        let session = tokio::spawn(async move {
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut graphics,
+            )
+            .await
+        });
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("the reply is written")
+            .unwrap();
+        session.abort();
+        let X224(message) = ironrdp_pdu::decode::<X224<McsMessage<'_>>>(&frame).unwrap();
+        let McsMessage::SendDataRequest(request) = message else {
+            panic!("not a Send Data Request: {message:?}");
+        };
+        assert_eq!(request.channel_id, DRDYNVC, "on the DRDYNVC static channel");
+        // The static channel's header (length and flags), then the DRDYNVC PDU.
+        let header =
+            ironrdp_pdu::decode::<ironrdp_pdu::rdp::vc::ChannelPduHeader>(&request.user_data)
+                .unwrap();
+        let body = &request.user_data[8..];
+        assert_eq!(header.length as usize, body.len());
+        let expected = DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(
+            ironrdp_dvc::pdu::DataPdu::new(5, ironrdp_pdu::encode_vec(&ack).unwrap()),
+        ));
+        assert_eq!(
+            ironrdp_pdu::decode::<DrdynvcClientPdu>(body).unwrap(),
+            expected,
+            "a Data PDU for the graphics channel carrying the acknowledgement"
+        );
+    }
+
+    /// A fast-path update carrying surface bits of a codec nobody knows.
+    fn undecodable_surface_bits() -> Vec<u8> {
+        let mut command = Vec::new();
+        command.extend_from_slice(&1u16.to_le_bytes()); // CMDTYPE_SET_SURFACE_BITS
+        for edge in [0u16, 0, 1, 1] {
+            command.extend_from_slice(&edge.to_le_bytes());
+        }
+        command.extend_from_slice(&[32, 0, 0, 0x42]); // bpp, flags, reserved, codec 0x42
+        command.extend_from_slice(&1u16.to_le_bytes());
+        command.extend_from_slice(&1u16.to_le_bytes());
+        command.extend_from_slice(&0u32.to_le_bytes()); // no bitmap data
+        let mut update = vec![0x04]; // FASTPATH_UPDATETYPE_SURFCMDS, one fragment, uncompressed
+        update.extend_from_slice(&u16::try_from(command.len()).unwrap().to_le_bytes());
+        update.extend_from_slice(&command);
+        let mut pdu = vec![0x00, u8::try_from(2 + update.len()).unwrap()];
+        pdu.extend_from_slice(&update);
+        pdu
+    }
+
+    /// R4-003: a legacy picture the session cannot decode ends it with the graphics error the guide
+    /// quotes, not the negotiation's text.
+    #[tokio::test]
+    async fn an_undecodable_legacy_picture_ends_the_session_with_the_graphics_error() {
+        let (mut client, mut server, mut stage, mut image) = session_pair();
+        let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+        let session = tokio::spawn(async move {
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+            )
+            .await
+        });
+        server.write_all(&undecodable_surface_bits()).await.unwrap();
+        let ended = tokio::time::timeout(LIMIT, session).await.unwrap().unwrap();
+        match ended {
+            Err(RdpError::Protocol { stage }) => assert_eq!(stage, "graphics"),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- Path B rendering (slice 8)
@@ -4499,6 +4663,83 @@ mod path_b {
         );
     }
 
+    /// B2: frames drained together keep their order, so a region is dropped only when a later one
+    /// covers it. An earlier region that covers a later one holds older pixels: the later one is
+    /// newer and must be kept.
+    #[test]
+    fn a_region_covered_only_by_an_earlier_one_is_kept() {
+        let kept = frames::drop_covered(vec![(rect(0, 0, 10, 10), 'a'), (rect(2, 2, 2, 2), 'b')]);
+        let names: Vec<char> = kept.iter().map(|(_, name)| *name).collect();
+        assert_eq!(names, vec!['a', 'b'], "both kept, in order");
+    }
+
+    /// The mirror of the above: a region a later one covers is painted over anyway, so it is
+    /// dropped.
+    #[test]
+    fn a_region_covered_by_a_later_one_is_dropped() {
+        let kept = frames::drop_covered(vec![(rect(2, 2, 2, 2), 'a'), (rect(0, 0, 10, 10), 'b')]);
+        let names: Vec<char> = kept.iter().map(|(_, name)| *name).collect();
+        assert_eq!(names, vec!['b']);
+    }
+
+    fn inclusive(left: u16, top: u16, right: u16, bottom: u16) -> InclusiveRectangle {
+        InclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// B1 (PRD §9, review R3-001): legacy damage is clipped to the image before it is coalesced,
+    /// so damage reaching past the image still draws what is inside it, and a hostile rectangle far
+    /// outside never makes the message (or its reservation) larger than the surface.
+    #[test]
+    fn out_of_surface_legacy_damage_is_clipped_before_coalescing() {
+        let image = ironrdp_session::image::DecodedImage::new(
+            ironrdp_graphics::image_processing::PixelFormat::BgrA32,
+            1024,
+            768,
+        );
+        let damage = [inclusive(0, 0, 999, 99), inclusive(500, 0, 1099, 99)];
+        let message = graphics::legacy_frame(&image, &damage, 1)
+            .expect("the damage inside the image is sent");
+        let rects = rects_of(&message);
+        assert_eq!(
+            rects.len(),
+            1,
+            "{:?}",
+            rects.iter().map(|p| p.rect).collect::<Vec<_>>()
+        );
+        let sent = rects[0].rect;
+        assert_eq!((sent.x, sent.y, sent.height), (0, 0, 100), "{sent:?}");
+        assert!(sent.width >= 1000, "{sent:?}");
+        assert!(sent.within(1024, 768), "clipped to the image: {sent:?}");
+
+        let small: Vec<InclusiveRectangle> = (0..64u16)
+            .map(|i| inclusive(i * 8, i * 4, i * 8 + 3, i * 4 + 3))
+            .collect();
+        let mut damage = small.clone();
+        damage.push(inclusive(32768, 32768, 65534, 65534));
+        let message = graphics::legacy_frame(&image, &damage, 1)
+            .expect("the rectangles inside the image are still sent");
+        let bound = frames::HEADER_LEN + 4 + 65 * frames::RECT_HEADER_LEN + 1024 * 768 * 4;
+        assert!(message.len() <= bound, "{} bytes", message.len());
+        assert!(
+            message.capacity() <= bound,
+            "no reservation beyond the surface: {} bytes",
+            message.capacity()
+        );
+        let rects = rects_of(&message);
+        assert!(rects.iter().all(|p| p.rect.within(1024, 768)));
+        for damaged in small.iter().filter_map(Rect::from_inclusive) {
+            assert!(
+                rects.iter().any(|p| p.rect.contains(&damaged)),
+                "{damaged:?} is sent"
+            );
+        }
+    }
+
     /// The image legacy updates are decoded into is read once per update, coalesced.
     #[test]
     fn a_legacy_update_becomes_one_message_from_the_image() {
@@ -4520,18 +4761,24 @@ mod path_b {
                 right: 9,
                 bottom: 9,
             },
-            // Outside the 64×32 image: dropped.
+            // Partly outside the 64×32 image: its part inside is sent (B1, R3-001).
             InclusiveRectangle {
                 left: 60,
                 top: 30,
                 right: 70,
                 bottom: 40,
             },
+            // Wholly outside it: dropped.
+            InclusiveRectangle {
+                left: 64,
+                top: 0,
+                right: 70,
+                bottom: 4,
+            },
         ];
         let message = graphics::legacy_frame(&image, &damage, 7).expect("one message");
-        let rects = rects_of(&message);
-        assert_eq!(rects.len(), 1, "{rects:?}");
-        assert_eq!(rects[0].rect, rect(0, 0, 10, 10));
+        let rects: Vec<Rect> = rects_of(&message).iter().map(|p| p.rect).collect();
+        assert_eq!(rects, vec![rect(0, 0, 10, 10), rect(60, 30, 4, 2)]);
         assert!(graphics::legacy_frame(&image, &[], 7).is_none());
     }
 
@@ -4553,7 +4800,13 @@ mod path_b {
     }
 
     fn running(desktop: (u16, u16)) -> Running {
-        let (forwarder, pipeline) = graphics::channel();
+        running_with(desktop, graphics::channel())
+    }
+
+    fn running_with(
+        desktop: (u16, u16),
+        (forwarder, pipeline): (graphics::GfxForwarder, graphics::Pipeline),
+    ) -> Running {
         let (tx, frames) = mpsc::channel();
         let replies = pipeline
             .spawn(Arc::new(ToChannel(Mutex::new(tx))), Clock::start(), desktop)
@@ -4843,6 +5096,133 @@ mod path_b {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// P5: the forwarder never blocks the session loop. Past its byte budget (64 MiB of data not yet
+    /// processed by the graphics thread) it drops the data and ends the session with the graphics
+    /// error instead of queueing without bound.
+    #[tokio::test]
+    async fn the_forwarder_ends_the_session_past_its_byte_budget() {
+        assert_eq!(graphics::MAX_QUEUED_BYTES, 64 * 1024 * 1024);
+        // A valid frame, which the thread would acknowledge if it were queued.
+        let frame = payload(&[
+            confirm(),
+            start_frame(1),
+            GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+        ]);
+        let mut run = running_with((800, 600), graphics::channel_with_budget(frame.len() - 1));
+        run.forwarder.start(5).unwrap();
+        let _ = next(&mut run.replies).await;
+        let started = std::time::Instant::now();
+        assert!(
+            run.forwarder.process(5, &frame).unwrap().is_empty(),
+            "over the budget: nothing queued, nothing answered"
+        );
+        assert!(
+            run.forwarder.process(5, &frame[..4]).unwrap().is_empty(),
+            "and nothing more once over it"
+        );
+        assert!(started.elapsed() < LIMIT, "never blocks");
+        match next(&mut run.replies).await {
+            GfxReply::Failed(RdpError::Protocol { stage }) => assert_eq!(stage, "graphics"),
+            GfxReply::Failed(other) => panic!("{other:?}"),
+            GfxReply::Send { .. } => panic!("a reply to dropped data"),
+        }
+    }
+
+    /// The graphics thread gives the budget back as it processes: two frames that only fit one at
+    /// a time both draw.
+    #[tokio::test]
+    async fn the_graphics_thread_frees_the_budget_as_it_processes() {
+        let first = payload(&[
+            confirm(),
+            GfxPdu::ResetGraphics(ResetGraphicsPdu {
+                width: 64,
+                height: 32,
+                monitors: vec![],
+            }),
+            GfxPdu::CreateSurface(CreateSurfacePdu {
+                surface_id: 1,
+                width: 16,
+                height: 8,
+                pixel_format: PixelFormat::XRgb,
+            }),
+            GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                surface_id: 1,
+                output_origin_x: 0,
+                output_origin_y: 0,
+            }),
+            start_frame(1),
+            GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+        ]);
+        let second = payload(&[
+            start_frame(2),
+            GfxPdu::SolidFill(SolidFillPdu {
+                surface_id: 1,
+                fill_pixel: Color {
+                    b: 1,
+                    g: 2,
+                    r: 3,
+                    xa: 255,
+                },
+                rectangles: vec![ExclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 4,
+                }],
+            }),
+            GfxPdu::EndFrame(EndFramePdu { frame_id: 2 }),
+        ]);
+        let budget = first.len() + second.len() - 1;
+        let mut run = running_with((800, 600), graphics::channel_with_budget(budget));
+        run.forwarder.start(5).unwrap();
+        let _ = next(&mut run.replies).await;
+        for (frame_id, data) in [(1, &first), (2, &second)] {
+            run.forwarder.process(5, data).unwrap();
+            let (_, pdus) = pdus_of(next(&mut run.replies).await);
+            assert!(
+                pdus.iter().any(
+                    |pdu| matches!(pdu, GfxPdu::FrameAcknowledge(ack) if ack.frame_id == frame_id)
+                ),
+                "frame {frame_id}: {pdus:?}"
+            );
+        }
+    }
+
+    /// R4-003: a graphics failure is logged by its kind only (no pixel data, no address, no
+    /// credentials) before the session ends.
+    #[test]
+    fn graphics_failures_are_logged_by_kind_only() {
+        use graphics::GraphicsFailure as Kind;
+        let lines: Vec<String> = [
+            Kind::Decoder,
+            Kind::Surface,
+            Kind::Output,
+            Kind::Queue,
+            Kind::Legacy,
+            Kind::Thread,
+            Kind::Reply,
+        ]
+        .into_iter()
+        .map(Kind::log_line)
+        .collect();
+        assert_eq!(
+            lines,
+            [
+                "rdp: graphics failed (decoder error)",
+                "rdp: graphics failed (surface over 8192 pixels)",
+                "rdp: graphics failed (output over 8192 pixels)",
+                "rdp: graphics failed (queue over 64 MiB)",
+                "rdp: graphics failed (legacy decoder error)",
+                "rdp: graphics failed (thread not started)",
+                "rdp: graphics failed (reply not encodable)",
+            ]
+        );
+        assert!(matches!(
+            Kind::Queue.error(),
+            RdpError::Protocol { ref stage } if stage == "graphics"
+        ));
     }
 
     /// Frame acknowledgements and capabilities are not dropped by the forwarder: what the thread
