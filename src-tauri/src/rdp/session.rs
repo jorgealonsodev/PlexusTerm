@@ -418,21 +418,25 @@ impl RdpManager {
     }
 
     /// Disconnects the live session of `id` (R14a): it is aborted, which drops its socket, and the
-    /// remote session stays signed in. Unlike [`Self::close`], a session still connecting is left
-    /// alone. False when there is no live session.
-    pub fn disconnect(&self, id: &str) -> bool {
+    /// remote session stays signed in. `announce` (which tells the tab) runs after the slot is
+    /// gone and before the session is aborted. Unlike [`Self::close`], a session still connecting
+    /// is left alone. False when there is no live session.
+    pub fn disconnect(&self, id: &str, announce: impl FnOnce()) -> bool {
         let mut slots = self.lock();
         if !matches!(slots.get(id), Some(Slot::Live(_))) {
             return false;
         }
-        match slots.remove(id) {
-            Some(Slot::Live(live)) => {
-                live.task.abort();
-                true
-            }
+        let live = match slots.remove(id) {
+            Some(Slot::Live(live)) => live,
             // Checked just above, under the same lock.
-            _ => false,
-        }
+            _ => return false,
+        };
+        drop(slots);
+        // The tab is told before the task (and so its video socket) is dropped, so it never sees
+        // the socket close first.
+        announce();
+        live.task.abort();
+        true
     }
 
     /// Removes the slot of `id` when it still belongs to `generation` (a failed or cancelled

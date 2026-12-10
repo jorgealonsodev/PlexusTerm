@@ -4236,14 +4236,14 @@ mod embedded {
     async fn the_manager_signs_out_and_disconnects_live_sessions_only() {
         let manager = RdpManager::default();
         assert!(!manager.sign_out("tab-1"), "nothing to sign out");
-        assert!(!manager.disconnect("tab-1"), "nothing to disconnect");
+        assert!(!manager.disconnect("tab-1", || {}), "nothing to disconnect");
 
         let connecting = manager.begin("tab-1").unwrap();
         assert!(
             !manager.sign_out("tab-1"),
             "a connecting session is not signed out"
         );
-        assert!(!manager.disconnect("tab-1"), "nor disconnected");
+        assert!(!manager.disconnect("tab-1", || {}), "nor disconnected");
 
         let task = tokio::spawn(std::future::pending::<()>());
         let (ask, mut asked) = tokio::sync::oneshot::channel();
@@ -4253,7 +4253,7 @@ mod embedded {
         assert!(!manager.sign_out("tab-1"), "only once");
         assert_eq!(manager.live(), vec!["tab-1".to_string()], "the slot stays");
 
-        assert!(manager.disconnect("tab-1"));
+        assert!(manager.disconnect("tab-1", || {}));
         assert_eq!(manager.live(), Vec::<String>::new());
         assert!(
             tokio::time::timeout(LIMIT, task)
@@ -4264,9 +4264,46 @@ mod embedded {
             "the session task is aborted, which drops its socket"
         );
         assert!(
-            !manager.disconnect("tab-1"),
+            !manager.disconnect("tab-1", || {}),
             "disconnecting twice is a no-op"
         );
+    }
+
+    /// R3-001/R4-001: Disconnect tells the tab (`disconnected`) before the session's task, and so
+    /// its socket, is dropped: the tab never sees its socket close first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnect_tells_the_tab_before_the_socket_is_dropped() {
+        let manager = RdpManager::default();
+        let attempt = manager.begin("tab-1").unwrap();
+        let (held, mut dropped) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _held = held;
+            std::future::pending::<()>().await
+        });
+        let (ask, _asked) = tokio::sync::oneshot::channel();
+        assert!(manager.publish("tab-1", attempt.generation, task.abort_handle(), ask));
+        let mut running_when_told = None;
+        assert!(manager.disconnect("tab-1", || {
+            // Time for an aborted task to be dropped on a worker: it must not be aborted yet.
+            std::thread::sleep(Duration::from_millis(100));
+            running_when_told = Some(matches!(
+                dropped.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }));
+        assert_eq!(
+            running_when_told,
+            Some(true),
+            "the socket was dropped first"
+        );
+        assert!(
+            tokio::time::timeout(LIMIT, task)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_cancelled()
+        );
+        assert!(manager.live().is_empty());
     }
 
     /// The tab is told how its session ended, in the shape the webview reads.
@@ -6117,6 +6154,7 @@ mod video_socket {
             queue.clone(),
             tab.to_string(),
             move || releasing.take(&id, generation),
+            |_| {},
         ));
         let (sign_out, _) = tokio::sync::oneshot::channel();
         assert!(manager.publish(tab, generation, task.abort_handle(), sign_out));
@@ -6193,6 +6231,7 @@ mod video_socket {
             queue.clone(),
             "tab".to_string(),
             move || releasing.take("tab", generation),
+            |_| {},
         ));
         let (sign_out, _) = tokio::sync::oneshot::channel();
         assert!(manager.publish("tab", generation, task.abort_handle(), sign_out));
@@ -6225,6 +6264,7 @@ mod video_socket {
             queue,
             "tab".to_string(),
             || false,
+            |_| {},
         ));
         let tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
             .await
@@ -6232,6 +6272,166 @@ mod video_socket {
         drop(tab);
         let event = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
         assert!(event.is_none(), "{event:?}");
+    }
+
+    /// R3-001/R4-001: a session that ends by itself is announced (its slot released, the tab
+    /// told how it ended) while its socket is still open, for every end: the tab never sees the
+    /// socket close before the reason.
+    #[tokio::test]
+    async fn the_end_is_announced_before_the_socket_closes() {
+        use crate::rdp::session::{Ended, RdpError, RdpManager};
+        let ends: Vec<Result<Ended, RdpError>> = vec![
+            Ok(Ended::ByServer),
+            Ok(Ended::SignedOut),
+            Ok(Ended::SignOutRefused),
+            Err(RdpError::Cancelled),
+        ];
+        for end in ends {
+            let manager = std::sync::Arc::new(RdpManager::default());
+            let attempt = manager.begin("tab").unwrap();
+            let (server, ticket) = bind(origins()).await.unwrap();
+            let queue = FrameQueue::new(FRAME_BUDGET);
+            let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+            let releasing = manager.clone();
+            let watched_queue = queue.clone();
+            let watched_manager = manager.clone();
+            let announced = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let record = announced.clone();
+            let generation = attempt.generation;
+            let task = tokio::spawn(crate::rdp::supervise(
+                move |_sink, _controls| async move {
+                    let _ = finished.await;
+                    end
+                },
+                server,
+                queue.clone(),
+                "tab".to_string(),
+                move || releasing.take("tab", generation),
+                move |event| {
+                    *record.lock().unwrap() = Some((
+                        format!("{event:?}"),
+                        watched_queue.try_next(),
+                        watched_manager.live().is_empty(),
+                    ));
+                },
+            ));
+            let (sign_out, _) = tokio::sync::oneshot::channel();
+            assert!(manager.publish("tab", generation, task.abort_handle(), sign_out));
+            let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
+                .await
+                .unwrap();
+            finish.send(()).unwrap();
+            let event = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+            let (told, queue_then, released) = announced
+                .lock()
+                .unwrap()
+                .take()
+                .expect("the end was announced");
+            assert_eq!(told, format!("{:?}", event.unwrap()));
+            assert_eq!(
+                queue_then, None,
+                "the socket was closed before the tab was told"
+            );
+            assert!(released, "the slot was still taken when the tab was told");
+            match tokio::time::timeout(LIMIT, tab.next()).await.unwrap() {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {}
+                Some(Ok(other)) => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// R4-003: a failed accept of one connection (aborted before it was taken, or the system out
+    /// of descriptors or buffers for a moment) does not end the session's socket: it is passed
+    /// over, and the tab still gets in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_accept_does_not_end_the_socket() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let failures = vec![
+            std::io::Error::from(std::io::ErrorKind::ConnectionAborted),
+            std::io::Error::from_raw_os_error(libc::ECONNABORTED),
+            std::io::Error::from_raw_os_error(libc::EMFILE),
+            std::io::Error::from_raw_os_error(libc::ENFILE),
+            std::io::Error::from_raw_os_error(libc::ENOBUFS),
+            std::io::Error::from_raw_os_error(libc::ENOMEM),
+        ];
+        let accepting = tokio::spawn(server.accept_after_failures(failures));
+        let tab = tokio::time::timeout(
+            LIMIT,
+            client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN)),
+        )
+        .await
+        .expect("the tab was never accepted");
+        assert!(tab.is_ok(), "{tab:?}");
+        let accepted = tokio::time::timeout(LIMIT, accepting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(accepted.is_ok(), "{:?}", accepted.err());
+    }
+
+    /// PRESERVE (R4-003): a listener that cannot be used at all still ends the socket, with its
+    /// error.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unusable_listener_ends_the_socket() {
+        for code in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL] {
+            let (server, _ticket) = bind(origins()).await.unwrap();
+            let accepted = tokio::time::timeout(
+                LIMIT,
+                server.accept_after_failures(vec![std::io::Error::from_raw_os_error(code)]),
+            )
+            .await
+            .expect("an unusable listener was waited on");
+            assert_eq!(
+                accepted.err().and_then(|err| err.raw_os_error()),
+                Some(code)
+            );
+        }
+    }
+
+    /// R1-001/R3-002: a steady stream of idle connections, many more than may wait at once,
+    /// opened while the tab's handshake is in flight, does not drop the tab's: the connections
+    /// that sent nothing are dropped first.
+    #[tokio::test]
+    async fn idle_connections_do_not_evict_the_tabs_handshake() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let accepting = tokio::spawn(server.accept());
+        let mut tab = tokio::net::TcpStream::connect(("127.0.0.1", ticket.port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET /{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\n\
+             Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\nOrigin: {ORIGIN}\r\n\r\n",
+            ticket.token, ticket.port
+        );
+        let (head, tail) = request.split_at(request.len() - 20);
+        tab.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut idle = Vec::new();
+        for _ in 0..96 {
+            idle.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", ticket.port))
+                    .await
+                    .unwrap(),
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = tab.write_all(tail.as_bytes()).await;
+        let mut status = [0u8; 12];
+        let read = tokio::time::timeout(LIMIT, tab.read_exact(&mut status))
+            .await
+            .expect("the tab's handshake hung");
+        assert!(read.is_ok(), "the tab's handshake was dropped: {read:?}");
+        assert_eq!(&status, b"HTTP/1.1 101");
+        let accepted = tokio::time::timeout(LIMIT, accepting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(accepted.is_ok());
     }
 
     /// The app's own pages, and only them, may open the socket.

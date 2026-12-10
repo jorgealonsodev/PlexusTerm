@@ -434,6 +434,118 @@ describe("the video socket's end (L55)", () => {
   });
 });
 
+/** Sends the pane a session event, as the backend does on `rdp-session`. */
+function emit(payload: Record<string, unknown>) {
+  act(() => listeners.handlers.forEach((handler) => handler({ payload })));
+}
+
+const connects = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "rdp_connect").length;
+const VIDEO_CLOSED_TEXT = /carries the remote desktop's picture closed/;
+
+describe("the session's end after its socket closed (R3-001, R4-001)", () => {
+  const ENDS = [
+    ["signedOut", /^Signed out\.$/],
+    ["signOutRefused", /The server did not end the session/],
+    ["disconnected", /^Disconnected\. The remote session is still signed in\.$/],
+    ["closed", /^The remote session ended\.$/],
+  ] as const;
+
+  it.each(ENDS)("shows %s when its event arrives after the socket closed", async (kind, text) => {
+    const { socket } = await connected();
+    socket.closed = true;
+    act(() => socket.onClose?.());
+    await settle();
+    expect(screen.getByText(VIDEO_CLOSED_TEXT)).toBeTruthy();
+    emit({ id: "rdp:pane-1", kind });
+    await settle();
+    expect(screen.getByText(text)).toBeTruthy();
+    expect(screen.queryByText(VIDEO_CLOSED_TEXT)).toBeNull();
+  });
+
+  it("shows a failure that arrives after the socket closed, instead of hiding it", async () => {
+    const { socket } = await connected();
+    socket.closed = true;
+    act(() => socket.onClose?.());
+    await settle();
+    emit({ id: "rdp:pane-1", kind: "failed", error: { kind: "protocol", stage: "graphics" } });
+    await settle();
+    expect(document.querySelector(".rdp-pane")?.getAttribute("data-rdp-state")).toBe("error");
+    expect(screen.getByText(/sent a picture PlexusTerm cannot draw/)).toBeTruthy();
+    expect(screen.queryByText(VIDEO_CLOSED_TEXT)).toBeNull();
+  });
+
+  it("keeps a specific end when a videoClosed event comes after it", async () => {
+    await connected();
+    emit({ id: "rdp:pane-1", kind: "signedOut" });
+    await settle();
+    emit({ id: "rdp:pane-1", kind: "videoClosed" });
+    await settle();
+    expect(screen.getByText(/^Signed out\.$/)).toBeTruthy();
+    expect(screen.queryByText(VIDEO_CLOSED_TEXT)).toBeNull();
+  });
+});
+
+describe("Reconnect waits for the ended session to close (R4-002)", () => {
+  /** `rdp_close` answers only when the test says so. */
+  function slowClose(ticket: unknown) {
+    const pending: { settle?: (ok: boolean) => void; fail?: (err: unknown) => void } = {};
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "rdp_connect") return { id: "rdp:pane-1", ...(ticket ? { video: ticket } : {}) };
+      if (cmd === "rdp_close")
+        return new Promise((resolve, reject) => {
+          pending.settle = resolve;
+          pending.fail = reject;
+        });
+      return null;
+    });
+    return pending;
+  }
+
+  const reconnect = () => screen.getByRole("button", { name: "Reconnect" }) as HTMLButtonElement;
+
+  it.each([
+    ["missing", null],
+    ["refused", { port: 1, token: "rejected" }],
+  ])("disables Reconnect until rdp_close settles when the ticket is %s", async (_case, ticket) => {
+    const close = slowClose(ticket);
+    render(<RdpView target={target} active tabKey="pane-1" />);
+    await settle();
+    expect(document.querySelector(".rdp-pane")?.getAttribute("data-rdp-state")).toBe("error");
+    expect(reconnect().disabled).toBe(true);
+    fireEvent.click(reconnect());
+    await settle();
+    expect(connects()).toBe(1);
+    await act(async () => close.settle?.(true));
+    await settle();
+    expect(reconnect().disabled).toBe(false);
+    fireEvent.click(reconnect());
+    await settle();
+    expect(connects()).toBe(2);
+  });
+
+  it("enables Reconnect when rdp_close fails, too", async () => {
+    const close = slowClose(null);
+    render(<RdpView target={target} active tabKey="pane-1" />);
+    await settle();
+    expect(reconnect().disabled).toBe(true);
+    await act(async () => close.fail?.(new Error("gone")));
+    await settle();
+    expect(reconnect().disabled).toBe(false);
+  });
+
+  it("disables Reconnect until rdp_close settles after the socket closed", async () => {
+    const close = slowClose(TICKET);
+    const { socket } = await connected();
+    socket.closed = true;
+    act(() => socket.onClose?.());
+    await settle();
+    expect(reconnect().disabled).toBe(true);
+    await act(async () => close.settle?.(false));
+    await settle();
+    expect(reconnect().disabled).toBe(false);
+  });
+});
+
 describe("T9 verifier probes (L55)", () => {
   it("blur releases a held Shift on the remote", async () => {
     const { socket, keyboard } = await connected();

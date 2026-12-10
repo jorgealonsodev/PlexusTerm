@@ -111,6 +111,29 @@ describe("the video socket", () => {
   });
 });
 
+describe("the video socket without a global WebSocket (R3-003)", () => {
+  it("holds, sends and drops by the injected socket's own ready state", () => {
+    vi.stubGlobal("WebSocket", undefined);
+    try {
+      FakeSocket.opened.length = 0;
+      const link = openVideo({ port: 1, token: TOKEN }, { onFrame: () => {} }, create)!;
+      const [socket] = FakeSocket.opened;
+      const held = new ArrayBuffer(1);
+      link.send(held);
+      expect(socket.sent).toEqual([]);
+      socket.open();
+      const direct = new ArrayBuffer(2);
+      link.send(direct);
+      expect(socket.sent).toEqual([held, direct]);
+      socket.readyState = 2;
+      link.send(new ArrayBuffer(3));
+      expect(socket.sent).toEqual([held, direct]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("the video socket's send buffer (L55)", () => {
   it("drops the oldest held messages past 256, keeping the newest in order", () => {
     FakeSocket.opened.length = 0;

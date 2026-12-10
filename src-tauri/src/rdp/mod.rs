@@ -33,7 +33,9 @@
 //! `signOutRefused` and `disconnected` (see above). `{ id, kind: "videoClosed" }` says the
 //! tab's video socket closed while the session was alive (a webview reload, or the tab closed
 //! it): the session was ended as Disconnect does, so the remote session stays signed in and the
-//! tab may connect again with the same id (see [`supervise`]). Listen with
+//! tab may connect again with the same id (see [`supervise`]). Every other end is emitted before
+//! the backend closes the tab's video socket, so the reason is sent before the close; the tab
+//! still lets a specific end replace a `videoClosed` it showed. Listen with
 //! `getCurrentWebviewWindow().listen`.
 //!
 //! # Event `rdp-native-exited`
@@ -335,7 +337,7 @@ pub async fn rdp_connect(
     let task = tokio::spawn(async move {
         let releasing = task_app.clone();
         let release_id = task_id.clone();
-        let event = supervise(
+        supervise(
             move |sink, controls| session::run(connected, sign_out_rx, sink, controls),
             video,
             queue,
@@ -345,15 +347,16 @@ pub async fn rdp_connect(
                     .state::<RdpManager>()
                     .take(&release_id, task_generation)
             },
+            move |event| {
+                if matches!(event, SessionEvent::VideoClosed { .. }) {
+                    crate::diaglog::info(&format!(
+                        "rdp: video socket closed, session ended ({task_log_id})"
+                    ));
+                }
+                let _ = task_app.emit_to(label.as_str(), session::SESSION_EVENT, event);
+            },
         )
         .await;
-        let Some(event) = event else { return };
-        if matches!(event, SessionEvent::VideoClosed { .. }) {
-            crate::diaglog::info(&format!(
-                "rdp: video socket closed, session ended ({task_log_id})"
-            ));
-        }
-        let _ = task_app.emit_to(label.as_str(), session::SESSION_EVENT, &event);
     });
     if !manager.publish(&id, generation, task.abort_handle(), sign_out_tx) {
         task.abort();
@@ -375,7 +378,9 @@ pub async fn rdp_connect(
 /// `None` when the session was closed by the user (`release` is false: its slot was already
 /// gone, and `rdp_close` told the tab).
 ///
-/// `release` removes the session's own slot from the [`RdpManager`]. Whatever ends first ends
+/// `release` removes the session's own slot from the [`RdpManager`]; `announce` tells the tab
+/// how the session ended, after the slot is released and before the socket is closed (R3-001):
+/// the tab never sees its socket close before the reason. Whatever ends first ends
 /// both: the session closes the socket, and a socket that ends while the session is alive (the
 /// tab closed it, a webview reload dropped it, or it never came) drops the session, as
 /// Disconnect does, so the remote session stays signed in ([`SessionEvent::VideoClosed`]).
@@ -386,6 +391,7 @@ pub(crate) async fn supervise<F, Fut>(
     queue: std::sync::Arc<transport::FrameQueue>,
     id: String,
     release: impl FnOnce() -> bool,
+    announce: impl FnOnce(&SessionEvent),
 ) -> Option<SessionEvent>
 where
     F: FnOnce(
@@ -412,17 +418,23 @@ where
         result = running => Some(result),
         _ = &mut socket.0 => None,
     };
-    queue.close();
+    // The slot is released and the tab told how the session ended before its socket closes, so
+    // the tab never sees the socket close first (and the `rdp_close` it sends then finds no slot
+    // to end before the reason is reported).
     if !release() {
+        queue.close();
         return None;
     }
-    Some(match result {
+    let event = match result {
         Some(Ok(Ended::ByServer)) => SessionEvent::Closed { id },
         Some(Ok(Ended::SignedOut)) => SessionEvent::SignedOut { id },
         Some(Ok(Ended::SignOutRefused)) => SessionEvent::SignOutRefused { id },
         Some(Err(error)) => SessionEvent::Failed { id, error },
         None => SessionEvent::VideoClosed { id },
-    })
+    };
+    announce(&event);
+    queue.close();
+    Some(event)
 }
 
 /// Aborts a task when dropped: the session's socket ends with the session.
@@ -453,13 +465,14 @@ pub fn rdp_disconnect(
     id: String,
     manager: State<'_, RdpManager>,
 ) -> bool {
-    if !manager.disconnect(&id) {
-        return false;
+    let disconnected = manager.disconnect(&id, || {
+        let event = SessionEvent::Disconnected { id: id.clone() };
+        let _ = app.emit_to(window.label(), session::SESSION_EVENT, &event);
+    });
+    if disconnected {
+        crate::diaglog::info(&format!("rdp: session {} disconnected", log_id(&id)));
     }
-    crate::diaglog::info(&format!("rdp: session {} disconnected", log_id(&id)));
-    let event = SessionEvent::Disconnected { id };
-    let _ = app.emit_to(window.label(), session::SESSION_EVENT, &event);
-    true
+    disconnected
 }
 
 /// The tab menu's Sign out (R14a): asks the live session to end; its end is reported with

@@ -20,11 +20,16 @@
 //! - [`VideoServer::accept`] takes the first client whose request path is `/<token>` (compared in
 //!   constant time) and whose `Origin` is one of the app's own pages ([`app_origins`]); any other
 //!   is refused with `403` before the upgrade. Handshakes run side by side, so a local process
-//!   that connects and sends nothing cannot delay the tab. Once one client is in, the listener
-//!   and the other pending handshakes are dropped: a second client cannot connect at all.
+//!   that connects and sends nothing cannot delay the tab; when too many wait, the ones that
+//!   sent the fewest bytes are dropped first, so idle ones go before the tab's request in flight. A
+//!   failed accept of one connection is logged and passed over (pausing when the system is short
+//!   of descriptors or memory); only a listener that cannot be used ends the socket. Once one
+//!   client is in, the listener and the other pending handshakes are dropped: a second client
+//!   cannot connect at all.
 //! - [`serve`] writes frames and reads input until the session ends ([`FrameQueue::close`]) or
 //!   the tab goes away; then the socket is closed. Messages from the tab are limited to 64 KiB.
-//!   A socket that ends while the session is alive ends the session (`super::supervise`).
+//!   A socket that ends while the session is alive ends the session (`super::supervise`). A
+//!   session that ends for its own reason tells the tab (`rdp-session`) before its socket closes.
 //!
 //! # Back-pressure
 //!
@@ -35,11 +40,15 @@
 //! growing queue, and the session never ends because of it.
 
 use std::collections::VecDeque;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::WebSocketStream;
@@ -71,6 +80,10 @@ pub const FRAME_BUDGET: usize = 64 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The handshakes that may wait at once (see [`VideoServer::accept`]).
 const MAX_PENDING_HANDSHAKES: usize = 32;
+/// The first pause after the system refused a connection for want of resources (see
+/// [`VideoServer::accept`]); it doubles up to [`ACCEPT_BACKOFF_MAX`].
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// The largest message the tab may send: input batches and resize requests are far smaller.
 const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
 /// The token's bytes (256 bits).
@@ -202,6 +215,149 @@ impl std::fmt::Debug for Ticket {
     }
 }
 
+/// A connection to the session's socket, counting the bytes the client has sent: a handshake
+/// that has sent nothing is the first dropped when too many wait (see [`VideoServer::accept`]).
+pub struct Counted {
+    inner: TcpStream,
+    read: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for Counted {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = polled {
+            let read = buf.filled().len().saturating_sub(before);
+            this.read.fetch_add(read, Ordering::Relaxed);
+        }
+        polled
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
+/// The tab's socket once its handshake passed.
+pub type VideoSocket = WebSocketStream<Counted>;
+
+/// Where connections come from: the session's listener, or a test's listener that fails first.
+trait Listen {
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
+}
+
+impl Listen for TcpListener {
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send {
+        TcpListener::accept(self)
+    }
+}
+
+/// A listener whose first accepts fail with `failures`, in order (tests).
+#[cfg(test)]
+struct Failing {
+    listener: TcpListener,
+    failures: Mutex<VecDeque<std::io::Error>>,
+}
+
+#[cfg(test)]
+impl Listen for Failing {
+    async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        let failure = self
+            .failures
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .pop_front();
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        self.listener.accept().await
+    }
+}
+
+/// What an accept failure means for the session's socket.
+#[derive(Debug, PartialEq, Eq)]
+enum AcceptFailure {
+    /// One connection failed (aborted before it was taken, reset…): take the next one.
+    Connection,
+    /// The system is short of something (descriptors, buffers, memory): pause, then go on.
+    Resources,
+    /// The listener itself cannot be used: the tab can never connect.
+    Listener,
+}
+
+fn accept_failure(err: &std::io::Error) -> AcceptFailure {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::Interrupted
+        | ErrorKind::WouldBlock
+        | ErrorKind::TimedOut
+        | ErrorKind::BrokenPipe
+        | ErrorKind::NotConnected => AcceptFailure::Connection,
+        ErrorKind::InvalidInput => AcceptFailure::Listener,
+        _ if unusable_listener(err) => AcceptFailure::Listener,
+        _ => AcceptFailure::Resources,
+    }
+}
+
+/// A bad, closed or non-socket descriptor: no accept will ever work.
+#[cfg(unix)]
+fn unusable_listener(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EBADF | libc::ENOTSOCK | libc::EINVAL | libc::EFAULT)
+    )
+}
+
+/// `WSAEBADF`, `WSAEFAULT`, `WSAEINVAL`, `WSAENOTSOCK`.
+#[cfg(not(unix))]
+fn unusable_listener(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(10009 | 10014 | 10022 | 10038))
+}
+
+/// A handshake that is waiting: how to drop it, and how much its client has sent.
+struct Waiting {
+    handle: tokio::task::AbortHandle,
+    read: Arc<AtomicUsize>,
+}
+
 /// A session's socket, waiting for its tab.
 pub struct VideoServer {
     listener: TcpListener,
@@ -263,60 +419,130 @@ impl VideoServer {
 
     /// Waits for the tab: the first client with the token and an app origin. Others are refused
     /// and waited past. Handshakes run side by side, each within [`HANDSHAKE_TIMEOUT`], so a
-    /// local process that connects and sends nothing never holds the tab back (at most
-    /// [`MAX_PENDING_HANDSHAKES`] wait at once; past it the oldest is dropped). On return the
-    /// listener and every other pending handshake are dropped, so no second client can connect.
-    pub async fn accept(self) -> std::io::Result<WebSocketStream<TcpStream>> {
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_CONTROL_MESSAGE))
-            .max_frame_size(Some(MAX_CONTROL_MESSAGE));
-        let path: Arc<str> = self.path.into();
-        let origins: Arc<[String]> = self.origins.into();
-        // Aborted on drop: returning ends every handshake still pending.
-        let mut pending = tokio::task::JoinSet::new();
-        let mut order: VecDeque<tokio::task::AbortHandle> = VecDeque::new();
-        loop {
-            tokio::select! {
-                accepted = self.listener.accept() => {
-                    let (tcp, peer) = accepted?;
-                    if !peer.ip().is_loopback() {
+    /// local process that connects and sends nothing never holds the tab back. At most
+    /// [`MAX_PENDING_HANDSHAKES`] wait at once; past it the one whose client has sent the fewest
+    /// bytes is dropped (the oldest of those), so connections that send nothing go before the
+    /// tab's, which sends its whole request at once. A failed accept of one connection is logged
+    /// and passed over (after a pause, doubling from [`ACCEPT_BACKOFF`], when the system is short
+    /// of descriptors or memory); only a listener that cannot be used at all is an error. On
+    /// return the listener and every other pending handshake are dropped, so no second client
+    /// can connect.
+    pub async fn accept(self) -> std::io::Result<VideoSocket> {
+        accept_on(self.listener, self.path.into(), self.origins.into()).await
+    }
+
+    /// [`Self::accept`] on a listener whose first accepts fail with `failures` (tests).
+    #[cfg(test)]
+    pub async fn accept_after_failures(
+        self,
+        failures: Vec<std::io::Error>,
+    ) -> std::io::Result<VideoSocket> {
+        let listener = Failing {
+            listener: self.listener,
+            failures: Mutex::new(failures.into()),
+        };
+        accept_on(listener, self.path.into(), self.origins.into()).await
+    }
+}
+
+async fn accept_on(
+    listener: impl Listen,
+    path: Arc<str>,
+    origins: Arc<[String]>,
+) -> std::io::Result<VideoSocket> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_CONTROL_MESSAGE))
+        .max_frame_size(Some(MAX_CONTROL_MESSAGE));
+    // Aborted on drop: returning ends every handshake still pending.
+    let mut pending = tokio::task::JoinSet::new();
+    let mut waiting: Vec<Waiting> = Vec::new();
+    let mut backoff = ACCEPT_BACKOFF;
+    // While set, no connection is taken: the system was short of resources (see above).
+    let mut paused: Option<tokio::time::Instant> = None;
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if paused.is_none() => {
+                let (tcp, peer) = match accepted {
+                    Ok(accepted) => {
+                        backoff = ACCEPT_BACKOFF;
+                        accepted
+                    }
+                    Err(err) => {
+                        // The error is the system's own; it carries no token.
+                        let failure = accept_failure(&err);
+                        crate::diaglog::warn(&format!(
+                            "rdp: video socket: a connection could not be accepted ({failure:?}): {err}"
+                        ));
+                        match failure {
+                            AcceptFailure::Connection => {}
+                            AcceptFailure::Resources => {
+                                paused = Some(tokio::time::Instant::now() + backoff);
+                                backoff = backoff.saturating_mul(2).min(ACCEPT_BACKOFF_MAX);
+                            }
+                            AcceptFailure::Listener => return Err(err),
+                        }
                         continue;
                     }
-                    let _ = tcp.set_nodelay(true);
-                    order.retain(|handle| !handle.is_finished());
-                    if order.len() >= MAX_PENDING_HANDSHAKES
-                        && let Some(oldest) = order.pop_front()
-                    {
-                        oldest.abort();
-                    }
-                    let path = path.clone();
-                    let origins = origins.clone();
-                    order.push_back(pending.spawn(async move {
-                        let handshake = handshake(tcp, &path, &origins, config);
-                        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
-                            Ok(Ok(socket)) => Some(socket),
-                            _ => None,
-                        }
-                    }));
+                };
+                if !peer.ip().is_loopback() {
+                    continue;
                 }
-                Some(done) = pending.join_next() => {
-                    if let Ok(Some(socket)) = done {
-                        return Ok(socket);
+                let _ = tcp.set_nodelay(true);
+                waiting.retain(|handshake| !handshake.handle.is_finished());
+                if waiting.len() >= MAX_PENDING_HANDSHAKES
+                    && let Some(least) = least_progress(&waiting)
+                {
+                    waiting.remove(least).handle.abort();
+                }
+                let read = Arc::new(AtomicUsize::new(0));
+                let tcp = Counted { inner: tcp, read: read.clone() };
+                let path = path.clone();
+                let origins = origins.clone();
+                let handle = pending.spawn(async move {
+                    let handshake = handshake(tcp, &path, &origins, config);
+                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+                        Ok(Ok(socket)) => Some(socket),
+                        _ => None,
                     }
+                });
+                waiting.push(Waiting { handle, read });
+            }
+            () = resume(paused), if paused.is_some() => paused = None,
+            Some(done) = pending.join_next() => {
+                if let Ok(Some(socket)) = done {
+                    return Ok(socket);
                 }
             }
         }
     }
 }
 
+/// Waits until `at` (at once when `None`).
+async fn resume(at: Option<tokio::time::Instant>) {
+    if let Some(at) = at {
+        tokio::time::sleep_until(at).await;
+    }
+}
+
+/// The waiting handshake to drop when too many wait: the one whose client has sent the fewest
+/// bytes, the oldest of those. A connection that sent nothing goes before one that is sending its
+/// request; a request that is complete is checked at once, so it hardly ever waits here.
+fn least_progress(waiting: &[Waiting]) -> Option<usize> {
+    waiting
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, handshake)| handshake.read.load(Ordering::Relaxed))
+        .map(|(index, _)| index)
+}
+
 /// One client's WebSocket handshake: accepted only with the session's token as its path and an
 /// app origin; any other is refused with `403` before the upgrade.
 async fn handshake(
-    tcp: TcpStream,
+    tcp: Counted,
     path: &str,
     origins: &[String],
     config: WebSocketConfig,
-) -> Result<WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error> {
+) -> Result<VideoSocket, tokio_tungstenite::tungstenite::Error> {
     let path = path.as_bytes();
     #[allow(
         clippy::result_large_err,
@@ -341,11 +567,7 @@ async fn handshake(
 /// Runs the tab's socket: frames out, input and resize requests in (malformed ones dropped), and
 /// a resync request when the queue dropped frames. Ends when the session ends (the socket is
 /// closed) or the tab goes away.
-pub async fn serve(
-    socket: WebSocketStream<TcpStream>,
-    queue: Arc<FrameQueue>,
-    controls: mpsc::Sender<Control>,
-) {
+pub async fn serve(socket: VideoSocket, queue: Arc<FrameQueue>, controls: mpsc::Sender<Control>) {
     let (mut sink, mut stream) = socket.split();
     let resync = controls.clone();
     let writer = async {

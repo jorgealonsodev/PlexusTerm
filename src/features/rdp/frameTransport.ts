@@ -34,6 +34,13 @@ export interface VideoLink {
   close(): void;
 }
 
+/**
+ * `WebSocket.readyState` values, kept here so a socket made by `create` needs no global
+ * `WebSocket` (R3-003).
+ */
+const CONNECTING = 0;
+const OPEN = 1;
+
 /** Messages held while the socket opens; more are dropped (the oldest input is the least useful). */
 const MAX_WAITING = 256;
 
@@ -87,12 +94,12 @@ export function openVideo(
   return {
     send(message) {
       if (closed) return;
-      if (socket.readyState === WebSocket.OPEN) {
+      if (socket.readyState === OPEN) {
         socket.send(message);
         return;
       }
       // Closing or closed: nothing will ever carry it (the pane hears it through `onClose`).
-      if (socket.readyState !== WebSocket.CONNECTING) return;
+      if (socket.readyState !== CONNECTING) return;
       if (waiting.length >= MAX_WAITING) waiting.shift();
       waiting.push(message);
     },

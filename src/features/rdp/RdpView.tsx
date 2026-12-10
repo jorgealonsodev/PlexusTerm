@@ -144,7 +144,9 @@ interface RdpViewProps {
  * scale) changes.
  *
  * The session lives as long as its video socket (L55): a socket that closes, or a ticket that is
- * missing or refused, ends it, and the pane shows the end with Reconnect instead of "Connected".
+ * missing or refused, ends it, and the pane shows the end with Reconnect instead of "Connected";
+ * Reconnect waits until the backend has closed the old session. A specific end the backend reports
+ * afterwards (signed out, failed…) replaces "the connection closed".
  */
 export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onOpenNative, onStateChange }: RdpViewProps) {
   const t = useT();
@@ -201,6 +203,12 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const lastPoint = useRef<{ x: number; y: number } | null>(null);
   /** The size last asked for (R8), so the same size is not asked for again. */
   const lastFit = useRef<FitSize | null>(null);
+  /**
+   * The `rdp_close` calls still running for a session the pane ended itself (R4-002): Reconnect
+   * waits for them, so a new attempt never finds the old one still open (`alreadyOpen`).
+   */
+  const closingNow = useRef(0);
+  const [closing, setClosing] = useState(false);
   const fits = target.resolution === "fit";
 
   const showDrawing = (value: boolean) => {
@@ -247,8 +255,20 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     if (!mounted.current || mine !== generation.current || !video.current) return;
     pressed.current.clear();
     closeVideo();
-    void closeRdp(id);
+    endSession();
     setPhase({ kind: "videoClosed" });
+  };
+
+  /** Ends the session from the pane; Reconnect is disabled until the backend has (R4-002). */
+  const endSession = () => {
+    closingNow.current += 1;
+    setClosing(true);
+    void closeRdp(id)
+      .catch(() => false)
+      .finally(() => {
+        closingNow.current -= 1;
+        if (mounted.current && closingNow.current === 0) setClosing(false);
+      });
   };
 
   /** Closes the session's video socket and its input queue (a new attempt, the end, the tab). */
@@ -573,7 +593,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
         : null;
       if (!link) {
         // Without its socket the session can show nothing and take no input: end it (L55).
-        void closeRdp(id);
+        endSession();
         setPhase({ kind: "error", error: { kind: RDP_ERROR.VIDEO } });
         return;
       }
@@ -619,6 +639,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
 
   /** The first attempt of the tab: the saved password when there is one, else the prompt. */
   const begin = async () => {
+    // The session the pane ended is still being closed: a new one would find it open (R4-002).
+    if (closingNow.current > 0) return;
     // A new sequence asks up to three times again (R6c): Reconnect after "Login failed." is not
     // the fourth rejection of the old one.
     attempts.current = 0;
@@ -652,6 +674,9 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     listenHere(RDP_SESSION_EVENT, ({ payload }) => {
       const end = rdpSessionEndOf(payload);
       if (!end || end.id !== id || !mounted.current) return;
+      // The socket closing says less than the session's own end (signed out, failed…), which may
+      // come after it and replaces it; `videoClosed` never replaces an end already shown (R3-001).
+      if (end.kind === RDP_SESSION_END.VIDEO_CLOSED && !video.current) return;
       closeVideo();
       if (end.kind === RDP_SESSION_END.FAILED && end.error) setPhase({ kind: "error", error: end.error });
       else if (end.kind === RDP_SESSION_END.SIGNED_OUT) setPhase({ kind: "signedOut" });
@@ -826,7 +851,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
             <CircleAlert size={14} aria-hidden="true" /> {rdpErrorText(phase.error)}
           </p>
           <div className="rdp-pane__actions">
-            <button type="button" className="btn" onClick={() => void begin()}>
+            <button type="button" className="btn" disabled={closing} onClick={() => void begin()}>
               {t("rdp.view.reconnect")}
             </button>
             {phase.error.kind === RDP_ERROR.CERTIFICATE_CHANGED && onOpenSettings && (
@@ -848,7 +873,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
             <CircleAlert size={14} aria-hidden="true" /> {t("rdp.error.loginFailed")}
           </p>
           <div className="rdp-pane__actions">
-            <button type="button" className="btn" onClick={() => void begin()}>
+            <button type="button" className="btn" disabled={closing} onClick={() => void begin()}>
               {t("rdp.view.reconnect")}
             </button>
             {onOpenNative && (
@@ -880,7 +905,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
                       : t("rdp.error.cancelled")}
           </p>
           <div className="rdp-pane__actions">
-            <button type="button" className="btn" onClick={() => void begin()}>
+            <button type="button" className="btn" disabled={closing} onClick={() => void begin()}>
               {t("rdp.view.reconnect")}
             </button>
           </div>
