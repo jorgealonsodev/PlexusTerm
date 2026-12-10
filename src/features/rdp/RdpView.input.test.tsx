@@ -343,16 +343,16 @@ describe("the remote desktop's input (slice 9)", () => {
     expect(socket.closed).toBe(true);
   });
 
-  it("marks the embedded remote desktop as a preview", async () => {
+  it("carries no Preview label: the embedded client shipped in slice 14 (S16)", async () => {
     render(<RdpView target={target} active={false} tabKey="pane-1" />);
-    expect(screen.getByText("Preview")).toBeTruthy();
+    expect(screen.queryByText("Preview")).toBeNull();
+    expect(document.querySelector(".rdp-pane__preview")).toBeNull();
   });
 
-  it("keeps the Preview label in a corner while the desktop is drawn (S7)", async () => {
+  it("keeps no Preview label while the desktop is drawn either (S16)", async () => {
     await connected();
-    const label = screen.getByText("Preview");
-    expect(label.classList.contains("rdp-pane__preview--corner")).toBe(true);
-    expect(label.getAttribute("title")).toContain("preview");
+    expect(screen.queryByText("Preview")).toBeNull();
+    expect(document.querySelector(".rdp-pane__preview")).toBeNull();
   });
 });
 

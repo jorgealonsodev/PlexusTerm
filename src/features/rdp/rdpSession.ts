@@ -131,7 +131,7 @@ export const RDP_SESSION_END = {
 /**
  * What an RDP tab's icon shows (R14a): connecting and reconnecting spin (the attempt number in the
  * tooltip), failed is red, and closed is a tab that is not connected (ended, or not shown yet).
- * Reconnecting comes with automatic reconnection (R12).
+ * `reconnecting` is a session that lost the network and is being retried by itself (R12).
  */
 export type RdpTabStatus =
   | { state: "connecting" | "connected" | "failed" | "closed" }

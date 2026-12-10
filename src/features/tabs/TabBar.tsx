@@ -92,6 +92,13 @@ interface TabBarProps {
   onRdpDisconnect?: (key: string) => void;
   /** Sends Ctrl+Alt+Del to a connected RDP tab (R9): the local OS keeps the real chord. */
   onRdpCtrlAltDel?: (key: string) => void;
+  /**
+   * Whether each RDP tab shows its status HUD (R13). The menu offers the toggle for every remote
+   * desktop, connected or not: it says which state it is in.
+   */
+  rdpHud?: ReadonlySet<string>;
+  /** Shows or hides an RDP tab's status HUD (R13). */
+  onRdpToggleHud?: (key: string) => void;
   /** Copies a tab's host address (SSH, Telnet and Mosh tabs). */
   onCopyHost?: (host: string) => void;
   /** Gives a tab a colour (null: none); without it the menu has no colour item. */
@@ -493,6 +500,8 @@ export function TabBar(props: TabBarProps) {
           desktop && { label: t("rdp.tab.disconnect"), onSelect: () => props.onRdpDisconnect!(key), ...notConnected },
         props.onRdpCtrlAltDel &&
           desktop && { label: t("rdp.tab.sendCtrlAltDel"), onSelect: () => props.onRdpCtrlAltDel!(key), ...notConnected },
+        props.onRdpToggleHud &&
+          desktop && { label: t("rdp.tab.toggleHud"), onSelect: () => props.onRdpToggleHud!(key) },
         props.onCopyHost && host && { label: t("app.tabs.copyHost", { host }), onSelect: () => props.onCopyHost!(host) },
         // A tab watching another PlexusTerm's share cannot be shared: it is left by closing it.
         watching && { label: t("share.view.disconnect"), onSelect: () => onClose(key) },

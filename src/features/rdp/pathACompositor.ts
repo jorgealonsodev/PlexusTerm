@@ -95,6 +95,10 @@ export interface CompositorOptions {
   onSize?: (width: number, height: number) => void;
   /** A frame was closed: presented, or replaced before it was shown (P4). */
   onAck?: (ack: FrameAck) => void;
+  /** How long a chunk took from the decoder to its picture (R13's decode time), in ms. */
+  onDecodeTime?: (milliseconds: number) => void;
+  /** The clock the decode time is measured with; `performance.now` by default. */
+  now?: () => number;
 }
 
 /** A texture with the framebuffer that draws into it. */
@@ -114,6 +118,8 @@ interface Surface extends Tile {
   nextTimestamp: number;
   /** The regions of the chunks the decoder was given, in its output order. */
   pending: WireRect[][];
+  /** When each chunk of `pending` was handed to the decoder, for the HUD's decode time (R13). */
+  decodedAt: number[];
 }
 
 /** Where a draw lands: a tile, or the canvas itself (`framebuffer` null). */
@@ -180,6 +186,8 @@ export class PathACompositor {
   private readonly onPresent: () => void;
   private readonly onSize: (width: number, height: number) => void;
   private readonly onAck: (ack: FrameAck) => void;
+  private readonly onDecodeTime: (milliseconds: number) => void;
+  private readonly now: () => number;
   private readonly program: WebGLProgram | null;
   private readonly quad: WebGLBuffer | null;
   private readonly uniforms: Record<string, WebGLUniformLocation | null> = {};
@@ -213,6 +221,8 @@ export class PathACompositor {
     this.onPresent = options.onPresent ?? (() => {});
     this.onSize = options.onSize ?? (() => {});
     this.onAck = options.onAck ?? (() => {});
+    this.onDecodeTime = options.onDecodeTime ?? (() => {});
+    this.now = options.now ?? (() => globalThis.performance?.now?.() ?? Date.now());
     const max = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 0;
     this.maxTextureSize = Math.min(max, PATH_A_LIMITS.MAX_SIDE);
     this.program = this.createProgram();
@@ -400,6 +410,7 @@ export class PathACompositor {
     // Every chunk is decoded, in the order it arrived (P3); only presentation may be skipped. The
     // regions are queued first, so a decoder that answers within `decode()` finds them.
     surface.pending.push(message.regions);
+    surface.decodedAt.push(this.now());
     surface.nextTimestamp += 1;
     decoder.decode({
       type: hasIdr ? "key" : "delta",
@@ -476,6 +487,7 @@ export class PathACompositor {
       awaitingIdr: true,
       nextTimestamp: 0,
       pending: [],
+      decodedAt: [],
     });
     this.surfaceBytes += bytes;
     return true;
@@ -515,6 +527,10 @@ export class PathACompositor {
     try {
       if (this.disposed || this.surfaces.get(surface.id) !== surface) return;
       const regions = surface.pending.shift();
+      // R13: how long this chunk took to come back as a picture (one step of the HUD's decode
+      // time). A chunk without a region was never queued, so it measures nothing.
+      const startedAt = surface.decodedAt.shift();
+      if (regions && startedAt !== undefined) this.onDecodeTime(Math.max(0, this.now() - startedAt));
       if (!regions) return;
       const frameWidth = Math.max(1, frame.displayWidth);
       const frameHeight = Math.max(1, frame.displayHeight);

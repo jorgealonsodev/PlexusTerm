@@ -224,6 +224,7 @@ describe("the Worker message names (slice 11)", () => {
       VISIBILITY: "visibility",
       SIZE: "size",
       PRESENTED: "presented",
+      DECODED: "decoded",
       ACK: "ack",
       ERROR: "error",
     });

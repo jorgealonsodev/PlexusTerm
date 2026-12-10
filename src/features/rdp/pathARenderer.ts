@@ -23,6 +23,8 @@ export const WORKER_MESSAGE = {
   SIZE: "size",
   /** Worker → tab: a desktop frame is on the canvas. */
   PRESENTED: "presented",
+  /** Worker → tab: how long a decoded chunk took (R13's decode time, in milliseconds). */
+  DECODED: "decoded",
   /** Worker → tab: a frame was closed, shown or not (P4). */
   ACK: "ack",
   /** Worker → tab: why the Worker cannot draw (the session or the pane acts on it). */
@@ -57,6 +59,8 @@ export interface RendererEvents {
   onError?(error: CompositorError): void;
   /** A frame was closed: presented, or replaced before it was shown (P4). */
   onAck?(ack: FrameAck): void;
+  /** How long a decoded chunk took (R13's decode time), in milliseconds. */
+  onDecoded?(milliseconds: number): void;
 }
 
 export interface PathARendererOptions {
@@ -94,7 +98,16 @@ function defaultWorker(): PathAWorkerLike | null {
 /** Reads a reply of the Worker; null when it is not one this version sends. */
 function readReply(
   data: unknown,
-): { type: string; width?: number; height?: number; kind?: string; frame?: number; presented?: boolean; ts?: bigint } | null {
+): {
+  type: string;
+  width?: number;
+  height?: number;
+  kind?: string;
+  frame?: number;
+  presented?: boolean;
+  ts?: bigint;
+  milliseconds?: number;
+} | null {
   if (typeof data !== "object" || data === null) return null;
   const message = data as Record<string, unknown>;
   if (typeof message.type !== "string") return null;
@@ -106,6 +119,7 @@ function readReply(
     ...(typeof message.frame === "number" ? { frame: message.frame } : {}),
     ...(typeof message.presented === "boolean" ? { presented: message.presented } : {}),
     ...(typeof message.ts === "bigint" ? { ts: message.ts } : {}),
+    ...(typeof message.milliseconds === "number" ? { milliseconds: message.milliseconds } : {}),
   };
 }
 
@@ -180,6 +194,10 @@ function workerRenderer(
     }
     if (reply.type === WORKER_MESSAGE.PRESENTED) {
       events.onPresent?.();
+      return;
+    }
+    if (reply.type === WORKER_MESSAGE.DECODED && typeof reply.milliseconds === "number") {
+      events.onDecoded?.(reply.milliseconds);
       return;
     }
     if (reply.type === WORKER_MESSAGE.ACK && typeof reply.frame === "number") {

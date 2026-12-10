@@ -275,6 +275,38 @@ describe("the transfer's progress (R10a–R10c)", () => {
     expect(screen.getByText("The transfer was cancelled.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
+
+  it("lets a cancelled or failed transfer be dismissed (L71)", async () => {
+    const failed = {
+      direction: "download",
+      files: 1,
+      filesDone: 0,
+      bytes: 10,
+      bytesDone: 0,
+      cancelled: false,
+      failed: "refused",
+    };
+    await connected({ remoteFiles: false, transfer: failed });
+    expect(screen.getByText(/The transfer could not finish/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    });
+    expect(screen.queryByText(/The transfer could not finish/)).toBeNull();
+    // A later transfer is news again: the pane polls its session every second.
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === "rdp_files_state" ? { remoteFiles: false, transfer: { ...failed, failed: "tooLarge" } } : null,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(1100));
+    expect(screen.getByText(/The transfer could not finish/)).toBeTruthy();
+  });
+
+  it("leaves a running transfer's toast alone: it has no Dismiss (L71)", async () => {
+    await connected({
+      remoteFiles: false,
+      transfer: { direction: "offer", files: 2, filesDone: 0, bytes: 8, bytesDone: 0, cancelled: false, failed: null },
+    });
+    expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
+  });
 });
 
 describe("the remote's copied files (R10c)", () => {

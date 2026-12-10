@@ -941,3 +941,48 @@ describe("new terminal menu", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 });
+
+describe("the status HUD in a remote desktop's menu (R13)", () => {
+  const desktop = {
+    ...tab("t1", "rdp CORP\\admin@desk.example"),
+    target: {
+      type: "rdp" as const,
+      host: "desk.example",
+      port: 3389,
+      adminSession: false,
+      resolution: "fit" as const,
+      scale: 100,
+      mode: "embedded" as const,
+      performance: "auto" as const,
+      clipboard: true,
+      audio: false,
+      allowNonNla: false,
+    },
+  };
+
+  it("offers the toggle on a remote desktop and runs it", () => {
+    const onRdpToggleHud = vi.fn();
+    render(
+      <TabBar
+        tabs={[desktop]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        rdpHud={new Set<string>()}
+        onRdpToggleHud={onRdpToggleHud}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByTitle("rdp CORP\\admin@desk.example"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Status display" }));
+    expect(onRdpToggleHud).toHaveBeenCalledWith("t1");
+  });
+
+  it("is not offered on a terminal", () => {
+    render(
+      <TabBar tabs={[tab("t2", "one")]} activeKey="t2" onActivate={() => {}} onNew={() => {}} onClose={() => {}} onRdpToggleHud={() => {}} />,
+    );
+    fireEvent.contextMenu(screen.getByTitle("one"), { clientX: 5, clientY: 5 });
+    expect(screen.queryByRole("menuitem", { name: "Status display" })).toBeNull();
+  });
+});

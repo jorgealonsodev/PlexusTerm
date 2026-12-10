@@ -9,7 +9,20 @@ import { storageFor } from "../sessions/passwordFlow";
 import { secretExists } from "../sessions/secrets";
 import { listenHere } from "../windows/currentWindow";
 import type { PathDrag } from "../drop/pathDrag";
+import { RdpStatusHud, type RdpHudValues } from "./RdpStatusHud";
 import { RdpTrustPrompt } from "./RdpTrustPrompt";
+import { isNetworkLoss, reconnectDelayMs, RDP_RECONNECT_MAX_ATTEMPTS } from "./rdpReconnect";
+import {
+  DECODING,
+  framesPerSecond,
+  hardwareDecoding,
+  HUD_PATH,
+  rdpSessionStats,
+  RDP_HUD_POLL_MS,
+  sameSessionStats,
+  type Decoding,
+  type RdpSessionStats,
+} from "./rdpStats";
 import {
   cancelFileTransfer,
   copyFilesToRemote,
@@ -75,7 +88,15 @@ type Phase =
    * The video socket closed while the session was connected (L55): the backend ends the session
    * as Disconnect does, so the remote session stays signed in.
    */
-  | { kind: "videoClosed" };
+  | { kind: "videoClosed" }
+  /**
+   * R12: the network went away under a connected session. The tab retries by itself after
+   * {@link reconnectDelayMs}; `attempt` counts the attempts already made, and `trying` says one is
+   * running now.
+   */
+  | { kind: "lost"; error: RdpError; attempt: number; trying: boolean }
+  /** R12: Cancel was pressed during a lost connection: nothing more is retried. */
+  | { kind: "lostCancelled" };
 
 /** Why a connected pane cannot show (all of) the desktop. */
 const DRAW_NOTICE = {
@@ -101,6 +122,21 @@ function sameNotice(a: DrawNotice | null, b: DrawNotice | null): boolean {
   }
   return true;
 }
+
+/**
+ * How one connect attempt ended (R12 needs to tell a lost network from everything else: only that
+ * is retried by itself).
+ */
+type ConnectOutcome =
+  | { kind: "connected" }
+  /** A prompt is on screen (password, certificate): the user decides. */
+  | { kind: "prompt" }
+  | { kind: "cancelled" }
+  /** The attempt is no longer the tab's (it was replaced, or the pane is gone). */
+  | { kind: "stale" }
+  /** The session ended in a way that is not a failed attempt (the backend sent nothing typed). */
+  | { kind: "ended" }
+  | { kind: "failed"; error: RdpError };
 
 /** How long the "Keyboard captured" badge shows before it becomes a lock icon (R9). */
 export const CAPTURE_BADGE_MS = 3000;
@@ -157,6 +193,11 @@ interface RdpViewProps {
    * **Save copied files…** while it does.
    */
   onFilesChange?: (state: RdpFilesState) => void;
+  /**
+   * Whether the status HUD is shown (R13): the tab menu and the palette toggle it, the pane draws
+   * it and measures what only it can while it is open.
+   */
+  hud?: boolean;
 }
 
 /**
@@ -182,6 +223,11 @@ interface RdpViewProps {
  * missing or refused, ends it, and the pane shows the end with Reconnect instead of "Connected";
  * Reconnect waits until the backend has closed the old session. A specific end the backend reports
  * afterwards (signed out, failed…) replaces "the connection closed".
+ *
+ * Slice 14 (R12, R13): a session the network took away is retried by itself (1, 2, 5, 10 s, then
+ * every 30 s, ten attempts, with a countdown and Reconnect now/Cancel; see `rdpReconnect.ts`), and
+ * the tab's status HUD (`RdpStatusHud.tsx`) shows what the session measured, toggled from the tab
+ * menu and the palette. The embedded client is no longer a preview, so the pane carries no label.
  */
 export function RdpView({
   target,
@@ -192,10 +238,14 @@ export function RdpView({
   onOpenNative,
   onStateChange,
   onFilesChange,
+  hud = false,
 }: RdpViewProps) {
   const t = useT();
   const id = rdpSessionId(tabKey);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+  /** What the phase is now, for the timers and socket callbacks that run outside a render. */
+  const phaseNow = useRef<Phase>(phase);
+  phaseNow.current = phase;
   const [waited, setWaited] = useState(0);
   const [hadSecret, setHadSecret] = useState(false);
   const attempts = useRef(0);
@@ -283,6 +333,26 @@ export function RdpView({
   const [filesNotice, setFilesNotice] = useState<string | null>(null);
   /** Where an in-app drag (the explorer's rows) was released over the desktop, in desktop pixels. */
   const dropPoint = useRef<{ x: number; y: number } | null>(null);
+  /**
+   * R13: the frames the pane presented since the HUD's last sample, and the smoothed decode time of
+   * this thread's compositor. Both are measured whether the HUD is open or not (a counter and a
+   * number); only sampling is.
+   */
+  const presents = useRef(0);
+  const decodeEma = useRef<number | null>(null);
+  /** The session's own measurements, polled while the HUD is open (`rdp_stats`). */
+  const [hudStats, setHudStats] = useState<RdpSessionStats | null>(null);
+  const [hudFps, setHudFps] = useState<number | null>(null);
+  const [hudDecodeMs, setHudDecodeMs] = useState<number | null>(null);
+  const [hudDecoding, setHudDecoding] = useState<Decoding>(DECODING.UNKNOWN);
+  /** The finished transfer whose toast was dismissed (L71); the next one shows again. */
+  const [dismissedTransfer, setDismissedTransfer] = useState<string | null>(null);
+  /**
+   * R12: the automatic attempts of the current outage. It only goes back to zero once the desktop
+   * is on screen again (a session that accepts the login and drops before drawing has not reached
+   * the desktop, so a flapping server cannot retry for ever), or when the user starts over.
+   */
+  const reconnectAttempts = useRef(0);
   /** Whether the session shares its clipboard: without it a drop is refused (R10b). */
   const clipboardOff = target.clipboard === false;
   const fits = target.resolution === "fit";
@@ -471,6 +541,12 @@ export function RdpView({
           // A size that fits is on the canvas: the explanation of one that did not goes away.
           if (noticeNow.current?.kind === DRAW_NOTICE.TOO_LARGE) showNotice(null);
           showDrawing(true);
+          presents.current += 1;
+        },
+        // R13: how long this thread's decoder took for one chunk, smoothed for the HUD.
+        onDecoded: (milliseconds) => {
+          decodeEma.current =
+            decodeEma.current === null ? milliseconds : decodeEma.current + 0.2 * (milliseconds - decodeEma.current);
         },
         onError: (error) => rendererFailed(mine, error),
         // P4: every closed frame is acknowledged on the session's socket, with its stamp echoed.
@@ -653,6 +729,75 @@ export function RdpView({
       clearInterval(timer);
     };
   }, [phase.kind, id]);
+
+  // R13: what only the pane can measure, sampled while the HUD is open: the frames it presented
+  // per second and its own decoder's time. A closed HUD measures nothing.
+  useEffect(() => {
+    if (!hud || phase.kind !== "connected") {
+      setHudFps(null);
+      setHudDecodeMs(null);
+      return;
+    }
+    const now = () => globalThis.performance?.now?.() ?? Date.now();
+    let stopped = false;
+    let sampled = presents.current;
+    let since = now();
+    const sample = () => {
+      const at = now();
+      const presented = presents.current - sampled;
+      sampled = presents.current;
+      const elapsed = at - since;
+      since = at;
+      if (!mounted.current || stopped) return;
+      const rate = framesPerSecond(presented, elapsed);
+      if (rate !== null) setHudFps(Math.round(rate * 10) / 10);
+      const decode = decodeEma.current;
+      setHudDecodeMs(decode === null ? null : Math.round(decode * 10) / 10);
+    };
+    const timer = setInterval(sample, RDP_HUD_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [hud, phase.kind]);
+
+  // R13: the session's own measurements (the capability version and codec the server confirmed,
+  // the frame's round trip, Rust's decode time), polled while the HUD is open.
+  useEffect(() => {
+    if (!hud || phase.kind !== "connected") return;
+    let stopped = false;
+    const poll = () => {
+      rdpSessionStats(id)
+        .then((next) => {
+          if (stopped || !mounted.current) return;
+          setHudStats((current) => (sameSessionStats(current, next) ? current : next));
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, RDP_HUD_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [hud, phase.kind, id]);
+
+  // R13: whether the decode is hardware. Path B decodes in Rust, on the CPU, always; Path A asks
+  // the platform once, since WebCodecs itself does not report it.
+  useEffect(() => {
+    if (!hud) return;
+    if (!pathAOn.current) {
+      setHudDecoding(DECODING.SOFTWARE);
+      return;
+    }
+    let stopped = false;
+    void hardwareDecoding().then((decoding) => {
+      if (!stopped && mounted.current) setHudDecoding(decoding);
+    });
+    return () => {
+      stopped = true;
+    };
+  }, [hud, phase.kind]);
 
   // The tab menu and the palette read it from the tab: only a remote clipboard that offers files
   // makes Save copied files… available, and nothing is ever downloaded without that click (R10c).
@@ -895,6 +1040,11 @@ export function RdpView({
   /** Paints one frame message of the attempt `mine`; frames of an older attempt are ignored. */
   const paint = (mine: number, message: ArrayBuffer) => {
     if (!mounted.current || mine !== generation.current) return;
+    // R12: the session is alive and its desktop exists (the size arrives first), so an outage's
+    // attempts start over: a reconnection that never got here keeps counting instead.
+    if (message.byteLength > 0 && new DataView(message).getUint8(0) === FRAME_KIND.SIZE) {
+      reconnectAttempts.current = 0;
+    }
     // Path A: the Worker (or the compositor here) reads every kind of the wire (§8.1).
     if (pathAOn.current) {
       const renderer = pathA.current;
@@ -918,6 +1068,9 @@ export function RdpView({
         lastSize.current = message;
         // A size that fits ends the explanation of one that did not (R3-001).
         if (noticeNow.current?.kind === DRAW_NOTICE.TOO_LARGE) showNotice(null);
+      } else {
+        // R13: a picture reached the canvas (a size message carries no pixels).
+        presents.current += 1;
       }
       showDrawing(true);
       return;
@@ -932,15 +1085,22 @@ export function RdpView({
     }
   };
 
-  /** Opens the session with the given password/trust; every failure is turned into a phase. */
+  /**
+   * Opens the session with the given password/trust; every failure is turned into a phase.
+   *
+   * `automatic` is R12's own attempt: the pane keeps saying the connection was lost (nothing is
+   * reset for a session the user is not starting), and the caller is told how it ended so it can
+   * count the attempt and wait again.
+   */
   const connect = async (options: {
     password?: string;
     storage?: PasswordStorage;
     useSaved?: boolean;
     trustedFingerprint?: string;
     trustOnce?: boolean;
-  }) => {
-    if (!mounted.current) return;
+    automatic?: boolean;
+  }): Promise<ConnectOutcome> => {
+    if (!mounted.current) return { kind: "stale" };
     generation.current += 1;
     const mine = generation.current;
     if (!options.trustedFingerprint) {
@@ -954,7 +1114,7 @@ export function RdpView({
     // §8.1: Path A only when this window decodes H.264 (probed once) and this tab has not fallen
     // back. The probe is remembered by the process, not by the tab.
     const capability = await videoCapability();
-    if (!mounted.current || mine !== generation.current) return;
+    if (!mounted.current || mine !== generation.current) return { kind: "stale" };
     const usePathA = capability.path === VIDEO_PATH.A && capability.codec !== null && !pathAFellBack(tabKey);
     pathAOn.current = usePathA;
     pathAWanted.current = usePathA;
@@ -968,8 +1128,10 @@ export function RdpView({
       setCanvasEpoch((epoch) => epoch + 1);
     }
     canvasTransferred.current = usePathA;
-    setPhase({ kind: "connecting" });
-    setWaited(0);
+    if (!options.automatic) {
+      setPhase({ kind: "connecting" });
+      setWaited(0);
+    }
     showDrawing(false);
     lastSize.current = null;
     // A new session starts with its own picture; a window without WebGL still has none.
@@ -994,7 +1156,7 @@ export function RdpView({
           // §8.1: Path A only when this window decodes H.264 (slice 11), else Path B.
           webCodecsH264: usePathA,
         });
-      if (!mounted.current || mine !== generation.current) return;
+      if (!mounted.current || mine !== generation.current) return { kind: "stale" };
       // What the attempt was made with stays until the session ends: a Path A failure reconnects
       // once without asking for the password again (§8.1), and nothing is stored.
       // The desktop and the input travel on the session's own socket (P1).
@@ -1005,7 +1167,7 @@ export function RdpView({
         // Without its socket the session can show nothing and take no input: end it (L55).
         endSession();
         setPhase({ kind: "error", error: { kind: RDP_ERROR.VIDEO } });
-        return;
+        return { kind: "failed", error: { kind: RDP_ERROR.VIDEO } };
       }
       video.current = link;
       queue.current = new InputQueue((message) => link.send(message));
@@ -1018,42 +1180,45 @@ export function RdpView({
         kind: "connected",
         ...(connected.storageWarning ? { warning: connected.storageWarning } : {}),
       });
+      return { kind: "connected" };
     } catch (err) {
-      if (!mounted.current || mine !== generation.current) return;
+      if (!mounted.current || mine !== generation.current) return { kind: "stale" };
       const error = rdpErrorOf(err);
       if (!error) {
+        // No typed error: whatever it was, it is not something R12 could retry.
         setPhase({ kind: "closed" });
-        return;
+        return { kind: "ended" };
       }
       if (isRdpError(err, RDP_ERROR.CANCELLED)) {
         setPhase({ kind: "cancelled" });
-        return;
+        return { kind: "cancelled" };
       }
       if (error.kind === RDP_ERROR.PROTOCOL && error.stage === "pathA" && pathAOn.current) {
         // Path A could not even start here: the tab tries Path B (§8.1).
         void fallBackToPathB(mine);
-        return;
+        return { kind: "failed", error };
       }
       if (error.kind === RDP_ERROR.UNKNOWN_HOST && error.fingerprint && error.certificate) {
         setPhase({ kind: "trust", fingerprint: error.fingerprint, certificate: error.certificate });
-        return;
+        return { kind: "prompt" };
       }
       if (error.kind === RDP_ERROR.PASSWORD_REQUIRED && target.username) {
         // A saved password could not be used: ask for one, like a first login.
         setPhase({ kind: "password", rejected: false });
-        return;
+        return { kind: "prompt" };
       }
       if (error.kind === RDP_ERROR.AUTH_FAILED && target.username) {
         // R6c: the prompt reopens with the sentence above it; nothing was stored.
         attempts.current += 1;
         if (attempts.current >= MAX_PASSWORD_ATTEMPTS) {
           setPhase({ kind: "failed" });
-          return;
+          return { kind: "prompt" };
         }
         setPhase({ kind: "password", rejected: true });
-        return;
+        return { kind: "prompt" };
       }
       setPhase({ kind: "error", error });
+      return { kind: "failed", error };
     }
   };
 
@@ -1062,8 +1227,9 @@ export function RdpView({
     // The session the pane ended is still being closed: a new one would find it open (R4-002).
     if (closingNow.current > 0) return;
     // A new sequence asks up to three times again (R6c): Reconnect after "Login failed." is not
-    // the fourth rejection of the old one.
+    // the fourth rejection of the old one. The user starting over also clears R12's count.
     attempts.current = 0;
+    reconnectAttempts.current = 0;
     const saved = sessionId && target.username ? await secretExists(sessionId) : false;
     if (!mounted.current) return;
     setHadSecret(saved);
@@ -1077,6 +1243,63 @@ export function RdpView({
     }
     // No user name: NLA cannot run, and only a session allowing TLS without it connects.
     void connect({});
+  };
+
+  /**
+   * R12: one automatic attempt, with the credentials the session was connected with (a typed
+   * password is kept in memory for exactly this: an automatic reconnection cannot ask).
+   */
+  const reconnectOnce = async (attemptsMade: number) => {
+    const lost = phaseNow.current;
+    if (!mounted.current || lost.kind !== "lost") return;
+    setPhase({ kind: "lost", error: lost.error, attempt: attemptsMade, trying: true });
+    const credentials = { ...attempt.current };
+    const outcome = await connect({ ...credentials, automatic: true });
+    if (!mounted.current || outcome.kind === "stale" || outcome.kind === "connected") return;
+    if (outcome.kind === "failed" && isNetworkLoss(outcome.error)) {
+      const made = attemptsMade + 1;
+      reconnectAttempts.current = made;
+      if (made >= RDP_RECONNECT_MAX_ATTEMPTS) {
+        // Out of attempts: the pane says why the host cannot be reached, with Reconnect.
+        setPhase({ kind: "error", error: outcome.error });
+        return;
+      }
+      setPhase({ kind: "lost", error: outcome.error, attempt: made, trying: false });
+    }
+    // Everything else set its own phase (a prompt, a certificate, a refusal): the retries stop.
+  };
+  /** What the pane's own interval and the countdown timer call, always the latest render's. */
+  const reconnectNowRef = useRef(reconnectOnce);
+  reconnectNowRef.current = reconnectOnce;
+
+  /**
+   * R12: the wait before the next automatic attempt. A lost session arms one timer; a connected
+   * one, a prompt, an error or Cancel clears it.
+   */
+  const lostKey = phase.kind === "lost" ? `lost:${phase.attempt}:${phase.trying ? "trying" : "waiting"}` : phase.kind;
+  useEffect(() => {
+    if (phase.kind !== "lost" || phase.trying) return;
+    const attempts = phase.attempt;
+    const timer = setTimeout(() => void reconnectNowRef.current(attempts), reconnectDelayMs(attempts));
+    return () => clearTimeout(timer);
+    // A new attempt or a new state re-arms the timer; the values are read from the phase above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lostKey]);
+
+  /** R12's "Reconnect now": the next attempt at once, without waiting for the countdown. */
+  const reconnectNow = () => {
+    const lost = phaseNow.current;
+    if (lost.kind !== "lost" || lost.trying) return;
+    void reconnectOnce(lost.attempt);
+  };
+
+  /** R12's "Cancel": the retries stop; the remote session is probably still signed in. */
+  const cancelReconnect = () => {
+    // Whatever is still connecting belongs to the cancelled attempt: its result is ignored.
+    generation.current += 1;
+    closeVideo();
+    void closeRdp(id);
+    setPhase({ kind: "lostCancelled" });
   };
 
   // Restored tabs connect lazily: only when the tab is first shown (R4).
@@ -1104,6 +1327,15 @@ export function RdpView({
         void fallBackToPathB(generation.current);
         return;
       }
+      // R12: a connection the network took away is retried by itself, with the credentials it was
+      // connected with. The socket is gone with it.
+      const lost = end.error;
+      if (end.kind === RDP_SESSION_END.FAILED && lost && isNetworkLoss(lost)) {
+        closeVideo();
+        // A recovery that never drew has not reached the desktop: its attempts keep counting.
+        setPhase({ kind: "lost", error: lost, attempt: reconnectAttempts.current, trying: false });
+        return;
+      }
       attempt.current = {};
       // The socket closing says less than the session's own end (signed out, failed…), which may
       // come after it and replaces it; `videoClosed` never replaces an end already shown (R3-001).
@@ -1125,12 +1357,19 @@ export function RdpView({
   }, [id]);
 
   // The tab's icon and its menu's Sign out and Disconnect follow the connection (R14a).
-  const tabState = tabStateOf(phase.kind);
+  /** R14a: a reconnecting tab spins, with the attempt number in its tooltip (R12). */
+  const tabState: RdpTabStatus["state"] = phase.kind === "lost" ? "reconnecting" : tabStateOf(phase.kind);
+  /** A stable key: the tab is told when the state changes, not on every render. */
+  const tabStateKey = phase.kind === "lost" ? `reconnecting:${phase.attempt + 1}` : tabState;
   useEffect(() => {
-    onStateChange?.({ state: tabState });
+    onStateChange?.(
+      phase.kind === "lost"
+        ? { state: "reconnecting", attempt: phase.attempt + 1 }
+        : { state: tabStateOf(phase.kind) },
+    );
     // Reported when the state changes, not when the parent passes a new callback.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabState]);
+  }, [tabStateKey]);
 
   // "Waiting for the host… N s (Esc cancels)" after 3 s (R14a).
   useEffect(() => {
@@ -1172,20 +1411,34 @@ export function RdpView({
       ? "connected"
       : phase.kind === "error" || phase.kind === "failed"
         ? "error"
-        : phase.kind === "closed" ||
-            phase.kind === "cancelled" ||
-            phase.kind === "signedOut" ||
-            phase.kind === "disconnected" ||
-            phase.kind === "signOutRefused" ||
-            phase.kind === "videoClosed"
-          ? "closed"
-          : "connecting";
+        : phase.kind === "lost"
+          ? "lost"
+          : phase.kind === "closed" ||
+              phase.kind === "cancelled" ||
+              phase.kind === "lostCancelled" ||
+              phase.kind === "signedOut" ||
+              phase.kind === "disconnected" ||
+              phase.kind === "signOutRefused" ||
+              phase.kind === "videoClosed"
+            ? "closed"
+            : "connecting";
 
   /** The desktop replaces the pane's text once the session paints. */
   const showDesktop = phase.kind === "connected" && drawing;
   /** R10a–R10c: the transfer the toast shows, while it has something to say. */
   const transfer = files?.transfer ?? null;
-  const showTransfer = transfer !== null && (transferActive(transfer) || transfer.cancelled || transfer.failed !== null);
+  /**
+   * A finished transfer's toast is dismissible (L71): a failure or a cancel stays until it is
+   * dismissed, and the next transfer shows again.
+   */
+  const transferKey = !transfer
+    ? null
+    : `${transfer.direction}:${transfer.files}:${transfer.bytes}:${transfer.cancelled ? "cancelled" : ""}:${transfer.failed ?? ""}`;
+  const transferFinished = transfer !== null && (transfer.cancelled || transfer.failed !== null);
+  const transferDismissed = transferFinished && dismissedTransfer === transferKey;
+  // A transfer that finished well closes its toast; one that failed or was cancelled stays until
+  // it is dismissed (L71), and the pane stops offering Cancel for it.
+  const showTransfer = transfer !== null && transferActive(transfer) && !transferDismissed;
   const transferText = !transfer
     ? ""
     : transfer.failed
@@ -1198,6 +1451,20 @@ export function RdpView({
             sent: formatBytes(transfer.bytesDone),
             total: formatBytes(transfer.bytes),
           });
+
+  /** R13: what the status HUD shows, when the tab has it on. */
+  const hudValues: RdpHudValues = {
+    state: phase.kind === "lost" ? "reconnecting" : tabState,
+    path: pathAOn.current ? HUD_PATH.A : HUD_PATH.B,
+    capabilityVersion: hudStats?.capabilityVersion ?? null,
+    codec: hudStats?.codec ?? null,
+    fps: hudFps,
+    // Path A decodes in the tab (this thread's compositor, or its Worker); Path B in Rust.
+    decodeMs:
+      (pathAOn.current ? (hudDecodeMs ?? hudStats?.decodeMs) : hudStats?.decodeMs) ?? null,
+    roundTripMs: hudStats?.roundTripMs ?? null,
+    decoding: hudDecoding,
+  };
 
   return (
     <div
@@ -1250,22 +1517,48 @@ export function RdpView({
             <Lock size={12} aria-hidden="true" />
           </span>
         ))}
-      {/* The embedded client is a preview from slice 9 until slice 14 (reconnection and the HUD):
-          the label stays while the desktop is drawn, as a corner chip that takes no input. */}
-      {showDesktop && (
-        <span className="rdp-pane__preview rdp-pane__preview--corner" title={t("rdp.view.previewDetail")}>
-          {t("rdp.view.preview")}
-        </span>
-      )}
+      {/* Slice 14: the embedded client is no longer a preview (S16), so it carries no label. */}
       {!showDesktop && (
         <>
           <Monitor size={32} aria-hidden="true" />
           <p className="rdp-pane__address" dir="auto">
             {address}
           </p>
-          <span className="rdp-pane__preview" title={t("rdp.view.previewDetail")}>
-            {t("rdp.view.preview")}
-          </span>
+        </>
+      )}
+      {phase.kind === "lost" && (
+        <div className="rdp-pane__lost" role="status">
+          <p className="rdp-pane__lost-title">
+            <CircleAlert size={14} aria-hidden="true" /> {t("rdp.view.lost")}
+          </p>
+          <p className="muted rdp-pane__lost-when">
+            <Loader2 size={14} className="rdp-pane__spinner" aria-hidden="true" />{" "}
+            {phase.trying
+              ? t("rdp.view.lostTrying", { attempt: phase.attempt + 1, max: RDP_RECONNECT_MAX_ATTEMPTS })
+              : t("rdp.view.lostWaiting", {
+                  seconds: Math.max(1, Math.ceil(reconnectDelayMs(phase.attempt) / 1000)),
+                  attempt: phase.attempt + 1,
+                  max: RDP_RECONNECT_MAX_ATTEMPTS,
+                })}
+          </p>
+          <div className="rdp-pane__actions">
+            <button type="button" className="btn" disabled={phase.trying} onClick={reconnectNow}>
+              {t("rdp.view.lostNow")}
+            </button>
+            <button type="button" className="btn" onClick={cancelReconnect}>
+              {t("rdp.view.lostCancel")}
+            </button>
+          </div>
+        </div>
+      )}
+      {phase.kind === "lostCancelled" && (
+        <>
+          <p className="muted rdp-pane__state">{t("rdp.view.lostCancelled")}</p>
+          <div className="rdp-pane__actions">
+            <button type="button" className="btn" disabled={closing} onClick={() => void begin()}>
+              {t("rdp.view.reconnect")}
+            </button>
+          </div>
         </>
       )}
       {phase.kind === "connecting" && (
@@ -1414,6 +1707,12 @@ export function RdpView({
               {t("rdp.files.cancel")}
             </button>
           )}
+          {/* A failure or a cancel stays until the user dismisses it (L71). */}
+          {(transfer.cancelled || transfer.failed) && (
+            <button type="button" className="btn rdp-files__dismiss" onClick={() => setDismissedTransfer(transferKey)}>
+              {t("rdp.files.dismiss")}
+            </button>
+          )}
         </div>
       )}
       {filesNotice && (
@@ -1421,6 +1720,8 @@ export function RdpView({
           {filesNotice}
         </p>
       )}
+      {/* R13: the status HUD, while the tab has it on. */}
+      {hud && <RdpStatusHud values={hudValues} />}
     </div>
   );
 }

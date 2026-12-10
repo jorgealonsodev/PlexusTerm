@@ -583,6 +583,8 @@ function AppContent() {
   const [rdpStatus, setRdpStatus] = useState<ReadonlyMap<string, RdpTabStatus>>(() => new Map());
   const reportRdpStatus = (key: string, status: RdpTabStatus) =>
     setRdpStatus((current) => new Map(current).set(key, status));
+  /** R13: the RDP tabs whose status HUD is on, toggled from the tab menu and the palette. */
+  const [rdpHud, setRdpHud] = useState<ReadonlySet<string>>(() => new Set());
   /**
    * Whether each RDP tab's remote clipboard holds files (R10c): the tab menu and the palette offer
    * **Save copied files…** only while one does, so nothing is ever downloaded automatically.
@@ -1375,6 +1377,15 @@ function AppContent() {
           }
         : {}),
     });
+  /** R13: shows or hides an RDP tab's status HUD. */
+  const toggleRdpHud = (key: string) =>
+    setRdpHud((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+
   /**
    * R10c: **Save copied files…**: asks for a folder and downloads what the remote's clipboard holds
    * there. Only this click downloads anything; the pane's toast shows the progress.
@@ -2585,6 +2596,17 @@ function AppContent() {
           },
         ]
       : []),
+    // R13: the status HUD of a remote desktop, on or off.
+    ...(activeTab && isRemoteDesktop(activeTab.target)
+      ? [
+          {
+            id: "rdpToggleStatusHud",
+            group: "actions" as const,
+            label: t("rdp.palette.toggleHud"),
+            run: () => toggleRdpHud(activeTab.key),
+          },
+        ]
+      : []),
     // A connected remote desktop's Ctrl+Alt+Del, which the local OS keeps (R3b, R9). There is no
     // "Release keyboard": while captured the palette shortcut goes to the remote, and opening the
     // palette takes the focus, which releases the keyboard (L55).
@@ -3124,6 +3146,8 @@ function AppContent() {
             nativeClientMissing={nativeClient === null}
             rdpStatus={rdpStatus}
             rdpFiles={rdpFiles}
+            rdpHud={rdpHud}
+            onRdpToggleHud={toggleRdpHud}
             onRdpSaveFiles={(key) => void saveRdpCopiedFiles(key)}
             onRdpSignOut={(key) => void signOutRdp(rdpSessionId(key)).catch(() => {})}
             onRdpDisconnect={(key) => void disconnectRdp(rdpSessionId(key)).catch(() => {})}
@@ -3280,6 +3304,7 @@ function AppContent() {
                                 active={active}
                                 tabKey={tab.key}
                                 sessionId={tab.savedId}
+                                hud={rdpHud.has(tab.key)}
                                 onOpenSettings={() => setModal({ kind: "settings", section: "ssh" })}
                                 onOpenNative={() => openTabNative(tab.key)}
                                 onStateChange={(status) => reportRdpStatus(tab.key, status)}

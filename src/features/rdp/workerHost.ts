@@ -83,6 +83,7 @@ export function createVideoWorker(
           codec: init.codec,
           onSize: (width, height) => post({ type: WORKER_MESSAGE.SIZE, width, height }),
           onPresent: () => post({ type: WORKER_MESSAGE.PRESENTED }),
+          onDecodeTime: (milliseconds) => post({ type: WORKER_MESSAGE.DECODED, milliseconds }),
           onError: (error) => post({ type: WORKER_MESSAGE.ERROR, ...error }),
           onAck: (ack) =>
             post({

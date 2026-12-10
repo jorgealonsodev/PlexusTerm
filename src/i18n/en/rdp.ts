@@ -18,13 +18,18 @@ export const rdp = {
     signOutRefused: "The server did not end the session, so PlexusTerm disconnected: the remote session may still be signed in. To end it, sign out from the remote desktop's Start menu.",
     videoClosed: "The connection that carries the remote desktop's picture closed, so PlexusTerm disconnected. The remote session is still signed in.",
     reconnect: "Reconnect",
+    /** R12: the network went away under a connected session, and the tab retries by itself. */
+    lost: "Connection lost",
+    lostWaiting: "Reconnecting in {seconds} s (attempt {attempt} of {max})",
+    lostTrying: "Reconnecting… (attempt {attempt} of {max})",
+    lostNow: "Reconnect now",
+    lostCancel: "Cancel",
+    lostCancelled:
+      "Automatic reconnection stopped. The remote session is probably still signed in: reconnect to get back to it.",
     /** The hidden field that holds the keyboard while the pane has it (R9). */
     keyboard: "Remote desktop keyboard",
     captured: "Keyboard captured — Ctrl+Alt+Home releases",
     capturedShort: "Keyboard captured",
-    preview: "Preview",
-    previewDetail:
-      "The embedded remote desktop is a preview: automatic reconnection and the status display are still to come. Open in native client is always available.",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "H.264 video could not be used here, so PlexusTerm connected to the remote desktop without it. The picture uses more bandwidth.",
   },
@@ -40,6 +45,35 @@ export const rdp = {
     notConnected: "The remote desktop is not connected",
     sendCtrlAltDel: "Send Ctrl+Alt+Del",
     ctrlAltDelFailed: "Ctrl+Alt+Del was not sent: the remote desktop is not connected.",
+    /** R13: the status HUD, from this tab's menu. */
+    toggleHud: "Status display",
+  },
+  /** The status HUD itself (R13). */
+  hud: {
+    title: "Status",
+    state: "Connection",
+    path: "Path",
+    pathA: "A (GPU)",
+    pathB: "B (CPU)",
+    capability: "EGFX version",
+    codec: "Codec",
+    codecs: {
+      avc420: "AVC420 (H.264)",
+      avc444: "AVC444 (H.264)",
+      clearCodec: "ClearCodec",
+      planar: "Planar",
+      remoteFx: "RemoteFX",
+      alpha: "Alpha",
+      uncompressed: "Uncompressed",
+      legacy: "Legacy bitmaps",
+    },
+    fps: "Presented fps",
+    decode: "Decode",
+    roundTrip: "Round trip",
+    hardware: "Hardware decoding",
+    hardwareYes: "Yes",
+    hardwareNo: "No (software)",
+    hardwareUnknown: "Unknown",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
@@ -205,6 +239,7 @@ export const rdp = {
     cancel: "Cancel",
     cancelled: "The transfer was cancelled.",
     failed: "The transfer could not finish: {reason}",
+    dismiss: "Dismiss",
     drop: "Drop to copy to the remote desktop",
     dropCount: "Drop to copy {count} files to the remote desktop",
     clipboardOff: "Clipboard sharing is off for this connection",
@@ -231,5 +266,6 @@ export const rdp = {
   palette: {
     newConnection: "New RDP connection",
     sendCtrlAltDel: "Send Ctrl+Alt+Del",
+    toggleHud: "Toggle the remote desktop's status display",
   },
 };
