@@ -2020,8 +2020,8 @@ async fn a_refused_freerdp_launch_runs_no_version_check() {
 }
 
 /// With `allowNonNla` the session accepts TLS without NLA, never standard RDP security: FreeRDP
-/// 2 gets `-sec-rdp` (it ignores 3.x's `/sec:rdp:off` and would negotiate standard RDP
-/// security), FreeRDP 3 `/sec:rdp:off` (3.x has no `-sec-rdp`), and an unknown version stays
+/// 2 gets `-sec-rdp` (2.11.5 rejects 3.x's `/sec:rdp:off` as an unknown security option),
+/// FreeRDP 3 `/sec:rdp:off` (3.x has no `-sec-rdp`), and an unknown version stays
 /// restricted to NLA (`/sec:nla` means the same in both). Always exactly one security option.
 /// The `.rdp` file is the same either way (`mstsc` has no key that requires NLA).
 #[test]
@@ -2721,5 +2721,878 @@ fn gateway_user_forms_of_the_session_user() {
                 "{case}"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------- 614db77 regressions (T7 step 0)
+
+/// A client that exits before reading its password fails the launch with an error and is not
+/// also reported as an early exit: that error already says it did not connect, so the window
+/// must not show both. The password is large enough that the write cannot fit in the pipe
+/// buffer, so the closed stdin is hit deterministically.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_client_that_exits_before_reading_stdin_fails_without_an_early_exit_report() {
+    let bin = tempfile::tempdir().unwrap();
+    let launch_dir = tempfile::tempdir().unwrap();
+    let fake = executable(
+        bin.path(),
+        "xfreerdp3",
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'This is FreeRDP version 3.5.1 (3.5.1)'; exit 0; fi\nsleep 0.2\nexit 1\n",
+    );
+    let freerdp = NativeClient {
+        kind: ClientKind::FreeRdp,
+        label: "FreeRDP".into(),
+        launcher: Launcher::Program(fake),
+    };
+    let conn = target_with("port", 3389.into()).validate().unwrap();
+    let (notify, rx) = early_exit_channel();
+    let long = Password::from(format!("{PASSWORD}{}", "x".repeat(256 * 1024)));
+    let err = launch_notifying(&freerdp, &conn, Some(long), launch_dir.path(), Some(notify))
+        .await
+        .err()
+        .expect("a client that read no password did not connect");
+    assert_eq!(
+        serde_json::to_value(&err).unwrap()["kind"],
+        "launch",
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains("did not read its password"),
+        "{err}"
+    );
+    assert!(!err.to_string().contains(PASSWORD), "the error quotes it");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        rx.try_recv().is_err(),
+        "the failure is reported twice: as an error and as an early exit"
+    );
+}
+
+/// A typed password does not change what is refused: a FreeRDP client with no user name cannot
+/// ask for it, and the keyring (which may show an unlock prompt) is never read.
+#[tokio::test]
+async fn a_typed_password_is_still_refused_without_a_user_name_before_reading_the_keyring() {
+    use crate::secrets::SecretStore;
+    let counting = Arc::new(CountingStore::default());
+    let endpoint = r"rdp:CORP\alice@h.example:3389";
+    let value = serde_json::json!({"v": 1, "endpoint": endpoint, "password": "pw"}).to_string();
+    counting.set("s1", "label", &value).unwrap();
+    let store: SharedSecrets = counting.clone();
+    let xfreerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp"));
+    let no_user = host_only().validate().unwrap();
+    let err = launch_password(&xfreerdp, &no_user, password(), Some("s1"), &store)
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(err, NativeError::UsernameRequired), "{err:?}");
+    assert_eq!(
+        serde_json::to_value(&err).unwrap(),
+        serde_json::json!({"kind": "usernameRequired"})
+    );
+    assert_eq!(
+        counting.gets.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the keyring was read for a refused launch"
+    );
+}
+
+/// The whole argv of one FreeRDP 2 `allowNonNla` launch, verbatim: `-sec-rdp` arrives between
+/// `/cert-tofu` and `/admin`, and it is the only security option. A wrong neighbour would
+/// change what a 2.x accepts, so every item is pinned.
+#[test]
+fn freerdp_2_allow_non_nla_argv_is_pinned() {
+    let conn = serde_json::from_value::<NativeTarget>(serde_json::json!({
+        "host": "desk.example",
+        "port": 3390,
+        "username": "alice",
+        "domain": "CORP",
+        "adminSession": true,
+        "resolution": {"width": 1920, "height": 1080},
+        "scale": 150,
+        "performance": "lan",
+        "clipboard": false,
+        "audio": true,
+        "allowNonNla": true,
+        "gateway": "gw.example:443",
+        "gatewayUser": "CORP\\alice"
+    }))
+    .unwrap()
+    .validate()
+    .unwrap();
+    let freerdp = client(ClientKind::FreeRdp, program("/usr/bin/xfreerdp"));
+    let plan = plan_launch(&freerdp, &conn, None, password(), FreeRdpMajor::V2).unwrap();
+    assert_eq!(
+        args(&plan),
+        [
+            "/v:desk.example:3390",
+            "/u:alice",
+            "/d:CORP",
+            "/from-stdin:force",
+            "/cert-tofu",
+            "-sec-rdp",
+            "/admin",
+            "/size:1920x1080",
+            "/scale-desktop:150",
+            "/network:lan",
+            "-clipboard",
+            "/sound",
+            "/g:gw.example:443",
+        ]
+    );
+    assert_eq!(
+        plan.stdin().map(|s| s.to_vec()),
+        Some(format!("{PASSWORD}\n").into_bytes())
+    );
+    assert_no_secret_in_argv(&plan);
+}
+
+/// A signal without a name PlexusTerm knows is reported by its number, so a client killed by
+/// it is never silently dropped from the event.
+#[cfg(unix)]
+#[test]
+fn an_unnamed_signal_is_reported_by_its_number() {
+    let exit = early_exit(
+        "FreeRDP",
+        exit_status("kill -USR1 $$"),
+        Duration::from_millis(500),
+    )
+    .expect("an early kill is reported");
+    assert_eq!(exit.code, None);
+    assert_eq!(
+        exit.signal.as_deref(),
+        Some(libc::SIGUSR1.to_string().as_str())
+    );
+    assert_eq!(exit.seconds, 0.5);
+    let json = serde_json::to_value(&exit).unwrap();
+    assert_eq!(json["signal"], libc::SIGUSR1.to_string());
+}
+
+// ---------------------------------------------------------------- embedded sessions (slice 7)
+
+mod embedded {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::rdp::certificate;
+    use crate::rdp::known_hosts::{self, KnownHost, KnownHosts};
+    use crate::rdp::native::NativeTarget;
+    use crate::rdp::session::*;
+    use tokio::net::TcpListener;
+
+    /// The public certificate checked in with the tests (no private key: a certificate is public).
+    /// Its SPKI SHA-256 was computed with OpenSSL, so the test pins the convention PlexusTerm
+    /// stores, not PlexusTerm's own output:
+    /// `openssl x509 -inform DER -in fixture-cert.der -noout -pubkey | openssl pkey -pubin -outform DER | sha256sum`
+    const FIXTURE_CERT: &[u8] = include_bytes!("testdata/fixture-cert.der");
+    const FIXTURE_SPKI_SHA256: &str = "C4:24:86:5A:D2:8F:1F:B8:41:EF:6C:1F:21:F5:D8:58:DA:1C:12:D7:3E:B0:E1:24:1E:43:22:17:82:AF:A6:55";
+
+    fn target(host: &str, port: u16, allow_non_nla: bool) -> NativeTarget {
+        serde_json::from_value(serde_json::json!({
+            "host": host,
+            "port": port,
+            "username": "alice",
+            "allowNonNla": allow_non_nla,
+        }))
+        .unwrap()
+    }
+
+    fn request(id: &str, target: NativeTarget, password: Option<&str>) -> RdpConnectRequest {
+        RdpConnectRequest {
+            id: id.to_string(),
+            target,
+            session_id: None,
+            password: password.map(|p| Password::from(p.to_string())),
+            trusted_fingerprint: None,
+            trust: Trust::Once,
+            storage: None,
+        }
+    }
+
+    fn presented_fixture() -> certificate::Presented {
+        use x509_cert::der::Decode as _;
+        let cert = x509_cert::Certificate::from_der(FIXTURE_CERT).unwrap();
+        certificate::presented(&cert).unwrap()
+    }
+
+    /// The fingerprint is SHA-256 over the DER-encoded SubjectPublicKeyInfo, computed independently
+    /// with OpenSSL on the checked-in certificate (R6's pin).
+    #[test]
+    fn the_pin_is_the_sha256_of_the_subject_public_key_info() {
+        let presented = presented_fixture();
+        assert_eq!(presented.spki_sha256, FIXTURE_SPKI_SHA256);
+        assert_eq!(
+            presented.spki_sha256.split(':').count(),
+            32,
+            "SHA-256 is 32 bytes"
+        );
+        assert!(presented.self_signed, "the fixture names itself");
+        assert_eq!(presented.subject, "O=PlexusTerm tests,CN=rdp-test.local");
+        assert_eq!(presented.issuer, presented.subject);
+        assert!(
+            presented.not_before.ends_with('Z'),
+            "{}",
+            presented.not_before
+        );
+        assert!(!presented.public_key.is_empty());
+        // The CredSSP key is the SPKI's subjectPublicKey, not the whole structure: it is smaller.
+        assert!(presented.public_key.len() < FIXTURE_CERT.len());
+    }
+
+    #[test]
+    fn known_hosts_round_trip_keeps_the_pin_and_forgets_on_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rdp_known_hosts.json");
+        let mut store = KnownHosts::load(&path).unwrap();
+        assert!(store.get("desk.example:3389").is_none());
+        store
+            .remember(
+                "desk.example:3389",
+                FIXTURE_SPKI_SHA256,
+                "CN=desk",
+                1_700_000_000,
+            )
+            .unwrap();
+        let loaded = KnownHosts::load(&path).unwrap();
+        let pin = loaded.get("desk.example:3389").expect("the pin is stored");
+        assert_eq!(pin.spki_sha256, FIXTURE_SPKI_SHA256);
+        assert_eq!(pin.subject, "CN=desk");
+        assert_eq!(pin.first_seen, 1_700_000_000);
+        assert_eq!(
+            loaded.list(),
+            [(
+                "desk.example:3389".to_string(),
+                KnownHost {
+                    spki_sha256: FIXTURE_SPKI_SHA256.to_string(),
+                    subject: "CN=desk".to_string(),
+                    first_seen: 1_700_000_000,
+                }
+            )]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the pin list is private");
+        }
+        // Another key is not written over the pin: it must be forgotten first (R6b).
+        let mut loaded = KnownHosts::load(&path).unwrap();
+        assert!(
+            loaded
+                .remember("desk.example:3389", "AA:BB", "CN=other", 1)
+                .is_err()
+        );
+        assert_eq!(
+            KnownHosts::load(&path)
+                .unwrap()
+                .get("desk.example:3389")
+                .unwrap()
+                .subject,
+            "CN=desk"
+        );
+        assert!(loaded.forget("desk.example:3389").unwrap());
+        assert!(!loaded.forget("desk.example:3389").unwrap());
+        assert!(
+            KnownHosts::load(&path)
+                .unwrap()
+                .get("desk.example:3389")
+                .is_none()
+        );
+    }
+
+    /// A file that cannot be read is an error, not "no pins": falling open would ask the user to
+    /// trust every host again without saying so.
+    #[test]
+    fn an_unreadable_known_hosts_file_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rdp_known_hosts.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(KnownHosts::load(&path).is_err());
+        std::fs::write(&path, br#"{"v": 2, "hosts": {}}"#).unwrap();
+        assert!(
+            KnownHosts::load(&path).is_err(),
+            "another version is refused"
+        );
+    }
+
+    #[test]
+    fn fingerprints_compare_however_they_are_written() {
+        assert_eq!(
+            known_hosts::normalize("c4:24:86:5a"),
+            "C4:24:86:5A".to_string()
+        );
+        assert_eq!(
+            known_hosts::normalize("C424865A"),
+            "C4:24:86:5A".to_string()
+        );
+        assert!(known_hosts::same_fingerprint("c4:24:86:5a", "C4:24:86:5A"));
+        assert!(!known_hosts::same_fingerprint("C4:24:86:5A", "C4:24:86:5B"));
+    }
+
+    fn pin_of(presented: &certificate::Presented) -> KnownHost {
+        KnownHost {
+            spki_sha256: presented.spki_sha256.clone(),
+            subject: presented.subject.clone(),
+            first_seen: 0,
+        }
+    }
+
+    /// R6, R6a, R6b as decisions: a pinned key runs, a changed one never does, an unknown one asks,
+    /// and "Connect once" stores nothing.
+    #[test]
+    fn the_pin_decides_between_running_asking_and_refusing() {
+        let presented = presented_fixture();
+        let pin = pin_of(&presented);
+        assert_eq!(
+            pin_decision(Some(&pin), &presented, None, Trust::Once).unwrap(),
+            PinDecision::Proceed
+        );
+        assert_eq!(
+            pin_decision(
+                None,
+                &presented,
+                Some(&presented.spki_sha256),
+                Trust::Always
+            )
+            .unwrap(),
+            PinDecision::Remember
+        );
+        assert_eq!(
+            pin_decision(None, &presented, Some(&presented.spki_sha256), Trust::Once).unwrap(),
+            PinDecision::Proceed,
+            "Connect once stores nothing"
+        );
+
+        let unknown = pin_decision(None, &presented, None, Trust::Once)
+            .err()
+            .unwrap();
+        match unknown {
+            RdpError::UnknownHost {
+                fingerprint,
+                certificate,
+            } => {
+                assert_eq!(fingerprint, FIXTURE_SPKI_SHA256);
+                assert_eq!(certificate.subject, presented.subject);
+                assert_eq!(certificate.issuer, presented.issuer);
+                assert_eq!(certificate.not_after, presented.not_after);
+                assert!(certificate.self_signed);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let changed = pin_decision(
+            Some(&KnownHost {
+                spki_sha256: "AA:BB".into(),
+                ..pin.clone()
+            }),
+            &presented,
+            None,
+            Trust::Always,
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(
+            changed,
+            RdpError::CertificateChanged { ref old, ref new }
+                if old == "AA:BB" && new == FIXTURE_SPKI_SHA256
+        ));
+        // The fingerprint the prompt showed is not the one presented now: never run with it.
+        assert!(matches!(
+            pin_decision(None, &presented, Some("AA:BB"), Trust::Always)
+                .err()
+                .unwrap(),
+            RdpError::CertificateChanged { .. }
+        ));
+    }
+
+    fn connection(allow_non_nla: bool) -> crate::rdp::native::Connection {
+        let mut json = serde_json::json!({
+            "host": "desk.example",
+            "port": 3390,
+            "username": "alice",
+            "allowNonNla": allow_non_nla,
+        });
+        if allow_non_nla {
+            json["allowNonNla"] = serde_json::Value::Bool(true);
+        }
+        serde_json::from_value::<NativeTarget>(json)
+            .unwrap()
+            .validate()
+            .unwrap()
+    }
+
+    /// PRD §9: NLA whenever there is a login to give; TLS without NLA only when the session allows
+    /// it; standard RDP security never.
+    #[test]
+    fn the_security_protocol_follows_the_session_and_never_allows_standard_security() {
+        let conn = connection(false);
+        let config = config_for(&conn, Some("alice"), Some("pw")).unwrap();
+        assert!(config.enable_credssp);
+        assert!(!config.enable_tls);
+        assert!(!config.enable_standard_rdp_security);
+        assert!(config.autologon);
+        assert_eq!(config.domain, None);
+
+        let conn = connection(true);
+        let config = config_for(&conn, Some("alice"), Some("pw")).unwrap();
+        assert!(config.enable_credssp && config.enable_tls);
+        assert!(!config.enable_standard_rdp_security);
+
+        // No user name: TLS only, and only because the session allows it.
+        let config = config_for(&conn, None, None).unwrap();
+        assert!(!config.enable_credssp && config.enable_tls);
+        assert!(!config.enable_standard_rdp_security);
+        assert!(!config.autologon);
+
+        // NLA with nothing to give is refused before running anything.
+        assert!(matches!(
+            config_for(&connection(false), Some("alice"), None),
+            Err(RdpError::PasswordRequired)
+        ));
+        let no_user = serde_json::from_value::<NativeTarget>(serde_json::json!({"host": "h"}))
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(matches!(
+            config_for(&no_user, None, None),
+            Err(RdpError::UsernameRequired)
+        ));
+    }
+
+    #[test]
+    fn the_requested_desktop_size_is_clamped_to_the_prd_range() {
+        let mut json = serde_json::json!({
+            "host": "desk.example",
+            "username": "alice",
+            "resolution": {"width": 1920, "height": 1080},
+        });
+        let conn: crate::rdp::native::Connection =
+            serde_json::from_value::<NativeTarget>(json.take())
+                .unwrap()
+                .validate()
+                .unwrap();
+        let config = config_for(&conn, Some("alice"), Some("pw")).unwrap();
+        assert_eq!(
+            (config.desktop_size.width, config.desktop_size.height),
+            (1920, 1080)
+        );
+        // `fit` cannot be measured before the pane exists (slice 9): a 1080p default is asked for.
+        let conn = connection(false);
+        let config = config_for(&conn, Some("alice"), Some("pw")).unwrap();
+        assert_eq!(
+            (config.desktop_size.width, config.desktop_size.height),
+            (1920, 1080)
+        );
+        assert_eq!(config.desktop_scale_factor, 100);
+    }
+
+    /// R6c: which NTSTATUS codes reopen the prompt, which describe the account, and which are a
+    /// protocol failure. The codes are the ones a recorded Windows negotiation returns.
+    #[test]
+    fn credssp_failures_are_classified_by_the_servers_status_code() {
+        use ironrdp_connector::sspi::credssp::NStatusCode;
+        use ironrdp_connector::sspi::{Error, ErrorKind};
+        let status = |code: NStatusCode| {
+            Error::new_with_nstatus(
+                ErrorKind::InvalidToken,
+                "CredSSP server returned an error status",
+                code,
+            )
+        };
+        for code in [
+            NStatusCode::LOGON_FAILURE,
+            NStatusCode::WRONG_PASSWORD,
+            NStatusCode::NO_SUCH_USER,
+            NStatusCode::INVALID_ACCOUNT_NAME,
+        ] {
+            assert!(
+                matches!(classify_credssp(&status(code)), RdpError::AuthFailed),
+                "{code:?}"
+            );
+        }
+        for code in [
+            NStatusCode::ACCOUNT_LOCKED_OUT,
+            NStatusCode::PASSWORD_EXPIRED,
+            NStatusCode::PASSWORD_MUST_CHANGE,
+            NStatusCode::ACCOUNT_DISABLED,
+        ] {
+            match classify_credssp(&status(code)) {
+                RdpError::AccountUnavailable { status } => {
+                    assert_eq!(status, code.name().unwrap(), "{code:?}")
+                }
+                other => panic!("{code:?}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            classify_credssp(&status(NStatusCode::TIME_DIFFERENCE_AT_DC)),
+            RdpError::Protocol { .. }
+        ));
+        let no_status = Error::new(ErrorKind::InternalError, "boom");
+        assert!(matches!(
+            classify_credssp(&no_status),
+            RdpError::Protocol { .. }
+        ));
+    }
+
+    /// The negotiation errors the UI explains: standard RDP security only, NLA not offered, and
+    /// access denied.
+    #[test]
+    fn negotiation_failures_are_classified() {
+        use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
+        use ironrdp_pdu::nego::FailureCode;
+        let negotiation = |code: FailureCode| {
+            ConnectorError::new(
+                "negotiation failure",
+                ConnectorErrorKind::Negotiation(ironrdp_connector::NegotiationFailure::from(code)),
+            )
+        };
+        assert!(matches!(
+            classify(
+                &negotiation(FailureCode::SSL_NOT_ALLOWED_BY_SERVER),
+                Stage::Negotiation
+            ),
+            RdpError::StandardSecurityOnly
+        ));
+        assert!(matches!(
+            classify(
+                &negotiation(FailureCode::HYBRID_REQUIRED_BY_SERVER),
+                Stage::Negotiation
+            ),
+            RdpError::NlaNotAvailable
+        ));
+        let reason = |text: &str| {
+            ConnectorError::new("Initiation", ConnectorErrorKind::Reason(text.to_string()))
+        };
+        assert!(matches!(
+            classify(
+                &reason("client advertised HYBRID but server selected SSL"),
+                Stage::Negotiation
+            ),
+            RdpError::NlaNotAvailable
+        ));
+        assert!(matches!(
+            classify(
+                &reason("standard RDP security is not supported"),
+                Stage::Negotiation
+            ),
+            RdpError::StandardSecurityOnly
+        ));
+        assert!(matches!(
+            classify(
+                &ConnectorError::new("CredSSP", ConnectorErrorKind::AccessDenied),
+                Stage::Finalize
+            ),
+            RdpError::AccountUnavailable { .. }
+        ));
+        assert!(matches!(
+            classify(&reason("something else"), Stage::Finalize),
+            RdpError::Protocol { ref stage } if stage == "finalize"
+        ));
+    }
+
+    #[test]
+    fn io_failures_get_their_reason_code() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(
+            io_reason(&Error::from(ErrorKind::ConnectionRefused)),
+            "refused"
+        );
+        assert_eq!(io_reason(&Error::from(ErrorKind::TimedOut)), "timeout");
+        assert_eq!(
+            io_reason(&Error::from(ErrorKind::HostUnreachable)),
+            "unreachable"
+        );
+        assert_eq!(io_reason(&Error::from(ErrorKind::NotFound)), "dns");
+        assert_eq!(
+            io_reason(&Error::from(ErrorKind::ConnectionReset)),
+            "closed"
+        );
+        assert_eq!(
+            io_reason(&Error::other(
+                "failed to lookup address information: Name or service not known"
+            )),
+            "dns"
+        );
+        assert_eq!(
+            io_reason(&Error::from(ErrorKind::PermissionDenied)),
+            "failed"
+        );
+        assert_eq!(
+            tls_reason(&Error::from(ErrorKind::InvalidData)),
+            "handshake"
+        );
+        assert_eq!(tls_reason(&Error::from(ErrorKind::UnexpectedEof)), "closed");
+    }
+
+    /// A session id can only be connecting or live once, and closing it cancels the connection.
+    #[tokio::test]
+    async fn the_manager_cancels_a_connecting_session_and_refuses_a_second_one() {
+        let manager = RdpManager::default();
+        let mut cancel = manager.begin("tab-1").unwrap();
+        assert!(matches!(manager.begin("tab-1"), Err(RdpError::AlreadyOpen)));
+        assert_eq!(manager.live(), Vec::<String>::new());
+        assert!(manager.close("tab-1"));
+        assert!(!manager.close("tab-1"), "closing twice is a no-op");
+        assert!(cancel.try_recv().is_ok(), "the connecting session is told");
+        assert!(
+            manager.begin("tab-1").is_ok(),
+            "and the id can be used again"
+        );
+    }
+
+    // ---- the real TLS test: the pin check runs before any CredSSP byte
+
+    struct FakeServer {
+        /// The pin of the certificate this server presents.
+        fingerprint: String,
+        /// Bytes the client sent after the TLS handshake, which is where CredSSP starts.
+        after_handshake: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    }
+
+    /// An RDP server that answers the negotiation with NLA and then upgrades to TLS with a
+    /// self-signed certificate; it records whatever the client writes after the handshake.
+    async fn fake_server() -> (u16, FakeServer) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["rdp-test.local".to_string()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let fingerprint = {
+            use x509_cert::der::Decode as _;
+            let parsed = x509_cert::Certificate::from_der(cert.der().as_ref()).unwrap();
+            certificate::presented(&parsed).unwrap().spki_sha256
+        };
+        let config = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    cert.der().to_vec(),
+                )],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+                ),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, after_handshake) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            // The X.224 Connection Request: a TPKT header and its body.
+            let mut header = [0u8; 4];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut header)
+                .await
+                .unwrap();
+            let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let mut body = vec![0u8; length.saturating_sub(4)];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut body)
+                .await
+                .unwrap();
+            let confirm = ironrdp_pdu::encode_vec(&ironrdp_pdu::x224::X224(
+                ironrdp_pdu::nego::ConnectionConfirm::Response {
+                    flags: ironrdp_pdu::nego::ResponseFlags::empty(),
+                    protocol: ironrdp_pdu::nego::SecurityProtocol::HYBRID,
+                },
+            ))
+            .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stream, &confirm)
+                .await
+                .unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let mut seen = Vec::new();
+            let read = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut buffer = [0u8; 4096];
+                loop {
+                    match tokio::io::AsyncReadExt::read(&mut tls, &mut buffer).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            seen.extend_from_slice(&buffer[..n]);
+                            if seen.len() > 64 {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .await;
+            let _ = read;
+            let _ = tx.send(seen);
+        });
+        (
+            port,
+            FakeServer {
+                fingerprint,
+                after_handshake,
+            },
+        )
+    }
+
+    fn remembered(path: &Path, address: &str, fingerprint: &str) {
+        let mut store = KnownHosts::load(path).unwrap();
+        store.remember(address, fingerprint, "CN=test", 1).unwrap();
+    }
+
+    /// R6's acceptance criterion: with an unpinned certificate the pin check refuses **before**
+    /// CredSSP, so not one byte is written after the TLS handshake. With a pinned one the very same
+    /// server does receive bytes (CredSSP's first token), so the zero above means "stopped at the
+    /// pin", not "never wrote anything".
+    #[tokio::test]
+    async fn no_credssp_bytes_are_written_for_a_certificate_that_is_not_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("rdp_known_hosts.json");
+        let secrets: SharedSecrets = crate::secrets::MemoryStore::shared();
+        let (port, server) = fake_server().await;
+        let err = connect(
+            &request("tab-pin", target("127.0.0.1", port, false), Some("pw")),
+            &secrets,
+            &store_path,
+        )
+        .await
+        .err()
+        .expect("an unknown certificate does not connect");
+        let seen = tokio::time::timeout(Duration::from_secs(5), server.after_handshake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            seen.is_empty(),
+            "CredSSP bytes were written before the pin check: {seen:?}"
+        );
+        match err {
+            RdpError::UnknownHost { fingerprint, .. } => {
+                assert_eq!(fingerprint, server.fingerprint)
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            KnownHosts::load(&store_path).unwrap().list().is_empty(),
+            "nothing was stored"
+        );
+
+        // Re-connecting with the accepted fingerprint runs on, so the server then reads CredSSP.
+        let (port, server) = fake_server().await;
+        let mut accepted = request("tab-pin", target("127.0.0.1", port, false), Some("pw"));
+        accepted.trusted_fingerprint = Some(server.fingerprint.clone());
+        accepted.trust = Trust::Always;
+        let _ = connect(&accepted, &secrets, &store_path).await.map(|_| ());
+        let seen = tokio::time::timeout(Duration::from_secs(5), server.after_handshake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !seen.is_empty(),
+            "a pinned certificate did not reach CredSSP at all"
+        );
+        let pins = KnownHosts::load(&store_path).unwrap();
+        assert_eq!(
+            pins.get(&format!("127.0.0.1:{port}"))
+                .map(|p| p.spki_sha256.clone()),
+            Some(server.fingerprint.clone())
+        );
+    }
+
+    /// R6b: a changed key is refused with both fingerprints and never accepted, even when the caller
+    /// passes a fingerprint for it; no byte reaches CredSSP.
+    #[tokio::test]
+    async fn a_changed_key_is_refused_before_credssp() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("rdp_known_hosts.json");
+        let secrets: SharedSecrets = crate::secrets::MemoryStore::shared();
+        let (port, server) = fake_server().await;
+        let address = format!("127.0.0.1:{port}");
+        remembered(&store_path, &address, "AA:BB:CC");
+        let mut asked = request("tab-changed", target("127.0.0.1", port, false), Some("pw"));
+        asked.trusted_fingerprint = Some(server.fingerprint.clone());
+        let err = connect(&asked, &secrets, &store_path)
+            .await
+            .err()
+            .expect("a changed key never connects");
+        let seen = tokio::time::timeout(Duration::from_secs(5), server.after_handshake)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(seen.is_empty(), "bytes before the pin check: {seen:?}");
+        match err {
+            RdpError::CertificateChanged { old, new } => {
+                assert_eq!(old, "AA:BB:CC");
+                assert_eq!(new, server.fingerprint);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Still pinned: the refusal changed nothing.
+        assert_eq!(
+            KnownHosts::load(&store_path)
+                .unwrap()
+                .get(&address)
+                .unwrap()
+                .spki_sha256,
+            "AA:BB:CC"
+        );
+    }
+
+    /// A server that accepts only standard RDP security is refused by the connector (PRD §9): no
+    /// TLS, no password.
+    #[tokio::test]
+    async fn a_server_that_selects_standard_rdp_security_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets: SharedSecrets = crate::secrets::MemoryStore::shared();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 4];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut header)
+                .await
+                .unwrap();
+            let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let mut body = vec![0u8; length.saturating_sub(4)];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut body)
+                .await
+                .unwrap();
+            let confirm = ironrdp_pdu::encode_vec(&ironrdp_pdu::x224::X224(
+                ironrdp_pdu::nego::ConnectionConfirm::Response {
+                    flags: ironrdp_pdu::nego::ResponseFlags::empty(),
+                    // PROTOCOL_RDP: an empty protocol set.
+                    protocol: ironrdp_pdu::nego::SecurityProtocol::empty(),
+                },
+            ))
+            .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stream, &confirm)
+                .await
+                .unwrap();
+            // Read whatever else arrives (it must be nothing) until the client closes.
+            let mut seen = Vec::new();
+            let mut buffer = [0u8; 512];
+            while let Ok(n) = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await {
+                if n == 0 {
+                    break;
+                }
+                seen.extend_from_slice(&buffer[..n]);
+            }
+            let _ = tx.send(seen);
+        });
+        let err = connect(
+            &request("tab-rdp-sec", target("127.0.0.1", port, false), Some("pw")),
+            &secrets,
+            &dir.path().join("rdp_known_hosts.json"),
+        )
+        .await
+        .err()
+        .expect("standard RDP security is refused");
+        let seen = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(seen.is_empty(), "the client wrote after refusing: {seen:?}");
+        assert!(
+            matches!(
+                err,
+                RdpError::StandardSecurityOnly | RdpError::Protocol { .. }
+            ),
+            "{err:?}"
+        );
     }
 }

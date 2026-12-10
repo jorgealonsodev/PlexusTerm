@@ -20,9 +20,9 @@
 //! attacker who answers "TLS only" makes FreeRDP abort the negotiation instead of sending the
 //! password inside TLS. With `allowNonNla` TLS without NLA is allowed too, never standard RDP
 //! security (PRD §9): FreeRDP 2 gets `-sec-rdp`, FreeRDP 3 `/sec:rdp:off` (3.x has no
-//! `-sec-rdp`; 2.11 ignores `/sec:rdp:off` and would still negotiate standard RDP security),
-//! and a FreeRDP whose version is unknown stays on `/sec:nla`. There is exactly one security
-//! option in every case.
+//! `-sec-rdp`; 2.11.5 rejects `/sec:rdp:off` as an unknown security option, so it is never
+//! sent to a 2.x), and a FreeRDP whose version is unknown stays on `/sec:nla`. There is exactly
+//! one security option in every case.
 //! `mstsc` has no `.rdp` key that requires NLA (servers enforce it): its file enables CredSSP
 //! (`enablecredsspsupport:i:1`), so NLA is used whenever the server offers it, and sets
 //! `authentication level:i:2`, so `mstsc` warns and waits for the user before it goes on with a
@@ -155,7 +155,7 @@ pub enum FreeRdpMajor {
     V3,
     /// The version could not be told: 3.x options (the version PlexusTerm recommends; a 2.x
     /// either understands them or refuses to start), except that an `allowNonNla` session
-    /// stays restricted to NLA, since a 2.x would ignore 3.x's `/sec:rdp:off`.
+    /// stays restricted to NLA, since 3.x's `/sec:rdp:off` would make a 2.x refuse to start.
     Unknown,
 }
 
@@ -783,6 +783,14 @@ impl Host {
             Self::V6(addr) => format!("[{addr}]"),
         }
     }
+
+    /// The host without brackets: what a DNS lookup, the TLS server name and CredSSP take.
+    fn bare(&self) -> &str {
+        match self {
+            Self::Name(name) => name,
+            Self::V6(addr) => addr,
+        }
+    }
 }
 
 /// A target whose every field is safe to put in a `.rdp` line or an argv item.
@@ -811,6 +819,50 @@ impl Connection {
     /// `host:port` as the clients take it (IPv6 in brackets).
     pub fn address(&self) -> String {
         format!("{}:{}", self.host.display(), self.port)
+    }
+
+    /// The host without brackets: for DNS, TLS and the CredSSP user name.
+    pub fn host(&self) -> &str {
+        self.host.bare()
+    }
+
+    /// The port to dial.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The user name, when the session has one (NLA needs it).
+    pub fn username(&self) -> Option<&str> {
+        self.username.as_deref()
+    }
+
+    /// The domain, when the session has one.
+    pub fn domain(&self) -> Option<&str> {
+        self.domain.as_deref()
+    }
+
+    /// Whether TLS without NLA is allowed for this session (never standard RDP security).
+    pub fn allow_non_nla(&self) -> bool {
+        self.allow_non_nla
+    }
+
+    /// The remote desktop size to ask for: the fixed one, or a default until slices 8–9 size the
+    /// pane (`fit` cannot be computed before the pane exists).
+    pub fn desktop_size(&self) -> (u16, u16) {
+        match self.resolution {
+            Resolution::Size { width, height } => (width, height),
+            Resolution::Fit => (1920, 1080),
+        }
+    }
+
+    /// The scale factor to ask for, 100 % when the session follows the screen.
+    pub fn desktop_scale_factor(&self) -> u32 {
+        u32::from(self.scale.unwrap_or(100))
+    }
+
+    /// The `connectionType` of the performance profile.
+    pub fn connection_type(&self) -> u8 {
+        self.performance.connection_type()
     }
 
     /// The gateway user to name, when it is not the session's own user: `DOMAIN\user`,

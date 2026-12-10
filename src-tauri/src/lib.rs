@@ -1445,6 +1445,7 @@ pub fn run() {
         .manage(PtyManager::default())
         .manage(SerialManager::default())
         .manage(TelnetManager::default())
+        .manage(rdp::session::RdpManager::default())
         .manage(MoshLauncher::default())
         .manage(tools::scan::ScanManager::default())
         .manage(sftp::edit::TempFiles::default())
@@ -1576,6 +1577,10 @@ pub fn run() {
             secret_delete,
             rdp::rdp_native_client,
             rdp::rdp_launch_native,
+            rdp::rdp_connect,
+            rdp::rdp_close,
+            rdp::rdp_known_hosts,
+            rdp::rdp_forget_host,
             sftp_home,
             sftp_list,
             sftp_read_text,

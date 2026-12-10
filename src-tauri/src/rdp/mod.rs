@@ -1,5 +1,23 @@
-//! Remote desktop (RDP) sessions. Today: opening a saved session in the system's own RDP
-//! client (R15–R17), see [`native`].
+//! Remote desktop (RDP) sessions: an embedded session in the tab ([`session`], PRD slice 7) and
+//! opening a saved session in the system's own RDP client (R15–R17), see [`native`].
+//!
+//! # Commands
+//!
+//! - `rdp_connect(request)` → `{ id, storageWarning? }`: opens the session; the request carries the
+//!   tab's `id`, the target, an optional typed password or saved session, the fingerprint the user
+//!   accepted (with `trust: "once" | "always"`) and where to save a typed password. A failure is a
+//!   typed [`session::RdpError`] (an unknown or changed certificate, a rejected password, no NLA,
+//!   …); no error carries a password or a server's own text.
+//! - `rdp_close(id)`: closes or cancels it; dropping the socket is the disconnect (R14a), and the
+//!   remote session stays logged on.
+//! - `rdp_known_hosts()` / `rdp_forget_host(address)`: Settings → Known RDP hosts (R6, R6b).
+//!
+//! # Event `rdp-session`
+//!
+//! [`session::SESSION_EVENT`] is emitted to the window that opened the session when it ends by
+//! itself after connecting: `{ id, kind: "closed" }` when the server closed it, or
+//! `{ id, kind: "failed", error }` with a typed error. A session the user closed emits nothing
+//! (`rdp_close` already told the tab). Listen with `getCurrentWebviewWindow().listen`.
 //!
 //! # Event `rdp-native-exited`
 //!
@@ -26,7 +44,10 @@
 //! from 128 as in 2.x, so 133 as well (read from the 3.x source, not run). A clean exit, or a failure after 10 s (the
 //! session ran), emits nothing; a launch that fails returns its error instead.
 
+pub mod certificate;
+pub mod known_hosts;
 pub mod native;
+pub mod session;
 #[cfg(windows)]
 mod windows;
 
@@ -38,10 +59,12 @@ use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::secrets::SharedSecrets;
+use known_hosts::KnownHosts;
 use native::{
     CLEANUP_AFTER, ClientOs, CredentialUse, EarlyExit, NativeClientInfo, NativeError,
     NativeLaunchRequest, OnEarlyExit, SystemProbe,
 };
+use session::{RdpConnectRequest, RdpConnected, RdpError, RdpManager, SessionEvent};
 
 /// The event a launching window gets when its native client fails at once (see the module
 /// docs).
@@ -165,4 +188,155 @@ pub async fn rdp_launch_native(
         client: client.info(),
         credentials: launched.credentials,
     })
+}
+
+/// A pinned host as Settings → Known RDP hosts lists it (R6, R6b).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownRdpHost {
+    /// `host:port`, IPv6 in brackets: what `rdp_forget_host` takes back.
+    pub address: String,
+    pub spki_sha256: String,
+    pub subject: String,
+    /// Unix seconds.
+    pub first_seen: u64,
+}
+
+/// `rdp_known_hosts.json` in the app config dir.
+fn known_hosts_path(app: &AppHandle) -> Result<PathBuf, RdpError> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| dir.join(known_hosts::FILE))
+        .map_err(|_| RdpError::KnownHosts {
+            reason: "unreadable".to_string(),
+        })
+}
+
+/// The pinned RDP hosts, sorted by address. An unreadable file is an error: showing an empty list
+/// would invite the user to trust every host again.
+#[tauri::command]
+pub fn rdp_known_hosts(app: AppHandle) -> Result<Vec<KnownRdpHost>, RdpError> {
+    let store = KnownHosts::load(known_hosts_path(&app)?).map_err(|_| RdpError::KnownHosts {
+        reason: "unreadable".to_string(),
+    })?;
+    Ok(store
+        .list()
+        .into_iter()
+        .map(|(address, host)| KnownRdpHost {
+            address,
+            spki_sha256: host.spki_sha256,
+            subject: host.subject,
+            first_seen: host.first_seen,
+        })
+        .collect())
+}
+
+/// Forgets the pin of `address` (R6b): the next connection asks again (R6a). False when the host
+/// was not pinned.
+#[tauri::command]
+pub fn rdp_forget_host(app: AppHandle, address: String) -> Result<bool, RdpError> {
+    let path = known_hosts_path(&app)?;
+    let mut store = KnownHosts::load(&path).map_err(|_| RdpError::KnownHosts {
+        reason: "unreadable".to_string(),
+    })?;
+    let forgotten = store.forget(&address).map_err(|_| RdpError::KnownHosts {
+        reason: "unwritable".to_string(),
+    })?;
+    if forgotten {
+        crate::diaglog::info(&format!("rdp: pin of {address} forgotten"));
+    }
+    Ok(forgotten)
+}
+
+/// Opens the embedded session of `request` (PRD slice 7). The id is the tab's, so `rdp_close` can
+/// cancel the connection while it is still being made. The password is the typed one or the one
+/// saved for the session; it is never returned, logged or put in an error.
+#[tauri::command]
+pub async fn rdp_connect(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request: RdpConnectRequest,
+    secrets: State<'_, SharedSecrets>,
+    manager: State<'_, RdpManager>,
+) -> Result<RdpConnected, RdpError> {
+    let id = request.id.clone();
+    let path = known_hosts_path(&app)?;
+    let cancel = manager.begin(&id)?;
+    let log_id = log_id(&id);
+    crate::diaglog::info(&format!(
+        "rdp: session {log_id} connecting ({})",
+        address_of(&request)
+    ));
+    // The connect future owns the sockets: dropping it (Escape, or the tab closed) disconnects.
+    let mut connecting = Box::pin(session::connect(&request, &secrets, &path));
+    let connected = tokio::select! {
+        result = &mut connecting => result,
+        _ = cancel => Err(RdpError::Cancelled),
+    };
+    let connected = match connected {
+        Ok(connected) => connected,
+        Err(err) => {
+            manager.take(&id);
+            crate::diaglog::warn(&format!(
+                "rdp: session {log_id} to {} failed: {err}",
+                address_of(&request)
+            ));
+            return Err(err);
+        }
+    };
+    let warning = connected.storage_warning.clone();
+    let label = window.label().to_string();
+    let task_app = app.clone();
+    let task_id = id.clone();
+    let task = tokio::spawn(async move {
+        let result = session::run(connected).await;
+        // A session the user closed is already out of the manager: nothing to report.
+        if !task_app.state::<RdpManager>().take(&task_id) {
+            return;
+        }
+        let event = match result {
+            Ok(()) => SessionEvent::Closed { id: task_id },
+            Err(error) => SessionEvent::Failed { id: task_id, error },
+        };
+        let _ = task_app.emit_to(label.as_str(), session::SESSION_EVENT, &event);
+    });
+    if !manager.publish(&id, task.abort_handle()) {
+        task.abort();
+        return Err(RdpError::Cancelled);
+    }
+    crate::diaglog::info(&format!(
+        "rdp: session {log_id} connected to {}",
+        address_of(&request)
+    ));
+    Ok(RdpConnected {
+        id,
+        storage_warning: warning,
+    })
+}
+
+/// Closes or cancels the session of `id` (R14a: no question, the remote session stays logged on).
+#[tauri::command]
+pub fn rdp_close(id: String, manager: State<'_, RdpManager>) -> bool {
+    let closed = manager.close(&id);
+    if closed {
+        crate::diaglog::info(&format!("rdp: session {} closed", log_id(&id)));
+    }
+    closed
+}
+
+/// The session id as a log line may carry it: the webview chooses it, so control characters never
+/// reach the diagnostic log (which other tools read line by line).
+fn log_id(id: &str) -> String {
+    id.chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect::<String>()
+}
+
+/// The address for a log line: never a password, never the password endpoint.
+fn address_of(request: &RdpConnectRequest) -> String {
+    match request.target.validate() {
+        Ok(conn) => conn.address(),
+        Err(_) => "an invalid target".to_string(),
+    }
 }
