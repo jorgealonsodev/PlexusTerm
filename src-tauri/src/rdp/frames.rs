@@ -188,6 +188,14 @@ impl Rect {
             && other.bottom() <= self.bottom()
     }
 
+    /// Whether the two rectangles share a pixel.
+    pub fn intersects(&self, other: &Rect) -> bool {
+        u32::from(self.x) < other.right()
+            && u32::from(other.x) < self.right()
+            && u32::from(self.y) < other.bottom()
+            && u32::from(other.y) < self.bottom()
+    }
+
     /// The smallest rectangle holding both.
     pub fn union(&self, other: &Rect) -> Rect {
         let x = self.x.min(other.x);
@@ -489,6 +497,90 @@ pub fn to_cache_slot(message: &[u8]) -> Option<u16> {
     }
     let bytes = message.get(HEADER_LEN + 1..HEADER_LEN + 3)?;
     Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn u16_at(message: &[u8], at: usize) -> Option<u16> {
+    let bytes = message.get(at..at + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+fn rect_at(message: &[u8], at: usize) -> Option<Rect> {
+    let [x, y, width, height] = [0, 2, 4, 6].map(|offset| u16_at(message, at + offset));
+    Some(Rect {
+        x: x?,
+        y: y?,
+        width: width?,
+        height: height?,
+    })
+}
+
+/// `count` rectangles from `at`, each followed by its BGRA pixels when `pixels`.
+fn rects_at(message: &[u8], mut at: usize, count: usize, pixels: bool) -> Option<Vec<Rect>> {
+    let mut rects = Vec::new();
+    for _ in 0..count {
+        let rect = rect_at(message, at)?;
+        at += RECT_HEADER_LEN + if pixels { rect.area() as usize * 4 } else { 0 };
+        rects.push(rect);
+    }
+    Some(rects)
+}
+
+/// The rectangles of `size` placed at the `[u16 count][point]…` from `at`.
+fn placed_at(message: &[u8], at: usize, size: Option<Rect>) -> Option<Vec<Rect>> {
+    let size = size?;
+    (0..usize::from(u16_at(message, at)?))
+        .map(|index| {
+            let x = u16_at(message, at + 2 + index * 4)?;
+            let y = u16_at(message, at + 4 + index * 4)?;
+            Some(Rect { x, y, ..size })
+        })
+        .collect()
+}
+
+/// The slot of an [`op::TO_CACHE`] message and the rectangle of its surface it stores; `None`
+/// for any other.
+pub fn to_cache_rect(message: &[u8]) -> Option<(u16, Rect)> {
+    Some((to_cache_slot(message)?, rect_at(message, HEADER_LEN + 3)?))
+}
+
+/// The source surface and rectangle of an [`op::COPY`] message; `None` for any other.
+pub fn copy_source(message: &[u8]) -> Option<(u32, Rect)> {
+    let source = u16_at(message, HEADER_LEN + 1).filter(|_| op_of(message) == Some(op::COPY))?;
+    Some((source.into(), rect_at(message, HEADER_LEN + 3)?))
+}
+
+/// The rectangles a Path A paint message draws on its surface (an H.264 chunk's regions, decoded
+/// rectangles, fills, copies, pastes); `None` for any other message. A paste's have its slot's
+/// size, `slot_size`; one whose size is unknown, or a malformed message, draws everywhere.
+pub fn painted(message: &[u8], slot_size: impl Fn(u16) -> Option<Rect>) -> Option<Vec<Rect>> {
+    const EVERYWHERE: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: u16::MAX,
+        height: u16::MAX,
+    };
+    let at = HEADER_LEN + 1;
+    let rects = match (*message.first()?, op_of(message)) {
+        (KIND_AVC420, _) => {
+            let at = HEADER_LEN + RECT_HEADER_LEN;
+            u16_at(message, at).and_then(|count| rects_at(message, at + 2, count.into(), false))
+        }
+        (KIND_SURFACE_RECTS, _) => message
+            .get(HEADER_LEN..HEADER_LEN + 4)
+            .and_then(|count| usize::try_from(u32::from_le_bytes(count.try_into().ok()?)).ok())
+            .and_then(|count| rects_at(message, HEADER_LEN + 4, count, true)),
+        (_, Some(op::FILL)) => {
+            u16_at(message, at + 4).and_then(|count| rects_at(message, at + 6, count.into(), false))
+        }
+        (_, Some(op::COPY)) => placed_at(message, at + 10, rect_at(message, at + 2)),
+        (_, Some(op::FROM_CACHE)) => placed_at(
+            message,
+            at + 2,
+            u16_at(message, at).map(|slot| slot_size(slot).unwrap_or(EVERYWHERE)),
+        ),
+        _ => return None,
+    };
+    Some(rects.unwrap_or_else(|| vec![EVERYWHERE]))
 }
 
 /// The Annex B bytes of a [`KIND_AVC420`] message; `None` for any other, or a malformed one.

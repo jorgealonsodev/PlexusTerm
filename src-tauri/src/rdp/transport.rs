@@ -56,6 +56,9 @@
 //! - **No stale cache.** A cache store still waiting, or sent before the tab is whole again,
 //!   may read pixels the tab never got: it becomes an eviction of its slot, and the graphics
 //!   thread forgets the slot ([`FrameSink::take_evicted`]), so later pastes from it are dropped.
+//!   So does any later store reading a surface's pixels that a dropped paint never delivered
+//!   (a bounding box per surface), until a delivered paint covers them or the surface is
+//!   created, deleted or reset, however the drain and the server's redraw are timed.
 //! - **Kept operations stay bounded.** Only the newest frame end waits (the frames between are
 //!   presented as one); past [`KEPT_CAP`] of kept operations waiting while stale, the queue
 //!   gives up ([`FrameSink::gave_up`]) and the session ends on Path A, so the tab reconnects on
@@ -66,7 +69,7 @@
 //! The queue is stale from an overflow until it has drained and every H.264 surface got its
 //! IDR; on Path A no second resync is asked for when it drains.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -168,6 +171,11 @@ struct QueueState {
     /// Path A: the surfaces whose H.264 chunks were dropped: their chunks are dropped until one
     /// with an IDR.
     awaiting_idr: BTreeSet<u32>,
+    /// Path A: per surface, the bounding box of the pixels the tab may lack because paints for
+    /// them were dropped.
+    dirty: BTreeMap<u32, frames::Rect>,
+    /// Path A: each cache slot's rectangle, from its last store (a paste's size).
+    slots: BTreeMap<u16, frames::Rect>,
     /// Path A: the cache slots emptied on the tab that the sender has not forgotten yet.
     evicted: BTreeSet<u16>,
     /// Path A: the kept operations passed [`KEPT_CAP`]; nothing more is queued.
@@ -226,6 +234,46 @@ impl QueueState {
         }
     }
 
+    /// Path A: `frame`, a paint message, was dropped: the tab may lack what it paints.
+    fn missed(&mut self, frame: &[u8]) {
+        let slots = &self.slots;
+        let (Some(surface), Some(rects)) = (
+            frames::surface_of(frame),
+            frames::painted(frame, |slot| slots.get(&slot).copied()),
+        ) else {
+            return;
+        };
+        for rect in rects {
+            let dirty = self.dirty.entry(surface).or_insert(rect);
+            *dirty = dirty.union(&rect);
+        }
+    }
+
+    /// Path A: `frame` goes to the tab. A cache store reading pixels the tab lacks becomes an
+    /// eviction; a copy of them spreads them; a paint covering them clears them.
+    fn delivered(&mut self, frame: Vec<u8>) -> Vec<u8> {
+        let Some(surface) = frames::surface_of(&frame) else {
+            return frame;
+        };
+        let lacks = |surface: u32, rect: frames::Rect| {
+            self.dirty
+                .get(&surface)
+                .is_some_and(|dirty| dirty.intersects(&rect))
+        };
+        if frames::to_cache_rect(&frame).is_some_and(|(_, rect)| lacks(surface, rect)) {
+            return self.evict_instead(frame);
+        }
+        if frames::copy_source(&frame).is_some_and(|(source, rect)| lacks(source, rect)) {
+            self.missed(&frame);
+        } else if let Some(dirty) = self.dirty.get(&surface)
+            && frames::painted(&frame, |slot| self.slots.get(&slot).copied())
+                .is_some_and(|rects| rects.iter().any(|rect| rect.contains(dirty)))
+        {
+            self.dirty.remove(&surface);
+        }
+        frame
+    }
+
     /// The tab is behind: drops every paint message waiting and returns how many. On Path A,
     /// waiting cache stores become evictions, only the newest frame end is kept, and the
     /// surfaces whose H.264 chunks were dropped wait for an IDR. Runs only when a paint
@@ -246,6 +294,9 @@ impl QueueState {
             }
             if !frames::keeps(&frame) {
                 dropped = dropped.saturating_add(1);
+                if path_a {
+                    self.missed(&frame);
+                }
                 if path_a && frame.first() == Some(&frames::KIND_AVC420) {
                     self.awaiting_idr.extend(frames::surface_of(&frame));
                 }
@@ -410,10 +461,17 @@ impl FrameSink for FrameQueue {
                 Some(frames::op::CREATE | frames::op::DELETE) => {
                     if let Some(surface) = frames::surface_of(&frame) {
                         state.awaiting_idr.remove(&surface);
+                        state.dirty.remove(&surface);
                     }
                 }
-                Some(frames::op::RESET) => state.awaiting_idr.clear(),
+                Some(frames::op::RESET) => {
+                    state.awaiting_idr.clear();
+                    state.dirty.clear();
+                }
                 _ => {}
+            }
+            if let Some((slot, rect)) = frames::to_cache_rect(&frame) {
+                state.slots.insert(slot, rect);
             }
             if frame.first() == Some(&frames::KIND_AVC420)
                 && let Some(surface) = frames::surface_of(&frame)
@@ -421,6 +479,7 @@ impl FrameSink for FrameQueue {
             {
                 if !frames::avc_has_idr(&frame) {
                     // A P-frame needs the pictures that were dropped (P3).
+                    state.missed(&frame);
                     return;
                 }
                 state.awaiting_idr.remove(&surface);
@@ -438,6 +497,9 @@ impl FrameSink for FrameQueue {
             state.stale = true;
             if !kept {
                 dropped = dropped.saturating_add(1);
+                if path_a {
+                    state.missed(&frame);
+                }
                 if path_a && frame.first() == Some(&frames::KIND_AVC420) {
                     state.awaiting_idr.extend(frames::surface_of(&frame));
                 }
@@ -457,6 +519,11 @@ impl FrameSink for FrameQueue {
                 state.collapse_end();
             }
             state.evict_instead(frame)
+        } else {
+            frame
+        };
+        let frame = if path_a {
+            state.delivered(frame)
         } else {
             frame
         };

@@ -8797,6 +8797,29 @@ mod path_a {
         assert!(tab.contains(&Wire::EndFrame(4)));
     }
 
+    /// P1: once the queue drained, a cache store reading pixels a dropped paint never delivered
+    /// still becomes an eviction, until a delivered paint covers them; others go through.
+    #[test]
+    fn a_cache_store_from_undelivered_pixels_is_an_eviction() {
+        let queue = FrameQueue::new(50);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        let fill = |rect| frames::fill_message(1, 1, [1, 2, 3], &[rect]).unwrap();
+        queue.send(fill(rect(0, 0, 8, 8)));
+        queue.send(frames::create_message(1, 2, 64, 64));
+        let tab = drain(&queue);
+        assert!(tab.contains(&Wire::Dropped(1)), "{tab:?}");
+        let to_cache = |slot, rect| frames::to_cache_message(1, 1, slot, rect).unwrap();
+        queue.send(to_cache(5, rect(4, 4, 8, 8)));
+        assert_eq!(drain(&queue), vec![Wire::Evict(5)]);
+        assert_eq!(queue.take_evicted(), vec![5]);
+        queue.send(to_cache(6, rect(16, 16, 8, 8)));
+        assert!(matches!(drain(&queue)[..], [Wire::ToCache { slot: 6, .. }]));
+        queue.send(fill(rect(0, 0, 16, 16)));
+        drain(&queue);
+        queue.send(to_cache(7, rect(0, 0, 8, 8)));
+        assert!(matches!(drain(&queue)[..], [Wire::ToCache { slot: 7, .. }]));
+    }
+
     /// The decompression buffer does not keep a large message's capacity once messages are small
     /// again.
     #[test]
