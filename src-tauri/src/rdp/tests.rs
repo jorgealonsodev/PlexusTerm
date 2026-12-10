@@ -4892,6 +4892,7 @@ mod path_b {
             ),
             GfxReply::Failed(error) => panic!("the pipeline failed: {error:?}"),
             GfxReply::Resized { .. } => unreachable!("skipped by `next`"),
+            GfxReply::Frames { .. } => unreachable!("skipped by `next` for Path B"),
         }
     }
 
@@ -4903,7 +4904,7 @@ mod path_b {
                 .expect("a reply in time")
                 .expect("the thread is running")
             {
-                GfxReply::Resized { .. } => {}
+                GfxReply::Resized { .. } | GfxReply::Frames { .. } => {}
                 reply => return reply,
             }
         }
@@ -5100,7 +5101,7 @@ mod path_b {
         loop {
             match next(&mut run.replies).await {
                 GfxReply::Failed(error) => return error,
-                GfxReply::Send { .. } | GfxReply::Resized { .. } => {}
+                GfxReply::Send { .. } | GfxReply::Resized { .. } | GfxReply::Frames { .. } => {}
             }
         }
     }
@@ -5770,6 +5771,85 @@ mod input_wire {
         assert_eq!(
             parse_message(&[MSG_INPUT, 0, 0]),
             Ok(Control::Input(vec![]))
+        );
+    }
+
+    /// P4: an acknowledgement is the tight pair the tab sends when it closes a frame: the frame
+    /// id and the `END_FRAME` stamp echoed back (§7: one clock measures both ends). Anything of
+    /// another size is refused whole.
+    #[test]
+    fn a_frame_acknowledgement_carries_its_id_and_stamp() {
+        let ack = |frame: u32, ts: u64| {
+            let mut bytes = vec![MSG_ACK];
+            bytes.extend_from_slice(&frame.to_le_bytes());
+            bytes.extend_from_slice(&ts.to_le_bytes());
+            parse_message(&bytes)
+        };
+        assert_eq!(
+            ack(7, 0x0102_0304_0506_0708),
+            Ok(Control::Ack {
+                frame_id: 7,
+                ts_ns: 0x0102_0304_0506_0708,
+            })
+        );
+        assert_eq!(
+            ack(0, 0),
+            Ok(Control::Ack {
+                frame_id: 0,
+                ts_ns: 0
+            })
+        );
+        assert_eq!(
+            parse_message(&[MSG_ACK, 1, 2, 3]),
+            Err(ControlError::Malformed)
+        );
+        let mut longer = vec![MSG_ACK];
+        longer.extend_from_slice(&[0u8; 13]);
+        assert_eq!(parse_message(&longer), Err(ControlError::Malformed));
+    }
+
+    /// P6: the pane's visibility, with the page's. A flag bit this version does not know is a
+    /// malformed message, never a guess.
+    #[test]
+    fn visibility_says_whether_the_pane_and_the_page_are_hidden() {
+        assert_eq!(
+            parse_message(&[MSG_VISIBLE, VISIBLE_PANE]),
+            Ok(Control::Visibility {
+                visible: true,
+                document_hidden: false,
+            })
+        );
+        assert_eq!(
+            parse_message(&[MSG_VISIBLE, VISIBLE_PAGE_HIDDEN]),
+            Ok(Control::Visibility {
+                visible: false,
+                document_hidden: true,
+            })
+        );
+        assert_eq!(
+            parse_message(&[MSG_VISIBLE, VISIBLE_PANE | VISIBLE_PAGE_HIDDEN]),
+            Ok(Control::Visibility {
+                visible: true,
+                document_hidden: true,
+            }),
+            "the page's bit alone decides when to suppress at once"
+        );
+        assert_eq!(
+            parse_message(&[MSG_VISIBLE, 0]),
+            Ok(Control::Visibility {
+                visible: false,
+                document_hidden: false,
+            })
+        );
+        assert_eq!(
+            parse_message(&[MSG_VISIBLE, VISIBLE_PAGE_HIDDEN | 0x04]),
+            Err(ControlError::Malformed),
+            "an unknown bit is not a state"
+        );
+        assert_eq!(parse_message(&[MSG_VISIBLE]), Err(ControlError::Malformed));
+        assert_eq!(
+            parse_message(&[MSG_VISIBLE, 1, 0]),
+            Err(ControlError::Malformed)
         );
     }
 
@@ -6620,7 +6700,7 @@ mod session_controls {
     use ironrdp_tokio::{FramedWrite as _, TokioFramed};
 
     use crate::rdp::frames;
-    use crate::rdp::graphics::{Clock, Graphics};
+    use crate::rdp::graphics::{Clock, GfxReply, Graphics};
     use crate::rdp::input::{Control, DesktopRequest, InputEvent};
     use crate::rdp::native::NativeTarget;
     use crate::rdp::session::*;
@@ -7192,6 +7272,252 @@ mod session_controls {
         }
     }
 
+    /// P4, P6 (slice 12): the Share Data PDU a session wrote on the I/O channel.
+    fn share_pdu(frame: &[u8]) -> ironrdp_pdu::rdp::headers::ShareDataPdu {
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu};
+        use ironrdp_pdu::x224::X224;
+        let X224(McsMessage::SendDataRequest(request)) =
+            ironrdp_pdu::decode::<X224<McsMessage<'_>>>(frame).unwrap()
+        else {
+            panic!("not a Send Data Request");
+        };
+        let ShareControlHeader {
+            share_control_pdu: ShareControlPdu::Data(data),
+            ..
+        } = ironrdp_pdu::decode::<ShareControlHeader>(&request.user_data).unwrap()
+        else {
+            panic!("not a Share Data PDU");
+        };
+        data.share_data_pdu
+    }
+
+    /// P4 (slice 12): Path A's frames are acknowledged only when the tab closes them, on the
+    /// graphics channel, carrying the frames still waiting to be presented.
+    #[tokio::test]
+    async fn a_frame_is_acknowledged_only_when_the_tab_closes_it() {
+        use ironrdp_dvc::pdu::{DrdynvcClientPdu, DrdynvcDataPdu};
+        use ironrdp_egfx::pdu::{CacheImportOfferPdu, FrameAcknowledgePdu, GfxPdu, QueueDepth};
+        let (mut client, mut server, mut stage, mut image) = stage_pair(false);
+        let (mut controls, tx) = controls_with(InputFlags::FASTPATH_INPUT);
+        controls.path_a = true;
+        let (replies, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut graphics = Graphics {
+            replies: Some(receiver),
+            ..Graphics::discard()
+        };
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut graphics,
+                &mut controls,
+            )
+            .await
+        });
+        // Frames 9 and 11 were finished; a plain reply after them says the loop handled them.
+        replies
+            .send(GfxReply::Frames {
+                channel_id: 5,
+                frames: vec![9, 11],
+            })
+            .unwrap();
+        replies
+            .send(GfxReply::Send {
+                channel_id: 5,
+                messages: vec![Box::new(GfxPdu::CacheImportOffer(CacheImportOfferPdu {
+                    cache_entries: vec![],
+                }))],
+            })
+            .unwrap();
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("the capabilities reply is written")
+            .unwrap();
+        assert!(
+            drdynvc_from_client(&frame).is_some(),
+            "the path A reply reached the channel"
+        );
+        tx.send(Control::Ack {
+            frame_id: 9,
+            ts_ns: 0,
+        })
+        .await
+        .unwrap();
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("the acknowledgement is written")
+            .unwrap();
+        session.abort();
+        let Some(DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(data))) = drdynvc_from_client(&frame)
+        else {
+            panic!("not dynamic channel data");
+        };
+        let ack = ironrdp_pdu::decode::<GfxPdu>(data.data()).unwrap();
+        assert_eq!(
+            ack,
+            GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
+                queue_depth: QueueDepth::AvailableBytes(1),
+                frame_id: 9,
+                total_frames_decoded: 2,
+            })
+        );
+    }
+
+    /// P6 (slice 12): with the page hidden, the output is suppressed at once; shown again, the
+    /// whole desktop is resumed and asked for again.
+    #[tokio::test]
+    async fn a_hidden_page_suppresses_its_output_and_showing_it_resumes_it() {
+        use ironrdp_pdu::geometry::InclusiveRectangle;
+        use ironrdp_pdu::rdp::headers::ShareDataPdu;
+        use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
+        let (mut client, mut server, mut stage, mut image) = stage_pair(false);
+        let (mut controls, tx) = controls_with(InputFlags::FASTPATH_INPUT);
+        controls.suppress_output = true;
+        controls.refresh_rect = true;
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+                &mut controls,
+            )
+            .await
+        });
+        tx.send(Control::Visibility {
+            visible: false,
+            document_hidden: true,
+        })
+        .await
+        .unwrap();
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("suppressed at once")
+            .unwrap();
+        assert_eq!(
+            share_pdu(&frame),
+            ShareDataPdu::SuppressOutput(SuppressOutputPdu { desktop_rect: None })
+        );
+        tx.send(Control::Visibility {
+            visible: true,
+            document_hidden: false,
+        })
+        .await
+        .unwrap();
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("resumed")
+            .unwrap();
+        assert_eq!(
+            share_pdu(&frame),
+            ShareDataPdu::SuppressOutput(SuppressOutputPdu {
+                desktop_rect: Some(InclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: 799,
+                    bottom: 599,
+                }),
+            })
+        );
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("and asked for again")
+            .unwrap();
+        assert!(
+            matches!(share_pdu(&frame), ShareDataPdu::RefreshRectangle(_)),
+            "a full refresh rect follows"
+        );
+        session.abort();
+    }
+
+    /// P6 (slice 12): a pane hidden on its own (not the page) keeps receiving for
+    /// [`HIDE_DELAY`] first; a server without Suppress Output is never sent anything, and nothing
+    /// ends.
+    #[tokio::test]
+    async fn a_hidden_pane_is_suppressed_after_the_delay_only() {
+        use ironrdp_pdu::rdp::headers::ShareDataPdu;
+        use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
+        let (mut client, mut server, mut stage, mut image) = stage_pair(false);
+        let (mut controls, tx) = controls_with(InputFlags::FASTPATH_INPUT);
+        controls.suppress_output = true;
+        controls.hide_delay = Duration::from_millis(80);
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+                &mut controls,
+            )
+            .await
+        });
+        tx.send(Control::Visibility {
+            visible: false,
+            document_hidden: false,
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), server.read_pdu())
+                .await
+                .is_err(),
+            "nothing is suppressed before the delay"
+        );
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("suppressed after it")
+            .unwrap();
+        assert!(matches!(share_pdu(&frame), ShareDataPdu::SuppressOutput(_)));
+        // Shown again: the output resumes and, without Refresh Rect, nothing more is asked.
+        tx.send(Control::Visibility {
+            visible: true,
+            document_hidden: false,
+        })
+        .await
+        .unwrap();
+        let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("resumed")
+            .unwrap();
+        assert!(matches!(
+            share_pdu(&frame),
+            ShareDataPdu::SuppressOutput(SuppressOutputPdu {
+                desktop_rect: Some(_)
+            })
+        ));
+        session.abort();
+    }
+
+    /// P6 (slice 12): a server without Suppress Output keeps sending while the pane is hidden:
+    /// nothing is written and nothing ends (the tab drops the frames and keeps acknowledging).
+    #[test]
+    fn a_server_without_suppress_output_is_never_asked() {
+        let (_, _, mut stage, image) = stage_pair(false);
+        let mut controls = Controls::none();
+        controls.suppress_output = false;
+        controls.refresh_rect = false;
+        for (visible, document_hidden) in [(false, false), (false, true), (true, false)] {
+            let written =
+                visibility(&mut stage, &image, &mut controls, visible, document_hidden).unwrap();
+            assert!(written.is_empty(), "nothing to suppress or resume");
+        }
+        assert!(!controls.suppressed);
+        assert!(controls.suppress_at.is_none());
+        // The image is still there for the next control.
+        assert_eq!((image.width(), image.height()), (800, 600));
+    }
+
     fn target(resolution: serde_json::Value) -> NativeTarget {
         serde_json::from_value(serde_json::json!({
             "host": "example.test",
@@ -7243,6 +7569,114 @@ mod session_controls {
     }
 }
 
+/// P4: the acknowledgements the tab's presentation paces (PRD slice 12).
+mod pacing {
+    use std::time::Duration;
+
+    use ironrdp_egfx::pdu::QueueDepth;
+
+    use crate::rdp::pacing::{Acks, MAX_PENDING};
+
+    /// P4: a frame is acknowledged when the tab closes it, once; the acknowledgement says how
+    /// many frames still wait to be presented, counts the frames the session finished, and, when
+    /// the tab echoed the stamp, how long the frame took to be shown (§7: one clock).
+    #[test]
+    fn a_frame_is_acknowledged_when_the_tab_closes_it() {
+        let mut acks = Acks::default();
+        assert_eq!(acks.channel(), None, "no graphics channel yet");
+        acks.frames(5, &[9, 11]);
+        assert_eq!(acks.channel(), Some(5));
+        let ack = acks.acknowledge(9, Some(1_000), 4_000).expect("waiting");
+        assert_eq!(ack.frame_id, 9);
+        assert_eq!(ack.total_frames_decoded, 2);
+        assert_eq!(
+            ack.queue_depth,
+            QueueDepth::AvailableBytes(1),
+            "frame 11 still waits to be presented"
+        );
+        assert_eq!(acks.last_latency, Some(Duration::from_nanos(3_000)));
+        assert!(
+            acks.acknowledge(9, None, 0).is_none(),
+            "a second report of the same frame is nothing"
+        );
+        let last = acks.acknowledge(11, None, 0).expect("waiting");
+        assert_eq!(last.queue_depth, QueueDepth::Unavailable, "nothing waits");
+        assert_eq!(
+            acks.last_latency, None,
+            "a frame the transport closed carries no stamp"
+        );
+        assert!(
+            acks.acknowledge(99, None, 0).is_none(),
+            "a frame of another session is not acknowledged"
+        );
+    }
+
+    /// §7: a stamp that lies in the future (a clock that went backwards) is no measurement.
+    #[test]
+    fn a_stamp_from_the_future_is_no_measurement() {
+        let mut acks = Acks::default();
+        acks.frames(1, &[3]);
+        assert!(acks.acknowledge(3, Some(9_000), 1_000).is_some());
+        assert_eq!(acks.last_latency, None);
+    }
+
+    /// P4: a frame closed before the session loop knew it (the transport's acknowledgement and the
+    /// graphics thread's report travel on different paths, so the report can arrive second) is
+    /// acknowledged as soon as the frame is reported, not lost. A second report of an older frame
+    /// is not remembered.
+    #[test]
+    fn a_frame_closed_before_it_was_reported_is_acknowledged_when_it_is() {
+        let mut acks = Acks::default();
+        // The transport dropped frame 4 before the graphics thread's report reached the loop.
+        assert!(acks.closed_early(4));
+        assert_eq!(acks.early(), 1);
+        assert!(
+            acks.closed_early(3),
+            "an earlier unknown frame is remembered too"
+        );
+        let acks_now = acks.frames(2, &[3, 4, 5]);
+        assert_eq!(
+            acks_now
+                .iter()
+                .map(|ack| ack.frame_id)
+                .collect::<Vec<u32>>(),
+            vec![3, 4],
+            "both are acknowledged once they are known"
+        );
+        assert_eq!(
+            acks_now[0].queue_depth,
+            QueueDepth::AvailableBytes(1),
+            "frame 5 waits"
+        );
+        assert_eq!(acks_now[1].total_frames_decoded, 3);
+        assert_eq!(acks.early(), 0);
+        // A frame the report covers already acknowledged: a second report is nothing.
+        assert!(
+            !acks.closed_early(4),
+            "not a frame closed before it was known"
+        );
+        assert_eq!(acks.early(), 0);
+    }
+
+    /// A tab that stopped acknowledging must not grow the session's memory: the oldest waits are
+    /// forgotten past the bound.
+    #[test]
+    fn the_waiting_frames_stay_bounded() {
+        let mut acks = Acks::default();
+        let frames: Vec<u32> = (0..MAX_PENDING as u32 + 10).collect();
+        acks.frames(1, &frames);
+        assert_eq!(acks.pending(), MAX_PENDING);
+        assert!(
+            acks.acknowledge(0, None, 0).is_none(),
+            "the oldest were forgotten"
+        );
+        assert!(
+            acks.acknowledge(frames[frames.len() - 1], None, 0)
+                .is_some()
+        );
+    }
+}
+
 /// PRD slice 10 (S11): Path A, the EGFX processor that forwards H.264 to the tab (§8.1).
 mod path_a {
     use std::sync::{Arc, Mutex, mpsc};
@@ -7252,9 +7686,9 @@ mod path_a {
         Avc420Region, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags,
         CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitySet, Codec1Type, Codec2Type, Color,
         CreateSurfacePdu, DeleteSurfacePdu, EndFramePdu, EvictCacheEntryPdu, GfxPdu,
-        MapSurfaceToOutputPdu, PixelFormat, Point as GfxPoint, QueueDepth, ResetGraphicsPdu,
-        SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp,
-        WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
+        MapSurfaceToOutputPdu, PixelFormat, Point as GfxPoint, ResetGraphicsPdu, SolidFillPdu,
+        StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu,
+        WireToSurface2Pdu, encode_avc420_bitmap_stream,
     };
     use ironrdp_pdu::geometry::ExclusiveRectangle;
 
@@ -7732,14 +8166,10 @@ mod path_a {
         );
         let acks = pdus_of(&processed.replies);
         assert!(
-            matches!(
-                acks.as_slice(),
-                [GfxPdu::FrameAcknowledge(ack)]
-                    if ack.frame_id == 9 && ack.total_frames_decoded == 1
-                        && ack.queue_depth == QueueDepth::Unavailable
-            ),
-            "{acks:?}"
+            acks.is_empty(),
+            "P4: the frame waits for its acknowledgement"
         );
+        assert_eq!(processed.frames, vec![9]);
     }
 
     /// The messages carry the P1 header: the session clock's stamp.
@@ -8135,6 +8565,36 @@ mod path_a {
         );
     }
 
+    /// A1 (slice 12): the backend keeps the cache slots 1..=4096 (`path_a.rs`: `slot == 0 ||
+    /// slot > SMALL_CACHE_SLOTS` is dropped), which is the range the tab takes too. Slot 0 and
+    /// 4097 reach neither; 4096 does.
+    #[test]
+    fn the_cache_slots_are_one_to_4096_on_both_sides() {
+        let (mut path, sink) = ready(64, 64);
+        let to_cache = |slot: u16| {
+            GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+                surface_id: 1,
+                cache_key: 1,
+                cache_slot: slot,
+                source_rectangle: exclusive(0, 0, 8, 8),
+            })
+        };
+        path.process(
+            &payload(&[to_cache(0), to_cache(1), to_cache(4096), to_cache(4097)]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        let slots: Vec<u16> = wires(&sink)
+            .into_iter()
+            .filter_map(|wire| match wire {
+                Wire::ToCache { slot, .. } => Some(slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(slots, vec![1, 4096]);
+    }
+
     /// §9: the cache the tab holds is bounded by the negotiated cache (16 MiB with the small
     /// cache): a tile that would pass it is not stored, and a replaced tile gives its bytes back.
     #[test]
@@ -8194,22 +8654,19 @@ mod path_a {
         assert!(path.process(&payload(&again), &sink, 1).is_ok());
     }
 
-    /// Frames are acknowledged at their end, counting every frame (P4 for this slice; pacing by
-    /// presentation is slice 12).
+    /// Frames are closed for the tab and wait for its acknowledgement: nothing acknowledges at
+    /// the frame's end (P4, slice 12).
     #[test]
-    fn every_frame_is_acknowledged_at_its_end() {
+    fn every_frame_is_closed_for_the_tab_and_waits_for_its_acknowledgement() {
         let (mut path, sink) = ready(64, 64);
         let processed = path
             .process(&payload(&[start(1), end(1), start(2), end(2)]), &sink, 1)
             .unwrap();
-        let acks: Vec<(u32, u32)> = pdus_of(&processed.replies)
-            .into_iter()
-            .map(|pdu| match pdu {
-                GfxPdu::FrameAcknowledge(ack) => (ack.frame_id, ack.total_frames_decoded),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        assert_eq!(acks, vec![(1, 1), (2, 2)]);
+        assert_eq!(processed.frames, vec![1, 2]);
+        assert!(
+            processed.replies.is_empty(),
+            "P4: the tab paces the acknowledgements, not the frame end"
+        );
         assert_eq!(wires(&sink), vec![Wire::EndFrame(1), Wire::EndFrame(2)]);
     }
 
@@ -8327,11 +8784,13 @@ mod path_a {
             )
             .unwrap();
         let mut seen = Vec::new();
+        let mut frames = Vec::new();
         loop {
             match tokio::time::timeout(LIMIT, replies.recv()).await.unwrap() {
                 Some(GfxReply::Send { messages, .. }) => {
                     seen.extend(pdus_of(&messages).into_iter().map(|pdu| format!("{pdu:?}")));
                 }
+                Some(GfxReply::Frames { frames: ended, .. }) => frames.extend(ended),
                 Some(GfxReply::Resized { width, height }) => seen.push(format!("{width}x{height}")),
                 Some(GfxReply::Failed(error)) => {
                     assert!(matches!(error, RdpError::Protocol { stage } if stage == "pathA"));
@@ -8346,9 +8805,14 @@ mod path_a {
             "{seen:?}"
         );
         assert!(seen.contains(&"640x480".to_string()), "{seen:?}");
+        assert_eq!(
+            frames,
+            vec![1],
+            "the frame waits for the tab's acknowledgement"
+        );
         assert!(
-            seen.iter().any(|line| line.starts_with("FrameAcknowledge")),
-            "{seen:?}"
+            !seen.iter().any(|line| line.starts_with("FrameAcknowledge")),
+            "P4: nothing is acknowledged at its end: {seen:?}"
         );
         let frames: Vec<Wire> = sink.take().iter().map(|message| read(message)).collect();
         assert_eq!(
@@ -8558,7 +9022,7 @@ mod path_a {
         while let Some(next) = queue.try_next() {
             match next {
                 Next::Frame(frame) => out.push(read(&frame)),
-                Next::Resync | Next::Stalled => {}
+                Next::Resync | Next::Stalled | Next::Ack(_) => {}
                 Next::Closed => break,
             }
         }
@@ -8571,7 +9035,7 @@ mod path_a {
         while let Some(next) = queue.try_next() {
             match next {
                 Next::Frame(frame) => out.push(frame),
-                Next::Resync | Next::Stalled => {}
+                Next::Resync | Next::Stalled | Next::Ack(_) => {}
                 Next::Closed => break,
             }
         }
@@ -8886,7 +9350,11 @@ mod path_a {
         queue.send(fill(rect(0, 0, 16, 16)));
         drain(&queue);
         queue.send(to_cache(8, rect(0, 0, 8, 8)));
-        assert!(matches!(drain(&queue)[..], [Wire::ToCache { slot: 8, .. }]));
+        let after = drain(&queue);
+        assert!(
+            matches!(after[..], [Wire::ToCache { slot: 8, .. }]),
+            "{after:?}"
+        );
     }
 
     /// PRESERVE: Path B has no H.264 reference chain to wait for. Its queue still asks for the
@@ -9165,6 +9633,209 @@ mod path_a {
             vec![Wire::Dropped(1)],
             "the chunk the wait dropped is counted too"
         );
+    }
+
+    /// P4: a frame end the queue collapses (the newest one is kept, the replaced one was never
+    /// presented) is acknowledged by the transport, so the server's window never stalls on a tab
+    /// that fell behind.
+    #[test]
+    fn a_collapsed_frame_end_is_acknowledged_by_the_transport() {
+        let queue = FrameQueue::new(64);
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(4);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(frames::end_frame_message(1, 100));
+        // A paint waits, so the queue has something to drop when it overflows.
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 8, 8)]).unwrap());
+        // Over the budget: the paint is dropped and the queue is stale from here on.
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 16, 16); 4]).unwrap());
+        let _ = refresh.try_recv();
+        // A frame end arriving while stale replaces the one waiting: that one reached no
+        // presentation, so it is closed and acknowledged.
+        queue.send(frames::end_frame_message(1, 101));
+        assert_eq!(queue.try_next(), Some(Next::Ack(100)), "the replaced frame");
+        let mut wires = Vec::new();
+        while let Some(next) = queue.try_next() {
+            match next {
+                Next::Frame(frame) => wires.push(read(&frame)),
+                Next::Ack(_) | Next::Resync => {}
+                Next::Stalled | Next::Closed => break,
+            }
+        }
+        assert!(
+            wires.contains(&Wire::Create(1, 64, 64)),
+            "what the tab needs still reaches it: {wires:?}"
+        );
+        assert_eq!(
+            wires.iter().rfind(|wire| matches!(wire, Wire::EndFrame(_))),
+            Some(&Wire::EndFrame(101)),
+            "and the newest frame end"
+        );
+    }
+
+    /// P4: a frame end the queue drops in an overflow (only the newest frame end is kept) is
+    /// closed for the tab, so the session acknowledges it.
+    #[test]
+    fn a_frame_end_dropped_in_the_queue_is_acknowledged_by_the_transport() {
+        let queue = FrameQueue::new(64);
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(4);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 8, 8)]).unwrap());
+        queue.send(frames::end_frame_message(1, 7));
+        // Over the budget: the paint is dropped and only the newest frame end is kept.
+        queue.send(frames::end_frame_message(1, 8));
+        let _ = refresh.try_recv();
+        assert_eq!(queue.try_next(), Some(Next::Ack(7)), "the older frame");
+        let mut wires = Vec::new();
+        while let Some(next) = queue.try_next() {
+            match next {
+                Next::Frame(frame) => wires.push(read(&frame)),
+                Next::Ack(_) | Next::Resync => {}
+                Next::Stalled | Next::Closed => break,
+            }
+        }
+        assert_eq!(
+            wires.iter().rfind(|wire| matches!(wire, Wire::EndFrame(_))),
+            Some(&Wire::EndFrame(8)),
+            "the newest frame end reaches the tab: {wires:?}"
+        );
+    }
+
+    /// P4, P3 (verifier L65): a surface whose first timeout already asked for the picture again
+    /// and whose re-requested IDR is dropped too opens a new, bounded wait instead of ending the
+    /// session at once: one more first timeout asks for the picture, and only the second one ends
+    /// it on Path A.
+    #[test]
+    fn a_re_dropped_idr_opens_a_new_bounded_wait() {
+        let clock = FakeClock::new();
+        let queue = FrameQueue::with_clock(64, clock.clone());
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(8);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(
+            frames::avc420_message(1, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+                .unwrap(),
+        );
+        assert_eq!(refresh.try_recv().ok(), Some(Control::Resync));
+        drain(&queue);
+        clock.advance(transport::IDR_TIMEOUT);
+        assert_eq!(
+            queue.try_next(),
+            Some(Next::Resync),
+            "the first timeout asks for the picture once more"
+        );
+        // The re-requested IDR arrives while the tab is still behind: it is dropped too.
+        queue.send(frames::create_message(1, 2, 64, 64));
+        queue.send(
+            frames::avc420_message(1, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+                .unwrap(),
+        );
+        drain(&queue);
+        // The new wait has its own first timeout: the session does not end on the spot.
+        clock.advance(transport::IDR_TIMEOUT);
+        assert_eq!(queue.try_next(), Some(Next::Resync), "asked again");
+        clock.advance(transport::IDR_TIMEOUT);
+        assert_eq!(queue.try_next(), Some(Next::Stalled), "then it ends");
+        assert_eq!(queue.try_next(), None, "reported once");
+    }
+
+    /// P3 (verifier L65): a surface that is deleted no longer waits for an IDR: its stream is
+    /// gone, so nothing is asked twice and nothing ends the session.
+    #[test]
+    fn deleting_a_surface_ends_its_idr_wait() {
+        let clock = FakeClock::new();
+        let queue = FrameQueue::with_clock(64, clock.clone());
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(8);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(
+            frames::avc420_message(1, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+                .unwrap(),
+        );
+        assert_eq!(refresh.try_recv().ok(), Some(Control::Resync));
+        drain(&queue);
+        queue.send(frames::delete_message(1, 1));
+        drain(&queue);
+        clock.advance(transport::IDR_TIMEOUT);
+        assert_eq!(
+            queue.try_next(),
+            None,
+            "nothing waits for a deleted surface"
+        );
+        clock.advance(transport::IDR_TIMEOUT);
+        assert_eq!(queue.try_next(), None, "and the session does not end");
+        assert!(refresh.try_recv().is_err(), "nothing more is asked for");
+    }
+
+    /// P3, P4 (verifier L65): the stall is reported once, however many surfaces lost their
+    /// stream, so the session ends on Path A exactly once and the tab connects again on Path B.
+    #[test]
+    fn the_stall_is_reported_once_for_every_surface() {
+        let clock = FakeClock::new();
+        let queue = FrameQueue::with_clock(64, clock.clone());
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(8);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(frames::create_message(1, 2, 64, 64));
+        // One overflow drops the chunks of both surfaces: both streams are lost.
+        queue.send(
+            frames::avc420_message(1, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+                .unwrap(),
+        );
+        queue.send(
+            frames::avc420_message(2, 2, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+                .unwrap(),
+        );
+        let _ = refresh.try_recv();
+        drain(&queue);
+        clock.advance(transport::IDR_TIMEOUT);
+        assert_eq!(
+            queue.try_next(),
+            Some(Next::Resync),
+            "both are asked for once"
+        );
+        clock.advance(transport::IDR_TIMEOUT);
+        assert_eq!(queue.try_next(), Some(Next::Stalled));
+        assert_eq!(queue.try_next(), None, "one stall for both surfaces");
+    }
+
+    /// R3-002 (verifier L65): a cache slot is held by the tab only once its store left the
+    /// queue. A store dropped before the tab saw it leaves nothing to empty, so the server's
+    /// eviction of that slot is dropped too; a store the tab received is held, and its eviction
+    /// reaches the tab.
+    #[test]
+    fn a_slot_is_held_only_after_its_store_reached_the_tab() {
+        let queue = FrameQueue::new(64);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        // A paint waits in the queue, behind the store: the tab has seen neither.
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 8, 8)]).unwrap());
+        queue.send(frames::to_cache_message(1, 1, 7, rect(0, 0, 8, 8)).unwrap());
+        // Over the budget while the tab is behind: the store may read pixels it never got, so
+        // it never reaches it.
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 16, 16); 4]).unwrap());
+        let tab = drain(&queue);
+        assert!(
+            !tab.iter()
+                .any(|wire| matches!(wire, Wire::ToCache { .. } | Wire::Evict(_))),
+            "neither a store nor an eviction of a slot the tab never held: {tab:?}"
+        );
+        assert_eq!(queue.take_evicted(), vec![7], "the sender forgets it");
+        // The server's eviction of that slot has nothing to empty on the tab.
+        queue.send(frames::evict_message(1, 7));
+        assert!(drain(&queue).is_empty());
+        // A store the tab received is held, and its eviction reaches the tab. The pixels it may
+        // have lacked arrive first (a delivered paint covering them), so nothing is stale.
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 16, 16)]).unwrap());
+        assert!(matches!(drain(&queue)[..], [Wire::Fill { .. }]));
+        queue.send(frames::to_cache_message(1, 1, 8, rect(0, 0, 8, 8)).unwrap());
+        let after = drain(&queue);
+        assert!(
+            matches!(after[..], [Wire::ToCache { slot: 8, .. }]),
+            "{after:?}"
+        );
+        queue.send(frames::evict_message(1, 8));
+        assert_eq!(drain(&queue), vec![Wire::Evict(8)]);
     }
 
     /// The decompression buffer does not keep a large message's capacity once messages are small

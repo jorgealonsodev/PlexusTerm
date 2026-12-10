@@ -483,6 +483,15 @@ pub fn op_of(message: &[u8]) -> Option<u8> {
         .flatten()
 }
 
+/// The frame id of an [`op::END_FRAME`] message; `None` for any other.
+pub fn end_frame_id(message: &[u8]) -> Option<u32> {
+    if op_of(message) != Some(op::END_FRAME) {
+        return None;
+    }
+    let bytes = message.get(HEADER_LEN + 1..HEADER_LEN + 5)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
 /// The `ts_ns` field of a message's header.
 pub fn ts_of(message: &[u8]) -> Option<u64> {
     let bytes: [u8; 8] = message.get(5..HEADER_LEN)?.try_into().ok()?;

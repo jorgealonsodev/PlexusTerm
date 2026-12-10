@@ -8,11 +8,11 @@
 //! composites it onto the graphics output. It runs on a thread of its own ([`Pipeline::spawn`]),
 //! so a slow decode never holds up the session's other channels: the session registers a
 //! [`GfxForwarder`] on the dynamic channel instead, which only hands each message to that thread.
-//! The thread's replies (capabilities, frame acknowledgements) come back to the session loop,
+//! The thread's replies (capabilities, the frames it finished) come back to the session loop,
 //! which encodes them for the channel and writes them (`ironrdp-session`'s
 //! `composite_graphics_pipeline` describes this pattern). Path B acknowledges every frame at
-//! `EndFrame`, as `GraphicsPipelineClient` does; pacing the server by presentation is Path A's
-//! (slice 12).
+//! `EndFrame`, as `GraphicsPipelineClient` does; Path A's acknowledgements are paced by what the
+//! tab presents ([`super::pacing`], slice 12).
 //!
 //! # No H.264 without a decoder
 //!
@@ -97,6 +97,9 @@ pub enum GfxReply {
         channel_id: u32,
         messages: Vec<DvcMessage>,
     },
+    /// Path A: the frames `frames` ended (on channel `channel_id`), waiting for the tab to close
+    /// them: the session acknowledges each one when it does ([`super::pacing`], P4).
+    Frames { channel_id: u32, frames: Vec<u32> },
     /// The pipeline failed or a limit was crossed: the session ends with this error.
     Failed(RdpError),
     /// A `ResetGraphics` gave the output this size (within §9): input and redraws cover it.
@@ -572,6 +575,7 @@ pub fn run_a(
                     channel_id,
                     Ok(Processed {
                         replies: fresh.start(),
+                        frames: Vec::new(),
                         resized: None,
                     }),
                 )
@@ -600,6 +604,16 @@ pub fn run_a(
         };
         if let Some((width, height)) = processed.resized {
             let _ = replies.send(GfxReply::Resized { width, height });
+        }
+        if !processed.frames.is_empty()
+            && replies
+                .send(GfxReply::Frames {
+                    channel_id,
+                    frames: processed.frames,
+                })
+                .is_err()
+        {
+            return;
         }
         if !processed.replies.is_empty()
             && replies

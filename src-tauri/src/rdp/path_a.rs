@@ -16,10 +16,11 @@
 //!   pipeline's surface, fill, copy and cache operations and the frame ends are forwarded as
 //!   operations ([`super::frames`]). This processor keeps only what bounds them: each surface's
 //!   size, each cache slot's tile size, and the bytes both hold.
-//! - **Acknowledgements (P4, this slice):** every frame is acknowledged at its `EndFrame`, as on
-//!   Path B, so the server never stalls. Acknowledging when the tab presents the frame (and
-//!   holding acknowledgements back to slow the server) is slice 12; the frame end message
-//!   carries the id it will acknowledge.
+//! - **Acknowledgements (P4):** a frame end sends no acknowledgement of its own: its id goes back
+//!   to the session loop, which acknowledges it when the tab reports the frame closed, presented
+//!   or replaced ([`super::pacing`]). Frames the transport dropped or collapsed are acknowledged
+//!   by the session itself, so the server's window never stalls while the tab is behind or
+//!   hidden (P6). Slice 12 replaced this slice's acknowledgement at every `EndFrame`.
 //!
 //! # Limits (PRD §9)
 //!
@@ -65,9 +66,9 @@ use ironrdp_dvc::DvcMessage;
 use ironrdp_egfx::cache::{SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS};
 use ironrdp_egfx::pdu::{
     Avc420BitmapStream, CacheToSurfacePdu, CapabilitiesAdvertisePdu, CapabilitiesV8Flags,
-    CapabilitiesV81Flags, CapabilitySet, Codec1Type, FrameAcknowledgePdu, GfxPdu, QueueDepth,
-    RawCapabilitySet, SolidFillPdu, SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface1Pdu,
-    WireToSurface2Pdu, avc_to_annex_b, is_avc_format,
+    CapabilitiesV81Flags, CapabilitySet, Codec1Type, GfxPdu, RawCapabilitySet, SolidFillPdu,
+    SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface1Pdu, WireToSurface2Pdu, avc_to_annex_b,
+    is_avc_format,
 };
 use ironrdp_graphics::clearcodec::ClearCodecDecoder;
 use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_DIM};
@@ -91,10 +92,13 @@ pub const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 pub const KEEP_CAPACITY: usize = 1024 * 1024;
 
 /// What one graphics channel message produced besides the frame messages: the replies to write
-/// on the channel (frame acknowledgements) and the output's new size after a `ResetGraphics`.
+/// on the channel (the capabilities, once) and the ids of the frames it ended, which the session
+/// acknowledges when the tab closes them (P4, [`super::pacing`]). The output's new size after a
+/// `ResetGraphics` comes with it.
 #[derive(Default)]
 pub struct Processed {
     pub replies: Vec<DvcMessage>,
+    pub frames: Vec<u32>,
     pub resized: Option<(u16, u16)>,
 }
 
@@ -348,13 +352,8 @@ impl PathA {
                 self.progressive.end_frame();
                 self.frames_decoded = self.frames_decoded.wrapping_add(1);
                 sink.send(frames::end_frame_message(ts, end.frame_id));
-                processed
-                    .replies
-                    .push(reply(GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
-                        queue_depth: QueueDepth::Unavailable,
-                        frame_id: end.frame_id,
-                        total_frames_decoded: self.frames_decoded,
-                    })));
+                // P4: acknowledged when the tab closes it, not here.
+                processed.frames.push(end.frame_id);
             }
             GfxPdu::WireToSurface1(wire) => self.wire_to_surface1(wire, sink, ts)?,
             GfxPdu::WireToSurface2(wire) => self.wire_to_surface2(&wire, sink, ts)?,

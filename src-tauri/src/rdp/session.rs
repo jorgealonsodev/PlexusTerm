@@ -2,6 +2,15 @@
 //! the UI answers with. The desktop is drawn through [`super::graphics`] (slice 8, Path B); the
 //! tab's input and resize requests arrive as [`Control`]s from [`super::transport`] (slice 9).
 //!
+//! # Acknowledgements and visibility (P4, P6, slice 12)
+//!
+//! On Path A the frames the graphics thread finished wait in [`super::pacing::Acks`] and are
+//! acknowledged when the tab reports each one closed ([`Control::Ack`]); a frame the transport
+//! dropped is acknowledged by the transport. A visibility report ([`Control::Visibility`]) stops
+//! the server drawing a hidden pane: at once when the whole page is hidden, after
+//! [`HIDE_DELAY`] when only the pane is, and shown again the output is resumed whole and the
+//! picture asked for again.
+//!
 //! # Input and resize (R8, R9, P5)
 //!
 //! Input batches become fast-path input, or slow-path input events for a server that did not
@@ -89,6 +98,7 @@ use super::graphics::{self, GfxReply, Graphics, GraphicsFailure};
 use super::input::{self, Control, DesktopRequest};
 use super::known_hosts::{self, KnownHost, KnownHosts};
 use super::native::{Connection, NativeError, NativeTarget, Password, password_endpoint};
+use super::pacing::Acks;
 use super::transport::FrameSink;
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
 
@@ -740,8 +750,13 @@ pub async fn run(
     .await
 }
 
-/// What the tab asks of a live session (input, resize, resync; P5, R8) and what the session
-/// negotiated to answer it.
+/// How long a pane that is hidden (another tab is shown, or it scrolled out of view) keeps
+/// receiving updates before the session suppresses its output (P6). The tab stops painting at
+/// once; the desktop keeps arriving, and is acknowledged, until then.
+pub const HIDE_DELAY: Duration = Duration::from_secs(2);
+
+/// What the tab asks of a live session (input, resize, resync, acknowledgements, visibility; P4,
+/// P5, P6, R8) and what the session negotiated to answer it.
 pub struct Controls {
     /// The tab's requests; none once the transport ended.
     pub receiver: Option<mpsc::Receiver<Control>>,
@@ -761,6 +776,19 @@ pub struct Controls {
     /// The graphics run on Path A (PRD §8.1): a resync must reach the server, which sends the
     /// picture (and an H.264 IDR) again.
     pub path_a: bool,
+    /// Path A's frame acknowledgements, waiting for the tab to close each frame (P4).
+    pub acks: Acks,
+    /// The tab's last visibility report: the pane is on screen, and whether the page is hidden
+    /// (P6).
+    pub visible: bool,
+    pub page_hidden: bool,
+    /// The output is suppressed (P6): it is resumed when the pane is shown again.
+    pub suppressed: bool,
+    /// When a hidden pane's output is suppressed (P6, [`HIDE_DELAY`]).
+    pub suppress_at: Option<tokio::time::Instant>,
+    /// How long a hidden pane waits before its output is suppressed ([`HIDE_DELAY`]; tests make it
+    /// shorter).
+    pub hide_delay: Duration,
 }
 
 impl Controls {
@@ -776,6 +804,12 @@ impl Controls {
             legacy: false,
             desktop: None,
             path_a: false,
+            acks: Acks::default(),
+            visible: true,
+            page_hidden: false,
+            suppressed: false,
+            suppress_at: None,
+            hide_delay: HIDE_DELAY,
         }
     }
 
@@ -793,7 +827,55 @@ impl Controls {
             legacy: false,
             desktop: None,
             path_a: false,
+            acks: Acks::default(),
+            visible: true,
+            page_hidden: false,
+            suppressed: false,
+            suppress_at: None,
+            hide_delay: HIDE_DELAY,
         }
+    }
+
+    /// The pane is hidden (P6): the page's own visibility suppresses at once, the pane's alone
+    /// waits [`Self::hide_delay`]. A server without Suppress Output keeps sending, and the tab
+    /// keeps acknowledging without painting. Returns whether the output must be suppressed now.
+    pub fn hide(&mut self, document_hidden: bool) -> bool {
+        self.visible = false;
+        self.page_hidden = document_hidden;
+        self.suppress_at = None;
+        if self.suppressed || !self.suppress_output {
+            return false;
+        }
+        if document_hidden || self.hide_delay.is_zero() {
+            self.suppressed = true;
+            return true;
+        }
+        self.suppress_at = Some(tokio::time::Instant::now() + self.hide_delay);
+        false
+    }
+
+    /// The pane is shown again (P6): the page and the pane are visible, a suppression still
+    /// waiting is dropped, and the output is resumed and asked for again. Returns whether it was
+    /// suppressed, so the caller sends the resuming Suppress Output.
+    pub fn show(&mut self) -> bool {
+        self.visible = true;
+        self.page_hidden = false;
+        self.suppress_at = None;
+        std::mem::replace(&mut self.suppressed, false)
+    }
+
+    /// The hidden pane's delay ran out: its output is suppressed now (P6). False when it is no
+    /// longer hidden, or was suppressed already.
+    pub fn suppress_if_hidden(&mut self) -> bool {
+        if self.suppressed || self.visible {
+            return false;
+        }
+        self.suppress_at = None;
+        if !self.suppress_output {
+            return false;
+        }
+        self.suppressed = true;
+        true
     }
 }
 
@@ -888,7 +970,96 @@ pub fn apply_control(
         // Path A: a surface waited out both of its IDR timeouts, so the tab's H.264 stream can
         // never resume: Path B, whose decoder IronRDP drives, is tried instead (P3, §8.1).
         Control::Stalled => Err(graphics::fail(GraphicsFailure::PathAKeyFrame)),
+        // P4: the tab closed a frame (presented, or replaced before it was shown): it is
+        // acknowledged now, carrying the frames still waiting to be presented.
+        Control::Ack { frame_id, ts_ns } => {
+            let now = graphics.clock.now_ns();
+            let stamp = (ts_ns != 0).then_some(ts_ns);
+            let Some(ack) = controls.acks.acknowledge(frame_id, stamp, now) else {
+                // A frame closed before this loop knew it (the transport's acknowledgement and the
+                // graphics thread's report travel separately) is remembered for its report; a
+                // second report of an acknowledged frame sends nothing.
+                controls.acks.closed_early(frame_id);
+                return Ok(Vec::new());
+            };
+            let Some(channel_id) = controls.acks.channel() else {
+                // The graphics channel was never opened: there is nowhere to acknowledge it.
+                return Ok(Vec::new());
+            };
+            let ack = ironrdp_dvc::DvcMessage::from(Box::new(
+                ironrdp_egfx::pdu::GfxPdu::FrameAcknowledge(ack),
+            ));
+            Ok(vec![encode_graphics_replies(stage, channel_id, vec![ack])?])
+        }
+        // P6: the pane, or the whole page, went away. The page's own visibility suppresses at
+        // once; a hidden pane after [`HIDE_DELAY`] (the session loop's timer). Shown again, a
+        // suppressed output is resumed whole and the picture asked for again.
+        Control::Visibility {
+            visible,
+            document_hidden,
+        } => visibility(stage, image, controls, visible, document_hidden),
     }
+}
+
+/// P4, P6: what the tab's visibility report becomes, the frames to write to the server.
+pub fn visibility(
+    stage: &mut ActiveStage,
+    image: &DecodedImage,
+    controls: &mut Controls,
+    visible: bool,
+    document_hidden: bool,
+) -> Result<Vec<Vec<u8>>, RdpError> {
+    if !visible || document_hidden {
+        if !controls.hide(document_hidden) {
+            return Ok(Vec::new());
+        }
+        return suppress_output(stage);
+    }
+    let was_suppressed = controls.show();
+    let mut written = Vec::new();
+    let (width, height) = controls.desktop.unwrap_or((image.width(), image.height()));
+    if was_suppressed {
+        written.push(suppress_output_rect(stage, Some((width, height)))?);
+    }
+    // The server stopped drawing what the tab missed: a full redraw brings it back (and, on Path
+    // A, an H.264 IDR to resume from, P3).
+    if controls.refresh_rect {
+        written.extend(
+            stage
+                .request_full_redraw(width, height, true, false)
+                .map_err(|_| control_error("redraw"))?,
+        );
+    }
+    Ok(written)
+}
+
+/// P6: the whole output is suppressed (`ActiveStage::encode_static`).
+fn suppress_output(stage: &mut ActiveStage) -> Result<Vec<Vec<u8>>, RdpError> {
+    Ok(vec![suppress_output_rect(stage, None)?])
+}
+
+/// P6: a `Suppress Output` PDU, `None` to suppress the whole desktop, `Some(size)` to resume
+/// it with the whole area.
+fn suppress_output_rect(
+    stage: &mut ActiveStage,
+    resume: Option<(u16, u16)>,
+) -> Result<Vec<u8>, RdpError> {
+    use ironrdp_pdu::rdp::headers::ShareDataPdu;
+    use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
+    let desktop_rect = resume.map(|(width, height)| InclusiveRectangle {
+        left: 0,
+        top: 0,
+        right: width.saturating_sub(1),
+        bottom: height.saturating_sub(1),
+    });
+    let mut buf = ironrdp_pdu::WriteBuf::new();
+    stage
+        .encode_static(
+            &mut buf,
+            ShareDataPdu::SuppressOutput(SuppressOutputPdu { desktop_rect }),
+        )
+        .map_err(|_| control_error("suppress output"))?;
+    Ok(buf.into_inner())
 }
 
 /// Sends the waiting resize once Display Control is ready (R8); until then (or on a server
@@ -1066,6 +1237,28 @@ where
                         let side = |side: u16| side.clamp(MIN_SIDE, MAX_SIDE);
                         controls.desktop = Some((side(width), side(height)));
                     }
+                    Some(GfxReply::Frames { channel_id, frames }) => {
+                        // Path A (P4): these wait for the tab to close them; a frame already
+                        // reported closed gets its acknowledgement now.
+                        let closed = controls.acks.frames(channel_id, &frames);
+                        if !closed.is_empty() {
+                            let messages: Vec<ironrdp_dvc::DvcMessage> = closed
+                                .into_iter()
+                                .map(|ack| {
+                                    ironrdp_dvc::DvcMessage::from(Box::new(
+                                        ironrdp_egfx::pdu::GfxPdu::FrameAcknowledge(ack),
+                                    ))
+                                })
+                                .collect();
+                            let bytes = encode_graphics_replies(stage, channel_id, messages)?;
+                            framed
+                                .write_all(&bytes)
+                                .await
+                                .map_err(|err| RdpError::Unreachable {
+                                    reason: io_reason(&err).to_string(),
+                                })?;
+                        }
+                    }
                     // The thread ended without failing: nothing more will come.
                     None => graphics.replies = None,
                 }
@@ -1088,6 +1281,24 @@ where
                     }
                     // The transport ended: the tab sends nothing more.
                     None => controls.receiver = None,
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(controls.suppress_at.unwrap_or_else(tokio::time::Instant::now)),
+                if controls.suppress_at.is_some() =>
+            {
+                // P6: the hidden pane waited long enough; its output is suppressed until it is
+                // shown again.
+                controls.suppress_at = None;
+                if controls.suppress_if_hidden() {
+                    for bytes in suppress_output(stage)? {
+                        framed
+                            .write_all(&bytes)
+                            .await
+                            .map_err(|err| RdpError::Unreachable {
+                                reason: io_reason(&err).to_string(),
+                            })?;
+                    }
                 }
                 continue;
             }

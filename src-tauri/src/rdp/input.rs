@@ -1,12 +1,26 @@
-//! What the tab sends the session (R8, R9, P5): input batches and resize requests, as binary
-//! messages on the video transport ([`super::transport`]), never one `invoke` per event.
+//! What the tab sends the session (R8, R9, P5, P4, P6): input batches, resize requests, frame
+//! acknowledgements and the pane's visibility, as binary messages on the video transport
+//! ([`super::transport`]), never one `invoke` per event.
 //!
 //! # Messages (little-endian)
 //!
 //! ```text
-//! input:   [u8 1][u16 count] then count events of 8 bytes: [u8 kind][u8 flags][u16 a][u16 b][u16 c]
-//! resize:  [u8 2][u16 width][u16 height][u16 scale %]
+//! input:      [u8 1][u16 count] then count events of 8 bytes: [u8 kind][u8 flags][u16 a][u16 b][u16 c]
+//! resize:     [u8 2][u16 width][u16 height][u16 scale %]
+//! ack:        [u8 3][u32 frame id][u64 ts_ns]      (the END_FRAME stamp, echoed back: P4)
+//! visibility: [u8 4][u8 flags]                     (1 the pane is visible, 2 the page is hidden)
 //! ```
+//!
+//! The tab acknowledges every EGFX frame it **closed**, presented or not (P4): a frame it painted
+//! is presented, and one a newer frame replaced is closed without being shown. Frames the
+//! transport itself dropped are acknowledged by the transport ([`super::transport::Next::Ack`]),
+//! so the server's window never stalls. `ts_ns` is the `END_FRAME` message's own stamp, sent back
+//! so one clock measures both ends (§7). A tab that decodes slower than it is fed holds its
+//! acknowledgements back (P4) and sends them once its decoder queue drained.
+//!
+//! The visibility message says the pane is hidden (its tab is not the active one, or it scrolled
+//! out of view) and whether the whole page is hidden: with the page hidden, the session suppresses
+//! its output at once, and after a delay when only the pane is (P6).
 //!
 //! | kind | event | flags | a, b, c |
 //! |---|---|---|---|
@@ -36,6 +50,14 @@ use ironrdp_pdu::rdp::capability_sets::InputFlags;
 pub const MSG_INPUT: u8 = 1;
 /// A resize request (R8).
 pub const MSG_RESIZE: u8 = 2;
+/// One EGFX frame was closed (P4): `[u32 frame id][u64 ts_ns]`.
+pub const MSG_ACK: u8 = 3;
+/// The pane is hidden, and whether the page is too (P6): `[u8 flags]`.
+pub const MSG_VISIBLE: u8 = 4;
+/// [`MSG_VISIBLE`]: the pane is on screen.
+pub const VISIBLE_PANE: u8 = 1;
+/// [`MSG_VISIBLE`]: the whole page is hidden (`document.hidden`).
+pub const VISIBLE_PAGE_HIDDEN: u8 = 2;
 /// The bytes of one event.
 pub const EVENT_LEN: usize = 8;
 /// The most events one message may carry: the tab flushes far more often than this fills.
@@ -120,6 +142,17 @@ pub struct DesktopRequest {
 pub enum Control {
     Input(Vec<InputEvent>),
     Resize(DesktopRequest),
+    /// EGFX frame `frame_id` was closed by the tab (P4), `ts_ns` its `END_FRAME` stamp (0 when the
+    /// transport dropped it and the session acknowledges it itself).
+    Ack {
+        frame_id: u32,
+        ts_ns: u64,
+    },
+    /// The pane is hidden, and whether the whole page is (P6).
+    Visibility {
+        visible: bool,
+        document_hidden: bool,
+    },
     /// The transport dropped frames the tab was too slow to take: the whole desktop must be
     /// sent again (see [`super::transport::FrameQueue`]).
     Resync,
@@ -155,6 +188,24 @@ pub fn parse_message(bytes: &[u8]) -> Result<Control, ControlError> {
                 u32::from(u16::from_le_bytes([h0, h1])),
                 u32::from(u16::from_le_bytes([s0, s1])),
             )))
+        }
+        MSG_ACK => {
+            let [f0, f1, f2, f3, t0, t1, t2, t3, t4, t5, t6, t7] =
+                <[u8; 12]>::try_from(body).map_err(|_| ControlError::Malformed)?;
+            Ok(Control::Ack {
+                frame_id: u32::from_le_bytes([f0, f1, f2, f3]),
+                ts_ns: u64::from_le_bytes([t0, t1, t2, t3, t4, t5, t6, t7]),
+            })
+        }
+        MSG_VISIBLE => {
+            let [flags] = <[u8; 1]>::try_from(body).map_err(|_| ControlError::Malformed)?;
+            if flags & !(VISIBLE_PANE | VISIBLE_PAGE_HIDDEN) != 0 {
+                return Err(ControlError::Malformed);
+            }
+            Ok(Control::Visibility {
+                visible: flags & VISIBLE_PANE != 0,
+                document_hidden: flags & VISIBLE_PAGE_HIDDEN != 0,
+            })
         }
         _ => Err(ControlError::UnknownMessage),
     }

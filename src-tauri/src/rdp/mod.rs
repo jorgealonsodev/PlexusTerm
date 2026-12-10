@@ -71,6 +71,7 @@ pub mod graphics;
 pub mod input;
 pub mod known_hosts;
 pub mod native;
+pub mod pacing;
 pub mod path_a;
 pub mod session;
 pub mod transport;

@@ -79,6 +79,9 @@
 //!   Path B rather than grow memory.
 //! - **The tab is told** with a [`frames::KIND_DROPPED`] message, at the point the frames were
 //!   dropped; a chunk dropped only because its surface waits for an IDR is counted there too.
+//! - **Every dropped frame is acknowledged.** A frame end the queue drops or collapses reaches no
+//!   presentation, so the tab never reports it: the writer acknowledges it itself ([`Next::Ack`],
+//!   P4), and the server's window never stalls on a tab that fell behind.
 //!
 //! The queue is stale from an overflow until it has drained and every H.264 surface got its
 //! IDR; on Path A no second resync is asked for when it drains.
@@ -177,6 +180,10 @@ pub enum Next {
     Frame(Vec<u8>),
     /// Frames were dropped and the tab caught up: ask for the whole desktop again.
     Resync,
+    /// EGFX frame `frame_id` was closed by the tab falling behind (its `END_FRAME` was dropped or
+    /// collapsed in the queue), so it will never be presented: the session acknowledges it itself
+    /// (P4) and the server's window never stalls.
+    Ack(u32),
     /// A surface never got the IDR it needs, even after a second refresh request: the session
     /// must end on Path A ([`super::graphics::GraphicsFailure::PathAKeyFrame`]), so the tab
     /// connects again on Path B.
@@ -207,6 +214,10 @@ struct QueueState {
     last_end: Option<u64>,
     /// Path A: the position of the [`frames::KIND_DROPPED`] message waiting.
     dropped_at: Option<u64>,
+    /// Path A: the frames whose `END_FRAME` the tab never received (it was dropped or collapsed
+    /// in the queue), so it can never acknowledge them: the writer acknowledges them instead
+    /// (P4), so the server's window never stalls.
+    closed_frames: VecDeque<u32>,
     /// Path A: the surfaces whose H.264 chunks were dropped: their chunks are dropped until one
     /// with an IDR, and each wait is bounded by [`IDR_TIMEOUT`].
     awaiting_idr: BTreeMap<u32, IdrWait>,
@@ -454,6 +465,10 @@ impl QueueState {
                 && frames::op_of(&frame) == Some(frames::op::END_FRAME)
                 && Some(index) != newest_end
             {
+                // The tab never sees this frame: it is acknowledged as closed (P4).
+                if let Some(frame_id) = frames::end_frame_id(&frame) {
+                    self.closed_frames.push_back(frame_id);
+                }
                 continue;
             }
             let frame = if path_a {
@@ -477,6 +492,11 @@ impl QueueState {
             return;
         };
         let old = std::mem::take(&mut self.frames[index]);
+        if let Some(frame_id) = frames::end_frame_id(&old) {
+            // The frames between the two ends are presented at once; the replaced frame itself
+            // reached no rAF, so it is acknowledged as closed (P4).
+            self.closed_frames.push_back(frame_id);
+        }
         self.bytes -= old.len();
         self.kept_bytes -= old.len();
         if index + 1 == self.frames.len() {
@@ -555,6 +575,9 @@ impl FrameQueue {
         if state.lost && !state.stall_reported {
             state.stall_reported = true;
             return Some(Next::Stalled);
+        }
+        if let Some(frame_id) = state.closed_frames.pop_front() {
+            return Some(Next::Ack(frame_id));
         }
         if state.refresh {
             state.refresh = false;
@@ -645,6 +668,7 @@ impl FrameQueue {
         let mut state = self.lock();
         state.closed = true;
         state.frames.clear();
+        state.closed_frames.clear();
         state.bytes = 0;
         state.kept_bytes = 0;
         drop(state);
@@ -1283,6 +1307,17 @@ pub async fn serve(socket: VideoSocket, queue: Arc<FrameQueue>, controls: mpsc::
                 }
                 Next::Resync => {
                     if resync.send(Control::Resync).await.is_err() {
+                        return;
+                    }
+                }
+                Next::Ack(frame_id) => {
+                    // A frame the queue closed: the tab never saw it, so the session acknowledges
+                    // it here (P4). It carries no stamp of its own; the latency is the tab's.
+                    if resync
+                        .send(Control::Ack { frame_id, ts_ns: 0 })
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
