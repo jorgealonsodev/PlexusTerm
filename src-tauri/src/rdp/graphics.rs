@@ -27,8 +27,8 @@
 //! [`MAX_QUEUED_BYTES`] waiting for the graphics thread ends the session with the graphics error
 //! ([`GfxReply::Failed`]), logged by its kind only ([`GraphicsFailure`]); nothing panics. IronRDP's
 //! compositor bounds the pixels held by all surfaces and cache slots together to 256 MiB.
-//! Rectangles outside the output are dropped by [`super::frames`], and no message reserves more
-//! than its surface's pixels.
+//! Rectangles outside the output are dropped by [`super::frames`], and a message reserves at most
+//! its surface's pixels plus one header per rectangle ([`super::frames::RectsMessage::new`]).
 //!
 //! # Legacy graphics
 //!
@@ -49,7 +49,7 @@ use ironrdp_egfx::pdu::{
 };
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_pdu::PduResult;
-use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_session::image::DecodedImage;
 use tokio::sync::mpsc::{
     UnboundedReceiver, UnboundedSender, WeakUnboundedSender, unbounded_channel,
@@ -479,13 +479,29 @@ pub fn egfx_frame(
     output: (u16, u16),
     ts_ns: u64,
 ) -> Option<Vec<u8>> {
+    egfx_regions(
+        updates
+            .into_iter()
+            .map(|update| (update.region, update.data))
+            .collect(),
+        output,
+        ts_ns,
+    )
+}
+
+/// [`egfx_frame`] from the regions and their RGBA pixels, in the order they were drained.
+pub fn egfx_regions(
+    updates: Vec<(ExclusiveRectangle, Vec<u8>)>,
+    output: (u16, u16),
+    ts_ns: u64,
+) -> Option<Vec<u8>> {
     let regions: Vec<(Rect, Vec<u8>)> = updates
         .into_iter()
-        .filter_map(|update| Rect::from_exclusive(&update.region).map(|rect| (rect, update.data)))
+        .filter_map(|(region, data)| Rect::from_exclusive(&region).map(|rect| (rect, data)))
         .collect();
     let regions = frames::drop_covered(regions);
     let capacity = regions.iter().map(|(_, data)| data.len()).sum();
-    let mut message = RectsMessage::new(ts_ns, output, capacity);
+    let mut message = RectsMessage::new(ts_ns, output, capacity, regions.len());
     for (rect, data) in &regions {
         message.push_tight(*rect, data, PixelOrder::Rgba);
     }
@@ -528,7 +544,7 @@ pub fn legacy_frame(
         .iter()
         .map(|rect| usize::from(rect.width) * usize::from(rect.height) * 4)
         .sum();
-    let mut message = RectsMessage::new(ts_ns, surface, capacity);
+    let mut message = RectsMessage::new(ts_ns, surface, capacity, rects.len());
     for rect in rects {
         message.push_from_image(rect, image.data(), image.stride(), order);
     }

@@ -4,10 +4,12 @@
 //!
 //! # Commands
 //!
-//! - `rdp_connect(request, onFrame)` → `{ id, storageWarning? }`: opens the session; `onFrame` is a
-//!   `Channel` that receives the desktop as binary frame messages ([`frames`], through
-//!   [`transport`]), each an `ArrayBuffer`; the request carries the
-//!   tab's `id`, the target, an optional typed password or saved session, the fingerprint the user
+//! - `rdp_connect(request)` → `{ id, storageWarning?, video: { port, token } }`: opens the session.
+//!   The tab then opens `ws://127.0.0.1:<port>/<token>` ([`transport`]): the desktop arrives on it
+//!   as binary frame messages ([`frames`]) and the tab sends its input and resize requests back
+//!   ([`input`]). The request carries the tab's `id`, the target, the pane's size when the session
+//!   fits its window (`fit: { width, height, scale }`), an optional typed password or saved
+//!   session, the fingerprint the user
 //!   accepted (with `trust: "once" | "always"`) and where to save a typed password. A failure is a
 //!   typed [`session::RdpError`] (an unknown or changed certificate, a rejected password, no NLA,
 //!   …); no error carries a password or a server's own text.
@@ -59,6 +61,7 @@
 pub mod certificate;
 pub mod frames;
 pub mod graphics;
+pub mod input;
 pub mod known_hosts;
 pub mod native;
 pub mod session;
@@ -82,6 +85,10 @@ use native::{
 use session::{
     Attempt, Ended, RdpConnectRequest, RdpConnected, RdpError, RdpManager, SessionEvent,
 };
+
+/// The tab's requests that may wait for the session loop; past it the socket stops reading, so
+/// the tab's own send buffer holds them.
+const CONTROL_QUEUE: usize = 64;
 
 /// The event a launching window gets when its native client fails at once (see the module
 /// docs).
@@ -273,7 +280,6 @@ pub async fn rdp_connect(
     app: AppHandle,
     window: tauri::WebviewWindow,
     request: RdpConnectRequest,
-    on_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
     secrets: State<'_, SharedSecrets>,
     manager: State<'_, RdpManager>,
 ) -> Result<RdpConnected, RdpError> {
@@ -305,15 +311,36 @@ pub async fn rdp_connect(
         }
     };
     let warning = connected.storage_warning.clone();
+    // P1: the session's own loopback socket, opened by this window's tab with the ticket.
+    let (video, ticket) = match transport::bind(transport::app_origins()).await {
+        Ok(bound) => bound,
+        Err(_) => {
+            manager.take(&id, generation);
+            crate::diaglog::warn(&format!("rdp: session {log_id} has no video socket"));
+            return Err(RdpError::Protocol {
+                stage: "transport".to_string(),
+            });
+        }
+    };
     let label = window.label().to_string();
     let task_app = app.clone();
     let task_id = id.clone();
     let task_generation = generation;
     let (sign_out_tx, sign_out_rx) = tokio::sync::oneshot::channel();
-    let sink: std::sync::Arc<dyn transport::FrameSink> =
-        std::sync::Arc::new(transport::TauriChannel(on_frame));
+    let queue = transport::FrameQueue::new(transport::FRAME_BUDGET);
+    let sink: std::sync::Arc<dyn transport::FrameSink> = queue.clone();
+    let (controls_tx, controls_rx) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
     let task = tokio::spawn(async move {
-        let result = session::run(connected, sign_out_rx, sink).await;
+        let socket_queue = queue.clone();
+        // The tab's socket lives as long as the session: the guard aborts it when the session
+        // ends or this task is aborted (the tab closed), which closes the socket.
+        let _socket = AbortOnDrop(tokio::spawn(async move {
+            if let Ok(socket) = video.accept().await {
+                transport::serve(socket, socket_queue, controls_tx).await;
+            }
+        }));
+        let result = session::run(connected, sign_out_rx, sink, controls_rx).await;
+        queue.close();
         // A session the user closed is already out of the manager: nothing to report.
         if !task_app
             .state::<RdpManager>()
@@ -340,7 +367,17 @@ pub async fn rdp_connect(
     Ok(RdpConnected {
         id,
         storage_warning: warning,
+        video: ticket,
     })
+}
+
+/// Aborts a task when dropped: the session's socket ends with the session.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Closes or cancels the session of `id` (R14a: no question, the remote session stays logged on).

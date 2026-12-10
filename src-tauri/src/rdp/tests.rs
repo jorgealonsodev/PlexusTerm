@@ -2909,6 +2909,7 @@ mod embedded {
             trusted_fingerprint: None,
             trust: Trust::Once,
             storage: None,
+            fit: None,
         }
     }
 
@@ -4062,6 +4063,7 @@ mod embedded {
                 sign_out,
                 LIMIT,
                 &mut Graphics::discard(),
+                &mut Controls::none(),
             )
             .await
         });
@@ -4093,6 +4095,7 @@ mod embedded {
                 sign_out,
                 Duration::from_millis(50),
                 &mut Graphics::discard(),
+                &mut Controls::none(),
             )
             .await
         });
@@ -4147,6 +4150,7 @@ mod embedded {
                 sign_out,
                 LIMIT,
                 &mut Graphics::discard(),
+                &mut Controls::none(),
             )
             .await
         });
@@ -4189,6 +4193,7 @@ mod embedded {
                 sign_out,
                 LIMIT,
                 &mut Graphics::discard(),
+                &mut Controls::none(),
             )
             .await
         });
@@ -4215,6 +4220,7 @@ mod embedded {
                 sign_out,
                 LIMIT,
                 &mut Graphics::discard(),
+                &mut Controls::none(),
             )
             .await
         });
@@ -4321,6 +4327,7 @@ mod embedded {
                 sign_out,
                 LIMIT,
                 &mut graphics,
+                &mut Controls::none(),
             ),
         )
         .await
@@ -4383,6 +4390,7 @@ mod embedded {
                 sign_out,
                 LIMIT,
                 &mut graphics,
+                &mut Controls::none(),
             )
             .await
         });
@@ -4445,6 +4453,7 @@ mod embedded {
                 sign_out,
                 LIMIT,
                 &mut Graphics::discard(),
+                &mut Controls::none(),
             )
             .await
         });
@@ -4541,7 +4550,7 @@ mod path_b {
     /// window of a full image with its stride.
     #[test]
     fn rectangles_are_sent_as_bgra_from_either_source() {
-        let mut message = RectsMessage::new(42, (8, 8), 64);
+        let mut message = RectsMessage::new(42, (8, 8), 64, 2);
         // 2×1 RGBA pixels: red, then green.
         assert!(message.push_tight(
             rect(1, 2, 2, 1),
@@ -4578,7 +4587,7 @@ mod path_b {
     /// rejected; a frame with nothing left sends nothing.
     #[test]
     fn rectangles_outside_the_surface_or_of_the_wrong_size_are_dropped() {
-        let mut message = RectsMessage::new(0, (8, 8), 0);
+        let mut message = RectsMessage::new(0, (8, 8), 0, 0);
         let pixel = [0u8; 4];
         assert!(
             !message.push_tight(rect(8, 0, 1, 1), &pixel, PixelOrder::Bgra),
@@ -5237,5 +5246,1239 @@ mod path_b {
         );
         assert!(forwarder.process(1, &[1, 2, 3]).is_err());
         assert_eq!(forwarder.channel_name(), ironrdp_egfx::CHANNEL_NAME);
+    }
+}
+
+/// T8 leftovers (L51): the reservation of a full-surface message, frames drained together, and
+/// the slow-path branches of the session's PDU error.
+mod t8_leftovers {
+    use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
+
+    use crate::rdp::frames::{self, PixelOrder, Rect, RectsMessage};
+    use crate::rdp::graphics;
+    use crate::rdp::session::{RdpError, process_error};
+
+    fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// A1: one rectangle covering the whole surface reserves its pixels and its headers once, so
+    /// the message never grows to twice the surface while it is written.
+    #[test]
+    fn a_full_surface_update_reserves_only_its_pixels() {
+        let (width, height) = (640u16, 480u16);
+        let pixels = Rect::surface_bytes(width, height);
+        let exact = frames::HEADER_LEN + 4 + frames::RECT_HEADER_LEN + pixels;
+
+        let mut message = RectsMessage::new(1, (width, height), pixels, 1);
+        assert!(message.push_tight(
+            rect(0, 0, width, height),
+            &vec![0u8; pixels],
+            PixelOrder::Rgba
+        ));
+        let bytes = message.finish().expect("one rectangle");
+        assert_eq!(bytes.len(), exact);
+        assert!(
+            bytes.capacity() <= exact,
+            "reserved {} bytes for a {exact}-byte message",
+            bytes.capacity()
+        );
+
+        // The legacy path: damage covering the whole image.
+        let image = ironrdp_session::image::DecodedImage::new(
+            ironrdp_graphics::image_processing::PixelFormat::BgrA32,
+            width,
+            height,
+        );
+        let damage = [InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: width - 1,
+            bottom: height - 1,
+        }];
+        let bytes = graphics::legacy_frame(&image, &damage, 1).expect("one message");
+        assert_eq!(bytes.len(), exact);
+        assert!(bytes.capacity() <= exact, "{} bytes", bytes.capacity());
+
+        // The EGFX path: one region over the whole output.
+        let region = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let bytes = graphics::egfx_regions(vec![(region, vec![0u8; pixels])], (width, height), 1)
+            .expect("one message");
+        assert_eq!(bytes.len(), exact);
+        assert!(bytes.capacity() <= exact, "{} bytes", bytes.capacity());
+    }
+
+    /// Frames drained together keep every region a later one does not cover, in order, so the
+    /// webview, painting them in order, ends with the newest pixels everywhere.
+    #[test]
+    fn drained_frames_keep_the_newest_pixels() {
+        let region = |left, top, right, bottom| ExclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let fill = |r: &ExclusiveRectangle, value: u8| {
+            let area = usize::from(r.right - r.left) * usize::from(r.bottom - r.top);
+            vec![value; area * 4]
+        };
+        // Frame 1 paints the 8×8 output with 1; frame 2 paints its 2×2 corner with 2; frame 3
+        // paints a 4×4 block (covering frame 2's corner) with 3.
+        let first = region(0, 0, 8, 8);
+        let second = region(0, 0, 2, 2);
+        let third = region(0, 0, 4, 4);
+        let updates = vec![
+            (first.clone(), fill(&first, 1)),
+            (second.clone(), fill(&second, 2)),
+            (third.clone(), fill(&third, 3)),
+        ];
+        let message = graphics::egfx_regions(updates, (8, 8), 1).expect("one message");
+
+        // Paint the message in order onto an 8×8 canvas, as the webview does.
+        let mut canvas = [[0u8; 8]; 8];
+        let count = u32::from_le_bytes(message[13..17].try_into().unwrap());
+        let mut at = 17;
+        for _ in 0..count {
+            let u16_at =
+                |at: usize| usize::from(u16::from_le_bytes([message[at], message[at + 1]]));
+            let (x, y, w, h) = (u16_at(at), u16_at(at + 2), u16_at(at + 4), u16_at(at + 6));
+            at += frames::RECT_HEADER_LEN;
+            for row in 0..h {
+                for col in 0..w {
+                    canvas[y + row][x + col] = message[at + (row * w + col) * 4];
+                }
+            }
+            at += w * h * 4;
+        }
+        assert_eq!(at, message.len());
+        for (y, row) in canvas.iter().enumerate() {
+            for (x, value) in row.iter().enumerate() {
+                let newest = if x < 4 && y < 4 { 3 } else { 1 };
+                assert_eq!(*value, newest, "pixel ({x}, {y})");
+            }
+        }
+    }
+
+    fn session_error(kind: ironrdp_session::SessionErrorKind) -> ironrdp_session::SessionError {
+        ironrdp_session::SessionError::new("test", kind)
+    }
+
+    /// R3-004: a slow-path (X.224) PDU that fails with a bitmap of the wrong length is still the
+    /// picture's failure: the graphics error.
+    #[test]
+    fn a_slow_path_bitmap_failure_is_the_graphics_error() {
+        let error = process_error(
+            ironrdp_pdu::Action::X224,
+            &session_error(ironrdp_session::SessionErrorKind::InvalidBitmapSourceLength),
+        );
+        assert!(
+            matches!(error, RdpError::Protocol { ref stage } if stage == "graphics"),
+            "{error:?}"
+        );
+    }
+
+    /// R3-004: any other slow-path failure is the session's protocol error, never the graphics one.
+    #[test]
+    fn other_slow_path_failures_are_the_session_error() {
+        for kind in [
+            ironrdp_session::SessionErrorKind::General,
+            ironrdp_session::SessionErrorKind::Reason("x".to_string()),
+            ironrdp_session::SessionErrorKind::Custom,
+        ] {
+            let error = process_error(ironrdp_pdu::Action::X224, &session_error(kind));
+            assert!(
+                matches!(error, RdpError::Protocol { ref stage } if stage == "session"),
+                "{error:?}"
+            );
+        }
+        // A fast-path failure of any kind is the picture's.
+        let error = process_error(
+            ironrdp_pdu::Action::FastPath,
+            &session_error(ironrdp_session::SessionErrorKind::General),
+        );
+        assert!(matches!(error, RdpError::Protocol { ref stage } if stage == "graphics"));
+    }
+}
+
+// ---------------------------------------------------------------- input and resize (slice 9)
+
+/// R9, P5: the tab's input messages, their validation, coalescing and the PDUs they become.
+mod input_wire {
+    use ironrdp_pdu::input::fast_path::{FastPathInputEvent, KeyboardFlags, SynchronizeFlags};
+    use ironrdp_pdu::input::mouse::PointerFlags;
+    use ironrdp_pdu::input::mouse_x::PointerXFlags;
+    use ironrdp_pdu::input::{MousePdu, MouseXPdu};
+    use ironrdp_pdu::rdp::capability_sets::InputFlags;
+
+    use crate::rdp::input::*;
+
+    const DESKTOP: (u16, u16) = (800, 600);
+
+    fn all() -> InputFlags {
+        InputFlags::SCANCODES
+            | InputFlags::MOUSEX
+            | InputFlags::FASTPATH_INPUT
+            | InputFlags::UNICODE
+            | InputFlags::FASTPATH_INPUT_2
+            | InputFlags::TS_MOUSE_HWHEEL
+    }
+
+    /// One event on the wire: `[u8 kind][u8 flags][u16 a][u16 b][u16 c]`.
+    fn event(kind: u8, flags: u8, a: u16, b: u16, c: u16) -> Vec<u8> {
+        let mut bytes = vec![kind, flags];
+        for value in [a, b, c] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// An input message: `[u8 1][u16 count]` and the events.
+    fn batch(events: &[Vec<u8>]) -> Vec<u8> {
+        let mut bytes = vec![MSG_INPUT];
+        bytes.extend_from_slice(&u16::try_from(events.len()).unwrap().to_le_bytes());
+        for event in events {
+            bytes.extend_from_slice(event);
+        }
+        bytes
+    }
+
+    fn events_of(bytes: &[u8]) -> Vec<InputEvent> {
+        match parse_message(bytes) {
+            Ok(Control::Input(events)) => events,
+            other => panic!("not an input batch: {other:?}"),
+        }
+    }
+
+    fn mouse(flags: PointerFlags, units: i16, x: u16, y: u16) -> FastPathInputEvent {
+        FastPathInputEvent::MouseEvent(MousePdu {
+            flags,
+            number_of_wheel_rotation_units: units,
+            x_position: x,
+            y_position: y,
+        })
+    }
+
+    /// Keys are scancodes (layout-independent), with the extended flags of the right-hand and
+    /// navigation keys and the E1 prefix of Pause.
+    #[test]
+    fn keys_become_scancodes_with_their_extended_flags() {
+        let events = events_of(&batch(&[
+            event(1, 0, 0x1e, 0, 0), // A down
+            event(1, 1, 0x1e, 0, 0), // A up
+            event(1, 2, 0x1d, 0, 0), // Right Ctrl down (E0)
+            event(1, 3, 0x38, 0, 0), // Right Alt (AltGr) up (E0)
+            event(1, 4, 0x1d, 0, 0), // Pause (E1)
+        ]));
+        assert_eq!(
+            to_fast_path(&events, DESKTOP, all()),
+            vec![
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1e),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x1d),
+                FastPathInputEvent::KeyboardEvent(
+                    KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE,
+                    0x38
+                ),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1, 0x1d),
+            ]
+        );
+    }
+
+    /// IME and other text without a key are Unicode events, sent only to a server that takes them.
+    #[test]
+    fn unicode_events_reach_only_servers_that_take_them() {
+        let events = events_of(&batch(&[
+            event(2, 0, 0x00e9, 0, 0),
+            event(2, 1, 0x00e9, 0, 0),
+        ]));
+        assert_eq!(
+            to_fast_path(&events, DESKTOP, all()),
+            vec![
+                FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 0xe9),
+                FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 0xe9),
+            ]
+        );
+        assert!(to_fast_path(&events, DESKTOP, all() - InputFlags::UNICODE).is_empty());
+    }
+
+    /// The wheel and the horizontal wheel: a large turn is split into steps the 9-bit field holds,
+    /// and the horizontal wheel goes only to servers that announce it.
+    #[test]
+    fn wheels_are_split_into_valid_steps() {
+        let up = events_of(&batch(&[event(5, 0, 10, 20, 120)]));
+        assert_eq!(
+            to_fast_path(&up, DESKTOP, all()),
+            vec![mouse(PointerFlags::VERTICAL_WHEEL, 120, 10, 20)]
+        );
+        let down = events_of(&batch(&[event(5, 0, 10, 20, (-600i16).cast_unsigned())]));
+        assert_eq!(
+            to_fast_path(&down, DESKTOP, all()),
+            vec![
+                mouse(PointerFlags::VERTICAL_WHEEL, -256, 10, 20),
+                mouse(PointerFlags::VERTICAL_WHEEL, -256, 10, 20),
+                mouse(PointerFlags::VERTICAL_WHEEL, -88, 10, 20),
+            ]
+        );
+        let right = events_of(&batch(&[event(5, 1, 10, 20, 300)]));
+        assert_eq!(
+            to_fast_path(&right, DESKTOP, all()),
+            vec![
+                mouse(PointerFlags::HORIZONTAL_WHEEL, 255, 10, 20),
+                mouse(PointerFlags::HORIZONTAL_WHEEL, 45, 10, 20),
+            ]
+        );
+        assert!(to_fast_path(&right, DESKTOP, all() - InputFlags::TS_MOUSE_HWHEEL).is_empty());
+        let none = events_of(&batch(&[event(5, 0, 10, 20, 0)]));
+        assert!(
+            to_fast_path(&none, DESKTOP, all()).is_empty(),
+            "no turn, no event"
+        );
+    }
+
+    /// Buttons and moves carry their position, kept inside the desktop; the side buttons use the
+    /// extended mouse event, sent only when the server announces it.
+    #[test]
+    fn buttons_and_moves_carry_positions_inside_the_desktop() {
+        let events = events_of(&batch(&[
+            event(3, 0, 5000, 5000, 0),
+            event(4, 0, 1, 2, 0),
+            event(4, 1, 1, 2, 0),
+            event(4, 0, 3, 4, 1),
+            event(4, 1, 3, 4, 2),
+            event(4, 0, 5, 6, 3),
+            event(4, 1, 5, 6, 4),
+        ]));
+        let left = PointerFlags::LEFT_BUTTON;
+        assert_eq!(
+            to_fast_path(&events, DESKTOP, all()),
+            vec![
+                mouse(PointerFlags::MOVE, 0, 799, 599),
+                mouse(left | PointerFlags::DOWN, 0, 1, 2),
+                mouse(left, 0, 1, 2),
+                mouse(PointerFlags::RIGHT_BUTTON | PointerFlags::DOWN, 0, 3, 4),
+                mouse(PointerFlags::MIDDLE_BUTTON_OR_WHEEL, 0, 3, 4),
+                FastPathInputEvent::MouseEventEx(MouseXPdu {
+                    flags: PointerXFlags::BUTTON1 | PointerXFlags::DOWN,
+                    x_position: 5,
+                    y_position: 6,
+                }),
+                FastPathInputEvent::MouseEventEx(MouseXPdu {
+                    flags: PointerXFlags::BUTTON2,
+                    x_position: 5,
+                    y_position: 6,
+                }),
+            ]
+        );
+        assert_eq!(
+            to_fast_path(&events, DESKTOP, all() - InputFlags::MOUSEX).len(),
+            5,
+            "no side buttons without the extended mouse event"
+        );
+    }
+
+    /// The lock keys' states (sent when the pane captures the keyboard).
+    #[test]
+    fn lock_states_become_a_synchronize_event() {
+        let events = events_of(&batch(&[event(6, 0b0110, 0, 0, 0)]));
+        assert_eq!(
+            to_fast_path(&events, DESKTOP, all()),
+            vec![FastPathInputEvent::SyncEvent(
+                SynchronizeFlags::NUM_LOCK | SynchronizeFlags::CAPS_LOCK
+            )]
+        );
+    }
+
+    /// P5: a run of moves becomes its last move; moves between other events are kept, so a drag
+    /// still reaches each button with its position.
+    #[test]
+    fn consecutive_moves_coalesce_to_the_last() {
+        let moved = |x| InputEvent::Move { x, y: 0 };
+        let press = InputEvent::Button {
+            button: Button::Left,
+            x: 2,
+            y: 0,
+            released: false,
+        };
+        let key = InputEvent::Key {
+            code: 0x1e,
+            extended: false,
+            extended1: false,
+            released: false,
+        };
+        assert_eq!(
+            coalesce_moves(&[moved(1), moved(2), press, moved(3), moved(4), moved(5), key]),
+            vec![moved(2), press, moved(5), key]
+        );
+        assert_eq!(coalesce_moves(&[]), vec![]);
+    }
+
+    /// Servers without fast-path input get the same events as slow-path input events.
+    #[test]
+    fn servers_without_fast_path_input_get_slow_path_events() {
+        use ironrdp_pdu::input::InputEvent as Pdu;
+        use ironrdp_pdu::input::scan_code::{KeyboardFlags as Flags, ScanCodePdu};
+        use ironrdp_pdu::input::sync::{SyncPdu, SyncToggleFlags};
+        let events = events_of(&batch(&[
+            event(1, 3, 0x38, 0, 0),
+            event(3, 0, 9000, 2, 0),
+            event(6, 0b0100, 0, 0, 0),
+        ]));
+        let server = InputFlags::SCANCODES | InputFlags::MOUSEX;
+        assert_eq!(
+            to_slow_path(&events, DESKTOP, server),
+            vec![
+                Pdu::ScanCode(ScanCodePdu {
+                    flags: Flags::EXTENDED | Flags::RELEASE,
+                    key_code: 0x38,
+                }),
+                Pdu::Mouse(MousePdu {
+                    flags: PointerFlags::MOVE,
+                    number_of_wheel_rotation_units: 0,
+                    x_position: 799,
+                    y_position: 2,
+                }),
+                Pdu::Sync(SyncPdu {
+                    flags: SyncToggleFlags::CAPS_LOCK,
+                }),
+            ]
+        );
+    }
+
+    /// §9: only well-formed key and mouse events are accepted; anything else refuses the whole
+    /// message, so nothing of it reaches the server.
+    #[test]
+    fn malformed_messages_are_refused() {
+        assert_eq!(parse_message(&[]), Err(ControlError::Empty));
+        assert_eq!(parse_message(&[9, 0, 0]), Err(ControlError::UnknownMessage));
+        let mut short = batch(&[event(1, 0, 0x1e, 0, 0)]);
+        short[1] = 2;
+        assert_eq!(parse_message(&short), Err(ControlError::Malformed));
+        let mut trailing = batch(&[event(1, 0, 0x1e, 0, 0)]);
+        trailing.push(0);
+        assert_eq!(parse_message(&trailing), Err(ControlError::Malformed));
+        assert_eq!(parse_message(&[MSG_INPUT, 1]), Err(ControlError::Malformed));
+        let many: Vec<Vec<u8>> = (0..=MAX_EVENTS).map(|_| event(3, 0, 1, 1, 0)).collect();
+        assert_eq!(
+            parse_message(&batch(&many)),
+            Err(ControlError::TooManyEvents)
+        );
+        assert_eq!(
+            parse_message(&batch(&[event(99, 0, 0, 0, 0)])),
+            Err(ControlError::UnknownEvent)
+        );
+        for code in [0u16, 0x100] {
+            assert_eq!(
+                parse_message(&batch(&[event(1, 0, code, 0, 0)])),
+                Err(ControlError::InvalidKey)
+            );
+        }
+        assert_eq!(
+            parse_message(&batch(&[event(1, 6, 0x1d, 0, 0)])),
+            Err(ControlError::InvalidKey),
+            "a key cannot be both E0 and E1"
+        );
+        assert_eq!(
+            parse_message(&batch(&[event(4, 0, 0, 0, 5)])),
+            Err(ControlError::InvalidButton)
+        );
+        assert_eq!(
+            parse_message(&batch(&[event(2, 0, 0, 0, 0)])),
+            Err(ControlError::InvalidKey),
+            "no NUL character"
+        );
+        assert_eq!(
+            parse_message(&[MSG_INPUT, 0, 0]),
+            Ok(Control::Input(vec![]))
+        );
+    }
+
+    /// R8: the requested size is clamped to 200–8192 with an even width, and the scale to the
+    /// 100–500 % Display Control accepts.
+    #[test]
+    fn resize_requests_follow_the_r8_limits() {
+        let resize = |width: u16, height: u16, scale: u16| {
+            let mut bytes = vec![MSG_RESIZE];
+            for value in [width, height, scale] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            parse_message(&bytes)
+        };
+        assert_eq!(
+            resize(1001, 150, 125),
+            Ok(Control::Resize(DesktopRequest {
+                width: 1000,
+                height: 200,
+                scale: 125,
+            }))
+        );
+        assert_eq!(
+            resize(9000, 9000, 50),
+            Ok(Control::Resize(DesktopRequest {
+                width: 8192,
+                height: 8192,
+                scale: 100,
+            }))
+        );
+        assert_eq!(
+            resize(201, 300, 600),
+            Ok(Control::Resize(DesktopRequest {
+                width: 200,
+                height: 300,
+                scale: 500,
+            }))
+        );
+        assert_eq!(
+            parse_message(&[MSG_RESIZE, 1, 2]),
+            Err(ControlError::Malformed)
+        );
+        assert_eq!(
+            desktop_request(1919, 1080, 150),
+            DesktopRequest {
+                width: 1918,
+                height: 1080,
+                scale: 150,
+            }
+        );
+    }
+}
+
+/// P1: the video transport the spike chose, a per-session loopback WebSocket, and its frame
+/// queue's back-pressure.
+mod video_socket {
+    use std::time::Duration;
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    use crate::rdp::frames;
+    use crate::rdp::input::{Control, MSG_INPUT};
+    use crate::rdp::transport::*;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    const ORIGIN: &str = "tauri://localhost";
+
+    fn origins() -> Vec<String> {
+        vec![ORIGIN.to_string()]
+    }
+
+    fn rects(len: usize) -> Vec<u8> {
+        let mut frame = vec![frames::KIND_RECTS];
+        frame.resize(len, 0);
+        frame
+    }
+
+    type Client = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// Opens a client on `path` with `origin`; the error when the server refuses it.
+    async fn client(
+        port: u16,
+        path: &str,
+        origin: Option<&str>,
+    ) -> Result<Client, tokio_tungstenite::tungstenite::Error> {
+        let mut request = format!("ws://127.0.0.1:{port}{path}")
+            .into_client_request()
+            .unwrap();
+        if let Some(origin) = origin {
+            request
+                .headers_mut()
+                .insert("Origin", origin.parse().unwrap());
+        }
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .map_err(tokio_tungstenite::tungstenite::Error::Io)?;
+        tokio_tungstenite::client_async(request, tcp)
+            .await
+            .map(|(socket, _)| socket)
+    }
+
+    fn refused(result: &Result<Client, tokio_tungstenite::tungstenite::Error>) -> bool {
+        matches!(
+            result,
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 403
+        )
+    }
+
+    /// The socket listens on loopback only, on a port the OS chose, with a fresh 256-bit token.
+    #[tokio::test]
+    async fn the_socket_listens_on_loopback_with_a_fresh_token() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let address = server.local_addr().unwrap();
+        assert!(address.ip().is_loopback(), "{address}");
+        assert_eq!(address.port(), ticket.port);
+        assert_ne!(ticket.port, 0);
+        assert_eq!(ticket.token.len(), 64, "32 bytes in hex");
+        assert!(ticket.token.bytes().all(|b| b.is_ascii_hexdigit()));
+        let (_, other) = bind(origins()).await.unwrap();
+        assert_ne!(ticket.token, other.token, "a token per session");
+    }
+
+    /// A client without the session's token is refused before the upgrade, and the right client
+    /// still gets in afterwards.
+    #[tokio::test]
+    async fn a_wrong_or_missing_token_is_refused() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let accepting = tokio::spawn(server.accept());
+        let mut wrong = ticket.token.clone().into_bytes();
+        wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+        let wrong = String::from_utf8(wrong).unwrap();
+        assert!(refused(
+            &client(ticket.port, &format!("/{wrong}"), Some(ORIGIN)).await
+        ));
+        assert!(refused(&client(ticket.port, "/", Some(ORIGIN)).await));
+        assert!(refused(
+            &client(ticket.port, &format!("/{}0", ticket.token), Some(ORIGIN)).await
+        ));
+        let right = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN)).await;
+        assert!(right.is_ok(), "{right:?}");
+        let accepted = tokio::time::timeout(LIMIT, accepting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(accepted.is_ok());
+    }
+
+    /// A page of another origin (or a client sending none) is refused, even with the token.
+    #[tokio::test]
+    async fn a_foreign_origin_is_refused() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let _accepting = tokio::spawn(server.accept());
+        let path = format!("/{}", ticket.token);
+        assert!(refused(
+            &client(ticket.port, &path, Some("http://evil.example")).await
+        ));
+        assert!(refused(
+            &client(ticket.port, &path, Some("tauri://localhost.evil")).await
+        ));
+        assert!(refused(&client(ticket.port, &path, None).await));
+        assert!(client(ticket.port, &path, Some(ORIGIN)).await.is_ok());
+    }
+
+    /// One client per session: once the tab is in, nobody else can connect, token or not.
+    #[tokio::test]
+    async fn a_second_client_is_refused() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let accepting = tokio::spawn(server.accept());
+        let path = format!("/{}", ticket.token);
+        let _first = client(ticket.port, &path, Some(ORIGIN)).await.unwrap();
+        let _socket = tokio::time::timeout(LIMIT, accepting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second = client(ticket.port, &path, Some(ORIGIN)).await;
+        assert!(second.is_err(), "the listener is closed: {second:?}");
+    }
+
+    /// Frames reach the tab in order as binary messages; the tab's input reaches the session
+    /// loop, and a malformed message is dropped without ending anything.
+    #[tokio::test]
+    async fn frames_go_out_and_input_comes_in() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let accepting = tokio::spawn(server.accept());
+        let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
+            .await
+            .unwrap();
+        let socket = tokio::time::timeout(LIMIT, accepting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let queue = FrameQueue::new(FRAME_BUDGET);
+        let (controls, mut received) = tokio::sync::mpsc::channel(16);
+        let serving = tokio::spawn(serve(socket, queue.clone(), controls));
+        queue.send(frames::size_message(1, 800, 600));
+        queue.send(rects(40));
+        for expected in [frames::size_message(1, 800, 600), rects(40)] {
+            let message = tokio::time::timeout(LIMIT, tab.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(message, Message::Binary(expected.into()));
+        }
+        tab.send(Message::Binary(vec![9, 9].into())).await.unwrap();
+        tab.send(Message::Text("hello".into())).await.unwrap();
+        let mut batch = vec![MSG_INPUT, 1, 0];
+        batch.extend_from_slice(&[3, 0, 10, 0, 20, 0, 0, 0]);
+        tab.send(Message::Binary(batch.into())).await.unwrap();
+        let control = tokio::time::timeout(LIMIT, received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            control,
+            Control::Input(vec![crate::rdp::input::InputEvent::Move { x: 10, y: 20 }])
+        );
+        queue.close();
+        tokio::time::timeout(LIMIT, serving).await.unwrap().unwrap();
+    }
+
+    /// When the session ends, the tab's socket is closed.
+    #[tokio::test]
+    async fn the_socket_closes_when_the_session_ends() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let accepting = tokio::spawn(server.accept());
+        let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
+            .await
+            .unwrap();
+        let socket = tokio::time::timeout(LIMIT, accepting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let queue = FrameQueue::new(FRAME_BUDGET);
+        let (controls, _received) = tokio::sync::mpsc::channel(16);
+        let serving = tokio::spawn(serve(socket, queue.clone(), controls));
+        queue.close();
+        tokio::time::timeout(LIMIT, serving).await.unwrap().unwrap();
+        match tokio::time::timeout(LIMIT, tab.next()).await.unwrap() {
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {}
+            Some(Ok(other)) => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// L49: a tab too slow to take the frames never makes the queue grow past its budget. The
+    /// pending rectangles are dropped (the surface size is kept), and once the tab caught up the
+    /// session is asked to send the whole desktop again.
+    #[test]
+    fn a_slow_tab_gets_the_desktop_again_instead_of_a_growing_queue() {
+        let queue = FrameQueue::new(100);
+        let size = frames::size_message(1, 800, 600);
+        queue.send(size.clone());
+        queue.send(rects(60));
+        queue.send(rects(60));
+        assert_eq!(queue.try_next(), Some(Next::Frame(size)));
+        assert_eq!(queue.try_next(), Some(Next::Resync));
+        assert_eq!(queue.try_next(), None, "asked once");
+        // Under the budget, nothing is dropped.
+        queue.send(rects(60));
+        assert_eq!(queue.try_next(), Some(Next::Frame(rects(60))));
+        assert_eq!(queue.try_next(), None);
+        // A single frame larger than the budget still goes when nothing else waits.
+        queue.send(rects(500));
+        assert_eq!(queue.try_next(), Some(Next::Frame(rects(500))));
+        queue.close();
+        assert_eq!(queue.try_next(), Some(Next::Closed));
+    }
+
+    /// The app's own pages, and only them, may open the socket.
+    #[test]
+    fn the_app_origins_are_its_own_pages() {
+        let origins = app_origins();
+        assert!(origins.contains(&"tauri://localhost".to_string()));
+        assert!(origins.contains(&"http://tauri.localhost".to_string()));
+        assert!(origins.iter().all(|origin| !origin.contains('*')));
+    }
+}
+
+/// R8, R9, P5: the session loop's side of input, resize, resync and reactivation.
+mod session_controls {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use ironrdp_connector::DesktopSize;
+    use ironrdp_connector::connection_activation::ConnectionActivationState;
+    use ironrdp_pdu::input::fast_path::{FastPathInput, FastPathInputEvent, KeyboardFlags};
+    use ironrdp_pdu::input::mouse::PointerFlags;
+    use ironrdp_pdu::rdp::capability_sets::InputFlags;
+    use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+
+    use crate::rdp::frames;
+    use crate::rdp::graphics::{Clock, Graphics};
+    use crate::rdp::input::{Control, DesktopRequest, InputEvent};
+    use crate::rdp::native::NativeTarget;
+    use crate::rdp::session::*;
+    use crate::rdp::transport::FrameSink;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+    const DRDYNVC: u16 = 1004;
+    const IO: u16 = 1003;
+    const USER: u16 = 1007;
+
+    #[derive(Default)]
+    struct Collect(Mutex<Vec<Vec<u8>>>);
+
+    impl FrameSink for Collect {
+        fn send(&self, frame: Vec<u8>) {
+            self.0.lock().unwrap().push(frame);
+        }
+    }
+
+    fn graphics_into(sink: Arc<Collect>) -> Graphics {
+        Graphics {
+            sink,
+            replies: None,
+            clock: Clock::start(),
+        }
+    }
+
+    /// An active stage (with the DRDYNVC channel, Display Control on it when `display`), its
+    /// 800×600 image, and both ends of the connection.
+    fn stage_pair(
+        display: bool,
+    ) -> (
+        TokioFramed<tokio::io::DuplexStream>,
+        TokioFramed<tokio::io::DuplexStream>,
+        ironrdp_session::ActiveStage,
+        ironrdp_session::image::DecodedImage,
+    ) {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let mut channels = ironrdp_svc::StaticChannelSet::new();
+        let mut drdynvc = ironrdp_dvc::DrdynvcClient::new();
+        if display {
+            drdynvc = drdynvc.with_dynamic_channel(
+                ironrdp_displaycontrol::client::DisplayControlClient::new(|_| Ok(Vec::new())),
+            );
+        }
+        channels.insert(drdynvc);
+        channels.attach_channel_id(
+            std::any::TypeId::of::<ironrdp_dvc::DrdynvcClient>(),
+            DRDYNVC,
+        );
+        let stage = ironrdp_session::ActiveStageBuilder {
+            static_channels: channels,
+            user_channel_id: USER,
+            io_channel_id: IO,
+            message_channel_id: None,
+            share_id: 0x0001_03ea,
+            compression_type: None,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+        }
+        .build();
+        let image = ironrdp_session::image::DecodedImage::new(
+            ironrdp_graphics::image_processing::PixelFormat::BgrA32,
+            800,
+            600,
+        );
+        (
+            TokioFramed::new(client),
+            TokioFramed::new(server),
+            stage,
+            image,
+        )
+    }
+
+    fn controls_with(flags: InputFlags) -> (Controls, tokio::sync::mpsc::Sender<Control>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let mut controls = Controls::none();
+        controls.receiver = Some(rx);
+        controls.input_flags = flags;
+        (controls, tx)
+    }
+
+    fn key(code: u8, released: bool) -> InputEvent {
+        InputEvent::Key {
+            code,
+            extended: false,
+            extended1: false,
+            released,
+        }
+    }
+
+    /// P5: a batch from the tab reaches the server as one fast-path input PDU, with its run of
+    /// moves coalesced to the last one.
+    #[tokio::test]
+    async fn input_reaches_the_server_as_coalesced_fast_path_input() {
+        let (mut client, mut server, mut stage, mut image) = stage_pair(false);
+        let (mut controls, tx) = controls_with(InputFlags::SCANCODES | InputFlags::FASTPATH_INPUT);
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+                &mut controls,
+            )
+            .await
+        });
+        tx.send(Control::Input(vec![
+            InputEvent::Move { x: 1, y: 1 },
+            InputEvent::Move { x: 2, y: 2 },
+            InputEvent::Move { x: 3, y: 3 },
+            key(0x1e, false),
+        ]))
+        .await
+        .unwrap();
+        let (action, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("the input is written at once")
+            .unwrap();
+        session.abort();
+        assert_eq!(action, ironrdp_pdu::Action::FastPath);
+        let input = ironrdp_pdu::decode::<FastPathInput>(&frame).unwrap();
+        assert_eq!(
+            input.input_events(),
+            &[
+                FastPathInputEvent::MouseEvent(ironrdp_pdu::input::MousePdu {
+                    flags: PointerFlags::MOVE,
+                    number_of_wheel_rotation_units: 0,
+                    x_position: 3,
+                    y_position: 3,
+                }),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1e),
+            ]
+        );
+    }
+
+    /// A server that did not announce fast-path input gets a slow-path Input PDU on the I/O
+    /// channel instead.
+    #[tokio::test]
+    async fn servers_without_fast_path_input_get_an_input_pdu() {
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPdu};
+        use ironrdp_pdu::x224::X224;
+        let (mut client, mut server, mut stage, mut image) = stage_pair(false);
+        let (mut controls, tx) = controls_with(InputFlags::SCANCODES);
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+                &mut controls,
+            )
+            .await
+        });
+        tx.send(Control::Input(vec![key(0x1e, true)]))
+            .await
+            .unwrap();
+        let (action, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+            .await
+            .expect("the input is written at once")
+            .unwrap();
+        session.abort();
+        assert_eq!(action, ironrdp_pdu::Action::X224);
+        let X224(message) = ironrdp_pdu::decode::<X224<McsMessage<'_>>>(&frame).unwrap();
+        let McsMessage::SendDataRequest(request) = message else {
+            panic!("not a Send Data Request");
+        };
+        assert_eq!(request.channel_id, IO);
+        let header = ironrdp_pdu::decode::<ShareControlHeader>(&request.user_data).unwrap();
+        let ShareControlPdu::Data(data) = header.share_control_pdu else {
+            panic!("not a Share Data PDU");
+        };
+        let ShareDataPdu::Input(pdu) = data.share_data_pdu else {
+            panic!("not an Input PDU");
+        };
+        assert_eq!(
+            pdu.0,
+            vec![ironrdp_pdu::input::InputEvent::ScanCode(
+                ironrdp_pdu::input::ScanCodePdu {
+                    flags: ironrdp_pdu::input::scan_code::KeyboardFlags::RELEASE,
+                    key_code: 0x1e,
+                }
+            )]
+        );
+    }
+
+    /// The server's DRDYNVC PDU on the DRDYNVC static channel.
+    fn drdynvc_from_server(pdu: ironrdp_dvc::pdu::DrdynvcServerPdu) -> Vec<u8> {
+        ironrdp_svc::server_encode_svc_messages(
+            vec![ironrdp_svc::SvcMessage::from(pdu)],
+            DRDYNVC,
+            1002,
+        )
+        .unwrap()
+    }
+
+    /// The client's DRDYNVC PDUs in a frame it wrote, when the frame is on the DRDYNVC channel.
+    fn drdynvc_from_client(frame: &[u8]) -> Option<ironrdp_dvc::pdu::DrdynvcClientPdu> {
+        use ironrdp_pdu::mcs::McsMessage;
+        use ironrdp_pdu::x224::X224;
+        let X224(McsMessage::SendDataRequest(request)) =
+            ironrdp_pdu::decode::<X224<McsMessage<'_>>>(frame).ok()?
+        else {
+            return None;
+        };
+        (request.channel_id == DRDYNVC)
+            .then(|| ironrdp_pdu::decode(&request.user_data[8..]).unwrap())
+    }
+
+    /// R8: a resize asked for before Display Control is open waits, and is sent (as a monitor
+    /// layout with the scale) once the server opened the channel and sent its capabilities.
+    #[tokio::test]
+    async fn a_resize_waits_for_display_control_then_reaches_the_server() {
+        use ironrdp_displaycontrol::pdu::{DisplayControlCapabilities, DisplayControlPdu};
+        use ironrdp_dvc::pdu::{
+            CreateRequestPdu, DataPdu, DrdynvcClientPdu, DrdynvcDataPdu, DrdynvcServerPdu,
+        };
+        let (mut client, mut server, mut stage, mut image) = stage_pair(true);
+        let (mut controls, tx) = controls_with(InputFlags::FASTPATH_INPUT);
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+                &mut controls,
+            )
+            .await
+        });
+        let request = DesktopRequest {
+            width: 1280,
+            height: 720,
+            scale: 150,
+        };
+        tx.send(Control::Resize(request)).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), server.read_pdu())
+                .await
+                .is_err(),
+            "nothing is sent before Display Control is ready"
+        );
+        server
+            .write_all(&drdynvc_from_server(DrdynvcServerPdu::Create(
+                CreateRequestPdu::new(7, ironrdp_displaycontrol::CHANNEL_NAME.to_string()),
+            )))
+            .await
+            .unwrap();
+        let caps = DisplayControlPdu::Caps(DisplayControlCapabilities::new(1, 3840, 2400).unwrap());
+        server
+            .write_all(&drdynvc_from_server(DrdynvcServerPdu::Data(
+                DrdynvcDataPdu::Data(DataPdu::new(7, ironrdp_pdu::encode_vec(&caps).unwrap())),
+            )))
+            .await
+            .unwrap();
+        let layout = loop {
+            let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
+                .await
+                .expect("the resize is sent once the channel is ready")
+                .unwrap();
+            if let Some(DrdynvcClientPdu::Data(DrdynvcDataPdu::Data(data))) =
+                drdynvc_from_client(&frame)
+            {
+                break ironrdp_pdu::decode::<DisplayControlPdu>(data.data()).unwrap();
+            }
+        };
+        session.abort();
+        let DisplayControlPdu::MonitorLayout(layout) = layout else {
+            panic!("not a monitor layout: {layout:?}");
+        };
+        let [monitor] = layout.monitors() else {
+            panic!("one monitor");
+        };
+        assert!(monitor.is_primary());
+        assert_eq!(monitor.dimensions(), (1280, 720));
+        assert_eq!(monitor.desktop_scale_factor(), Some(150));
+    }
+
+    /// A size already asked for is not sent again (the tab re-measures on every layout change).
+    #[test]
+    fn the_same_size_is_not_asked_for_twice() {
+        let (_, _, mut stage, _) = stage_pair(true);
+        let mut controls = Controls::none();
+        let request = DesktopRequest {
+            width: 1280,
+            height: 720,
+            scale: 100,
+        };
+        controls.asked = Some(request);
+        controls.pending_resize = Some(request);
+        assert!(
+            resize_if_ready(&mut stage, &mut controls)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(controls.pending_resize, None, "nothing left waiting");
+    }
+
+    /// L49: after the transport dropped frames, a desktop drawn with legacy graphics is sent again
+    /// whole from the session's image; one drawn by the graphics pipeline is redrawn by the
+    /// server (Refresh Rect).
+    #[test]
+    fn a_resync_sends_the_whole_desktop_again() {
+        let (_, _, mut stage, mut image) = stage_pair(false);
+        let sink = Arc::new(Collect::default());
+        let graphics = graphics_into(sink.clone());
+        let mut controls = Controls::none();
+        controls.legacy = true;
+        let written = apply_control(
+            &mut stage,
+            &mut image,
+            &mut controls,
+            Control::Resync,
+            &graphics,
+        )
+        .unwrap();
+        assert!(written.is_empty(), "no round trip to the server");
+        let sent = sink.0.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][0], frames::KIND_RECTS);
+        assert_eq!(
+            sent[0].len(),
+            frames::HEADER_LEN + 4 + frames::RECT_HEADER_LEN + 800 * 600 * 4,
+            "one rectangle over the whole desktop"
+        );
+        drop(sent);
+
+        controls.legacy = false;
+        controls.refresh_rect = true;
+        let written = apply_control(
+            &mut stage,
+            &mut image,
+            &mut controls,
+            Control::Resync,
+            &graphics,
+        )
+        .unwrap();
+        assert_eq!(written.len(), 1, "a Refresh Rect for the whole desktop");
+        assert_eq!(sink.0.lock().unwrap().len(), 1, "nothing drawn locally");
+    }
+
+    /// A Server Deactivate All PDU followed by a new activation gives the desktop the size the
+    /// server finalized: the image is replaced, the tab is sent the size, and the server's new
+    /// input capabilities apply.
+    #[test]
+    fn a_reactivation_resizes_the_desktop_and_tells_the_tab() {
+        let (_, _, _, mut image) = stage_pair(false);
+        let sink = Arc::new(Collect::default());
+        let graphics = graphics_into(sink.clone());
+        let mut controls = Controls::none();
+        controls.asked = Some(DesktopRequest {
+            width: 1280,
+            height: 720,
+            scale: 100,
+        });
+        let state = ConnectionActivationState::Finalized {
+            desktop_size: DesktopSize {
+                width: 1280,
+                height: 720,
+            },
+            share_id: 1,
+            input_flags: InputFlags::FASTPATH_INPUT | InputFlags::UNICODE,
+            static_channel_chunk_size: 1600,
+            enable_server_pointer: false,
+            pointer_software_rendering: false,
+            refresh_rect_support: true,
+            suppress_output_support: false,
+            window_support_level: None,
+        };
+        apply_activation(&mut image, &mut controls, &graphics, &state);
+        assert_eq!((image.width(), image.height()), (1280, 720));
+        assert_eq!(
+            controls.input_flags,
+            InputFlags::FASTPATH_INPUT | InputFlags::UNICODE
+        );
+        assert!(controls.refresh_rect);
+        assert_eq!(controls.asked, None);
+        let sent = sink.0.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][0], frames::KIND_SIZE);
+        assert_eq!(&sent[0][frames::HEADER_LEN..], &[0x00, 0x05, 0xd0, 0x02]);
+    }
+
+    /// A Server Deactivate All PDU the session cannot answer (no activation factory) ends it with
+    /// a protocol error instead of leaving it stuck.
+    #[tokio::test]
+    async fn a_deactivation_without_reactivation_ends_the_session() {
+        use ironrdp_pdu::mcs::{McsMessage, SendDataIndication};
+        use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu};
+        use ironrdp_pdu::x224::X224;
+        let (mut client, mut server, mut stage, mut image) = stage_pair(false);
+        let session = tokio::spawn(async move {
+            let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+                &mut Controls::none(),
+            )
+            .await
+        });
+        let header = ShareControlHeader {
+            share_control_pdu: ShareControlPdu::ServerDeactivateAll(
+                ironrdp_pdu::rdp::headers::ServerDeactivateAll,
+            ),
+            pdu_source: 1002,
+            share_id: 0x0001_03ea,
+        };
+        let user_data = ironrdp_pdu::encode_vec(&header).unwrap();
+        let pdu =
+            ironrdp_pdu::encode_vec(&X224(McsMessage::SendDataIndication(SendDataIndication {
+                initiator_id: 1002,
+                channel_id: IO,
+                user_data: user_data.into(),
+            })))
+            .unwrap();
+        server.write_all(&pdu).await.unwrap();
+        let ended = tokio::time::timeout(LIMIT, session).await.unwrap().unwrap();
+        match ended {
+            Err(RdpError::Protocol { stage }) => assert_eq!(stage, "reactivation"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn target(resolution: serde_json::Value) -> NativeTarget {
+        serde_json::from_value(serde_json::json!({
+            "host": "example.test",
+            "username": "alice",
+            "resolution": resolution,
+            "scale": 125,
+        }))
+        .unwrap()
+    }
+
+    /// R8: a session that fits its window starts at the pane's measured size and scale (inside
+    /// the limits); a fixed resolution ignores the pane.
+    #[test]
+    fn the_first_desktop_is_the_pane_for_a_fitting_session() {
+        let fit = FitSize {
+            width: 1001,
+            height: 150,
+            scale: 150,
+        };
+        let fitting = target(serde_json::json!("fit")).validate().unwrap();
+        assert_eq!(
+            initial_desktop(&fitting, Some(&fit)),
+            DesktopRequest {
+                width: 1000,
+                height: 200,
+                scale: 150,
+            }
+        );
+        assert_eq!(
+            initial_desktop(&fitting, None),
+            DesktopRequest {
+                width: 1920,
+                height: 1080,
+                scale: 125,
+            },
+            "no measurement: the default size"
+        );
+        let fixed = target(serde_json::json!({ "width": 1024, "height": 768 }))
+            .validate()
+            .unwrap();
+        assert_eq!(
+            initial_desktop(&fixed, Some(&fit)),
+            DesktopRequest {
+                width: 1024,
+                height: 768,
+                scale: 125,
+            }
+        );
     }
 }

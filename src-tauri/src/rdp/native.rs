@@ -855,6 +855,11 @@ impl Connection {
         }
     }
 
+    /// Whether the desktop follows the pane's size (`resolution: "fit"`, R8).
+    pub fn fits_window(&self) -> bool {
+        self.resolution == Resolution::Fit
+    }
+
     /// The scale factor to ask for, 100 % when the session follows the screen.
     pub fn desktop_scale_factor(&self) -> u32 {
         u32::from(self.scale.unwrap_or(100))

@@ -1,6 +1,15 @@
 //! Embedded RDP sessions (PRD slice 7): connecting, the certificate pin, NLA and the typed errors
-//! the UI answers with. The desktop is drawn through [`super::graphics`] (slice 8, Path B); input,
-//! resize and the transport decision come in slice 9.
+//! the UI answers with. The desktop is drawn through [`super::graphics`] (slice 8, Path B); the
+//! tab's input and resize requests arrive as [`Control`]s from [`super::transport`] (slice 9).
+//!
+//! # Input and resize (R8, R9, P5)
+//!
+//! Input batches become fast-path input, or slow-path input events for a server that did not
+//! announce fast-path input, with runs of mouse moves coalesced ([`super::input`]). A resize is
+//! sent through Display Control (`ActiveStage::encode_resize`) once its channel is ready, and
+//! waits until then; a server without Display Control keeps its size and the tab scales the
+//! picture. A Server Deactivate All PDU runs the Deactivation-Reactivation Sequence with
+//! IronRDP's activation factory, after which the desktop has its new size.
 //!
 //! # The connection sequence (R6)
 //!
@@ -47,12 +56,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ironrdp_connector::connection_activation::{
+    ConnectionActivationFactory, ConnectionActivationState,
+};
 use ironrdp_connector::{
     ClientConnector, ConnectionResult, ConnectorError, ConnectorErrorKind, Credentials,
     DesktopSize, ServerName, sspi,
 };
+use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_pdu::rdp::capability_sets::InputFlags;
 use ironrdp_session::ActiveStage;
 use ironrdp_session::ActiveStageBuilder;
 use ironrdp_session::ActiveStageOutput;
@@ -64,13 +79,14 @@ use ironrdp_tokio::{
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::rustls;
 use zeroize::Zeroizing;
 
 use super::certificate::{self, Presented};
 use super::frames;
 use super::graphics::{self, GfxReply, Graphics, GraphicsFailure};
+use super::input::{self, Control, DesktopRequest};
 use super::known_hosts::{self, KnownHost, KnownHosts};
 use super::native::{Connection, NativeError, NativeTarget, Password, password_endpoint};
 use super::transport::FrameSink;
@@ -125,6 +141,36 @@ pub struct RdpConnectRequest {
     /// What to do with the password after a successful login (R18).
     #[serde(default)]
     pub storage: Option<PasswordStorage>,
+    /// The pane's size, for a session that fits its window (R8): the desktop starts at this size
+    /// instead of a default. Ignored for a fixed resolution.
+    #[serde(default)]
+    pub fit: Option<FitSize>,
+}
+
+/// The pane's size in device pixels and the window's scale (`devicePixelRatio` × 100).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FitSize {
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+}
+
+/// The desktop a session starts with: the pane's size and scale when the session fits its window
+/// and the tab measured it, else the fixed size (or the default) and the saved scale. Always
+/// inside R8's limits.
+pub fn initial_desktop(conn: &Connection, fit: Option<&FitSize>) -> DesktopRequest {
+    match fit {
+        Some(fit) if conn.fits_window() => input::desktop_request(fit.width, fit.height, fit.scale),
+        _ => {
+            let (width, height) = conn.desktop_size();
+            input::desktop_request(
+                u32::from(width),
+                u32::from(height),
+                conn.desktop_scale_factor(),
+            )
+        }
+    }
 }
 
 /// What the first-connection prompt shows (R6a).
@@ -249,6 +295,8 @@ pub struct RdpConnected {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_warning: Option<String>,
+    /// Where the tab opens the session's video socket ([`super::transport`]).
+    pub video: super::transport::Ticket,
 }
 
 /// The manager's slots: a session is either still connecting (and can be cancelled) or live (and
@@ -437,6 +485,19 @@ pub struct Connected {
     pub image: DecodedImage,
     pub pipeline: graphics::Pipeline,
     pub storage_warning: Option<String>,
+    /// What the server negotiated that input, redraws and reactivation need.
+    pub negotiated: Negotiated,
+}
+
+/// What the server announced that the session's controls depend on.
+pub struct Negotiated {
+    /// The server's input capabilities (fast-path, Unicode, extended mouse, horizontal wheel).
+    pub input_flags: InputFlags,
+    pub refresh_rect: bool,
+    pub suppress_output: bool,
+    /// Runs the Deactivation-Reactivation Sequence (a resize without Display Control, a
+    /// reconnection on the server).
+    pub activation: ConnectionActivationFactory,
 }
 
 /// Whether the presented fingerprint matches the pin, or must be asked about (R6/R6b).
@@ -508,11 +569,19 @@ pub async fn connect(
         reason: "unreadable".to_string(),
     })?;
 
-    let config = config_for(
+    let mut config = config_for(
         &conn,
         username.as_deref(),
         password.as_deref().map(String::as_str),
     )?;
+    // R8: a session that fits its window starts at the pane's size.
+    let desktop = initial_desktop(&conn, request.fit.as_ref());
+    config.desktop_size = DesktopSize {
+        // Inside 200–8192 (`desktop_request`), so they fit a u16.
+        width: u16::try_from(desktop.width).unwrap_or(MAX_SIDE),
+        height: u16::try_from(desktop.height).unwrap_or(MAX_SIDE),
+    };
+    config.desktop_scale_factor = desktop.scale;
     let offer = offered(
         &conn,
         username.as_deref(),
@@ -525,7 +594,13 @@ pub async fn connect(
     let mut connector = ClientConnector::new(config, client_addr);
     // The graphics pipeline (EGFX) runs on its own thread; the channel only forwards to it (P5).
     let (forwarder, pipeline) = graphics::channel();
-    connector.attach_static_channel(DrdynvcClient::new().with_dynamic_channel(forwarder));
+    // Display Control resizes the desktop to the pane (R8); its capabilities need no answer.
+    let display = DisplayControlClient::new(|_| Ok(Vec::new()));
+    connector.attach_static_channel(
+        DrdynvcClient::new()
+            .with_dynamic_channel(forwarder)
+            .with_dynamic_channel(display),
+    );
 
     let mut framed = TokioFramed::new(stream);
     let upgrade = connect_begin(&mut framed, &mut connector)
@@ -593,6 +668,12 @@ pub async fn connect(
 
     let storage_warning = apply_storage(request, &conn, secrets).await;
 
+    let negotiated = Negotiated {
+        input_flags: connected.input_flags,
+        refresh_rect: connected.refresh_rect_support,
+        suppress_output: connected.suppress_output_support,
+        activation: connected.activation_factory.clone(),
+    };
     let (stage, image) = active_stage(connected);
     Ok(Connected {
         framed,
@@ -600,23 +681,28 @@ pub async fn connect(
         image,
         pipeline,
         storage_warning,
+        negotiated,
     })
 }
 
 /// Keeps a connected session alive until it ends: see [`drive`]. `sign_out` is the tab menu's
-/// Sign out (R14a); the desktop's frames go to `sink`, starting with its size.
+/// Sign out (R14a); the desktop's frames go to `sink`, starting with its size, and the tab's
+/// input and resize requests come from `controls`.
 pub async fn run(
     connected: Connected,
     sign_out: oneshot::Receiver<()>,
     sink: Arc<dyn FrameSink>,
+    controls: mpsc::Receiver<Control>,
 ) -> Result<Ended, RdpError> {
     let Connected {
         mut framed,
         mut stage,
         mut image,
         pipeline,
+        negotiated,
         ..
     } = connected;
+    let mut controls = Controls::new(controls, negotiated);
     let clock = graphics::Clock::start();
     let desktop = (image.width(), image.height());
     sink.send(frames::size_message(clock.now_ns(), desktop.0, desktop.1));
@@ -635,8 +721,241 @@ pub async fn run(
         sign_out,
         SIGN_OUT_TIMEOUT,
         &mut graphics,
+        &mut controls,
     )
     .await
+}
+
+/// What the tab asks of a live session (input, resize, resync; P5, R8) and what the session
+/// negotiated to answer it.
+pub struct Controls {
+    /// The tab's requests; none once the transport ended.
+    pub receiver: Option<mpsc::Receiver<Control>>,
+    pub input_flags: InputFlags,
+    pub refresh_rect: bool,
+    pub suppress_output: bool,
+    pub activation: Option<ConnectionActivationFactory>,
+    /// A resize waiting for Display Control to be ready.
+    pub pending_resize: Option<DesktopRequest>,
+    /// The last size sent, so the same request is not sent twice.
+    pub asked: Option<DesktopRequest>,
+    /// The desktop is drawn by legacy bitmap updates, so the session's image holds all of it.
+    pub legacy: bool,
+}
+
+impl Controls {
+    pub fn new(receiver: mpsc::Receiver<Control>, negotiated: Negotiated) -> Self {
+        Self {
+            receiver: Some(receiver),
+            input_flags: negotiated.input_flags,
+            refresh_rect: negotiated.refresh_rect,
+            suppress_output: negotiated.suppress_output,
+            activation: Some(negotiated.activation),
+            pending_resize: None,
+            asked: None,
+            legacy: false,
+        }
+    }
+
+    /// No tab sending anything (tests).
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self {
+            receiver: None,
+            input_flags: InputFlags::empty(),
+            refresh_rect: false,
+            suppress_output: false,
+            activation: None,
+            pending_resize: None,
+            asked: None,
+            legacy: false,
+        }
+    }
+}
+
+/// The error a control that cannot be encoded ends the session with.
+fn control_error(stage: &str) -> RdpError {
+    RdpError::Protocol {
+        stage: stage.to_string(),
+    }
+}
+
+/// What one of the tab's requests becomes: the frames to write to the server. Input is encoded
+/// for the server's input path; a resize waits for Display Control ([`resize_if_ready`]); a
+/// resync sends the whole desktop again, from the session's image when legacy graphics drew it
+/// (no round trip), else by asking the server for a full redraw.
+pub fn apply_control(
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    controls: &mut Controls,
+    control: Control,
+    graphics: &Graphics,
+) -> Result<Vec<Vec<u8>>, RdpError> {
+    match control {
+        Control::Input(events) => {
+            let events = input::coalesce_moves(&events);
+            let desktop = (image.width(), image.height());
+            if input::takes_fast_path(controls.input_flags) {
+                let events = input::to_fast_path(&events, desktop, controls.input_flags);
+                let outputs = stage
+                    .process_fastpath_input(image, &events)
+                    .map_err(|_| control_error("input"))?;
+                Ok(outputs
+                    .into_iter()
+                    .filter_map(|output| match output {
+                        ActiveStageOutput::ResponseFrame(bytes) => Some(bytes),
+                        _ => None,
+                    })
+                    .collect())
+            } else {
+                let events = input::to_slow_path(&events, desktop, controls.input_flags);
+                if events.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut buf = ironrdp_pdu::WriteBuf::new();
+                stage
+                    .encode_static(
+                        &mut buf,
+                        ironrdp_pdu::rdp::headers::ShareDataPdu::Input(
+                            ironrdp_pdu::input::InputEventPdu(events),
+                        ),
+                    )
+                    .map_err(|_| control_error("input"))?;
+                Ok(vec![buf.into_inner()])
+            }
+        }
+        Control::Resize(request) => {
+            controls.pending_resize = Some(request);
+            resize_if_ready(stage, controls)
+        }
+        Control::Resync => {
+            let (width, height) = (image.width(), image.height());
+            if controls.legacy {
+                let whole = InclusiveRectangle {
+                    left: 0,
+                    top: 0,
+                    right: width.saturating_sub(1),
+                    bottom: height.saturating_sub(1),
+                };
+                if let Some(message) =
+                    graphics::legacy_frame(image, &[whole], graphics.clock.now_ns())
+                {
+                    graphics.sink.send(message);
+                }
+                return Ok(Vec::new());
+            }
+            stage
+                .request_full_redraw(
+                    width,
+                    height,
+                    controls.refresh_rect,
+                    controls.suppress_output,
+                )
+                .map_err(|_| control_error("redraw"))
+        }
+    }
+}
+
+/// Sends the waiting resize once Display Control is ready (R8); until then (or on a server
+/// without it) the request waits and nothing is sent. A size already asked for is not sent again.
+pub fn resize_if_ready(
+    stage: &mut ActiveStage,
+    controls: &mut Controls,
+) -> Result<Vec<Vec<u8>>, RdpError> {
+    let Some(request) = controls.pending_resize else {
+        return Ok(Vec::new());
+    };
+    if controls.asked == Some(request) {
+        controls.pending_resize = None;
+        return Ok(Vec::new());
+    }
+    match stage.encode_resize(request.width, request.height, Some(request.scale), None) {
+        None => Ok(Vec::new()),
+        Some(Ok(bytes)) => {
+            controls.asked = Some(request);
+            controls.pending_resize = None;
+            Ok(vec![bytes])
+        }
+        Some(Err(_)) => Err(control_error("resize")),
+    }
+}
+
+/// After the Deactivation-Reactivation Sequence: the desktop has the size the server finalized
+/// (the session's image is replaced and the tab told), and the server's new input capabilities
+/// and redraw support apply.
+pub fn apply_activation(
+    image: &mut DecodedImage,
+    controls: &mut Controls,
+    graphics: &Graphics,
+    state: &ConnectionActivationState,
+) {
+    let ConnectionActivationState::Finalized {
+        desktop_size,
+        input_flags,
+        refresh_rect_support,
+        suppress_output_support,
+        ..
+    } = state
+    else {
+        return;
+    };
+    let (width, height) = (
+        desktop_size.width.clamp(MIN_SIDE, MAX_SIDE),
+        desktop_size.height.clamp(MIN_SIDE, MAX_SIDE),
+    );
+    *image = DecodedImage::new(PixelFormat::BgrA32, width, height);
+    controls.input_flags = *input_flags;
+    controls.refresh_rect = *refresh_rect_support;
+    controls.suppress_output = *suppress_output_support;
+    // The server chose the size: a later request for the old one is sent again.
+    controls.asked = None;
+    graphics
+        .sink
+        .send(frames::size_message(graphics.clock.now_ns(), width, height));
+}
+
+/// Runs the Deactivation-Reactivation Sequence (MS-RDPBCGR 1.3.1.3) after a Server Deactivate All
+/// PDU, with IronRDP's activation sequence, then reactivates the active stage.
+async fn reactivate<S>(
+    framed: &mut TokioFramed<S>,
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    controls: &mut Controls,
+    graphics: &Graphics,
+) -> Result<(), RdpError>
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    let error = || control_error("reactivation");
+    let mut sequence = controls.activation.as_ref().ok_or_else(error)?.create();
+    let mut buf = ironrdp_pdu::WriteBuf::new();
+    loop {
+        ironrdp_tokio::single_sequence_step(framed, &mut sequence, &mut buf)
+            .await
+            .map_err(|_| error())?;
+        let state = sequence.connection_activation_state();
+        if let ConnectionActivationState::Finalized {
+            share_id,
+            static_channel_chunk_size,
+            enable_server_pointer,
+            pointer_software_rendering,
+            ..
+        } = state
+        {
+            if !stage.reactivate(
+                sequence.io_channel_id(),
+                sequence.user_channel_id(),
+                share_id,
+                enable_server_pointer,
+                pointer_software_rendering,
+                static_channel_chunk_size,
+            ) {
+                return Err(error());
+            }
+            apply_activation(image, controls, graphics, &state);
+            return Ok(());
+        }
+    }
 }
 
 /// The session loop: every PDU is read and processed and response frames are written. A legacy
@@ -658,6 +977,7 @@ pub(crate) async fn drive<S>(
     sign_out: oneshot::Receiver<()>,
     sign_out_timeout: Duration,
     graphics: &mut Graphics,
+    controls: &mut Controls,
 ) -> Result<Ended, RdpError>
 where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
@@ -711,6 +1031,26 @@ where
                 }
                 continue;
             }
+            // The branch only runs while the receiver is there, so the `expect` cannot fail.
+            control = async { controls.receiver.as_mut().expect("guarded by the branch condition").recv().await },
+                if controls.receiver.is_some() =>
+            {
+                match control {
+                    Some(control) => {
+                        for bytes in apply_control(stage, image, controls, control, graphics)? {
+                            framed
+                                .write_all(&bytes)
+                                .await
+                                .map_err(|err| RdpError::Unreachable {
+                                    reason: io_reason(&err).to_string(),
+                                })?;
+                        }
+                    }
+                    // The transport ended: the tab sends nothing more.
+                    None => controls.receiver = None,
+                }
+                continue;
+            }
             _ = tokio::time::sleep_until(signing_out.unwrap_or_else(tokio::time::Instant::now)),
                 if signing_out.is_some() =>
             {
@@ -753,15 +1093,28 @@ where
                         (true, _) => Ended::SignedOut,
                     });
                 }
-                // Graphics are sent below, once per update; pointers come with slice 9.
+                ActiveStageOutput::DeactivateAll => {
+                    reactivate(framed, stage, image, controls, graphics).await?;
+                }
+                // Graphics are sent below, once per update; the pointer is the tab's own.
                 _ => {}
             }
         }
         let damage = stage.take_damage_regions();
-        if !damage.is_empty()
-            && let Some(message) = graphics::legacy_frame(image, &damage, graphics.clock.now_ns())
-        {
-            graphics.sink.send(message);
+        if !damage.is_empty() {
+            controls.legacy = true;
+            if let Some(message) = graphics::legacy_frame(image, &damage, graphics.clock.now_ns()) {
+                graphics.sink.send(message);
+            }
+        }
+        // A resize that waited for Display Control goes once the channel is ready (R8).
+        for bytes in resize_if_ready(stage, controls)? {
+            framed
+                .write_all(&bytes)
+                .await
+                .map_err(|err| RdpError::Unreachable {
+                    reason: io_reason(&err).to_string(),
+                })?;
         }
     }
 }
@@ -770,7 +1123,10 @@ where
 /// carries only the legacy picture (bitmaps, surface bits, pointer and palette), so its failure is
 /// a picture the session cannot draw: the graphics error, logged by kind (R4-003). Anything else is
 /// the session's protocol error.
-fn process_error(action: ironrdp_pdu::Action, err: &ironrdp_session::SessionError) -> RdpError {
+pub(crate) fn process_error(
+    action: ironrdp_pdu::Action,
+    err: &ironrdp_session::SessionError,
+) -> RdpError {
     let picture = action == ironrdp_pdu::Action::FastPath
         || matches!(
             err.kind(),

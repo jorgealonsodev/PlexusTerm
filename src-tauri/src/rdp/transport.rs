@@ -1,16 +1,55 @@
-//! Where a session's desktop frames ([`super::frames`]) go: the one place the video transport is
-//! chosen, so slice 9's spike (PRD P1) can replace it without touching the pipeline.
+//! The video transport (PRD P1): how a session's desktop frames ([`super::frames`]) reach its tab,
+//! and how the tab's input and resize requests ([`super::input`]) come back. This is the one place
+//! the transport is chosen; the pipeline only sees [`FrameSink`] and the session loop only sees
+//! [`Control`]s.
 //!
-//! Today it is the simplest correct transport: a `tauri::ipc::Channel` given to `rdp_connect` as
-//! `onFrame`, sent [`InvokeResponseBody::Raw`] so the webview receives an `ArrayBuffer` (no JSON,
-//! no base64). Tauri 2.12 delivers a message under 1 KiB inside `webview.eval` and a larger one
-//! through an `eval` plus an `ipc://` fetch; frame messages are almost always larger, and slice 9
-//! measures whether a loopback WebSocket does better.
+//! # The decision (slice 9 spike)
+//!
+//! Slice 8 used a `tauri::ipc::Channel`. Slice 9 measured it against a per-session loopback
+//! WebSocket on WebKitGTK 2.52 (a real Tauri 2.12.4 app, 1–200 KB binary messages): the WebSocket
+//! carried 2.2–36× more (unpaced: 1 KB 51 vs 1000–1820 Mbit/s, 200 KB 1830–2260 vs 4590–5100
+//! Mbit/s) and, at 30 Mbit/s, kept p95 latency at 0.4–1.8 ms where the Channel took 0.9–2.7 ms
+//! (1 KB: 2.0–2.7 ms vs 0.4 ms). That is past P1's "2× better" bar, so the WebSocket is used; the
+//! numbers are in `docs/rdp-prd.md` §7 P1. Control events (state, errors) stay on Tauri events.
+//!
+//! # The socket (PRD §9)
+//!
+//! - [`bind`] listens on `127.0.0.1` only, on a port the OS picks, after the session connected.
+//!   `rdp_connect` returns the port and a 256-bit token from the OS's random generator
+//!   ([`Ticket`]); nothing else ever sees the token, and it is never logged.
+//! - [`VideoServer::accept`] takes the first client whose request path is `/<token>` (compared in
+//!   constant time) and whose `Origin` is one of the app's own pages ([`app_origins`]); any other
+//!   is refused with `403` before the upgrade. Once one client is in, the listener is dropped:
+//!   a second client cannot connect at all.
+//! - [`serve`] writes frames and reads input until the session ends ([`FrameQueue::close`]) or
+//!   the tab goes away; then the socket is closed. Messages from the tab are limited to 64 KiB.
+//!
+//! # Back-pressure
+//!
+//! Frames wait in a [`FrameQueue`] while the socket is busy, so the graphics thread never blocks.
+//! The queue holds at most [`FRAME_BUDGET`] bytes: past it, the waiting rectangles are dropped (the
+//! last surface size is kept) and, once the tab has caught up, the session is asked to send the
+//! whole desktop again ([`Control::Resync`]). A slow tab sees fewer, larger updates instead of a
+//! growing queue, and the session never ends because of it.
 
-use tauri::ipc::{Channel, InvokeResponseBody};
+use std::collections::VecDeque;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Takes a session's frame messages. Sending never blocks the pipeline, and a webview that went
-/// away is not an error: the tab closing ends the session through `rdp_close`.
+use futures_util::{SinkExt as _, StreamExt as _};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, mpsc};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+use super::frames::KIND_SIZE;
+use super::input::{Control, parse_message};
+
+/// Takes a session's frame messages. Sending never blocks the pipeline.
 pub trait FrameSink: Send + Sync {
     fn send(&self, frame: Vec<u8>);
 }
@@ -24,11 +63,289 @@ impl FrameSink for Discard {
     fn send(&self, _frame: Vec<u8>) {}
 }
 
-/// The webview's `onFrame` channel.
-pub struct TauriChannel(pub Channel<InvokeResponseBody>);
+/// The bytes of frames that may wait for the tab (see the module docs). One full 4K frame fits.
+pub const FRAME_BUDGET: usize = 64 * 1024 * 1024;
+/// How long a client may take to complete the WebSocket handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The largest message the tab may send: input batches and resize requests are far smaller.
+const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
+/// The token's bytes (256 bits).
+const TOKEN_LEN: usize = 32;
 
-impl FrameSink for TauriChannel {
+/// What the socket's writer does next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Next {
+    /// Send this frame.
+    Frame(Vec<u8>),
+    /// Frames were dropped and the tab caught up: ask for the whole desktop again.
+    Resync,
+    /// The session ended.
+    Closed,
+}
+
+#[derive(Default)]
+struct QueueState {
+    frames: VecDeque<Vec<u8>>,
+    bytes: usize,
+    /// Frames were dropped since the last resync.
+    stale: bool,
+    closed: bool,
+}
+
+/// The frames waiting for the tab, bounded by a byte budget (see the module docs).
+pub struct FrameQueue {
+    state: Mutex<QueueState>,
+    ready: Notify,
+    budget: usize,
+}
+
+impl FrameQueue {
+    pub fn new(budget: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            ready: Notify::new(),
+            budget,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, QueueState> {
+        // Every operation leaves the state consistent before it can panic.
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// The next thing to do, without waiting; `None` when nothing is waiting.
+    pub fn try_next(&self) -> Option<Next> {
+        let mut state = self.lock();
+        if state.closed {
+            return Some(Next::Closed);
+        }
+        if let Some(frame) = state.frames.pop_front() {
+            state.bytes -= frame.len();
+            return Some(Next::Frame(frame));
+        }
+        if state.stale {
+            state.stale = false;
+            return Some(Next::Resync);
+        }
+        None
+    }
+
+    /// The next thing to do, waiting for it.
+    pub async fn next(&self) -> Next {
+        loop {
+            let ready = self.ready.notified();
+            tokio::pin!(ready);
+            ready.as_mut().enable();
+            if let Some(next) = self.try_next() {
+                return next;
+            }
+            ready.await;
+        }
+    }
+
+    /// The session ended: the writer stops and closes the socket; later frames are dropped.
+    pub fn close(&self) {
+        let mut state = self.lock();
+        state.closed = true;
+        state.frames.clear();
+        state.bytes = 0;
+        drop(state);
+        self.ready.notify_one();
+    }
+}
+
+impl FrameSink for FrameQueue {
     fn send(&self, frame: Vec<u8>) {
-        let _ = self.0.send(InvokeResponseBody::Raw(frame));
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        let size = frame.first() == Some(&KIND_SIZE);
+        if !state.frames.is_empty() && state.bytes.saturating_add(frame.len()) > self.budget {
+            // The tab is behind: drop the waiting rectangles, keep the surface's size.
+            state
+                .frames
+                .retain(|waiting| waiting.first() == Some(&KIND_SIZE));
+            state.bytes = state.frames.iter().map(Vec::len).sum();
+            state.stale = true;
+            if !size {
+                drop(state);
+                self.ready.notify_one();
+                return;
+            }
+        }
+        state.bytes += frame.len();
+        state.frames.push_back(frame);
+        drop(state);
+        self.ready.notify_one();
+    }
+}
+
+/// Where the tab connects: `ws://127.0.0.1:<port>/<token>`.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ticket {
+    pub port: u16,
+    /// 64 hex digits. Never logged: `Debug` leaves it out.
+    pub token: String,
+}
+
+impl std::fmt::Debug for Ticket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ticket")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A session's socket, waiting for its tab.
+pub struct VideoServer {
+    listener: TcpListener,
+    /// `/<token>`, the only path accepted.
+    path: String,
+    origins: Vec<String>,
+}
+
+/// The origins of the app's own pages: `tauri://localhost` (Linux, macOS),
+/// `http(s)://tauri.localhost` (Windows), and the dev server in debug builds.
+pub fn app_origins() -> Vec<String> {
+    let mut origins = vec![
+        "tauri://localhost".to_string(),
+        "http://tauri.localhost".to_string(),
+        "https://tauri.localhost".to_string(),
+    ];
+    if cfg!(debug_assertions) {
+        origins.push("http://localhost:1420".to_string());
+    }
+    origins
+}
+
+/// Opens a session's socket on loopback, with a fresh token.
+pub async fn bind(origins: Vec<String>) -> std::io::Result<(VideoServer, Ticket)> {
+    use rand::TryRng as _;
+    let mut bytes = [0u8; TOKEN_LEN];
+    rand::rngs::SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|_| std::io::Error::other("no random token"))?;
+    let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port();
+    Ok((
+        VideoServer {
+            listener,
+            path: format!("/{token}"),
+            origins,
+        },
+        Ticket { port, token },
+    ))
+}
+
+/// Whether two byte strings are equal, in time that depends only on their lengths.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn forbidden() -> ErrorResponse {
+    let mut response = ErrorResponse::new(None);
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    response
+}
+
+impl VideoServer {
+    #[cfg(test)]
+    pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Waits for the tab: the first client with the token and an app origin. Others are refused
+    /// and waited past. The listener is dropped on return, so no second client can connect.
+    pub async fn accept(self) -> std::io::Result<WebSocketStream<TcpStream>> {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_CONTROL_MESSAGE))
+            .max_frame_size(Some(MAX_CONTROL_MESSAGE));
+        loop {
+            let (tcp, peer) = self.listener.accept().await?;
+            if !peer.ip().is_loopback() {
+                continue;
+            }
+            let _ = tcp.set_nodelay(true);
+            let path = self.path.as_bytes();
+            let origins = &self.origins;
+            #[allow(
+                clippy::result_large_err,
+                reason = "tungstenite's handshake callback answers with its own ErrorResponse"
+            )]
+            let check = |request: &Request, response: Response| {
+                let token = same_bytes(request.uri().path().as_bytes(), path);
+                let origin = request
+                    .headers()
+                    .get("origin")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|origin| origins.iter().any(|allowed| allowed == origin));
+                if token && origin {
+                    Ok(response)
+                } else {
+                    Err(forbidden())
+                }
+            };
+            let handshake =
+                tokio_tungstenite::accept_hdr_async_with_config(tcp, check, Some(config));
+            if let Ok(Ok(socket)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+                return Ok(socket);
+            }
+        }
+    }
+}
+
+/// Runs the tab's socket: frames out, input and resize requests in (malformed ones dropped), and
+/// a resync request when the queue dropped frames. Ends when the session ends (the socket is
+/// closed) or the tab goes away.
+pub async fn serve(
+    socket: WebSocketStream<TcpStream>,
+    queue: Arc<FrameQueue>,
+    controls: mpsc::Sender<Control>,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let resync = controls.clone();
+    let writer = async {
+        loop {
+            match queue.next().await {
+                Next::Frame(frame) => {
+                    if sink.send(Message::Binary(frame.into())).await.is_err() {
+                        return;
+                    }
+                }
+                Next::Resync => {
+                    if resync.send(Control::Resync).await.is_err() {
+                        return;
+                    }
+                }
+                Next::Closed => {
+                    let _ = sink.send(Message::Close(None)).await;
+                    let _ = sink.close().await;
+                    return;
+                }
+            }
+        }
+    };
+    let reader = async {
+        while let Some(Ok(message)) = stream.next().await {
+            match message {
+                Message::Binary(bytes) => {
+                    // Malformed messages are dropped: nothing of them reaches the server.
+                    if let Ok(control) = parse_message(&bytes)
+                        && controls.send(control).await.is_err()
+                    {
+                        return;
+                    }
+                }
+                Message::Close(_) => return,
+                _ => {}
+            }
+        }
+    };
+    tokio::select! {
+        () = writer => {}
+        () = reader => {}
     }
 }

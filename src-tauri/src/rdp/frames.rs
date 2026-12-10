@@ -178,12 +178,17 @@ pub struct RectsMessage {
 }
 
 impl RectsMessage {
-    /// A message for a `surface` = (width, height) surface; `capacity` is the pixel bytes expected.
-    /// The reservation never exceeds the surface's own pixels (PRD §9): a larger message grows as
+    /// A message for a `surface` = (width, height) surface; `capacity` is the pixel bytes expected
+    /// and `rects` the rectangles. It reserves those pixels, capped at the surface's own (PRD §9),
+    /// plus each rectangle's header, so a message that fits is written without growing (one
+    /// rectangle over the whole surface is never reserved twice, A1). A larger message grows as
     /// rectangles are actually added.
-    pub fn new(ts_ns: u64, surface: (u16, u16), capacity: usize) -> Self {
-        let capacity = capacity.min(Rect::surface_bytes(surface.0, surface.1));
-        let mut buf = header(KIND_RECTS, ts_ns, 4 + capacity);
+    pub fn new(ts_ns: u64, surface: (u16, u16), capacity: usize, rects: usize) -> Self {
+        let pixels = capacity.min(Rect::surface_bytes(surface.0, surface.1));
+        // A rectangle covers at least one pixel: no more headers than the surface has pixels.
+        let pixel_count = usize::from(surface.0) * usize::from(surface.1);
+        let headers = rects.min(pixel_count).saturating_mul(RECT_HEADER_LEN);
+        let mut buf = header(KIND_RECTS, ts_ns, 4 + pixels.saturating_add(headers));
         buf.extend_from_slice(&0u32.to_le_bytes());
         Self {
             buf,

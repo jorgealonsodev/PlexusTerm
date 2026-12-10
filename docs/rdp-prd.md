@@ -217,6 +217,16 @@ Rules that serve these targets:
   - Slice 9 starts with a **spike** measuring `Channel` against a **per-session loopback WebSocket**, both at 30 Mbit/s with 1–200 KB messages, on all three webviews. The WebSocket version: `127.0.0.1:0`, `tokio-tungstenite` (already a dependency), a one-time token from `rdp_connect`, and `connect-src ws://127.0.0.1:*` in the CSP.
   - The WebSocket is adopted if it is at least 2× better on throughput or p95 latency. Otherwise all PDUs of one frame are batched into one Channel message.
   - Either way, frames are binary `[u8 kind][u32 surface][u64 ts_ns][payload]`, never JSON or base64. Control events (state, errors, HUD) stay on `Channel`.
+  - **Spike result (slice 9, 2026-12-10): the WebSocket is adopted.** Measured on WebKitGTK 2.52 (Linux, Xvfb) in a real Tauri 2.12.4 app, binary messages with a send stamp, `Channel` delivered in order as `@tauri-apps/api` does, two runs each:
+
+    | Message | Channel, unpaced | WebSocket, unpaced | Channel p95 at 30 Mbit/s | WebSocket p95 at 30 Mbit/s |
+    |---|---|---|---|---|
+    | 1 KB | 51 Mbit/s (p95 611–678 ms) | 1000–1820 Mbit/s (p95 0.6–15 ms) | 2.0–2.7 ms | 0.4 ms |
+    | 10 KB | 460–480 Mbit/s | 2500–3000 Mbit/s | 0.9 ms | 0.6 ms |
+    | 50 KB | 1690–1920 Mbit/s | 4650–5280 Mbit/s | 1.4 ms | 0.8 ms |
+    | 200 KB | 1830–2260 Mbit/s | 4590–5100 Mbit/s | 2.2–2.6 ms | 1.7 ms |
+
+    The WebSocket is 2.2–36× better on throughput at every size and 4.6–6× better on p95 latency for small messages, past the 2× bar. WebView2 and WKWebView were not measured (no Windows or macOS machine in the spike); the Channel's fetch path is the same design there. The socket follows the §9 rules below plus a 256-bit single-use token compared in constant time, the app's own `Origin` only, one client per session (the listener closes once the tab is in), and `connect-src ws://127.0.0.1:*` in the CSP. Input and resize requests travel back on it (P5). Frames wait in a 64 MiB queue; past it, pending rectangles are dropped and the whole desktop is sent again once the tab caught up, so a slow tab never grows memory or ends the session.
 - P2. **GPU decode, off the main thread.** H.264 is decoded with WebCodecs `VideoDecoder` and painted with WebGL from `VideoFrame`, in a dedicated Worker that owns an `OffscreenCanvas` where supported (WebView2, WebKit 16.4+). The main thread only forwards input.
 - P3. **Decode every chunk; drop only at presentation.** H.264 P-frames depend on earlier frames, and `flush()`/`reset()` force the next chunk to be a key frame ([WebCodecs](https://www.w3.org/TR/webcodecs/#dom-videodecoder-flush)).
   - The renderer keeps the newest decoded `VideoFrame` per surface, `close()`s any it replaces, and paints once per `requestAnimationFrame`. It never calls `flush()` or `reset()` in steady state.
