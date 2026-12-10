@@ -1,5 +1,6 @@
 //! Embedded RDP sessions (PRD slice 7): connecting, the certificate pin, NLA and the typed errors
-//! the UI answers with. Rendering, input and the video transport come in slices 8–9.
+//! the UI answers with. The desktop is drawn through [`super::graphics`] (slice 8, Path B); input,
+//! resize and the transport decision come in slice 9.
 //!
 //! # The connection sequence (R6)
 //!
@@ -50,6 +51,7 @@ use ironrdp_connector::{
     ClientConnector, ConnectionResult, ConnectorError, ConnectorErrorKind, Credentials,
     DesktopSize, ServerName, sspi,
 };
+use ironrdp_dvc::DrdynvcClient;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_session::ActiveStage;
 use ironrdp_session::ActiveStageBuilder;
@@ -67,8 +69,11 @@ use tokio_rustls::rustls;
 use zeroize::Zeroizing;
 
 use super::certificate::{self, Presented};
+use super::frames;
+use super::graphics::{self, GfxReply, Graphics};
 use super::known_hosts::{self, KnownHost, KnownHosts};
 use super::native::{Connection, NativeError, NativeTarget, Password, password_endpoint};
+use super::transport::FrameSink;
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
 
 /// The event a tab's window gets when a live session ends on its own (the server closed it, or it
@@ -424,12 +429,13 @@ impl RdpManager {
     }
 }
 
-/// A connection that is ready to run: the TLS session, the active stage that keeps it alive and the
-/// surface the desktop is decoded into (painted from slice 8 on).
+/// A connection that is ready to run: the TLS session, the active stage that keeps it alive, the
+/// image legacy bitmap updates are decoded into and the EGFX pipeline its graphics channel feeds.
 pub struct Connected {
     pub framed: TokioFramed<ironrdp_tls::TlsStream<TcpStream>>,
     pub stage: ActiveStage,
     pub image: DecodedImage,
+    pub pipeline: graphics::Pipeline,
     pub storage_warning: Option<String>,
 }
 
@@ -517,6 +523,9 @@ pub async fn connect(
         reason: io_reason(&err).to_string(),
     })?;
     let mut connector = ClientConnector::new(config, client_addr);
+    // The graphics pipeline (EGFX) runs on its own thread; the channel only forwards to it (P5).
+    let (forwarder, pipeline) = graphics::channel();
+    connector.attach_static_channel(DrdynvcClient::new().with_dynamic_channel(forwarder));
 
     let mut framed = TokioFramed::new(stream);
     let upgrade = connect_begin(&mut framed, &mut connector)
@@ -589,27 +598,53 @@ pub async fn connect(
         framed,
         stage,
         image,
+        pipeline,
         storage_warning,
     })
 }
 
 /// Keeps a connected session alive until it ends: see [`drive`]. `sign_out` is the tab menu's
-/// Sign out (R14a).
+/// Sign out (R14a); the desktop's frames go to `sink`, starting with its size.
 pub async fn run(
-    mut connected: Connected,
+    connected: Connected,
     sign_out: oneshot::Receiver<()>,
+    sink: Arc<dyn FrameSink>,
 ) -> Result<Ended, RdpError> {
     let Connected {
-        framed,
-        stage,
-        image,
+        mut framed,
+        mut stage,
+        mut image,
+        pipeline,
         ..
-    } = &mut connected;
-    drive(framed, stage, image, sign_out, SIGN_OUT_TIMEOUT).await
+    } = connected;
+    let clock = graphics::Clock::start();
+    let desktop = (image.width(), image.height());
+    sink.send(frames::size_message(clock.now_ns(), desktop.0, desktop.1));
+    let replies = pipeline
+        .spawn(sink.clone(), clock, desktop)
+        .map_err(|_| RdpError::Protocol {
+            stage: "graphics".to_string(),
+        })?;
+    let mut graphics = Graphics {
+        sink,
+        replies: Some(replies),
+        clock,
+    };
+    drive(
+        &mut framed,
+        &mut stage,
+        &mut image,
+        sign_out,
+        SIGN_OUT_TIMEOUT,
+        &mut graphics,
+    )
+    .await
 }
 
-/// The session loop: every PDU is read and processed, response frames are written, and everything
-/// else (graphics, pointers, acks) is dropped until slice 8 consumes it. Returns when the server
+/// The session loop: every PDU is read and processed and response frames are written. A legacy
+/// bitmap update's damage becomes one frame message (read from `image`), and the graphics thread's
+/// replies (EGFX capabilities and frame acknowledgements) are written on its channel; a pipeline
+/// failure ends the session with its error. Pointers wait for slice 9. Returns when the server
 /// ends the session or the transport fails.
 ///
 /// Sign out (R14a): RDP has no client-side logoff PDU, so the request IronRDP offers for a client
@@ -624,6 +659,7 @@ pub(crate) async fn drive<S>(
     image: &mut DecodedImage,
     sign_out: oneshot::Receiver<()>,
     sign_out_timeout: Duration,
+    graphics: &mut Graphics,
 ) -> Result<Ended, RdpError>
 where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
@@ -654,6 +690,26 @@ where
                         }
                     }
                     signing_out = Some(tokio::time::Instant::now() + sign_out_timeout);
+                }
+                continue;
+            }
+            // The branch only runs while the receiver is there, so the `expect` cannot fail.
+            reply = async { graphics.replies.as_mut().expect("guarded by the branch condition").recv().await },
+                if graphics.replies.is_some() =>
+            {
+                match reply {
+                    Some(GfxReply::Send { channel_id, messages }) => {
+                        let bytes = encode_graphics_replies(stage, channel_id, messages)?;
+                        framed
+                            .write_all(&bytes)
+                            .await
+                            .map_err(|err| RdpError::Unreachable {
+                                reason: io_reason(&err).to_string(),
+                            })?;
+                    }
+                    Some(GfxReply::Failed(error)) => return Err(error),
+                    // The thread ended without failing: nothing more will come.
+                    None => graphics.replies = None,
                 }
                 continue;
             }
@@ -701,11 +757,33 @@ where
                         (true, _) => Ended::SignedOut,
                     });
                 }
-                // Graphics, pointers, acks: slices 8–9.
+                // Graphics are sent below, once per update; pointers come with slice 9.
                 _ => {}
             }
         }
+        let damage = stage.take_damage_regions();
+        if !damage.is_empty()
+            && let Some(message) = graphics::legacy_frame(image, &damage, graphics.clock.now_ns())
+        {
+            graphics.sink.send(message);
+        }
     }
+}
+
+/// The graphics thread's replies, encoded for its dynamic channel on the TCP connection (no
+/// multitransport tunnel is ever negotiated).
+fn encode_graphics_replies(
+    stage: &mut ActiveStage,
+    channel_id: u32,
+    messages: Vec<ironrdp_dvc::DvcMessage>,
+) -> Result<Vec<u8>, RdpError> {
+    let protocol = || RdpError::Protocol {
+        stage: "graphics".to_string(),
+    };
+    let messages =
+        ironrdp_dvc::encode_dvc_messages(channel_id, messages, ironrdp_svc::ChannelFlags::empty())
+            .map_err(|_| protocol())?;
+    stage.encode_dvc_messages(messages).map_err(|_| protocol())
 }
 
 /// The typed password, else the one saved for the session and this endpoint (R18).
@@ -845,7 +923,8 @@ pub(crate) fn config_for(
         enable_server_pointer: false,
         pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: false,
+        // The graphics pipeline (EGFX, Path B) is drawn by `graphics`.
+        support_dyn_vc_gfx_protocol: true,
         monitor_layout: None,
         desktop_physical_size: None,
         desktop_orientation: None,

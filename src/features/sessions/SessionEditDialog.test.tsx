@@ -305,7 +305,7 @@ describe("SessionEditDialog RDP (R1, R3)", () => {
     allowNonNla: false,
     gateway: "gw.example.com",
   };
-  const NLA_WARNING = "The password is typed on the remote login screen; the server sees it before authenticating you.";
+  const NLA_WARNING = "Without NLA, the server gets your password before it has proven it knows it: with a user name, PlexusTerm sends it automatically over TLS; without one, you type it on the remote login screen. Turn this on only for servers you trust.";
 
   function renderRdp(session: LibrarySession, isNew: boolean) {
     const onSave = vi.fn();

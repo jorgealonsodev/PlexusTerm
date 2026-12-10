@@ -56,7 +56,7 @@ const NOT_FOR_DESKTOPS = "Not available for remote desktops";
 const localTab = { source: { target: { type: "local" } }, layout: { kind: "pane", id: "pane-1" }, focused: "pane-1", panes: {} };
 // Slice 7 connects the tab: with a saved password the backend is asked for the session, so
 // the pane reports the connection instead of the old "not available yet" placeholder.
-const CONNECTED = "Connected. The desktop is drawn from the next version on.";
+const CONNECTED = "Connected. Waiting for the desktop…";
 
 /** Starts with the saved RDP session "build box" and these tabs restored from tabs.json (none: no tab). */
 async function start(tabs: unknown[] = [rdpTab], active = 0, client: unknown = null) {

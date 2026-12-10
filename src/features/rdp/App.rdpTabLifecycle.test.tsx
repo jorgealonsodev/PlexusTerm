@@ -35,7 +35,7 @@ afterEach(() => {
 
 const desktop = { kind: "rdp", id: "r1", name: "build box", folder: "", host: "10.0.0.7", username: "admin", domain: "CORP" };
 const rdpTab = { source: { sessionId: "r1" }, layout: { kind: "pane", id: "pane-1" }, focused: "pane-1", panes: {} };
-const CONNECTED = "Connected. The desktop is drawn from the next version on.";
+const CONNECTED = "Connected. Waiting for the desktop…";
 const settle = (ms = 20) => act(() => new Promise((resolve) => setTimeout(resolve, ms)));
 const calls = (cmd: string) => vi.mocked(invoke).mock.calls.filter(([c]) => c === cmd).map(([, args]) => args);
 

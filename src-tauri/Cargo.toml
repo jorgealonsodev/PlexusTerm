@@ -70,8 +70,14 @@ ironrdp-connector = "0.12.0"
 ironrdp-session = "0.13.0"
 ironrdp-tokio = { version = "0.12.0", default-features = false }
 ironrdp-pdu = "0.11.0"
-# `PixelFormat` for the session's decoded desktop surface (slice 8 paints it).
+# `PixelFormat` for the session's decoded desktop surface, painted from slice 8 on.
 ironrdp-graphics = "0.11.0"
+# Path B rendering (slice 8): the EGFX pipeline on its own thread behind a forwarding dynamic
+# channel. No `openh264*` feature: H.264 needs Cisco's binary, downloaded with consent (L3), which
+# is not built yet, so AVC is never advertised.
+ironrdp-egfx = { version = "0.5.0", default-features = false }
+ironrdp-dvc = "0.10.0"
+ironrdp-svc = "0.10.0"
 # The leaf certificate the TLS upgrade returns: its subject, issuer, validity and SPKI (R6, R6a).
 x509-cert = { version = "0.3.0", default-features = false, features = ["std"] }
 # The RDP TLS upgrade: accept any certificate (the SPKI pin is the gate) and read its leaf, to

@@ -45,7 +45,7 @@ afterEach(() => {
 });
 
 const FREERDP = { label: "FreeRDP", path: "/usr/bin/xfreerdp3" };
-const CONNECTED = "Connected. The desktop is drawn from the next version on.";
+const CONNECTED = "Connected. Waiting for the desktop…";
 const NO_CLIENT = "No RDP client found. Install FreeRDP 3 (xfreerdp3) or set a client in Settings → Connections.";
 /** R15's notice; the NLA explanation belongs to the early-exit notice now (T5). */
 const OPENED_FREERDP = "Opened in FreeRDP";

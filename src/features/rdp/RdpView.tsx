@@ -7,6 +7,8 @@ import { storageFor } from "../sessions/passwordFlow";
 import { secretExists } from "../sessions/secrets";
 import { listenHere } from "../windows/currentWindow";
 import { RdpTrustPrompt } from "./RdpTrustPrompt";
+import { openFrameChannel } from "./frameTransport";
+import { SurfaceUploader } from "./surfaceUploader";
 import {
   closeRdp,
   connectRdp,
@@ -27,7 +29,7 @@ import {
 } from "./rdpSession";
 import type { PasswordStorage } from "../sessions/types";
 
-/** Where a tab's embedded session is (PRD slice 7): it does not paint the desktop until slice 8. */
+/** Where a tab's embedded session is (PRD slice 7); a connected one paints its desktop (slice 8). */
 type Phase =
   | { kind: "idle" }
   | { kind: "password"; rejected: boolean }
@@ -80,7 +82,8 @@ interface RdpViewProps {
 /**
  * A remote desktop tab's session (R6–R6c, R14a): it connects when the tab is first shown, asks
  * before trusting an unknown certificate, asks again for a rejected password and reports every
- * failure in the user's language. The desktop itself is drawn from slice 8 on.
+ * failure in the user's language. The desktop is painted into a WebGL canvas from the frames the
+ * session sends (slice 8, Path B: `surfaceUploader.ts`); input and resize come in slice 9.
  */
 export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onOpenNative, onStateChange }: RdpViewProps) {
   const t = useT();
@@ -102,6 +105,13 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
    * the attempt: cleared once it connects.
    */
   const attempt = useRef<{ password?: string; storage?: PasswordStorage; useSaved?: boolean }>({});
+  const canvas = useRef<HTMLCanvasElement>(null);
+  /** The desktop's painter, made on the first frame; it keeps one texture for the tab. */
+  const painter = useRef<SurfaceUploader | null>(null);
+  /** Whether the current session has painted (its first frame arrived). */
+  const [drawing, setDrawing] = useState(false);
+  /** This window cannot paint (no WebGL): the session still runs, the pane says why it is blank. */
+  const [noWebgl, setNoWebgl] = useState(false);
 
   useEffect(() => {
     mounted.current = true;
@@ -109,8 +119,25 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       mounted.current = false;
       // Closing the tab disconnects without asking; the remote session stays logged on (R14a).
       void closeRdp(id);
+      painter.current?.dispose();
+      painter.current = null;
     };
   }, [id]);
+
+  /** Paints one frame message of the attempt `mine`; frames of an older attempt are ignored. */
+  const paint = (mine: number, message: ArrayBuffer) => {
+    if (!mounted.current || mine !== generation.current) return;
+    if (!painter.current) {
+      const gl =
+        canvas.current?.getContext("webgl", { alpha: false, antialias: false, depth: false, stencil: false }) ?? null;
+      if (!gl) {
+        setNoWebgl(true);
+        return;
+      }
+      painter.current = new SurfaceUploader(gl);
+    }
+    if (painter.current.handle(message)) setDrawing(true);
+  };
 
   /** Opens the session with the given password/trust; every failure is turned into a phase. */
   const connect = async (options: {
@@ -132,20 +159,25 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     }
     setPhase({ kind: "connecting" });
     setWaited(0);
+    setDrawing(false);
+    const frames = openFrameChannel((message) => paint(mine, message));
     try {
-      const connected = await connectRdp({
-        id,
-        target,
-        ...(options.useSaved && sessionId ? { sessionId } : {}),
-        ...(options.password ? { password: options.password } : {}),
-        ...(options.trustedFingerprint
-          ? {
-              trustedFingerprint: options.trustedFingerprint,
-              trust: options.trustOnce ? RDP_TRUST.ONCE : RDP_TRUST.ALWAYS,
-            }
-          : {}),
-        ...(options.storage ? { storage: options.storage } : {}),
-      });
+      const connected = await connectRdp(
+        {
+          id,
+          target,
+          ...(options.useSaved && sessionId ? { sessionId } : {}),
+          ...(options.password ? { password: options.password } : {}),
+          ...(options.trustedFingerprint
+            ? {
+                trustedFingerprint: options.trustedFingerprint,
+                trust: options.trustOnce ? RDP_TRUST.ONCE : RDP_TRUST.ALWAYS,
+              }
+            : {}),
+          ...(options.storage ? { storage: options.storage } : {}),
+        },
+        frames,
+      );
       if (!mounted.current || mine !== generation.current) return;
       // The password (and what to do with it) was used: nothing keeps it in the webview.
       attempt.current = {};
@@ -291,19 +323,27 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
           ? "closed"
           : "connecting";
 
+  /** The desktop replaces the pane's text once the session paints. */
+  const showDesktop = phase.kind === "connected" && drawing;
+
   return (
     <div
-      className="rdp-pane"
+      className={showDesktop ? "rdp-pane rdp-pane--desktop" : "rdp-pane"}
       hidden={!active}
       role="status"
       aria-live="polite"
       data-rdp-state={state}
       aria-label={t("rdp.view.label", { address })}
     >
-      <Monitor size={32} aria-hidden="true" />
-      <p className="rdp-pane__address" dir="auto">
-        {address}
-      </p>
+      <canvas ref={canvas} className="rdp-pane__desktop" hidden={!showDesktop} aria-label={t("rdp.view.desktop")} />
+      {!showDesktop && (
+        <>
+          <Monitor size={32} aria-hidden="true" />
+          <p className="rdp-pane__address" dir="auto">
+            {address}
+          </p>
+        </>
+      )}
       {phase.kind === "connecting" && (
         <p className="muted rdp-pane__state">
           <Loader2 size={14} className="rdp-pane__spinner" aria-hidden="true" />
@@ -314,10 +354,13 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
       )}
       {phase.kind === "connected" && (
         <>
-          <p className="muted rdp-pane__state">
-            <CircleCheck size={14} aria-hidden="true" /> {t("rdp.view.connected")}
-          </p>
-          {phase.warning && <p className="form-error">{phase.warning}</p>}
+          {!showDesktop && (
+            <p className="muted rdp-pane__state">
+              <CircleCheck size={14} aria-hidden="true" /> {t("rdp.view.connected")}
+            </p>
+          )}
+          {noWebgl && <p className="form-error rdp-pane__state">{t("rdp.view.noWebgl")}</p>}
+          {phase.warning && <p className="form-error rdp-pane__notice">{phase.warning}</p>}
         </>
       )}
       {phase.kind === "error" && (

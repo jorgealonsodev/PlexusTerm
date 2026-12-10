@@ -2877,6 +2877,7 @@ mod embedded {
 
     use super::*;
     use crate::rdp::certificate;
+    use crate::rdp::graphics::Graphics;
     use crate::rdp::known_hosts::{self, KnownHost, KnownHosts};
     use crate::rdp::native::NativeTarget;
     use crate::rdp::session::*;
@@ -3600,8 +3601,18 @@ mod embedded {
     async fn fake_server_replaying(
         cert: &rcgen::Certificate,
     ) -> (u16, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        fake_server_replaying_with(cert, tokio_rustls::rustls::ServerConfig::builder()).await
+    }
+
+    /// [`fake_server_replaying`] with the server's own protocol versions (TLS 1.2 only, say).
+    async fn fake_server_replaying_with(
+        cert: &rcgen::Certificate,
+        builder: tokio_rustls::rustls::ConfigBuilder<
+            tokio_rustls::rustls::ServerConfig,
+            tokio_rustls::rustls::WantsVerifier,
+        >,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<u8>>) {
         let other = rcgen::KeyPair::generate().unwrap();
-        let builder = tokio_rustls::rustls::ServerConfig::builder();
         let key = builder
             .crypto_provider()
             .key_provider
@@ -3667,6 +3678,53 @@ mod embedded {
             assert!(
                 matches!(err, RdpError::Tls { .. }),
                 "the handshake itself fails ({allow_non_nla}): {err:?}"
+            );
+        }
+    }
+
+    /// The same replay over TLS 1.2, whose ServerKeyExchange signature is checked by
+    /// `verify_tls12_signature` rather than the TLS 1.3 CertificateVerify (L45 A1).
+    #[tokio::test]
+    async fn a_pinned_certificate_signed_with_another_key_is_refused_over_tls12() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("rdp_known_hosts.json");
+        let secrets: SharedSecrets = crate::secrets::MemoryStore::shared();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["rdp-test.local".to_string()]).unwrap();
+        let pinned = params.self_signed(&key).unwrap();
+        for allow_non_nla in [false, true] {
+            let builder = tokio_rustls::rustls::ServerConfig::builder_with_protocol_versions(&[
+                &tokio_rustls::rustls::version::TLS12,
+            ]);
+            let (port, after_handshake) = fake_server_replaying_with(&pinned, builder).await;
+            remembered(
+                &store_path,
+                &format!("127.0.0.1:{port}"),
+                &fingerprint_of(pinned.der().as_ref()),
+            );
+            let err = connect(
+                &request(
+                    "tab-replay-12",
+                    target("127.0.0.1", port, allow_non_nla),
+                    Some("pw"),
+                ),
+                &secrets,
+                &store_path,
+            )
+            .await
+            .err()
+            .expect("a replayed certificate does not connect over TLS 1.2");
+            let seen = tokio::time::timeout(Duration::from_secs(5), after_handshake)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                seen.is_empty(),
+                "bytes after a TLS 1.2 handshake that must fail ({allow_non_nla}): {seen:?}"
+            );
+            assert!(
+                matches!(err, RdpError::Tls { .. }),
+                "the TLS 1.2 handshake itself fails ({allow_non_nla}): {err:?}"
             );
         }
     }
@@ -3958,7 +4016,15 @@ mod embedded {
         let (mut client, mut server, mut stage, mut image) = session_pair();
         let (ask, sign_out) = tokio::sync::oneshot::channel();
         let session = tokio::spawn(async move {
-            drive(&mut client, &mut stage, &mut image, sign_out, LIMIT).await
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+            )
+            .await
         });
         ask.send(()).unwrap();
         let (_, frame) = tokio::time::timeout(LIMIT, server.read_pdu())
@@ -3987,6 +4053,7 @@ mod embedded {
                 &mut image,
                 sign_out,
                 Duration::from_millis(50),
+                &mut Graphics::discard(),
             )
             .await
         });
@@ -4034,7 +4101,15 @@ mod embedded {
         let (mut client, mut server, mut stage, mut image) = session_pair();
         let (ask, sign_out) = tokio::sync::oneshot::channel();
         let session = tokio::spawn(async move {
-            drive(&mut client, &mut stage, &mut image, sign_out, LIMIT).await
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+            )
+            .await
         });
         ask.send(()).unwrap();
         let _ = tokio::time::timeout(LIMIT, server.read_pdu())
@@ -4068,7 +4143,15 @@ mod embedded {
         let (mut client, mut server, mut stage, mut image) = session_pair();
         let (ask, sign_out) = tokio::sync::oneshot::channel();
         let session = tokio::spawn(async move {
-            drive(&mut client, &mut stage, &mut image, sign_out, LIMIT).await
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+            )
+            .await
         });
         ask.send(()).unwrap();
         let _ = tokio::time::timeout(LIMIT, server.read_pdu())
@@ -4086,7 +4169,15 @@ mod embedded {
         let (mut client, mut server, mut stage, mut image) = session_pair();
         let (ask, sign_out) = tokio::sync::oneshot::channel::<()>();
         let session = tokio::spawn(async move {
-            drive(&mut client, &mut stage, &mut image, sign_out, LIMIT).await
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut Graphics::discard(),
+            )
+            .await
         });
         drop(ask);
         server.write_all(&ultimatum()).await.unwrap();
@@ -4154,5 +4245,617 @@ mod embedded {
             refused,
             serde_json::json!({ "kind": "signOutRefused", "id": "rdp:t" })
         );
+    }
+
+    // ---- Path B rendering (slice 8)
+
+    /// The session advertises the graphics pipeline, which `graphics` draws (R7).
+    #[test]
+    fn the_connector_advertises_the_graphics_pipeline() {
+        let conn = connection(false);
+        let config = config_for(&conn, Some("alice"), Some("pw")).unwrap();
+        assert!(config.support_dyn_vc_gfx_protocol);
+    }
+
+    /// A failure on the graphics thread (a decoder error or a §9 limit) ends the session with that
+    /// error instead of leaving it running without a picture.
+    #[tokio::test]
+    async fn a_graphics_failure_ends_the_session_with_its_error() {
+        let (mut client, _server, mut stage, mut image) = session_pair();
+        let (_ask, sign_out) = tokio::sync::oneshot::channel::<()>();
+        let (replies, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut graphics = Graphics {
+            replies: Some(receiver),
+            ..Graphics::discard()
+        };
+        replies
+            .send(crate::rdp::graphics::GfxReply::Failed(RdpError::Protocol {
+                stage: "graphics".into(),
+            }))
+            .unwrap();
+        let ended = tokio::time::timeout(
+            LIMIT,
+            drive(
+                &mut client,
+                &mut stage,
+                &mut image,
+                sign_out,
+                LIMIT,
+                &mut graphics,
+            ),
+        )
+        .await
+        .expect("the failure ends the loop at once");
+        match ended {
+            Err(RdpError::Protocol { stage }) => assert_eq!(stage, "graphics"),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Path B rendering (slice 8)
+
+mod path_b {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use ironrdp_egfx::pdu::{
+        CapabilitiesConfirmPdu, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
+        CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet, Color, CreateSurfacePdu,
+        EndFramePdu, GfxPdu, MapSurfaceToOutputPdu, PixelFormat, ResetGraphicsPdu, SolidFillPdu,
+        StartFramePdu, Timestamp,
+    };
+    use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
+
+    use crate::rdp::frames::{self, PixelOrder, Rect, RectsMessage};
+    use crate::rdp::graphics::{self, Clock, GfxReply};
+    use crate::rdp::session::RdpError;
+    use crate::rdp::transport::FrameSink;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    fn rect(x: u16, y: u16, width: u16, height: u16) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// One parsed rectangle of a frame message: where it goes and its BGRA bytes.
+    #[derive(Debug, PartialEq)]
+    struct Parsed {
+        rect: Rect,
+        pixels: Vec<u8>,
+    }
+
+    /// Reads a message the way the webview does, checking the P1 header.
+    fn parse(message: &[u8]) -> (u8, u32, u64, Vec<u8>) {
+        assert!(message.len() >= frames::HEADER_LEN, "{message:?}");
+        let kind = message[0];
+        let surface = u32::from_le_bytes(message[1..5].try_into().unwrap());
+        let ts = u64::from_le_bytes(message[5..13].try_into().unwrap());
+        (kind, surface, ts, message[13..].to_vec())
+    }
+
+    fn rects_of(message: &[u8]) -> Vec<Parsed> {
+        let (kind, surface, _, payload) = parse(message);
+        assert_eq!(kind, frames::KIND_RECTS);
+        assert_eq!(surface, frames::OUTPUT_SURFACE);
+        let count = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        let mut at = 4;
+        let mut out = Vec::new();
+        let u16_at = |at: usize| u16::from_le_bytes(payload[at..at + 2].try_into().unwrap());
+        for _ in 0..count {
+            let r = rect(u16_at(at), u16_at(at + 2), u16_at(at + 4), u16_at(at + 6));
+            at += frames::RECT_HEADER_LEN;
+            let len = usize::from(r.width) * usize::from(r.height) * 4;
+            out.push(Parsed {
+                rect: r,
+                pixels: payload[at..at + len].to_vec(),
+            });
+            at += len;
+        }
+        assert_eq!(at, payload.len(), "nothing after the last rectangle");
+        out
+    }
+
+    // ---- the wire format (P1, P7)
+
+    #[test]
+    fn size_messages_follow_the_p1_layout() {
+        let message = frames::size_message(0x0102_0304_0506_0708, 1920, 1080);
+        let mut expected = vec![frames::KIND_SIZE, 0, 0, 0, 0];
+        expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        expected.extend_from_slice(&1920u16.to_le_bytes());
+        expected.extend_from_slice(&1080u16.to_le_bytes());
+        assert_eq!(message, expected);
+    }
+
+    /// Rectangles are BGRA on the wire whatever the source order, tight rows from a decoder or a
+    /// window of a full image with its stride.
+    #[test]
+    fn rectangles_are_sent_as_bgra_from_either_source() {
+        let mut message = RectsMessage::new(42, (8, 8), 64);
+        // 2×1 RGBA pixels: red, then green.
+        assert!(message.push_tight(
+            rect(1, 2, 2, 1),
+            &[255, 0, 0, 255, 0, 255, 0, 255],
+            PixelOrder::Rgba
+        ));
+        // A 4×3 BGRA image (stride 16), whose pixel (x, y) is [x, y, 9, 255]; send its 2×2 at (1, 1).
+        let mut image = Vec::new();
+        for y in 0..3u8 {
+            for x in 0..4u8 {
+                image.extend_from_slice(&[x, y, 9, 255]);
+            }
+        }
+        assert!(message.push_from_image(rect(1, 1, 2, 2), &image, 16, PixelOrder::Bgra));
+        assert_eq!(message.len(), 2);
+        let bytes = message.finish().expect("two rectangles");
+        assert_eq!(parse(&bytes).2, 42, "the timestamp");
+        assert_eq!(
+            rects_of(&bytes),
+            vec![
+                Parsed {
+                    rect: rect(1, 2, 2, 1),
+                    pixels: vec![0, 0, 255, 255, 0, 255, 0, 255],
+                },
+                Parsed {
+                    rect: rect(1, 1, 2, 2),
+                    pixels: vec![1, 1, 9, 255, 2, 1, 9, 255, 1, 2, 9, 255, 2, 2, 9, 255],
+                },
+            ]
+        );
+    }
+
+    /// PRD §9: a rectangle outside its surface, or whose pixels do not match its size, is
+    /// rejected; a frame with nothing left sends nothing.
+    #[test]
+    fn rectangles_outside_the_surface_or_of_the_wrong_size_are_dropped() {
+        let mut message = RectsMessage::new(0, (8, 8), 0);
+        let pixel = [0u8; 4];
+        assert!(
+            !message.push_tight(rect(8, 0, 1, 1), &pixel, PixelOrder::Bgra),
+            "right of it"
+        );
+        assert!(
+            !message.push_tight(rect(0, 7, 1, 2), &[0; 8], PixelOrder::Bgra),
+            "below it"
+        );
+        assert!(
+            !message.push_tight(rect(u16::MAX, 0, 2, 1), &[0; 8], PixelOrder::Bgra),
+            "overflow"
+        );
+        assert!(
+            !message.push_tight(rect(0, 0, 2, 1), &pixel, PixelOrder::Bgra),
+            "too few bytes"
+        );
+        assert!(
+            !message.push_tight(rect(0, 0, 1, 1), &[0; 8], PixelOrder::Bgra),
+            "too many"
+        );
+        assert!(
+            !message.push_tight(rect(0, 0, 0, 1), &[], PixelOrder::Bgra),
+            "empty"
+        );
+        assert!(
+            !message.push_from_image(rect(0, 0, 2, 2), &[0; 12], 8, PixelOrder::Bgra),
+            "past the image"
+        );
+        assert!(
+            !message.push_from_image(rect(0, 0, 0, 1), &[0; 16], 8, PixelOrder::Bgra),
+            "empty"
+        );
+        assert!(
+            !message.push_from_image(rect(0, 0, 3, 1), &[0; 16], 8, PixelOrder::Bgra),
+            "wider than a row"
+        );
+        assert!(message.is_empty());
+        assert!(message.finish().is_none());
+    }
+
+    /// The legacy path's damage is coalesced: a rectangle inside another is dropped, neighbours
+    /// that tile a larger rectangle are merged, distant ones stay apart.
+    #[test]
+    fn legacy_damage_is_coalesced() {
+        let merged = frames::coalesce(&[
+            rect(0, 0, 100, 10),
+            rect(0, 10, 100, 10),
+            rect(10, 2, 5, 5),
+            rect(500, 500, 4, 4),
+        ]);
+        assert_eq!(merged.len(), 2, "{merged:?}");
+        assert!(merged.contains(&rect(0, 0, 100, 20)), "{merged:?}");
+        assert!(merged.contains(&rect(500, 500, 4, 4)), "{merged:?}");
+        // Two far apart rectangles are not merged into a mostly unchanged box.
+        assert_eq!(
+            frames::coalesce(&[rect(0, 0, 2, 2), rect(1000, 1000, 2, 2)]).len(),
+            2
+        );
+        // Too many become their bounding box.
+        let many: Vec<Rect> = (0..200u16).map(|i| rect(i * 3, i * 2, 1, 1)).collect();
+        assert_eq!(frames::coalesce(&many), vec![rect(0, 0, 598, 399)]);
+        assert!(frames::coalesce(&[]).is_empty());
+    }
+
+    /// One EGFX frame's regions without those another region covers (the compositor reads them
+    /// all at the end of the frame, so a covered one repeats the same pixels).
+    #[test]
+    fn covered_egfx_regions_are_dropped() {
+        let kept = frames::drop_covered(vec![
+            (rect(2, 2, 2, 2), 'a'),
+            (rect(0, 0, 10, 10), 'b'),
+            (rect(20, 0, 5, 5), 'c'),
+            (rect(0, 0, 10, 10), 'd'),
+        ]);
+        let names: Vec<char> = kept.iter().map(|(_, name)| *name).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert!(names.contains(&'c'));
+        assert!(
+            names.contains(&'b') ^ names.contains(&'d'),
+            "one of the equal ones: {names:?}"
+        );
+    }
+
+    /// The image legacy updates are decoded into is read once per update, coalesced.
+    #[test]
+    fn a_legacy_update_becomes_one_message_from_the_image() {
+        let image = ironrdp_session::image::DecodedImage::new(
+            ironrdp_graphics::image_processing::PixelFormat::BgrA32,
+            64,
+            32,
+        );
+        let damage = [
+            InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: 9,
+                bottom: 4,
+            },
+            InclusiveRectangle {
+                left: 0,
+                top: 5,
+                right: 9,
+                bottom: 9,
+            },
+            // Outside the 64×32 image: dropped.
+            InclusiveRectangle {
+                left: 60,
+                top: 30,
+                right: 70,
+                bottom: 40,
+            },
+        ];
+        let message = graphics::legacy_frame(&image, &damage, 7).expect("one message");
+        let rects = rects_of(&message);
+        assert_eq!(rects.len(), 1, "{rects:?}");
+        assert_eq!(rects[0].rect, rect(0, 0, 10, 10));
+        assert!(graphics::legacy_frame(&image, &[], 7).is_none());
+    }
+
+    // ---- the graphics pipeline on its own thread (P5)
+
+    /// Frames as the webview would receive them.
+    struct ToChannel(Mutex<mpsc::Sender<Vec<u8>>>);
+
+    impl FrameSink for ToChannel {
+        fn send(&self, frame: Vec<u8>) {
+            let _ = self.0.lock().unwrap().send(frame);
+        }
+    }
+
+    struct Running {
+        forwarder: graphics::GfxForwarder,
+        replies: tokio::sync::mpsc::UnboundedReceiver<GfxReply>,
+        frames: mpsc::Receiver<Vec<u8>>,
+    }
+
+    fn running(desktop: (u16, u16)) -> Running {
+        let (forwarder, pipeline) = graphics::channel();
+        let (tx, frames) = mpsc::channel();
+        let replies = pipeline
+            .spawn(Arc::new(ToChannel(Mutex::new(tx))), Clock::start(), desktop)
+            .unwrap();
+        Running {
+            forwarder,
+            replies,
+            frames,
+        }
+    }
+
+    /// Server PDUs as one graphics channel message (ZGFX, uncompressed).
+    fn payload(pdus: &[GfxPdu]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for pdu in pdus {
+            bytes.extend(ironrdp_pdu::encode_vec(pdu).unwrap());
+        }
+        ironrdp_graphics::zgfx::wrap_uncompressed(&bytes)
+    }
+
+    /// The PDUs of a reply the session would write.
+    fn pdus_of(reply: GfxReply) -> (u32, Vec<GfxPdu>) {
+        match reply {
+            GfxReply::Send {
+                channel_id,
+                messages,
+            } => (
+                channel_id,
+                messages
+                    .iter()
+                    .map(|message| {
+                        let bytes = ironrdp_pdu::encode_vec(message.as_ref()).unwrap();
+                        ironrdp_pdu::decode::<GfxPdu>(&bytes).unwrap()
+                    })
+                    .collect(),
+            ),
+            GfxReply::Failed(error) => panic!("the pipeline failed: {error:?}"),
+        }
+    }
+
+    async fn next(replies: &mut tokio::sync::mpsc::UnboundedReceiver<GfxReply>) -> GfxReply {
+        tokio::time::timeout(LIMIT, replies.recv())
+            .await
+            .expect("a reply in time")
+            .expect("the thread is running")
+    }
+
+    use ironrdp_dvc::DvcProcessor as _;
+
+    /// Whether a capability set lets the server send H.264 (AVC420 or AVC444).
+    fn implies_avc(set: &CapabilitySet) -> bool {
+        match set {
+            CapabilitySet::V8 { .. } => false,
+            CapabilitySet::V8_1 { flags } => flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
+            CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags } => {
+                !flags.contains(CapabilitiesV10Flags::AVC_DISABLED)
+            }
+            CapabilitySet::V10_1 => true,
+            CapabilitySet::V10_3 { flags } => !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+            CapabilitySet::V10_4 { flags }
+            | CapabilitySet::V10_5 { flags }
+            | CapabilitySet::V10_6 { flags }
+            | CapabilitySet::V10_6Err { flags } => {
+                !flags.contains(CapabilitiesV104Flags::AVC_DISABLED)
+            }
+            CapabilitySet::V10_7 { flags } => !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+        }
+    }
+
+    /// Without an H.264 decoder (L3: OpenH264 not downloaded) no advertised set lets the server
+    /// send H.264, yet the V10 versions are offered with AVC disabled, so RemoteFX Progressive and
+    /// the other codecs are used and the session draws (R7).
+    #[tokio::test]
+    async fn without_an_h264_decoder_no_capability_set_allows_avc() {
+        let mut run = running((64, 32));
+        assert!(
+            run.forwarder.start(3).unwrap().is_empty(),
+            "the forwarder answers nothing itself"
+        );
+        let (channel_id, pdus) = pdus_of(next(&mut run.replies).await);
+        assert_eq!(channel_id, 3);
+        let [GfxPdu::CapabilitiesAdvertise(advertise)] = pdus.as_slice() else {
+            panic!("{pdus:?}");
+        };
+        let sets: Vec<CapabilitySet> = advertise
+            .0
+            .iter()
+            .map(|raw| raw.parsed().unwrap().expect("a known version"))
+            .collect();
+        assert!(sets.iter().all(|set| !implies_avc(set)), "{sets:?}");
+        assert!(
+            matches!(sets.first(), Some(CapabilitySet::V10_7 { .. })),
+            "the newest version first: {sets:?}"
+        );
+        assert!(
+            sets.iter()
+                .any(|set| matches!(set, CapabilitySet::V10 { .. }))
+        );
+        assert!(
+            sets.iter()
+                .any(|set| matches!(set, CapabilitySet::V8 { .. }))
+        );
+        assert!(
+            !sets.contains(&CapabilitySet::V10_1),
+            "10.1 always implies AVC444"
+        );
+        assert_eq!(graphics::advertised_capabilities(), sets);
+    }
+
+    fn confirm() -> GfxPdu {
+        GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::AVC_DISABLED | CapabilitiesV107Flags::SMALL_CACHE,
+        }))
+    }
+
+    fn start_frame(frame_id: u32) -> GfxPdu {
+        GfxPdu::StartFrame(StartFramePdu {
+            timestamp: Timestamp {
+                milliseconds: 0,
+                seconds: 0,
+                minutes: 0,
+                hours: 0,
+            },
+            frame_id,
+        })
+    }
+
+    /// The whole Path B pipeline on its thread: the graphics output's size, then one EGFX frame
+    /// as one BGRA message at the surface's place on the output, and the frame acknowledged.
+    #[tokio::test]
+    async fn an_egfx_frame_becomes_one_bgra_message_and_is_acknowledged() {
+        let mut run = running((800, 600));
+        run.forwarder.start(5).unwrap();
+        let _ = next(&mut run.replies).await;
+        let answer = run
+            .forwarder
+            .process(
+                5,
+                &payload(&[
+                    confirm(),
+                    GfxPdu::ResetGraphics(ResetGraphicsPdu {
+                        width: 64,
+                        height: 32,
+                        monitors: vec![],
+                    }),
+                    GfxPdu::CreateSurface(CreateSurfacePdu {
+                        surface_id: 1,
+                        width: 16,
+                        height: 8,
+                        pixel_format: PixelFormat::XRgb,
+                    }),
+                    GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                        surface_id: 1,
+                        output_origin_x: 4,
+                        output_origin_y: 2,
+                    }),
+                    start_frame(1),
+                    GfxPdu::SolidFill(SolidFillPdu {
+                        surface_id: 1,
+                        fill_pixel: Color {
+                            b: 10,
+                            g: 20,
+                            r: 30,
+                            xa: 255,
+                        },
+                        rectangles: vec![ExclusiveRectangle {
+                            left: 0,
+                            top: 0,
+                            right: 16,
+                            bottom: 8,
+                        }],
+                    }),
+                    GfxPdu::EndFrame(EndFramePdu { frame_id: 1 }),
+                ]),
+            )
+            .unwrap();
+        assert!(answer.is_empty(), "decoding happens on the graphics thread");
+        let (_, pdus) = pdus_of(next(&mut run.replies).await);
+        assert!(
+            pdus.iter()
+                .any(|pdu| matches!(pdu, GfxPdu::FrameAcknowledge(ack) if ack.frame_id == 1)),
+            "{pdus:?}"
+        );
+        let size = run.frames.recv_timeout(LIMIT).expect("the output size");
+        let (kind, _, _, body) = parse(&size);
+        assert_eq!(kind, frames::KIND_SIZE);
+        assert_eq!(body, [64u16.to_le_bytes(), 32u16.to_le_bytes()].concat());
+        let frame = run.frames.recv_timeout(LIMIT).expect("one frame message");
+        let rects = rects_of(&frame);
+        assert_eq!(rects.len(), 1, "{rects:?}");
+        assert_eq!(rects[0].rect, rect(4, 2, 16, 8));
+        assert!(
+            rects[0]
+                .pixels
+                .chunks(4)
+                .all(|pixel| pixel[..3] == [10, 20, 30]),
+            "BGRA of the fill"
+        );
+        assert!(
+            run.frames.recv_timeout(Duration::from_millis(200)).is_err(),
+            "one message for the frame"
+        );
+    }
+
+    async fn failure_of(run: &mut Running, pdus: &[GfxPdu]) -> RdpError {
+        run.forwarder.start(5).unwrap();
+        let _ = next(&mut run.replies).await;
+        let mut all = vec![confirm()];
+        all.extend_from_slice(pdus);
+        let _ = run.forwarder.process(5, &payload(&all));
+        loop {
+            match next(&mut run.replies).await {
+                GfxReply::Failed(error) => return error,
+                GfxReply::Send { .. } => {}
+            }
+        }
+    }
+
+    /// PRD §9: a surface or graphics output over 8192 pixels on a side ends the session with an
+    /// error (IronRDP's own limit is 16384).
+    #[tokio::test]
+    async fn surfaces_over_8192_pixels_end_the_session() {
+        let mut run = running((800, 600));
+        let error = failure_of(
+            &mut run,
+            &[GfxPdu::CreateSurface(CreateSurfacePdu {
+                surface_id: 1,
+                width: 8193,
+                height: 16,
+                pixel_format: PixelFormat::XRgb,
+            })],
+        )
+        .await;
+        assert!(
+            matches!(error, RdpError::Protocol { ref stage } if stage == "graphics"),
+            "{error:?}"
+        );
+
+        let mut run = running((800, 600));
+        let error = failure_of(
+            &mut run,
+            &[GfxPdu::ResetGraphics(ResetGraphicsPdu {
+                width: 1024,
+                height: 8193,
+                monitors: vec![],
+            })],
+        )
+        .await;
+        assert!(matches!(error, RdpError::Protocol { .. }), "{error:?}");
+        assert!(
+            run.frames.try_recv().is_err(),
+            "no size message for a refused output"
+        );
+    }
+
+    /// A stream the pipeline cannot decode ends the session with an error, never a panic, and
+    /// the thread ends.
+    #[tokio::test]
+    async fn an_undecodable_stream_ends_the_session() {
+        let mut run = running((800, 600));
+        run.forwarder.start(5).unwrap();
+        let _ = next(&mut run.replies).await;
+        run.forwarder.process(5, &[0xE0, 0xFF, 0xFF, 0xFF]).unwrap();
+        match next(&mut run.replies).await {
+            GfxReply::Failed(RdpError::Protocol { stage }) => assert_eq!(stage, "graphics"),
+            GfxReply::Failed(other) => panic!("{other:?}"),
+            GfxReply::Send { .. } => panic!("a reply to garbage"),
+        }
+        assert!(
+            tokio::time::timeout(LIMIT, run.replies.recv())
+                .await
+                .unwrap()
+                .is_none(),
+            "the thread ended"
+        );
+    }
+
+    /// The thread ends with the session: dropping the forwarder (the session's active stage)
+    /// closes the reply channel.
+    #[tokio::test]
+    async fn the_graphics_thread_ends_with_the_session() {
+        let mut run = running((800, 600));
+        drop(run.forwarder);
+        assert!(
+            tokio::time::timeout(LIMIT, run.replies.recv())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Frame acknowledgements and capabilities are not dropped by the forwarder: what the thread
+    /// answers is all the session writes, and the forwarder's own answers stay empty.
+    #[test]
+    fn the_forwarder_answers_nothing_and_fails_once_the_thread_is_gone() {
+        let (mut forwarder, pipeline) = graphics::channel();
+        drop(pipeline);
+        assert!(
+            forwarder.start(1).is_err(),
+            "no thread to hand the channel to"
+        );
+        assert!(forwarder.process(1, &[1, 2, 3]).is_err());
+        assert_eq!(forwarder.channel_name(), ironrdp_egfx::CHANNEL_NAME);
     }
 }

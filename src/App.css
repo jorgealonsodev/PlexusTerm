@@ -1287,6 +1287,31 @@ textarea::placeholder {
   display: none;
 }
 
+/* A session that paints (slice 8): the desktop fills the pane, scaled to fit, with its size kept. */
+.rdp-pane--desktop {
+  gap: 0;
+}
+
+.rdp-pane__desktop {
+  display: block;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.rdp-pane__desktop[hidden] {
+  display: none;
+}
+
+/* A keyring warning over the desktop, at its foot. */
+.rdp-pane--desktop .rdp-pane__notice {
+  position: absolute;
+  bottom: 8px;
+  margin: 0;
+}
+
 .rdp-pane__address {
   margin: 0;
   color: var(--text);

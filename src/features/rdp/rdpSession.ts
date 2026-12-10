@@ -1,10 +1,12 @@
 /**
  * Embedded RDP sessions (PRD slice 7): the backend commands `rdp_connect`, `rdp_close`,
  * `rdp_sign_out`, `rdp_disconnect`, `rdp_known_hosts` and `rdp_forget_host`, the typed errors they answer with, and the text the
- * user is told (always translated, never a raw backend string). Rendering, input and resize come
- * in slices 8–9; this module only opens, reports and closes a session.
+ * user is told (always translated, never a raw backend string). The desktop's frames arrive on the
+ * channel `connectRdp` is given (slice 8, see `frameTransport.ts`); input and resize come in
+ * slice 9.
  */
 import { invoke } from "@tauri-apps/api/core";
+import type { FrameChannel } from "./frameTransport";
 import { t } from "../../i18n/i18n";
 import { SAVED_PASSWORD_FAILURE, type SavedPasswordFailure } from "../sessions/passwordFlow";
 import type { PasswordStorage, RdpTarget } from "../sessions/types";
@@ -53,6 +55,8 @@ export interface RdpError {
   field?: string;
   reason?: string;
   status?: string;
+  /** Where a `protocol` error happened; `graphics` is a picture the session could not draw. */
+  stage?: string;
   fingerprint?: string;
   certificate?: RdpCertificateInfo;
   old?: string;
@@ -143,8 +147,11 @@ export function rdpSessionEndOf(payload: unknown): RdpSessionEnd | null {
   return { kind, id, ...(error !== undefined ? { error: error as RdpError } : {}) };
 }
 
-/** Opens the session; rejects with an {@link RdpError} (or a newer kind) when it cannot. */
-export function connectRdp(request: RdpConnectRequest): Promise<RdpConnected> {
+/**
+ * Opens the session; rejects with an {@link RdpError} (or a newer kind) when it cannot. The
+ * desktop's frame messages arrive on `frames` (`onFrame`), from before this resolves.
+ */
+export function connectRdp(request: RdpConnectRequest, frames?: FrameChannel | null): Promise<RdpConnected> {
   const body = {
     id: request.id,
     target: request.target,
@@ -154,7 +161,7 @@ export function connectRdp(request: RdpConnectRequest): Promise<RdpConnected> {
     ...(request.trust ? { trust: request.trust } : {}),
     ...(request.storage ? { storage: request.storage } : {}),
   };
-  return invoke<RdpConnected>("rdp_connect", { request: body });
+  return invoke<RdpConnected>("rdp_connect", { request: body, ...(frames ? { onFrame: frames } : {}) });
 }
 
 /** Closes (or cancels) the session of `id`; true when there was one. */
@@ -251,7 +258,7 @@ export function rdpErrorText(err: unknown): string {
     case RDP_ERROR.STANDARD_SECURITY_ONLY:
       return t("rdp.error.standardSecurityOnly");
     case RDP_ERROR.PROTOCOL:
-      return t("rdp.error.protocol");
+      return error.stage === "graphics" ? t("rdp.error.graphics") : t("rdp.error.protocol");
     case RDP_ERROR.UNREACHABLE:
       return t("rdp.error.unreachable", { reason: reasonText(error.reason) });
     case RDP_ERROR.TLS:

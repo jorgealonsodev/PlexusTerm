@@ -91,6 +91,15 @@ describe("RDP session errors (slice 7)", () => {
   });
 });
 
+describe("RDP graphics errors (slice 8)", () => {
+  it("names a picture the session could not draw, not the negotiation", () => {
+    expect(rdpErrorText({ kind: RDP_ERROR.PROTOCOL, stage: "graphics" })).toBe(
+      "The remote desktop sent a picture PlexusTerm cannot draw, so the session was closed.",
+    );
+    expect(rdpErrorText({ kind: RDP_ERROR.PROTOCOL, stage: "finalize" })).toBe("The RDP negotiation failed.");
+  });
+});
+
 describe("RDP session ids and the end event", () => {
   it("gives each tab its own id", () => {
     expect(rdpSessionId("pane-1")).not.toBe(rdpSessionId("pane-2"));

@@ -113,7 +113,7 @@ Each requirement lists its acceptance criterion (**AC**).
   - **AC:** each case has a test against recorded error codes.
 - R7. **Graphics.** The EGFX graphics pipeline, plus RemoteFX Progressive, ClearCodec and Planar. Legacy bitmap updates are the fallback for servers without EGFX.
   - Path A (GPU) advertises capability set **V8.1 with AVC420 only**. Every set from V10 on implies AVC444 unless `AVC_DISABLED` is set (`ironrdp-egfx` `client.rs:171-196`), and AVC444 has no viable GPU route (§8.1).
-  - Path B (CPU) advertises V10.x and decodes AVC444 through openh264's YUV planes.
+  - Path B (CPU) advertises V10.x and decodes AVC444 through openh264's YUV planes. Until the OpenH264 download of §12 exists, Path B advertises V10.x with `AVC_DISABLED` (and V8.1 without AVC420), so a server never sends H.264 it cannot decode (shipped this way in slice 8).
   - **AC:** the HUD shows the negotiated capability version and codec.
 - R8. **Resolution and DPI.**
   - Remote size = pane CSS size × `devicePixelRatio`. Width and height are clamped to 200–8192 and the width is rounded down to even (`displaycontrol` `client.rs:47-48`).
@@ -294,7 +294,7 @@ Precedent: IronRDP's own web client decodes EGFX H.264 with WebCodecs ([PR #2551
 ## 9. Security
 
 - **Security protocol.** The embedded client always sets `enable_credssp=true` and `enable_standard_rdp_security=false` (`ironrdp-connector` `lib.rs:215-247`). Standard RDP Security is refused, with no override.
-  - TLS without NLA is allowed only through the per-session `allowNonNla` flag, with the warning "The password is typed on the remote login screen; the server sees it before authenticating you". The certificate pin still applies.
+  - TLS without NLA is allowed only through the per-session `allowNonNla` flag, with the warning "Without NLA, the server gets your password before it has proven it knows it: with a user name, PlexusTerm sends it automatically over TLS; without one, you type it on the remote login screen. Turn this on only for servers you trust". The certificate pin still applies.
 - **Certificate trust:** R6, R6a and R6b. Expired or self-signed certificates are accepted only through the pin.
 - **Passwords:**
   - Stored passwords never reach the webview. A typed password travels from the webview to the backend once, in `rdp_connect`, and is not echoed back.
@@ -379,7 +379,7 @@ Each slice is a reviewable PR of about 400 authored lines, with tests and user-g
 1. **RD Gateway:** in year one, gateway fields go to the native client only (`gatewayhostname` in `.rdp`, `/gateway:` in FreeRDP). Embedded support depends on IronRDP's MS-TSGU status, which is not yet verified.
 2. **Move RDP tabs to another window:** proposed yes, because the session lives in Rust and moving only rebinds the transport. Disabled until it is built (R5a).
 3. **Audio:** proposed to defer until users ask for it.
-4. **OpenH264 distribution:** Cisco-download-on-consent is proposed (§12). Decide before slice 8, because Path B depends on it.
+4. **OpenH264 distribution:** decided: Cisco's binary, downloaded on consent (§12). Slice 8 shipped Path B without it (no AVC advertised); the consent and download flow is still to be built.
 5. **Clipboard default:** on (as mstsc and Remmina do) with the §9 limits. Decided: shared clipboard and drag and drop are required features.
 6. **Unverified claims to check before the slices that depend on them:**
    - `ironrdp-tls` accepts any certificate and returns the leaf (slice 7).

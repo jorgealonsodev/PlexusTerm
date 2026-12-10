@@ -1,0 +1,394 @@
+//! Path B rendering (PRD slice 8, R7, P5, P7): the desktop is decoded in Rust and sent to the tab
+//! as BGRA rectangles ([`super::frames`]) through [`super::transport`].
+//!
+//! # EGFX on its own thread (P5)
+//!
+//! IronRDP's [`GraphicsPipelineClient`] decodes the graphics pipeline (RemoteFX Progressive,
+//! ClearCodec, Planar, uncompressed, solid fills, surface copies and the bitmap cache) and
+//! composites it onto the graphics output. It runs on a thread of its own ([`Pipeline::spawn`]),
+//! so a slow decode never holds up the session's other channels: the session registers a
+//! [`GfxForwarder`] on the dynamic channel instead, which only hands each message to that thread.
+//! The thread's replies (capabilities, frame acknowledgements) come back to the session loop,
+//! which encodes them for the channel and writes them (`ironrdp-session`'s
+//! `composite_graphics_pipeline` describes this pattern). Path B acknowledges every frame at
+//! `EndFrame`, as `GraphicsPipelineClient` does; pacing the server by presentation is Path A's
+//! (slice 12).
+//!
+//! # No H.264 without a decoder
+//!
+//! No H.264 decoder is given to the pipeline: OpenH264 must be Cisco's binary, downloaded with the
+//! user's consent (L3, PRD §12), which is not built yet. Every capability set this client
+//! advertises therefore says AVC is disabled ([`advertised_capabilities`]), so the server uses the
+//! other codecs and the session always draws.
+//!
+//! # Limits (PRD §9)
+//!
+//! A surface or graphics output larger than [`MAX_SIDE`] on a side, or a pipeline error, ends the
+//! session with an error ([`GfxReply::Failed`]); nothing panics. IronRDP's compositor bounds the
+//! pixels held by all surfaces and cache slots together to 256 MiB. Rectangles outside the output
+//! are dropped by [`super::frames`].
+//!
+//! # Legacy graphics
+//!
+//! Servers without EGFX send bitmap updates, which `ActiveStage` decodes into the session's image;
+//! [`legacy_frame`] turns one update's damage into one message, coalesced.
+
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
+use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler, Surface};
+use ironrdp_egfx::pdu::{
+    CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
+    CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
+};
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_pdu::PduResult;
+use ironrdp_pdu::geometry::InclusiveRectangle;
+use ironrdp_session::image::DecodedImage;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use super::frames::{self, MAX_SIDE, PixelOrder, Rect, RectsMessage};
+use super::session::RdpError;
+use super::transport::FrameSink;
+
+/// The session's monotonic clock, which stamps every frame message (`ts_ns`, P1).
+#[derive(Debug, Clone, Copy)]
+pub struct Clock(Instant);
+
+impl Clock {
+    pub fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    /// Nanoseconds since the session started.
+    pub fn now_ns(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+/// What the session hands the graphics thread: the dynamic channel's lifecycle and its data.
+#[derive(Debug)]
+pub enum GfxInput {
+    Start(u32),
+    Data(u32, Vec<u8>),
+    Close(u32),
+}
+
+/// What the graphics thread hands back to the session loop.
+pub enum GfxReply {
+    /// Messages to write on the graphics channel `channel_id`.
+    Send {
+        channel_id: u32,
+        messages: Vec<DvcMessage>,
+    },
+    /// The pipeline failed or a limit was crossed: the session ends with this error.
+    Failed(RdpError),
+}
+
+/// The dynamic channel processor the session registers for EGFX: it forwards every message to the
+/// graphics thread and answers nothing itself (P5).
+pub struct GfxForwarder {
+    input: mpsc::Sender<GfxInput>,
+}
+
+impl GfxForwarder {
+    fn forward(&self, message: GfxInput) -> PduResult<Vec<DvcMessage>> {
+        self.input
+            .send(message)
+            .map_err(|_| ironrdp_pdu::pdu_other_err!("the graphics thread has ended"))?;
+        Ok(Vec::new())
+    }
+}
+
+impl ironrdp_pdu::AsAny for GfxForwarder {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl DvcProcessor for GfxForwarder {
+    fn channel_name(&self) -> &str {
+        ironrdp_egfx::CHANNEL_NAME
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        self.forward(GfxInput::Start(channel_id))
+    }
+
+    fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        self.forward(GfxInput::Data(channel_id, payload.to_vec()))
+    }
+
+    fn close(&mut self, channel_id: u32) {
+        let _ = self.input.send(GfxInput::Close(channel_id));
+    }
+}
+
+impl DvcClientProcessor for GfxForwarder {}
+
+/// The capability sets advertised without an H.264 decoder: every version IronRDP knows, newest
+/// first, each with AVC disabled, then V8.1 without AVC420 and V8. Version 10.1 is left out because
+/// it has no flags and always implies AVC444.
+pub fn advertised_capabilities() -> Vec<CapabilitySet> {
+    vec![
+        CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_6 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_5 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_4 {
+            flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_3 {
+            flags: CapabilitiesV103Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10_2 {
+            flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V10 {
+            flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
+        },
+        CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::SMALL_CACHE,
+        },
+        CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::SMALL_CACHE,
+        },
+    ]
+}
+
+/// What the pipeline's handler noticed that ends the session (a limit crossed).
+type Violation = Arc<Mutex<Option<&'static str>>>;
+
+/// The handler of the pipeline: the capabilities above, and the §9 size limits.
+struct OutputHandler {
+    violation: Violation,
+}
+
+impl OutputHandler {
+    fn refuse(&self, what: &'static str) {
+        let mut violation = self.violation.lock().unwrap_or_else(|err| err.into_inner());
+        violation.get_or_insert(what);
+    }
+}
+
+impl GraphicsPipelineHandler for OutputHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        advertised_capabilities()
+    }
+
+    fn on_reset_graphics(&mut self, width: u32, height: u32) {
+        if width > u32::from(MAX_SIDE) || height > u32::from(MAX_SIDE) {
+            self.refuse("output");
+        }
+    }
+
+    fn on_surface_created(&mut self, surface: &Surface) {
+        if surface.width > MAX_SIDE || surface.height > MAX_SIDE {
+            self.refuse("surface");
+        }
+    }
+}
+
+/// What the session loop draws with: where frames go, the graphics thread's replies (none until it
+/// runs, and none once it ended) and the clock that stamps frames.
+pub struct Graphics {
+    pub sink: Arc<dyn FrameSink>,
+    pub replies: Option<UnboundedReceiver<GfxReply>>,
+    pub clock: Clock,
+}
+
+impl Graphics {
+    /// No tab to draw in and no graphics thread (tests).
+    #[cfg(test)]
+    pub fn discard() -> Self {
+        Self {
+            sink: Arc::new(super::transport::Discard),
+            replies: None,
+            clock: Clock::start(),
+        }
+    }
+}
+
+/// The receiving end of the forwarder, until the session starts its thread.
+pub struct Pipeline {
+    input: mpsc::Receiver<GfxInput>,
+}
+
+/// A forwarder to register on the dynamic channel, and the pipeline it feeds.
+pub fn channel() -> (GfxForwarder, Pipeline) {
+    let (tx, rx) = mpsc::channel();
+    (GfxForwarder { input: tx }, Pipeline { input: rx })
+}
+
+impl Pipeline {
+    /// Starts the graphics thread. `desktop` is the output size until a `ResetGraphics` changes it.
+    /// The thread ends when the forwarder is dropped (the session ended) or the pipeline fails.
+    pub fn spawn(
+        self,
+        sink: Arc<dyn FrameSink>,
+        clock: Clock,
+        desktop: (u16, u16),
+    ) -> std::io::Result<UnboundedReceiver<GfxReply>> {
+        let (replies, receiver) = unbounded_channel();
+        let input = self.input;
+        std::thread::Builder::new()
+            .name("rdp-graphics".to_string())
+            .spawn(move || run(&input, &replies, sink.as_ref(), clock, desktop))?;
+        Ok(receiver)
+    }
+}
+
+/// A fresh pipeline client: no H.264 decoder (see the module docs).
+fn new_client(violation: &Violation) -> GraphicsPipelineClient {
+    GraphicsPipelineClient::new(
+        Box::new(OutputHandler {
+            violation: violation.clone(),
+        }),
+        None,
+    )
+}
+
+/// The protocol error a failed pipeline ends the session with.
+fn graphics_error() -> RdpError {
+    RdpError::Protocol {
+        stage: "graphics".to_string(),
+    }
+}
+
+/// The graphics thread: every message is processed in order, replies go back to the session, and
+/// each completed frame's output regions become one message.
+pub fn run(
+    input: &mpsc::Receiver<GfxInput>,
+    replies: &UnboundedSender<GfxReply>,
+    sink: &dyn FrameSink,
+    clock: Clock,
+    desktop: (u16, u16),
+) {
+    let violation: Violation = Arc::default();
+    let mut client: Option<GraphicsPipelineClient> = None;
+    let mut output = desktop;
+    while let Ok(message) = input.recv() {
+        let (channel_id, result) = match message {
+            GfxInput::Start(channel_id) => {
+                let fresh = client.insert(new_client(&violation));
+                (channel_id, fresh.start(channel_id))
+            }
+            GfxInput::Data(channel_id, payload) => match client.as_mut() {
+                Some(client) => (channel_id, client.process(channel_id, &payload)),
+                None => continue,
+            },
+            GfxInput::Close(channel_id) => {
+                if let Some(mut closed) = client.take() {
+                    closed.close(channel_id);
+                }
+                continue;
+            }
+        };
+        let messages = match result {
+            Ok(messages) => messages,
+            Err(_) => {
+                let _ = replies.send(GfxReply::Failed(graphics_error()));
+                return;
+            }
+        };
+        if !messages.is_empty()
+            && replies
+                .send(GfxReply::Send {
+                    channel_id,
+                    messages,
+                })
+                .is_err()
+        {
+            // The session loop is gone.
+            return;
+        }
+        let refused = violation
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some();
+        if refused {
+            let _ = replies.send(GfxReply::Failed(graphics_error()));
+            return;
+        }
+        let Some(client) = client.as_mut() else {
+            continue;
+        };
+        if let Some((width, height)) = client.take_output_reset() {
+            if width > MAX_SIDE || height > MAX_SIDE {
+                let _ = replies.send(GfxReply::Failed(graphics_error()));
+                return;
+            }
+            output = (width, height);
+            sink.send(frames::size_message(clock.now_ns(), width, height));
+        }
+        let updates = client.drain_output();
+        if updates.is_empty() {
+            continue;
+        }
+        if let Some(message) = egfx_frame(updates, output, clock.now_ns()) {
+            sink.send(message);
+        }
+    }
+}
+
+/// One completed EGFX frame as one message: the compositor's regions (RGBA), without the covered
+/// ones, as BGRA. `None` when no region is left.
+pub fn egfx_frame(
+    updates: Vec<ironrdp_egfx::compositor::OutputUpdate>,
+    output: (u16, u16),
+    ts_ns: u64,
+) -> Option<Vec<u8>> {
+    let regions: Vec<(Rect, Vec<u8>)> = updates
+        .into_iter()
+        .filter_map(|update| Rect::from_exclusive(&update.region).map(|rect| (rect, update.data)))
+        .collect();
+    let regions = frames::drop_covered(regions);
+    let capacity = regions.iter().map(|(_, data)| data.len()).sum();
+    let mut message = RectsMessage::new(ts_ns, output, capacity);
+    for (rect, data) in &regions {
+        message.push_tight(*rect, data, PixelOrder::Rgba);
+    }
+    message.finish()
+}
+
+/// The pixel order of the session's image, when it is one this module can send.
+fn order_of(format: PixelFormat) -> Option<PixelOrder> {
+    match format {
+        PixelFormat::BgrA32 | PixelFormat::BgrX32 => Some(PixelOrder::Bgra),
+        PixelFormat::RgbA32 | PixelFormat::RgbX32 => Some(PixelOrder::Rgba),
+        _ => None,
+    }
+}
+
+/// One legacy update's damage, coalesced, as one message read from the session's image. `None`
+/// when nothing is left to send.
+pub fn legacy_frame(
+    image: &DecodedImage,
+    regions: &[InclusiveRectangle],
+    ts_ns: u64,
+) -> Option<Vec<u8>> {
+    let order = order_of(image.pixel_format())?;
+    let rects: Vec<Rect> = regions.iter().filter_map(Rect::from_inclusive).collect();
+    let rects = frames::coalesce(&rects);
+    let capacity = rects
+        .iter()
+        .map(|rect| usize::try_from(rect.area()).unwrap_or(0).saturating_mul(4))
+        .sum();
+    let surface = (image.width(), image.height());
+    let mut message = RectsMessage::new(ts_ns, surface, capacity);
+    for rect in rects {
+        message.push_from_image(rect, image.data(), image.stride(), order);
+    }
+    message.finish()
+}

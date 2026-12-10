@@ -49,7 +49,7 @@ const target: RdpTarget = {
   allowNonNla: false,
 };
 
-const CONNECTED = "Connected. The desktop is drawn from the next version on.";
+const CONNECTED = "Connected. Waiting for the desktop…";
 const FINGERPRINT = "C4:24:86:5A:D2:8F:1F:B8:41:EF:6C:1F:21:F5:D8:58:DA:1C:12:D7:3E:B0:E1:24:1E:43:22:17:82:AF:A6:55";
 const CERTIFICATE = {
   subject: "CN=desk.example",

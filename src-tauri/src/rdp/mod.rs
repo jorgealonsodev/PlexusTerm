@@ -1,9 +1,12 @@
-//! Remote desktop (RDP) sessions: an embedded session in the tab ([`session`], PRD slice 7) and
+//! Remote desktop (RDP) sessions: an embedded session in the tab ([`session`], PRD slice 7, drawn by
+//! [`graphics`] from slice 8) and
 //! opening a saved session in the system's own RDP client (R15–R17), see [`native`].
 //!
 //! # Commands
 //!
-//! - `rdp_connect(request)` → `{ id, storageWarning? }`: opens the session; the request carries the
+//! - `rdp_connect(request, onFrame)` → `{ id, storageWarning? }`: opens the session; `onFrame` is a
+//!   `Channel` that receives the desktop as binary frame messages ([`frames`], through
+//!   [`transport`]), each an `ArrayBuffer`; the request carries the
 //!   tab's `id`, the target, an optional typed password or saved session, the fingerprint the user
 //!   accepted (with `trust: "once" | "always"`) and where to save a typed password. A failure is a
 //!   typed [`session::RdpError`] (an unknown or changed certificate, a rejected password, no NLA,
@@ -54,9 +57,12 @@
 //! session ran), emits nothing; a launch that fails returns its error instead.
 
 pub mod certificate;
+pub mod frames;
+pub mod graphics;
 pub mod known_hosts;
 pub mod native;
 pub mod session;
+pub mod transport;
 #[cfg(windows)]
 mod windows;
 
@@ -267,6 +273,7 @@ pub async fn rdp_connect(
     app: AppHandle,
     window: tauri::WebviewWindow,
     request: RdpConnectRequest,
+    on_frame: tauri::ipc::Channel<tauri::ipc::InvokeResponseBody>,
     secrets: State<'_, SharedSecrets>,
     manager: State<'_, RdpManager>,
 ) -> Result<RdpConnected, RdpError> {
@@ -303,8 +310,10 @@ pub async fn rdp_connect(
     let task_id = id.clone();
     let task_generation = generation;
     let (sign_out_tx, sign_out_rx) = tokio::sync::oneshot::channel();
+    let sink: std::sync::Arc<dyn transport::FrameSink> =
+        std::sync::Arc::new(transport::TauriChannel(on_frame));
     let task = tokio::spawn(async move {
-        let result = session::run(connected, sign_out_rx).await;
+        let result = session::run(connected, sign_out_rx, sink).await;
         // A session the user closed is already out of the manager: nothing to report.
         if !task_app
             .state::<RdpManager>()
