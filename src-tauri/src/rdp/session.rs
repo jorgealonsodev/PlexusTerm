@@ -7,7 +7,8 @@
 //! 2. The RDP negotiation (`connect_begin`): the client offers NLA, plus TLS without NLA when the
 //!    session allows it (`allowNonNla`); standard RDP security is never offered, and the connector
 //!    refuses it if a server selects it anyway (PRD §9).
-//! 3. The TLS upgrade (`ironrdp-tls`, which accepts any certificate: the pin is the only gate).
+//! 3. The TLS upgrade (rustls; see [`upgrade_tls`]): any certificate is accepted, because the pin
+//!    is the trust gate, but the handshake signature is still verified (Q6).
 //! 4. **The pin check, before anything else is written.** The SHA-256 of the leaf's
 //!    SubjectPublicKeyInfo is compared with the stored pin: a changed key is refused
 //!    (`certificateChanged`, R6b) and an unknown one is reported with its details so the prompt can
@@ -22,9 +23,12 @@
 //!
 //! A typed password travels from the webview once, in `rdp_connect`; a saved one is read from the
 //! keyring for the `rdp:` endpoint of [`super::native::password_endpoint`] (R18) and saved back with
-//! [`crate::secrets::apply_storage`] after a successful login. Every copy PlexusTerm owns is
-//! `zeroize`d (IronRDP's connector takes its own copy for the exchange, which it drops once the
-//! connection is finalised); a password is never returned, never logged and never part of an error.
+//! [`crate::secrets::apply_storage`] after a successful login. The copies this module takes are
+//! `zeroize`d when dropped. The ones it cannot reach are not: IronRDP's connector keeps its own
+//! `String` copies in the `Config` and `Credentials` it is given and drops them without zeroizing,
+//! the saved value belongs to the OS keyring and to the store [`SharedSecrets`] wraps (which keeps
+//! its own copy), and the keyring's buffers are its own. A password is never returned, never logged
+//! and never part of an error.
 //!
 //! # The public key CredSSP binds
 //!
@@ -38,7 +42,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ironrdp_connector::{
@@ -55,9 +60,10 @@ use ironrdp_tokio::{
     FramedWrite as _, NetworkClient, TokioFramed, connect_begin, connect_finalize, mark_as_upgraded,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
+use tokio_rustls::rustls;
 use zeroize::Zeroizing;
 
 use super::certificate::{self, Presented};
@@ -245,15 +251,42 @@ pub struct RdpConnected {
 #[derive(Default)]
 pub struct RdpManager {
     slots: Mutex<HashMap<String, Slot>>,
+    /// The next claim's generation (see [`Attempt`]).
+    claims: AtomicU64,
+}
+
+/// A claimed session id: which claim it is, and the channel that tells it the tab closed.
+pub struct Attempt {
+    /// Identifies this claim. Only its own generation may publish into or remove the slot, so an
+    /// attempt that failed after the tab reconnected cannot take the newer session down.
+    pub generation: u64,
+    /// Told when the tab closes (or Escape is pressed) while this attempt is connecting.
+    pub cancel: oneshot::Receiver<()>,
 }
 
 enum Slot {
-    Connecting(oneshot::Sender<()>),
+    Connecting {
+        generation: u64,
+        cancel: oneshot::Sender<()>,
+    },
     Live(Live),
+}
+
+impl Slot {
+    /// The claim this slot belongs to (see [`Attempt`]).
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Connecting { generation, .. } | Self::Live(Live { generation, .. }) => {
+                *generation
+            }
+        }
+    }
 }
 
 /// A running session: its task, and the request that asks it to sign out (taken once used).
 struct Live {
+    /// The claim this session was published under (see [`Attempt`]).
+    generation: u64,
     task: tokio::task::AbortHandle,
     sign_out: Option<oneshot::Sender<()>>,
 }
@@ -272,30 +305,39 @@ pub enum Ended {
 }
 
 impl RdpManager {
-    /// Claims `id` for a new connection; the receiver is told when the tab closes meanwhile.
-    pub fn begin(&self, id: &str) -> Result<oneshot::Receiver<()>, RdpError> {
+    /// Claims `id` for a new connection; the returned attempt is told when the tab closes meanwhile.
+    pub fn begin(&self, id: &str) -> Result<Attempt, RdpError> {
         let mut slots = self.lock();
         if slots.contains_key(id) {
             return Err(RdpError::AlreadyOpen);
         }
-        let (tx, rx) = oneshot::channel();
-        slots.insert(id.to_string(), Slot::Connecting(tx));
-        Ok(rx)
+        let generation = self.claims.fetch_add(1, Ordering::Relaxed);
+        let (cancel, cancelled) = oneshot::channel();
+        slots.insert(id.to_string(), Slot::Connecting { generation, cancel });
+        Ok(Attempt {
+            generation,
+            cancel: cancelled,
+        })
     }
 
-    /// Turns the connecting slot into a live one; `sign_out` is how [`Self::sign_out`] reaches the
-    /// running session. False when the tab was closed meanwhile: the caller then drops the session
-    /// instead of running it.
+    /// Turns `generation`'s connecting slot into a live one; `sign_out` is how [`Self::sign_out`]
+    /// reaches the running session. False when the tab was closed meanwhile, or the slot already
+    /// belongs to a newer attempt: the caller then drops the session instead of running it.
     pub fn publish(
         &self,
         id: &str,
+        generation: u64,
         task: tokio::task::AbortHandle,
         sign_out: oneshot::Sender<()>,
     ) -> bool {
         let mut slots = self.lock();
         match slots.get(id) {
-            Some(Slot::Connecting(_)) => {
+            Some(Slot::Connecting {
+                generation: claimed,
+                ..
+            }) if *claimed == generation => {
                 let live = Live {
+                    generation,
                     task,
                     sign_out: Some(sign_out),
                 };
@@ -336,16 +378,21 @@ impl RdpManager {
         }
     }
 
-    /// Removes the slot without acting on it (a failed connect, or a session that ended).
-    pub fn take(&self, id: &str) -> bool {
-        self.lock().remove(id).is_some()
+    /// Removes the slot of `id` when it still belongs to `generation` (a failed or cancelled
+    /// attempt, or a session that ended). A newer attempt for the same id is left alone.
+    pub fn take(&self, id: &str, generation: u64) -> bool {
+        let mut slots = self.lock();
+        match slots.get(id) {
+            Some(slot) if slot.generation() == generation => slots.remove(id).is_some(),
+            _ => false,
+        }
     }
 
     /// Closes the session of `id`: a connecting one is cancelled, a live one aborted (which drops
     /// its socket). False when there was none.
     pub fn close(&self, id: &str) -> bool {
         match self.lock().remove(id) {
-            Some(Slot::Connecting(cancel)) => {
+            Some(Slot::Connecting { cancel, .. }) => {
                 let _ = cancel.send(());
                 true
             }
@@ -460,6 +507,11 @@ pub async fn connect(
         username.as_deref(),
         password.as_deref().map(String::as_str),
     )?;
+    let offer = offered(
+        &conn,
+        username.as_deref(),
+        password.as_deref().map(String::as_str),
+    );
     let stream = dial(&host, conn.port()).await?;
     let client_addr = stream.local_addr().map_err(|err| RdpError::Unreachable {
         reason: io_reason(&err).to_string(),
@@ -469,14 +521,18 @@ pub async fn connect(
     let mut framed = TokioFramed::new(stream);
     let upgrade = connect_begin(&mut framed, &mut connector)
         .await
-        .map_err(|err| classify(&err, Stage::Negotiation))?;
+        .map_err(|err| classify(&err, Stage::Negotiation, offer))?;
 
     let (stream, leftover) = framed.into_inner();
-    let (tls, leaf) = ironrdp_tls::upgrade(stream, &host)
+    let (tls, leaf) = upgrade_tls(stream, &host)
         .await
         .map_err(|err| RdpError::Tls {
             reason: tls_reason(&err).to_string(),
         })?;
+    let leaf = {
+        use x509_cert::der::Decode as _;
+        x509_cert::Certificate::from_der(&leaf).map_err(|_| RdpError::CertificateUnreadable)?
+    };
     // R6: the pin is checked here, before `mark_as_upgraded`/`connect_finalize` can write any
     // CredSSP token.
     let presented = certificate::presented(&leaf).map_err(|_| RdpError::CertificateUnreadable)?;
@@ -502,9 +558,10 @@ pub async fn connect(
     let mut framed = TokioFramed::new_with_leftover(tls, leftover);
     let upgraded = mark_as_upgraded(upgrade, &mut connector);
     let mut network = NoNetwork;
-    // R6: CredSSP is bound to the pinned key. MS-CSSP hashes the SPKI's public key bits (what
-    // `ironrdp-tls` extracts and a Windows server computes), which are part of the SPKI the pin
-    // fingerprints, so `pubKeyAuth` covers exactly the key that was checked above.
+    // R6: CredSSP is bound to the pinned key. MS-CSSP hashes the SPKI's public key bits (the
+    // `subjectPublicKey` of the leaf `upgrade_tls` returned and a Windows server computes), which
+    // are part of the SPKI the pin fingerprints, so `pubKeyAuth` covers exactly the key checked
+    // above.
     let outcome = connect_finalize(
         upgraded,
         connector,
@@ -519,11 +576,11 @@ pub async fn connect(
         ConnectorErrorKind::AccessDenied => RdpError::AccountUnavailable {
             status: "STATUS_ACCESS_DENIED".to_string(),
         },
-        _ => classify(&err, Stage::Finalize),
+        _ => classify(&err, Stage::Finalize, offer),
     })?;
     let connected = outcome
         .into_connected()
-        .map_err(|err| classify(&err, Stage::Finalize))?;
+        .map_err(|err| classify(&err, Stage::Finalize, offer))?;
 
     let storage_warning = apply_storage(request, &conn, secrets).await;
 
@@ -703,6 +760,28 @@ async fn apply_storage(
     secrets::apply_storage(secrets, Some(storage), typed, endpoint, STORAGE_TIMEOUT).await
 }
 
+/// What the session offered the server in the negotiation, so a refusal is named as the user can
+/// act on (R6c): TLS without NLA, and a login for NLA.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Offered {
+    /// The session allows TLS without NLA (`allowNonNla`).
+    pub tls: bool,
+    /// A user name and a password were given, so NLA could run.
+    pub login: bool,
+}
+
+/// What `config_for` gives the connector, in the terms a negotiation failure is explained with.
+pub(crate) fn offered(
+    conn: &Connection,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Offered {
+    Offered {
+        tls: conn.allow_non_nla(),
+        login: username.is_some() && password.is_some(),
+    }
+}
+
 /// The connector configuration: NLA whenever there is a login to give, TLS without NLA only when
 /// the session allows it, and never standard RDP security (PRD §9).
 pub(crate) fn config_for(
@@ -710,8 +789,10 @@ pub(crate) fn config_for(
     username: Option<&str>,
     password: Option<&str>,
 ) -> Result<ironrdp_connector::Config, RdpError> {
-    let has_login = username.is_some() && password.is_some();
-    let allow_non_nla = conn.allow_non_nla();
+    let Offered {
+        tls: allow_non_nla,
+        login: has_login,
+    } = offered(conn, username, password);
     if !has_login && !allow_non_nla {
         return Err(if username.is_none() {
             RdpError::UsernameRequired
@@ -791,6 +872,85 @@ fn platform() -> ironrdp_pdu::rdp::capability_sets::MajorPlatformType {
         ironrdp_pdu::rdp::capability_sets::MajorPlatformType::OSX
     } else {
         ironrdp_pdu::rdp::capability_sets::MajorPlatformType::UNIX
+    }
+}
+
+/// Upgrades the connection to TLS (R6, Q6) and returns the server's leaf certificate in DER.
+///
+/// The pin, not a certificate chain, is what makes a server trusted: any chain is accepted here.
+/// The handshake signature is still verified with the provider's own algorithms, so a machine in
+/// the middle that replays a pinned public certificate without holding its private key fails the
+/// handshake instead of being pinned. No key log and no resumption: every connection is a fresh
+/// handshake for this host.
+async fn upgrade_tls(
+    stream: TcpStream,
+    host: &str,
+) -> Result<(ironrdp_tls::TlsStream<TcpStream>, Vec<u8>), io::Error> {
+    let builder = rustls::ClientConfig::builder();
+    let algorithms = builder.crypto_provider().signature_verification_algorithms;
+    let mut config = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedKeyOnly { algorithms }))
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(server_name, stream)
+        .await?;
+    tls.flush().await?;
+    // The pin is computed from the same leaf CredSSP is bound to; both come from this certificate.
+    let leaf = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certificates| certificates.first())
+        .map(|certificate| certificate.as_ref().to_vec())
+        .ok_or_else(|| io::Error::other("the server presented no certificate"))?;
+    Ok((tls, leaf))
+}
+
+/// The TLS verifier of R6: any certificate chain is accepted, because PlexusTerm's trust gate is
+/// the SubjectPublicKeyInfo pin checked right after the upgrade. The handshake signature is still
+/// verified with the crypto provider's algorithms, so passing the pin check requires the server's
+/// private key: a replayed certificate is not enough. This is what `ironrdp_tls::upgrade` skipped.
+#[derive(Debug)]
+struct PinnedKeyOnly {
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedKeyOnly {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -890,8 +1050,9 @@ pub(crate) fn tls_reason(err: &io::Error) -> &'static str {
 }
 
 /// Every connector failure as a typed error. The server's own text never reaches the UI: only codes
-/// from this module do.
-pub(crate) fn classify(err: &ConnectorError, stage: Stage) -> RdpError {
+/// from this module do. `offer` is what the session gave the negotiation, so a server that demands
+/// NLA from a session with no user name is answered with the user name it is missing (R6c).
+pub(crate) fn classify(err: &ConnectorError, stage: Stage, offer: Offered) -> RdpError {
     let stage_name = match stage {
         Stage::Negotiation => "negotiation",
         Stage::Finalize => "finalize",
@@ -902,6 +1063,13 @@ pub(crate) fn classify(err: &ConnectorError, stage: Stage) -> RdpError {
             let code = failure.code();
             if code == ironrdp_pdu::nego::FailureCode::SSL_NOT_ALLOWED_BY_SERVER {
                 RdpError::StandardSecurityOnly
+            } else if code == ironrdp_pdu::nego::FailureCode::HYBRID_REQUIRED_BY_SERVER
+                && offer.tls
+                && !offer.login
+            {
+                // The server wants NLA, which needs a user name: TLS without NLA was offered and
+                // there is no login, so a user name is what this session is missing (D4).
+                RdpError::UsernameRequired
             } else if code == ironrdp_pdu::nego::FailureCode::SSL_REQUIRED_BY_SERVER
                 || code == ironrdp_pdu::nego::FailureCode::HYBRID_REQUIRED_BY_SERVER
             {

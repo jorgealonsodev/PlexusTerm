@@ -289,6 +289,27 @@ describe("an embedded RDP session (slice 7)", () => {
     expect(screen.queryByLabelText("Password")).toBeNull();
   });
 
+  it("starts a fresh count of three attempts after Reconnect (R6c)", async () => {
+    const { connects } = backend({
+      hasSecret: true,
+      connect: async () => {
+        throw { kind: "authFailed" };
+      },
+    });
+    renderPane();
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      fireEvent.change(await screen.findByLabelText("Password"), { target: { value: `pw-${attempt}` } });
+      fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+      await settle();
+    }
+    expect(await screen.findByText("Login failed.")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    // The new sequence asks again: its first rejection is not its third.
+    expect(await screen.findByLabelText("Password")).toBeTruthy();
+    expect(screen.queryByText("Login failed.")).toBeNull();
+    expect(connects).toHaveLength(4);
+  });
+
   it("offers the native client when the server refuses the account (R6c)", async () => {
     const onOpenNative = vi.fn();
     backend({
@@ -324,6 +345,29 @@ describe("an embedded RDP session (slice 7)", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     await settle();
     expect(closes).toEqual(["rdp:pane-1"]);
+    expect(screen.getByText("The connection was cancelled.")).toBeTruthy();
+  });
+
+  it("ignores a connection that lands after Escape cancelled it (R14a)", async () => {
+    let resolveConnect: ((value: unknown) => void) | undefined;
+    backend({
+      hasSecret: true,
+      connect: () =>
+        new Promise((resolve) => {
+          resolveConnect = resolve;
+        }),
+    });
+    renderPane();
+    await settle();
+    expect(screen.getByText("Connecting…")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    await settle();
+    expect(screen.getByText("The connection was cancelled.")).toBeTruthy();
+    await act(async () => {
+      resolveConnect?.({ id: "rdp:pane-1" });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(CONNECTED)).toBeNull();
     expect(screen.getByText("The connection was cancelled.")).toBeTruthy();
   });
 

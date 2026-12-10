@@ -92,6 +92,11 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   const started = useRef(false);
   const mounted = useRef(true);
   /**
+   * The attempt whose result may still set the phase. Escape, and every new attempt, bump it, so a
+   * connection that lands late is ignored instead of showing **Connected** (R14a).
+   */
+  const generation = useRef(0);
+  /**
    * What the current attempt was made with, so accepting a certificate can retry it (R6a): the
    * prompt appears after the password was typed, and the retry must not lose it. Kept only for
    * the attempt: cleared once it connects.
@@ -116,6 +121,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
     trustOnce?: boolean;
   }) => {
     if (!mounted.current) return;
+    generation.current += 1;
+    const mine = generation.current;
     if (!options.trustedFingerprint) {
       attempt.current = {
         ...(options.password ? { password: options.password } : {}),
@@ -139,7 +146,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
           : {}),
         ...(options.storage ? { storage: options.storage } : {}),
       });
-      if (!mounted.current) return;
+      if (!mounted.current || mine !== generation.current) return;
       // The password (and what to do with it) was used: nothing keeps it in the webview.
       attempt.current = {};
       setPhase({
@@ -147,7 +154,7 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
         ...(connected.storageWarning ? { warning: connected.storageWarning } : {}),
       });
     } catch (err) {
-      if (!mounted.current) return;
+      if (!mounted.current || mine !== generation.current) return;
       const error = rdpErrorOf(err);
       if (!error) {
         setPhase({ kind: "closed" });
@@ -182,6 +189,9 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
 
   /** The first attempt of the tab: the saved password when there is one, else the prompt. */
   const begin = async () => {
+    // A new sequence asks up to three times again (R6c): Reconnect after "Login failed." is not
+    // the fourth rejection of the old one.
+    attempts.current = 0;
     const saved = sessionId && target.username ? await secretExists(sessionId) : false;
     if (!mounted.current) return;
     setHadSecret(saved);
@@ -243,6 +253,8 @@ export function RdpView({ target, active, tabKey, sessionId, onOpenSettings, onO
   }, [phase.kind]);
 
   const cancel = () => {
+    // Whatever is still being connected belongs to the cancelled attempt: its result is ignored.
+    generation.current += 1;
     void closeRdp(id);
     attempt.current = {};
     setPhase({ kind: "cancelled" });

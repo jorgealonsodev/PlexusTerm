@@ -73,7 +73,9 @@ use native::{
     CLEANUP_AFTER, ClientOs, CredentialUse, EarlyExit, NativeClientInfo, NativeError,
     NativeLaunchRequest, OnEarlyExit, SystemProbe,
 };
-use session::{Ended, RdpConnectRequest, RdpConnected, RdpError, RdpManager, SessionEvent};
+use session::{
+    Attempt, Ended, RdpConnectRequest, RdpConnected, RdpError, RdpManager, SessionEvent,
+};
 
 /// The event a launching window gets when its native client fails at once (see the module
 /// docs).
@@ -270,7 +272,9 @@ pub async fn rdp_connect(
 ) -> Result<RdpConnected, RdpError> {
     let id = request.id.clone();
     let path = known_hosts_path(&app)?;
-    let cancel = manager.begin(&id)?;
+    // A claim, not just the id: only this attempt may publish or remove its slot, so a connect that
+    // fails after the tab reconnected cannot take the newer session down.
+    let Attempt { generation, cancel } = manager.begin(&id)?;
     let log_id = log_id(&id);
     crate::diaglog::info(&format!(
         "rdp: session {log_id} connecting ({})",
@@ -285,7 +289,7 @@ pub async fn rdp_connect(
     let connected = match connected {
         Ok(connected) => connected,
         Err(err) => {
-            manager.take(&id);
+            manager.take(&id, generation);
             crate::diaglog::warn(&format!(
                 "rdp: session {log_id} to {} failed: {err}",
                 address_of(&request)
@@ -297,11 +301,15 @@ pub async fn rdp_connect(
     let label = window.label().to_string();
     let task_app = app.clone();
     let task_id = id.clone();
+    let task_generation = generation;
     let (sign_out_tx, sign_out_rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
         let result = session::run(connected, sign_out_rx).await;
         // A session the user closed is already out of the manager: nothing to report.
-        if !task_app.state::<RdpManager>().take(&task_id) {
+        if !task_app
+            .state::<RdpManager>()
+            .take(&task_id, task_generation)
+        {
             return;
         }
         let event = match result {
@@ -312,7 +320,7 @@ pub async fn rdp_connect(
         };
         let _ = task_app.emit_to(label.as_str(), session::SESSION_EVENT, &event);
     });
-    if !manager.publish(&id, task.abort_handle(), sign_out_tx) {
+    if !manager.publish(&id, generation, task.abort_handle(), sign_out_tx) {
         task.abort();
         return Err(RdpError::Cancelled);
     }

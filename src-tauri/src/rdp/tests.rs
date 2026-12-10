@@ -3002,6 +3002,59 @@ mod embedded {
         );
     }
 
+    /// Two connections that both loaded the store before either wrote keep both pins (R6): every
+    /// mutation reloads the file first, so it never writes a stale snapshot back.
+    #[test]
+    fn concurrent_trusts_keep_both_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rdp_known_hosts.json");
+        let mut a = KnownHosts::load(&path).unwrap();
+        let mut b = KnownHosts::load(&path).unwrap();
+        a.remember("a.example:3389", FIXTURE_SPKI_SHA256, "CN=a", 1)
+            .unwrap();
+        b.remember("b.example:3390", FIXTURE_SPKI_SHA256, "CN=b", 2)
+            .unwrap();
+        let loaded = KnownHosts::load(&path).unwrap();
+        assert_eq!(
+            loaded
+                .get("a.example:3389")
+                .map(|host| host.subject.as_str()),
+            Some("CN=a"),
+            "the first pin is still there"
+        );
+        assert_eq!(
+            loaded
+                .get("b.example:3390")
+                .map(|host| host.subject.as_str()),
+            Some("CN=b")
+        );
+    }
+
+    /// A forget that loaded the store before another connection's trust neither resurrects the pin
+    /// it removed nor drops the one the other connection just stored (R6b).
+    #[test]
+    fn a_forget_does_not_resurrect_the_pin_or_drop_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rdp_known_hosts.json");
+        remembered(&path, "a.example:3389", FIXTURE_SPKI_SHA256);
+        let mut a = KnownHosts::load(&path).unwrap();
+        let mut b = KnownHosts::load(&path).unwrap();
+        assert!(a.forget("a.example:3389").unwrap());
+        b.remember("b.example:3390", FIXTURE_SPKI_SHA256, "CN=b", 1)
+            .unwrap();
+        let loaded = KnownHosts::load(&path).unwrap();
+        assert!(
+            loaded.get("a.example:3389").is_none(),
+            "the forgotten pin stays gone"
+        );
+        assert_eq!(
+            loaded
+                .get("b.example:3390")
+                .map(|host| host.subject.as_str()),
+            Some("CN=b")
+        );
+    }
+
     /// A file that cannot be read is an error, not "no pins": falling open would ask the user to
     /// trust every host again without saying so.
     #[test]
@@ -3236,8 +3289,8 @@ mod embedded {
         ));
     }
 
-    /// The negotiation errors the UI explains: standard RDP security only, NLA not offered, and
-    /// access denied.
+    /// The negotiation errors the UI explains: standard RDP security only, NLA not offered, a user
+    /// name the server's NLA demand needs (D4), and access denied.
     #[test]
     fn negotiation_failures_are_classified() {
         use ironrdp_connector::{ConnectorError, ConnectorErrorKind};
@@ -3248,17 +3301,46 @@ mod embedded {
                 ConnectorErrorKind::Negotiation(ironrdp_connector::NegotiationFailure::from(code)),
             )
         };
+        // Neither TLS without NLA nor a login were offered: the refusal is "no NLA".
+        let no_offer = Offered::default();
         assert!(matches!(
             classify(
                 &negotiation(FailureCode::SSL_NOT_ALLOWED_BY_SERVER),
-                Stage::Negotiation
+                Stage::Negotiation,
+                no_offer
             ),
             RdpError::StandardSecurityOnly
         ));
         assert!(matches!(
             classify(
                 &negotiation(FailureCode::HYBRID_REQUIRED_BY_SERVER),
-                Stage::Negotiation
+                Stage::Negotiation,
+                no_offer
+            ),
+            RdpError::NlaNotAvailable
+        ));
+        // TLS without NLA was offered and no user name was given: the server demands NLA, which
+        // needs a user name (D4).
+        assert!(matches!(
+            classify(
+                &negotiation(FailureCode::HYBRID_REQUIRED_BY_SERVER),
+                Stage::Negotiation,
+                Offered {
+                    tls: true,
+                    login: false
+                }
+            ),
+            RdpError::UsernameRequired
+        ));
+        // With a login the same demand is not a user name problem but a refused protocol.
+        assert!(matches!(
+            classify(
+                &negotiation(FailureCode::SSL_REQUIRED_BY_SERVER),
+                Stage::Negotiation,
+                Offered {
+                    tls: true,
+                    login: true
+                }
             ),
             RdpError::NlaNotAvailable
         ));
@@ -3268,26 +3350,29 @@ mod embedded {
         assert!(matches!(
             classify(
                 &reason("client advertised HYBRID but server selected SSL"),
-                Stage::Negotiation
+                Stage::Negotiation,
+                no_offer
             ),
             RdpError::NlaNotAvailable
         ));
         assert!(matches!(
             classify(
                 &reason("standard RDP security is not supported"),
-                Stage::Negotiation
+                Stage::Negotiation,
+                no_offer
             ),
             RdpError::StandardSecurityOnly
         ));
         assert!(matches!(
             classify(
                 &ConnectorError::new("CredSSP", ConnectorErrorKind::AccessDenied),
-                Stage::Finalize
+                Stage::Finalize,
+                no_offer
             ),
             RdpError::AccountUnavailable { .. }
         ));
         assert!(matches!(
-            classify(&reason("something else"), Stage::Finalize),
+            classify(&reason("something else"), Stage::Finalize, no_offer),
             RdpError::Protocol { ref stage } if stage == "finalize"
         ));
     }
@@ -3326,16 +3411,56 @@ mod embedded {
         assert_eq!(tls_reason(&Error::from(ErrorKind::UnexpectedEof)), "closed");
     }
 
+    /// An attempt that failed or was cancelled never takes down the reconnect that replaced it for
+    /// the same tab id: publishing and removing are bound to the attempt's own generation.
+    #[tokio::test]
+    async fn an_old_attempt_never_removes_the_newer_session() {
+        let manager = RdpManager::default();
+        let first = manager.begin("tab-1").unwrap();
+        assert!(manager.close("tab-1"), "the tab closed the first attempt");
+        let second = manager.begin("tab-1").unwrap();
+        assert_ne!(first.generation, second.generation);
+
+        // The first attempt comes back from its connect and cleans up: the second must survive.
+        let stray = tokio::spawn(std::future::pending::<()>());
+        let (ask, _asked) = tokio::sync::oneshot::channel();
+        assert!(
+            !manager.publish("tab-1", first.generation, stray.abort_handle(), ask),
+            "an old attempt cannot publish over the newer one"
+        );
+        assert!(
+            !manager.take("tab-1", first.generation),
+            "an old attempt cannot remove the newer one"
+        );
+        assert!(
+            matches!(manager.begin("tab-1"), Err(RdpError::AlreadyOpen)),
+            "the newer attempt still holds the id"
+        );
+        stray.abort();
+
+        // Its own generation can publish, and then only its own generation removes the session.
+        let task = tokio::spawn(std::future::pending::<()>());
+        let (sign_out, _asked) = tokio::sync::oneshot::channel();
+        assert!(manager.publish("tab-1", second.generation, task.abort_handle(), sign_out));
+        assert!(!manager.take("tab-1", first.generation));
+        assert!(manager.take("tab-1", second.generation));
+        assert_eq!(manager.live(), Vec::<String>::new());
+        task.abort();
+    }
+
     /// A session id can only be connecting or live once, and closing it cancels the connection.
     #[tokio::test]
     async fn the_manager_cancels_a_connecting_session_and_refuses_a_second_one() {
         let manager = RdpManager::default();
-        let mut cancel = manager.begin("tab-1").unwrap();
+        let mut attempt = manager.begin("tab-1").unwrap();
         assert!(matches!(manager.begin("tab-1"), Err(RdpError::AlreadyOpen)));
         assert_eq!(manager.live(), Vec::<String>::new());
         assert!(manager.close("tab-1"));
         assert!(!manager.close("tab-1"), "closing twice is a no-op");
-        assert!(cancel.try_recv().is_ok(), "the connecting session is told");
+        assert!(
+            attempt.cancel.try_recv().is_ok(),
+            "the connecting session is told"
+        );
         assert!(
             manager.begin("tab-1").is_ok(),
             "and the id can be used again"
@@ -3357,22 +3482,43 @@ mod embedded {
         let key = rcgen::KeyPair::generate().unwrap();
         let params = rcgen::CertificateParams::new(vec!["rdp-test.local".to_string()]).unwrap();
         let cert = params.self_signed(&key).unwrap();
-        let fingerprint = {
-            use x509_cert::der::Decode as _;
-            let parsed = x509_cert::Certificate::from_der(cert.der().as_ref()).unwrap();
-            certificate::presented(&parsed).unwrap().spki_sha256
-        };
-        let config = tokio_rustls::rustls::ServerConfig::builder()
+        let fingerprint = fingerprint_of(cert.der().as_ref());
+        let (port, after_handshake) =
+            accept_fake_client(server_config(cert.der().to_vec(), key.serialize_der())).await;
+        (
+            port,
+            FakeServer {
+                fingerprint,
+                after_handshake,
+            },
+        )
+    }
+
+    /// The fingerprint of a DER certificate, computed the way the pin is (R6).
+    fn fingerprint_of(der: &[u8]) -> String {
+        use x509_cert::der::Decode as _;
+        let parsed = x509_cert::Certificate::from_der(der).unwrap();
+        certificate::presented(&parsed).unwrap().spki_sha256
+    }
+
+    /// A TLS server configuration with one certificate, used with the key it is given.
+    fn server_config(cert: Vec<u8>, key: Vec<u8>) -> tokio_rustls::rustls::ServerConfig {
+        tokio_rustls::rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(
-                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
-                    cert.der().to_vec(),
-                )],
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(cert)],
                 tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
-                    tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()),
+                    tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(key),
                 ),
             )
-            .unwrap();
+            .unwrap()
+    }
+
+    /// The server side of a fake RDP server: the negotiation, then TLS with `config`, then
+    /// everything the client writes. Returns the port and the channel those bytes arrive on.
+    async fn accept_fake_client(
+        config: tokio_rustls::rustls::ServerConfig,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<u8>>) {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -3399,7 +3545,14 @@ mod embedded {
             tokio::io::AsyncWriteExt::write_all(&mut stream, &confirm)
                 .await
                 .unwrap();
-            let mut tls = acceptor.accept(stream).await.unwrap();
+            let mut tls = match acceptor.accept(stream).await {
+                Ok(tls) => tls,
+                // A handshake the client refused (the pin's gate): no application byte arrived.
+                Err(_) => {
+                    let _ = tx.send(Vec::new());
+                    return;
+                }
+            };
             let mut seen = Vec::new();
             let read = tokio::time::timeout(Duration::from_secs(3), async {
                 let mut buffer = [0u8; 4096];
@@ -3420,18 +3573,102 @@ mod embedded {
             let _ = read;
             let _ = tx.send(seen);
         });
-        (
-            port,
-            FakeServer {
-                fingerprint,
-                after_handshake,
-            },
-        )
+        (port, after_handshake)
+    }
+
+    /// A TLS server that presents `chain` but signs the handshake with its own key: what a machine
+    /// in the middle does with a pinned public certificate it holds no private key for (B1, Q6).
+    #[derive(Debug)]
+    struct AnotherKey {
+        chain: Vec<tokio_rustls::rustls::pki_types::CertificateDer<'static>>,
+        key: Arc<dyn tokio_rustls::rustls::sign::SigningKey>,
+    }
+
+    impl tokio_rustls::rustls::server::ResolvesServerCert for AnotherKey {
+        fn resolve(
+            &self,
+            _hello: tokio_rustls::rustls::server::ClientHello<'_>,
+        ) -> Option<Arc<tokio_rustls::rustls::sign::CertifiedKey>> {
+            Some(Arc::new(tokio_rustls::rustls::sign::CertifiedKey::new(
+                self.chain.clone(),
+                self.key.clone(),
+            )))
+        }
+    }
+
+    /// A fake RDP server that presents `cert` and signs with the key of another certificate.
+    async fn fake_server_replaying(
+        cert: &rcgen::Certificate,
+    ) -> (u16, tokio::sync::oneshot::Receiver<Vec<u8>>) {
+        let other = rcgen::KeyPair::generate().unwrap();
+        let builder = tokio_rustls::rustls::ServerConfig::builder();
+        let key = builder
+            .crypto_provider()
+            .key_provider
+            .load_private_key(tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+                tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(other.serialize_der()),
+            ))
+            .unwrap();
+        let resolver = AnotherKey {
+            chain: vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                cert.der().to_vec(),
+            )],
+            key,
+        };
+        let config = builder
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver));
+        accept_fake_client(config).await
     }
 
     fn remembered(path: &Path, address: &str, fingerprint: &str) {
         let mut store = KnownHosts::load(path).unwrap();
         store.remember(address, fingerprint, "CN=test", 1).unwrap();
+    }
+
+    /// R6's gate is the pin, not a certificate chain: the TLS upgrade must still verify the
+    /// handshake signature, so a server that replays a pinned certificate without its private key
+    /// fails the handshake and never reaches the pin check or CredSSP (B1, Q6).
+    #[tokio::test]
+    async fn a_pinned_certificate_signed_with_another_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("rdp_known_hosts.json");
+        let secrets: SharedSecrets = crate::secrets::MemoryStore::shared();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["rdp-test.local".to_string()]).unwrap();
+        let pinned = params.self_signed(&key).unwrap();
+        for allow_non_nla in [false, true] {
+            let (port, after_handshake) = fake_server_replaying(&pinned).await;
+            remembered(
+                &store_path,
+                &format!("127.0.0.1:{port}"),
+                &fingerprint_of(pinned.der().as_ref()),
+            );
+            let err = connect(
+                &request(
+                    "tab-replay",
+                    target("127.0.0.1", port, allow_non_nla),
+                    Some("pw"),
+                ),
+                &secrets,
+                &store_path,
+            )
+            .await
+            .err()
+            .expect("a replayed certificate does not connect");
+            let seen = tokio::time::timeout(Duration::from_secs(5), after_handshake)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                seen.is_empty(),
+                "bytes after a handshake that must fail ({allow_non_nla}): {seen:?}"
+            );
+            assert!(
+                matches!(err, RdpError::Tls { .. }),
+                "the handshake itself fails ({allow_non_nla}): {err:?}"
+            );
+        }
     }
 
     /// R6's acceptance criterion: with an unpinned certificate the pin check refuses **before**
@@ -3530,6 +3767,58 @@ mod embedded {
                 .spki_sha256,
             "AA:BB:CC"
         );
+    }
+
+    /// A session with no user name and TLS without NLA allowed: what the negotiation below is
+    /// answered with.
+    fn anonymous_target(host: &str, port: u16) -> NativeTarget {
+        serde_json::from_value(serde_json::json!({
+            "host": host,
+            "port": port,
+            "allowNonNla": true,
+        }))
+        .unwrap()
+    }
+
+    /// A server that answers the negotiation with HYBRID_REQUIRED_BY_SERVER wants NLA, which needs
+    /// a user name: with TLS without NLA allowed and no user name that is `UsernameRequired`, not
+    /// "no NLA" (D4, R6c).
+    #[tokio::test]
+    async fn a_server_that_requires_nla_asks_for_a_user_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets: SharedSecrets = crate::secrets::MemoryStore::shared();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 4];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut header)
+                .await
+                .unwrap();
+            let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+            let mut body = vec![0u8; length.saturating_sub(4)];
+            tokio::io::AsyncReadExt::read_exact(&mut stream, &mut body)
+                .await
+                .unwrap();
+            let failure = ironrdp_pdu::encode_vec(&ironrdp_pdu::x224::X224(
+                ironrdp_pdu::nego::ConnectionConfirm::Failure {
+                    code: ironrdp_pdu::nego::FailureCode::HYBRID_REQUIRED_BY_SERVER,
+                },
+            ))
+            .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stream, &failure)
+                .await
+                .unwrap();
+        });
+        let err = connect(
+            &request("tab-nla", anonymous_target("127.0.0.1", port), None),
+            &secrets,
+            &dir.path().join("rdp_known_hosts.json"),
+        )
+        .await
+        .err()
+        .expect("a server that requires NLA does not connect without a user name");
+        assert!(matches!(err, RdpError::UsernameRequired), "{err:?}");
     }
 
     /// A server that accepts only standard RDP security is refused by the connector (PRD §9): no
@@ -3813,7 +4102,7 @@ mod embedded {
         assert!(!manager.sign_out("tab-1"), "nothing to sign out");
         assert!(!manager.disconnect("tab-1"), "nothing to disconnect");
 
-        let _cancel = manager.begin("tab-1").unwrap();
+        let connecting = manager.begin("tab-1").unwrap();
         assert!(
             !manager.sign_out("tab-1"),
             "a connecting session is not signed out"
@@ -3822,7 +4111,7 @@ mod embedded {
 
         let task = tokio::spawn(std::future::pending::<()>());
         let (ask, mut asked) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab-1", task.abort_handle(), ask));
+        assert!(manager.publish("tab-1", connecting.generation, task.abort_handle(), ask));
         assert!(manager.sign_out("tab-1"));
         assert!(asked.try_recv().is_ok(), "the session is asked");
         assert!(!manager.sign_out("tab-1"), "only once");
