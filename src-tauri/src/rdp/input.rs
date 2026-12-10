@@ -123,6 +123,10 @@ pub enum Control {
     /// The transport dropped frames the tab was too slow to take: the whole desktop must be
     /// sent again (see [`super::transport::FrameQueue`]).
     Resync,
+    /// Path A: an H.264 surface never got the IDR it needs, even after a second refresh request
+    /// (see [`super::transport::IDR_TIMEOUT`]), so the tab can never resume that stream: the
+    /// session ends on `pathA` and the tab connects again on Path B.
+    Stalled,
 }
 
 /// Why a message was refused. Never carries the message's content.

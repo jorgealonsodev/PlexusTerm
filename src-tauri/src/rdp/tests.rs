@@ -7005,6 +7005,31 @@ mod session_controls {
         assert!(sink.0.lock().unwrap().is_empty(), "nothing drawn locally");
     }
 
+    /// P1, P3 (R4-stuck-awaiting-idr): when a surface never gets an IDR, even after a second
+    /// refresh request, the transport reports `Control::Stalled` and the session ends on `pathA`
+    /// so the tab reconnects on Path B instead of staying stale.
+    #[test]
+    fn a_stalled_path_a_session_ends_on_path_a() {
+        let (_, _, mut stage, mut image) = stage_pair(false);
+        let sink = Arc::new(Collect::default());
+        let graphics = graphics_into(sink.clone());
+        let mut controls = Controls::none();
+        controls.path_a = true;
+        controls.refresh_rect = true;
+        let ended = apply_control(
+            &mut stage,
+            &mut image,
+            &mut controls,
+            Control::Stalled,
+            &graphics,
+        );
+        assert!(
+            matches!(&ended, Err(RdpError::Protocol { stage }) if stage == "pathA"),
+            "{ended:?}"
+        );
+        assert!(sink.0.lock().unwrap().is_empty(), "nothing drawn locally");
+    }
+
     /// R8: after the graphics output grows (ResetGraphics, no reactivation), input reaches its
     /// new area unclamped and a resync asks the server to redraw all of it.
     #[tokio::test]
@@ -8453,9 +8478,9 @@ mod path_a {
 
     /// When the tab falls behind, the queue keeps every operation later ones depend on (the
     /// output, surfaces, placement, evictions, frame ends) and drops paint messages. On Path A a
-    /// cache store still waiting becomes an eviction of its slot (it may have read pixels the tab
-    /// never got), the tab is told how many paint messages were dropped, and the whole picture is
-    /// asked for at once, before the tab caught up (P1).
+    /// cache store still waiting for a slot the tab holds becomes an eviction of it (it may have
+    /// read pixels the tab never got), the tab is told how many paint messages were dropped, and
+    /// the whole picture is asked for at once, before the tab caught up (P1).
     #[test]
     fn a_full_queue_keeps_the_state_the_tab_needs() {
         let keep = [
@@ -8464,7 +8489,7 @@ mod path_a {
             frames::delete_message(1, 2),
             frames::map_message(1, 1, Point { x: 0, y: 0 }),
             frames::to_cache_message(1, 1, 3, rect(0, 0, 8, 8)).unwrap(),
-            frames::evict_message(1, 3),
+            frames::evict_message(1, 4),
             frames::end_frame_message(1, 7),
             frames::size_message(1, 64, 64),
         ];
@@ -8484,6 +8509,10 @@ mod path_a {
             .map(Vec::len)
             .sum();
         let queue = FrameQueue::new(budget);
+        // The tab already holds slots 3 and 4, so a later store or eviction may name them.
+        queue.send(frames::to_cache_message(1, 1, 3, rect(0, 0, 8, 8)).unwrap());
+        queue.send(frames::to_cache_message(1, 1, 4, rect(0, 0, 8, 8)).unwrap());
+        assert_eq!(drain(&queue).len(), 2);
         for (state, painted) in keep.iter().zip(paint.iter().cycle()) {
             queue.send(state.clone());
             queue.send(painted.clone());
@@ -8529,7 +8558,20 @@ mod path_a {
         while let Some(next) = queue.try_next() {
             match next {
                 Next::Frame(frame) => out.push(read(&frame)),
-                Next::Resync => {}
+                Next::Resync | Next::Stalled => {}
+                Next::Closed => break,
+            }
+        }
+        out
+    }
+
+    /// The messages the queue hands the tab, as bytes, in order: what its writer would send.
+    fn drain_frames(queue: &FrameQueue) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while let Some(next) = queue.try_next() {
+            match next {
+                Next::Frame(frame) => out.push(frame),
+                Next::Resync | Next::Stalled => {}
                 Next::Closed => break,
             }
         }
@@ -8659,7 +8701,8 @@ mod path_a {
     }
 
     /// P1: once the tab is behind, the operations kept for it stay bounded and each send costs
-    /// the same however many wait: frame ends collapse into the last one.
+    /// the same however many wait: frame ends collapse into the last one, so the queue holds two
+    /// messages (the newest frame end and the dropped-frames message) after any number of sends.
     #[test]
     fn kept_operations_stay_bounded() {
         let budget = 1024;
@@ -8669,16 +8712,19 @@ mod path_a {
         let avc = frames::avc420_message(1, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], &annex_b)
             .unwrap();
         assert_eq!(avc.len(), 1000);
-        let started = std::time::Instant::now();
         queue.send(avc);
         let mut most = 0;
+        let mut most_messages = 0;
         for id in 0..20_000 {
             queue.send(frames::end_frame_message(1, id));
             most = most.max(queue.pending_bytes());
+            most_messages = most_messages.max(queue.pending_messages());
         }
-        let took = started.elapsed();
         assert!(most <= budget + transport::KEPT_CAP, "{most} bytes waited");
-        assert!(took < Duration::from_millis(100), "{took:?}");
+        assert_eq!(
+            most_messages, 2,
+            "the newest frame end and the dropped-frames message, never one per send"
+        );
         assert!(!queue.gave_up());
         let tab = drain(&queue);
         assert!(!tab.iter().any(|wire| matches!(wire, Wire::Avc { .. })));
@@ -8788,7 +8834,14 @@ mod path_a {
             }
         }
         assert!(dropped, "the tab is told: {tab:?}");
-        assert_eq!(evicted, vec![7]);
+        assert!(
+            evicted.is_empty(),
+            "slot 7 never reached the tab, so there is nothing to empty: {tab:?}"
+        );
+        assert!(
+            queue.take_evicted().is_empty(),
+            "the sender forgot it already"
+        );
         assert!(
             matches!(tab.iter().rev().find(|wire| matches!(wire, Wire::Avc { .. })),
                 Some(Wire::Avc { annex_b, .. }) if annex_b == ANNEX_B),
@@ -8797,27 +8850,321 @@ mod path_a {
         assert!(tab.contains(&Wire::EndFrame(4)));
     }
 
-    /// P1: once the queue drained, a cache store reading pixels a dropped paint never delivered
-    /// still becomes an eviction, until a delivered paint covers them; others go through.
+    /// P1, R3-002: once the queue drained, a cache store reading pixels a dropped paint never
+    /// delivered still becomes an eviction of a slot the tab holds, until a delivered paint
+    /// covers them; others go through, and a store for a slot the tab never held is dropped
+    /// without an eviction.
     #[test]
     fn a_cache_store_from_undelivered_pixels_is_an_eviction() {
-        let queue = FrameQueue::new(50);
-        queue.send(frames::create_message(1, 1, 64, 64));
+        let queue = FrameQueue::new(64);
         let fill = |rect| frames::fill_message(1, 1, [1, 2, 3], &[rect]).unwrap();
-        queue.send(fill(rect(0, 0, 8, 8)));
+        let to_cache = |slot, rect| frames::to_cache_message(1, 1, slot, rect).unwrap();
+        queue.send(frames::create_message(1, 1, 64, 64));
+        // The tab holds slot 5 before it falls behind.
+        queue.send(to_cache(5, rect(0, 0, 8, 8)));
+        assert!(matches!(
+            drain(&queue)[..],
+            [Wire::Create(..), Wire::ToCache { slot: 5, .. }]
+        ));
+        // A paint too large for what waits: dropped, so the tab lacks its pixels.
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 8, 8); 4]).unwrap());
         queue.send(frames::create_message(1, 2, 64, 64));
         let tab = drain(&queue);
         assert!(tab.contains(&Wire::Dropped(1)), "{tab:?}");
-        let to_cache = |slot, rect| frames::to_cache_message(1, 1, slot, rect).unwrap();
+        // A store reading the pixels the dropped fill never delivered may cache stale pixels.
         queue.send(to_cache(5, rect(4, 4, 8, 8)));
         assert_eq!(drain(&queue), vec![Wire::Evict(5)]);
         assert_eq!(queue.take_evicted(), vec![5]);
-        queue.send(to_cache(6, rect(16, 16, 8, 8)));
-        assert!(matches!(drain(&queue)[..], [Wire::ToCache { slot: 6, .. }]));
+        // A slot the tab never held has nothing to empty.
+        queue.send(to_cache(6, rect(0, 0, 8, 8)));
+        assert!(drain(&queue).is_empty());
+        assert_eq!(queue.take_evicted(), vec![6]);
+        // Outside the pixels it lacks, a store goes through.
+        queue.send(to_cache(7, rect(16, 16, 8, 8)));
+        assert!(matches!(drain(&queue)[..], [Wire::ToCache { slot: 7, .. }]));
+        // A delivered paint covering them clears them.
         queue.send(fill(rect(0, 0, 16, 16)));
         drain(&queue);
-        queue.send(to_cache(7, rect(0, 0, 8, 8)));
-        assert!(matches!(drain(&queue)[..], [Wire::ToCache { slot: 7, .. }]));
+        queue.send(to_cache(8, rect(0, 0, 8, 8)));
+        assert!(matches!(drain(&queue)[..], [Wire::ToCache { slot: 8, .. }]));
+    }
+
+    /// PRESERVE: Path B has no H.264 reference chain to wait for. Its queue still asks for the
+    /// whole desktop once the tab caught up after an overflow, and never waits for an IDR or asks
+    /// for the picture at once.
+    #[test]
+    fn path_b_never_waits_for_an_idr() {
+        let clock = FakeClock::new();
+        let queue = FrameQueue::with_clock(100, clock.clone());
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(4);
+        queue.on_refresh(tx);
+        let rects = || {
+            let mut message = frames::RectsMessage::new(1, (64, 64), 8 * 8 * 4, 1);
+            assert!(message.push_tight(
+                rect(0, 0, 8, 8),
+                &[0u8; 8 * 8 * 4],
+                frames::PixelOrder::Bgra
+            ));
+            message.finish().unwrap()
+        };
+        queue.send(rects());
+        queue.send(rects());
+        assert_eq!(
+            queue.pending_messages(),
+            0,
+            "the dropped frames left nothing"
+        );
+        assert_eq!(
+            queue.try_next(),
+            Some(Next::Resync),
+            "path B asks when it caught up"
+        );
+        clock.advance(Duration::from_secs(600));
+        assert_eq!(queue.try_next(), None, "path B never waits for an IDR");
+        assert!(refresh.try_recv().is_err(), "nothing is asked at once");
+    }
+
+    /// A clock the test moves by hand: the IDR timeout is measured with it, so the bounded
+    /// recovery is checked without ever waiting.
+    struct FakeClock(Mutex<std::time::Instant>);
+
+    impl FakeClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(Mutex::new(std::time::Instant::now())))
+        }
+
+        fn advance(&self, by: Duration) {
+            let mut now = self.0.lock().unwrap();
+            *now += by;
+        }
+    }
+
+    impl transport::Clock for FakeClock {
+        fn now(&self) -> std::time::Instant {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    /// P1, P3 (R4-stuck-awaiting-idr): a surface whose chunks were dropped must not stay stale
+    /// forever. No IDR within [`transport::IDR_TIMEOUT`] asks the server for the picture once
+    /// more; no IDR after a second timeout ends the session on Path A, so the tab reconnects on
+    /// Path B.
+    #[test]
+    fn a_surface_that_never_gets_an_idr_is_recovered_then_ends_on_path_a() {
+        let clock = FakeClock::new();
+        let queue = FrameQueue::with_clock(64, clock.clone());
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(4);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        // Over the budget: the IDR is dropped, so surface 1 waits for the next one.
+        let idr = frames::avc420_message(1, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+            .unwrap();
+        queue.send(idr);
+        assert_eq!(
+            refresh.try_recv().ok(),
+            Some(Control::Resync),
+            "asked for at once"
+        );
+        drain(&queue);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(queue.try_next(), None, "still waiting for the IDR");
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(
+            queue.try_next(),
+            Some(Next::Resync),
+            "the first timeout asks for the picture once more"
+        );
+        assert!(refresh.try_recv().is_err(), "the writer asks, not the sink");
+        assert_eq!(queue.try_next(), None, "waiting again");
+        clock.advance(transport::IDR_TIMEOUT);
+        assert_eq!(
+            queue.try_next(),
+            Some(Next::Stalled),
+            "the second timeout ends the session on Path A"
+        );
+        assert_eq!(queue.try_next(), None, "reported once");
+    }
+
+    /// The recovery is bounded, not endless: an IDR arriving before the first timeout resumes the
+    /// stream and nothing ends.
+    #[test]
+    fn an_idr_before_the_timeout_resumes_the_stream() {
+        let clock = FakeClock::new();
+        let queue = FrameQueue::with_clock(64, clock.clone());
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(4);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(
+            frames::avc420_message(1, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+                .unwrap(),
+        );
+        drain(&queue);
+        clock.advance(transport::IDR_TIMEOUT);
+        queue.send(
+            frames::avc420_message(2, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+                .unwrap(),
+        );
+        assert_eq!(
+            drain(&queue),
+            vec![Wire::Avc {
+                surface: 1,
+                destination: rect(0, 0, 16, 16),
+                regions: vec![rect(0, 0, 16, 16)],
+                annex_b: ANNEX_B.to_vec(),
+            }],
+            "the IDR reaches the tab"
+        );
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(queue.try_next(), None, "nothing waits any more");
+        assert!(
+            refresh.try_recv().is_ok(),
+            "only the first request was made"
+        );
+        assert!(refresh.try_recv().is_err());
+    }
+
+    /// P1 (R4-refresh-on-every-overflow): while the request for the whole picture is outstanding
+    /// (the surfaces still wait for their IDRs), every further overflow asks for nothing more.
+    #[test]
+    fn repeated_overflows_ask_for_one_refresh() {
+        let clock = FakeClock::new();
+        let queue = FrameQueue::with_clock(64, clock.clone());
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(8);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(frames::create_message(1, 2, 64, 64));
+        // Over the budget: surface 1's IDR is dropped, so it waits for the next one.
+        queue.send(
+            frames::avc420_message(
+                2,
+                1,
+                rect(0, 0, 16, 16),
+                &[rect(0, 0, 16, 16)],
+                &p_frame(100),
+            )
+            .unwrap(),
+        );
+        assert_eq!(refresh.try_recv().ok(), Some(Control::Resync));
+        // Two more overflows while that wait is outstanding: no second request.
+        queue.send(frames::fill_message(3, 2, [1, 2, 3], &[rect(0, 0, 8, 8)]).unwrap());
+        queue.send(frames::fill_message(4, 2, [1, 2, 3], &[rect(0, 0, 16, 16)]).unwrap());
+        queue.send(frames::fill_message(5, 2, [1, 2, 3], &[rect(0, 0, 16, 16)]).unwrap());
+        assert!(
+            refresh.try_recv().is_err(),
+            "one request while the IDR is awaited"
+        );
+        // The tab caught up and an IDR arrived: the surface is whole again.
+        drain(&queue);
+        queue.send(
+            frames::avc420_message(6, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], ANNEX_B)
+                .unwrap(),
+        );
+        drain(&queue);
+        // A later overflow is a new request.
+        queue.send(frames::fill_message(7, 2, [1, 2, 3], &[rect(0, 0, 8, 8)]).unwrap());
+        queue.send(frames::fill_message(8, 2, [1, 2, 3], &[rect(0, 0, 8, 8); 4]).unwrap());
+        assert_eq!(
+            refresh.try_recv().ok(),
+            Some(Control::Resync),
+            "asked again once the surface was whole"
+        );
+        queue.send(frames::fill_message(9, 2, [1, 2, 3], &[rect(0, 0, 8, 8); 4]).unwrap());
+        assert!(refresh.try_recv().is_err(), "still one at a time");
+    }
+
+    /// R3-002: an eviction always names a slot the tab holds. A store dropped for a slot the tab
+    /// never received is dropped silently (the sender forgets the slot all the same).
+    #[test]
+    fn a_store_for_a_slot_the_tab_never_held_is_dropped_without_an_eviction() {
+        let queue = FrameQueue::new(50);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 8, 8)]).unwrap());
+        // Over the budget: the fill is dropped and surface 1 may lack those pixels.
+        queue.send(frames::create_message(1, 2, 64, 64));
+        assert!(drain(&queue).contains(&Wire::Dropped(1)), "the tab is told");
+        // Slot 9 never reached the tab: nothing to empty there.
+        queue.send(frames::to_cache_message(1, 1, 9, rect(0, 0, 8, 8)).unwrap());
+        assert!(
+            !drain(&queue)
+                .iter()
+                .any(|wire| matches!(wire, Wire::Evict(_))),
+            "no eviction of a slot the tab never held"
+        );
+        assert_eq!(queue.take_evicted(), vec![9], "the sender forgets it");
+    }
+
+    /// R3-002: a store the tab did receive becomes an eviction when its pixels may be stale.
+    #[test]
+    fn a_store_for_a_slot_the_tab_holds_becomes_an_eviction() {
+        let queue = FrameQueue::new(60);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(frames::to_cache_message(1, 1, 9, rect(0, 0, 8, 8)).unwrap());
+        assert!(
+            drain(&queue).contains(&Wire::ToCache {
+                surface: 1,
+                slot: 9,
+                rect: rect(0, 0, 8, 8),
+            }),
+            "the tab holds slot 9"
+        );
+        queue.send(frames::fill_message(1, 1, [1, 2, 3], &[rect(0, 0, 8, 8)]).unwrap());
+        // Over the budget: the fill is dropped, so the tab may lack those pixels.
+        queue.send(
+            frames::avc420_message(
+                2,
+                1,
+                rect(0, 0, 16, 16),
+                &[rect(0, 0, 16, 16)],
+                &p_frame(100),
+            )
+            .unwrap(),
+        );
+        queue.send(frames::to_cache_message(1, 1, 9, rect(0, 0, 8, 8)).unwrap());
+        assert!(
+            drain(&queue).contains(&Wire::Evict(9)),
+            "the slot the tab holds is emptied"
+        );
+        assert_eq!(queue.take_evicted(), vec![9], "the sender forgets it");
+    }
+
+    /// P1 (R4-idr-gated-drops-uncounted): a chunk dropped because its surface waits for an IDR is
+    /// counted in the dropped-frames message as any other dropped paint.
+    #[test]
+    fn a_chunk_dropped_while_a_surface_waits_for_an_idr_is_counted() {
+        let queue = FrameQueue::new(64);
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(4);
+        queue.on_refresh(tx);
+        queue.send(frames::create_message(1, 1, 64, 64));
+        queue.send(
+            frames::avc420_message(
+                1,
+                1,
+                rect(0, 0, 16, 16),
+                &[rect(0, 0, 16, 16)],
+                &p_frame(100),
+            )
+            .unwrap(),
+        );
+        assert!(
+            drain(&queue).contains(&Wire::Dropped(1)),
+            "the overflow's own drop is counted"
+        );
+        let _ = refresh.try_recv();
+        queue.send(
+            frames::avc420_message(
+                2,
+                1,
+                rect(0, 0, 16, 16),
+                &[rect(0, 0, 16, 16)],
+                &p_frame(16),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            drain(&queue),
+            vec![Wire::Dropped(1)],
+            "the chunk the wait dropped is counted too"
+        );
     }
 
     /// The decompression buffer does not keep a large message's capacity once messages are small
@@ -9128,6 +9475,9 @@ mod path_a {
                     assert!(self.slots.remove(&slot).is_some(), "evict {slot}");
                 }
                 Wire::EndFrame(_) => {}
+                // The tab fell behind: it shows stale pixels until the session's refresh, and
+                // every slot it may hold stale is emptied by an explicit eviction.
+                Wire::Dropped(_) => {}
                 Wire::Avc {
                     surface,
                     destination,
@@ -9153,37 +9503,50 @@ mod path_a {
     /// §8.1, §9 (the verifier's model fuzz): from a fresh session, mostly valid PDUs never make
     /// the router send the tab something it cannot apply: every surface, slot, rectangle and
     /// point is known and inside its bounds, surfaces stay within 256 MiB, the cache within
-    /// 4,096 slots and 16 MiB, and H.264 chunks within their regions and bytes.
+    /// 4,096 slots and 16 MiB, and H.264 chunks within their regions and bytes. Messages go
+    /// through a small [`FrameQueue`], so the tab also sees what a queue that had to drop frames
+    /// hands it: an eviction always names a slot it holds, and no paste comes from one it lost.
     #[test]
     fn the_router_keeps_the_tabs_model_consistent() {
         let mut rng = Rng(0x2545_F491_4F6C_DD1D);
         let mut messages = 0usize;
         for _ in 0..20_000 {
             let mut path = PathA::new();
-            let sink = Recorder::default();
+            // Small, so that the queue to the tab drops frames as a slow tab would.
+            let queue = FrameQueue::new(128);
             let _ = path.start();
             let mut setup = vec![confirm_v81(), reset(1024, 768)];
-            for id in 0..rng.below(4) {
+            // Every id the generator picks most of the time exists, so stores and pastes reach
+            // the tab often enough for the queue to drop and evict among them.
+            for id in 0..4 {
                 setup.push(create(
                     id as u16,
                     1 + rng.below(1024) as u16,
                     1 + rng.below(768) as u16,
                 ));
             }
-            path.process(&payload(&setup), &sink, 1).unwrap();
+            path.process(&payload(&setup), queue.as_ref(), 1).unwrap();
             let mut tab = Tab::default();
+            for message in drain_frames(&queue) {
+                messages += 1;
+                tab.apply(read(&message));
+            }
             for _ in 0..1 + rng.below(4) {
                 let pdus: Vec<GfxPdu> = (0..1 + rng.below(6)).map(|_| rng.pdu()).collect();
-                let result = path.process(&payload(&pdus), &sink, 1);
-                for message in sink.take() {
-                    messages += 1;
-                    tab.apply(read(&message));
+                let result = path.process(&payload(&pdus), queue.as_ref(), 1);
+                // Sometimes the tab catches up later, so messages pile up and overflow.
+                if rng.chance(20) {
+                    for message in drain_frames(&queue) {
+                        messages += 1;
+                        tab.apply(read(&message));
+                    }
                 }
-                if result.is_err() {
+                if result.is_err() || queue.gave_up() {
                     break;
                 }
             }
-            for message in sink.take() {
+            for message in drain_frames(&queue) {
+                messages += 1;
                 tab.apply(read(&message));
             }
         }

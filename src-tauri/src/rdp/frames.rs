@@ -53,17 +53,22 @@
 //!     rectangle to each point of `surface` (read before written, as an overlapping scroll needs).
 //!   - [`op::TO_CACHE`] `[u16 slot][rect]`: the rectangle of `surface` replaces slot `slot`.
 //!   - [`op::FROM_CACHE`] `[u16 slot][u16 count][point]…`: pastes the slot at each point.
-//!   - [`op::EVICT`] `[u16 slot]`: empties the slot. `surface` is 0.
+//!   - [`op::EVICT`] `[u16 slot]`: empties the slot. `surface` is 0. **An EVICT always names a
+//!     slot the tab holds**, never one it never received or already emptied: the session drops
+//!     an eviction of any other slot (and a store for a slot the tab never got becomes one only
+//!     if the tab holds it, else it is dropped silently), so the tab never has to treat an
+//!     unknown slot as anything (see [`super::transport::FrameQueue`]).
 //!   - [`op::END_FRAME`] `[u32 frame id]`: everything since the previous one is one frame, to
 //!     present at once. `surface` is 0.
 //!
 //! - `kind` [`KIND_DROPPED`]: `[u32 count]`, `surface` 0: the tab fell behind and `count` paint
 //!   messages (H.264 chunks, decoded rectangles, fills, copies, pastes) were dropped before it
-//!   got them (a count that would pass `u32::MAX` stays there). What the tab shows may be stale
-//!   until the session's refresh arrives; it needs to do nothing else: every cache slot whose
-//!   pixels may be stale is emptied by an explicit [`op::EVICT`], and an H.264 surface whose
-//!   chunks were dropped gets no chunk until one with an IDR (NAL type 5). Slice 11 shows it
-//!   (or counts it in the HUD). Overflows before the tab read the message add into it.
+//!   got them (a count that would pass `u32::MAX` stays there). A chunk dropped only because its
+//!   surface waits for an IDR counts too. What the tab shows may be stale until the session's
+//!   refresh arrives; it needs to do nothing else: every cache slot whose pixels may be stale is
+//!   emptied by an explicit [`op::EVICT`], and an H.264 surface whose chunks were dropped gets no
+//!   chunk until one with an IDR (NAL type 5). Slice 11 shows it (or counts it in the HUD).
+//!   Overflows before the tab read the message add into it.
 //!
 //! On Path A the kinds above still arrive: [`KIND_SIZE`] when the session starts and after a
 //! reactivation (the desktop's size, before or instead of an [`op::RESET`]; the tab sizes its
@@ -493,6 +498,15 @@ pub fn surface_of(message: &[u8]) -> Option<u32> {
 /// The slot of an [`op::TO_CACHE`] message; `None` for any other.
 pub fn to_cache_slot(message: &[u8]) -> Option<u16> {
     if op_of(message) != Some(op::TO_CACHE) {
+        return None;
+    }
+    let bytes = message.get(HEADER_LEN + 1..HEADER_LEN + 3)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// The slot an [`op::EVICT`] message empties; `None` for any other.
+pub fn evict_slot(message: &[u8]) -> Option<u16> {
+    if op_of(message) != Some(op::EVICT) {
         return None;
     }
     let bytes = message.get(HEADER_LEN + 1..HEADER_LEN + 3)?;

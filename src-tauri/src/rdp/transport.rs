@@ -47,24 +47,38 @@
 //!
 //! - **H.264 resumes at an IDR.** A surface whose chunk was dropped gets no chunk until one
 //!   whose Annex B holds an IDR (NAL type 5): a P-frame refers to the pictures dropped (P3). A
-//!   CREATE or DELETE of the surface, or a RESET, starts it afresh.
+//!   CREATE or DELETE of the surface, or a RESET, starts it afresh. A full repaint of the
+//!   surface by a paint that is not H.264 (decoded rectangles, fills, pastes) does **not** end
+//!   the wait: those pixels fix what is shown, but the tab's H.264 decoder still starts its next
+//!   P-frame from pictures it never decoded, so the wait is about the decoder's reference chain,
+//!   not about the displayed picture; only an IDR, a new surface or a reset can end it.
+//! - **The wait is bounded.** A surface's wait lasts at most [`IDR_TIMEOUT`]: its first timeout
+//!   asks the server for the picture once more, and its second ends the session on Path A
+//!   ([`Next::Stalled`] → `Control::Stalled` → `GraphicsFailure::PathAKeyFrame`), so the tab
+//!   connects again on Path B instead of staying stale forever. The clock is injected
+//!   ([`Clock`]), so tests drive those timeouts by hand.
 //! - **The picture is asked for at once**, on the session's control channel
 //!   ([`FrameQueue::on_refresh`]; if it is full, the writer asks before its next frame): the
 //!   session sends Refresh Rect or Suppress Output, which makes the server send the desktop (and
 //!   an IDR) again. MS-RDPEGFX has no key-frame request of its own; a server that offers neither
-//!   ends the session on Path A (`super::session::apply_control`).
+//!   ends the session on Path A (`super::session::apply_control`). **One request at a time**:
+//!   while it is outstanding (the awaited IDRs have not arrived), a further overflow asks for
+//!   nothing ([`QueueState::ask_refresh`]), so a tab that stays behind does not turn every
+//!   frame into a refresh round trip; only the [`IDR_TIMEOUT`] recovery asks again.
 //! - **No stale cache.** A cache store still waiting, or sent before the tab is whole again,
 //!   may read pixels the tab never got: it becomes an eviction of its slot, and the graphics
 //!   thread forgets the slot ([`FrameSink::take_evicted`]), so later pastes from it are dropped.
 //!   So does any later store reading a surface's pixels that a dropped paint never delivered
 //!   (a bounding box per surface), until a delivered paint covers them or the surface is
-//!   created, deleted or reset, however the drain and the server's redraw are timed.
+//!   created, deleted or reset, however the drain and the server's redraw are timed. An eviction
+//!   always names a slot the tab holds ([`frames::op::EVICT`]): a store for a slot that never
+//!   reached the tab is dropped instead, and so is the server's eviction of such a slot.
 //! - **Kept operations stay bounded.** Only the newest frame end waits (the frames between are
 //!   presented as one); past [`KEPT_CAP`] of kept operations waiting while stale, the queue
 //!   gives up ([`FrameSink::gave_up`]) and the session ends on Path A, so the tab reconnects on
 //!   Path B rather than grow memory.
 //! - **The tab is told** with a [`frames::KIND_DROPPED`] message, at the point the frames were
-//!   dropped.
+//!   dropped; a chunk dropped only because its surface waits for an IDR is counted there too.
 //!
 //! The queue is stale from an overflow until it has drained and every H.264 surface got its
 //! IDR; on Path A no second resync is asked for when it drains.
@@ -75,7 +89,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -94,9 +108,10 @@ use super::input::{Control, parse_message};
 pub trait FrameSink: Send + Sync {
     fn send(&self, frame: Vec<u8>);
 
-    /// The cache slots the sink emptied on the tab since the last call (Path A: a cache store
-    /// dropped with the tab behind became an [`frames::op::EVICT`]). The sender forgets them, so
-    /// later pastes from them are dropped.
+    /// The cache slots the sink emptied on the tab, or refused to give it, since the last call
+    /// (Path A: a cache store dropped with the tab behind became an [`frames::op::EVICT`], or
+    /// was dropped with its slot). The sender forgets them, so later pastes from them are
+    /// dropped.
     fn take_evicted(&self) -> Vec<u16> {
         Vec::new()
     }
@@ -122,6 +137,26 @@ pub const FRAME_BUDGET: usize = 64 * 1024 * 1024;
 /// The kept messages (state operations) that may wait past [`FRAME_BUDGET`] on Path A, once
 /// every paint message was dropped; past it the session ends on Path A (see the module docs).
 pub const KEPT_CAP: usize = 64 * 1024;
+/// How long an H.264 surface may wait for an IDR (P3) before the queue acts: the first timeout
+/// asks the server for the picture once more, the second ends the session on Path A (see the
+/// module docs).
+pub const IDR_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Where the queue reads the monotonic clock: [`IDR_TIMEOUT`] is measured with it. Tests replace
+/// it to drive time by hand, so the bounded recovery is checked without waiting.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+/// The process's monotonic clock.
+struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
 /// How long a client may take to complete the WebSocket handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The handshakes that may wait at once (see [`VideoServer::accept`]).
@@ -142,6 +177,10 @@ pub enum Next {
     Frame(Vec<u8>),
     /// Frames were dropped and the tab caught up: ask for the whole desktop again.
     Resync,
+    /// A surface never got the IDR it needs, even after a second refresh request: the session
+    /// must end on Path A ([`super::graphics::GraphicsFailure::PathAKeyFrame`]), so the tab
+    /// connects again on Path B.
+    Stalled,
     /// The session ended.
     Closed,
 }
@@ -169,14 +208,26 @@ struct QueueState {
     /// Path A: the position of the [`frames::KIND_DROPPED`] message waiting.
     dropped_at: Option<u64>,
     /// Path A: the surfaces whose H.264 chunks were dropped: their chunks are dropped until one
-    /// with an IDR.
-    awaiting_idr: BTreeSet<u32>,
+    /// with an IDR, and each wait is bounded by [`IDR_TIMEOUT`].
+    awaiting_idr: BTreeMap<u32, IdrWait>,
+    /// Path A: a surface ran out of its second IDR wait: nothing can resume its stream, so the
+    /// session ends on Path A.
+    lost: bool,
+    /// Path A: the writer was told ([`Next::Stalled`]).
+    stall_reported: bool,
+    /// Path A: the whole picture was asked for and the tab is not whole again yet: no second
+    /// request is made ([`IDR_TIMEOUT`] decides when one more is due).
+    refresh_outstanding: bool,
     /// Path A: per surface, the bounding box of the pixels the tab may lack because paints for
     /// them were dropped.
     dirty: BTreeMap<u32, frames::Rect>,
     /// Path A: each cache slot's rectangle, from its last store (a paste's size).
     slots: BTreeMap<u16, frames::Rect>,
-    /// Path A: the cache slots emptied on the tab that the sender has not forgotten yet.
+    /// Path A: the cache slots a store reached the tab for: an eviction may only name one of
+    /// these, because the tab has nothing to empty for any other (see [`frames::op::EVICT`]).
+    held: BTreeSet<u16>,
+    /// Path A: the cache slots emptied or not given to the tab that the sender has not
+    /// forgotten yet.
     evicted: BTreeSet<u16>,
     /// Path A: the kept operations passed [`KEPT_CAP`]; nothing more is queued.
     gave_up: bool,
@@ -185,6 +236,15 @@ struct QueueState {
     refresh: bool,
     /// Where the whole picture is asked for at once ([`FrameQueue::on_refresh`]).
     refresh_to: Option<mpsc::Sender<Control>>,
+}
+
+/// Path A: one surface's wait for an H.264 IDR (P3).
+struct IdrWait {
+    /// When the current wait runs out ([`IDR_TIMEOUT`] after it started, or after the second
+    /// request was made).
+    deadline: Instant,
+    /// The first timeout fired and one more request for the picture was made.
+    refreshed: bool,
 }
 
 impl QueueState {
@@ -222,16 +282,104 @@ impl QueueState {
         Some(frame)
     }
 
-    /// Path A: a cache store becomes an eviction of its slot (its pixels may be stale), which
-    /// the sender is told to forget ([`FrameSink::take_evicted`]). Any other message is kept.
-    fn evict_instead(&mut self, frame: Vec<u8>) -> Vec<u8> {
-        match frames::to_cache_slot(&frame) {
-            Some(slot) => {
-                self.evicted.insert(slot);
-                frames::evict_message(frames::ts_of(&frame).unwrap_or(0), slot)
-            }
-            None => frame,
+    /// Path A: `surface` waits for an IDR from `now` on, unless it already does.
+    fn expect_idr(&mut self, surface: u32, now: Instant) {
+        if self.awaiting_idr.contains_key(&surface) {
+            return;
         }
+        // The deadline comes from the monotonic clock; one it cannot express is not armed,
+        // which only a clock at the end of its range gives.
+        if let Some(deadline) = now.checked_add(IDR_TIMEOUT) {
+            self.awaiting_idr.insert(
+                surface,
+                IdrWait {
+                    deadline,
+                    refreshed: false,
+                },
+            );
+        }
+    }
+
+    /// Path A: `surface` is whole again (its IDR arrived, or it was created or deleted), so its
+    /// wait is over. With no wait left, a later overflow asks for the picture again.
+    fn wait_over(&mut self, surface: u32) {
+        let waited = self.awaiting_idr.remove(&surface).is_some();
+        if waited && self.awaiting_idr.is_empty() {
+            self.refresh_outstanding = false;
+        }
+    }
+
+    /// Path A: the waits that ran out. A surface's first timeout asks the server for the whole
+    /// picture once more; its second means the tab can never resume that stream, so the session
+    /// must end on Path A ([`Next::Stalled`]) and the tab connects again on Path B.
+    fn expire_idr(&mut self, now: Instant) {
+        let mut again = false;
+        let mut lost = false;
+        for wait in self.awaiting_idr.values_mut() {
+            if wait.deadline > now {
+                continue;
+            }
+            match (wait.refreshed, now.checked_add(IDR_TIMEOUT)) {
+                // The second wait ran out, or no deadline can be armed: nothing else is left.
+                (true, _) | (false, None) => lost = true,
+                (false, Some(deadline)) => {
+                    wait.refreshed = true;
+                    wait.deadline = deadline;
+                    again = true;
+                }
+            }
+        }
+        if again {
+            // The bounded recovery, past the rule that an outstanding request is not repeated
+            // (see [`Self::ask_refresh`]): one more request, then the session ends on Path A.
+            self.refresh = true;
+        }
+        if lost {
+            self.lost = true;
+        }
+    }
+
+    /// Path A: `frame` leaves the queue for the tab: a store puts its slot in the tab's cache, an
+    /// eviction (or the eviction a store became, [`Self::cache_view`]) takes it out. Until a
+    /// message leaves, the tab has not seen it, however long it waited.
+    fn hold(&mut self, frame: &[u8]) {
+        if let Some(slot) = frames::to_cache_slot(frame) {
+            self.held.insert(slot);
+        } else if let Some(slot) = frames::evict_slot(frame) {
+            self.held.remove(&slot);
+        }
+    }
+
+    /// Path A: `frame` as the tab will see it, given the cache slots it holds. A store becomes
+    /// an eviction of its slot when its pixels may be stale (`stale`, or because it reads pixels
+    /// a dropped paint never delivered), and is dropped when the tab never held that slot,
+    /// because an eviction always names a slot the tab holds ([`frames::op::EVICT`]). An
+    /// eviction of a slot the tab does not hold is dropped for the same reason. The sender
+    /// forgets every slot involved ([`FrameSink::take_evicted`]), so a later paste from it is
+    /// dropped too. Any other message is kept.
+    fn cache_view(&mut self, frame: Vec<u8>, stale: bool) -> Option<Vec<u8>> {
+        if let Some((slot, rect)) = frames::to_cache_rect(&frame) {
+            let lacks = frames::surface_of(&frame).is_some_and(|surface| {
+                self.dirty
+                    .get(&surface)
+                    .is_some_and(|dirty| dirty.intersects(&rect))
+            });
+            if !stale && !lacks {
+                return Some(frame);
+            }
+            self.slots.remove(&slot);
+            self.evicted.insert(slot);
+            // The tab holds the slot only once this store reached it; this one never will.
+            return self
+                .held
+                .contains(&slot)
+                .then(|| frames::evict_message(frames::ts_of(&frame).unwrap_or(0), slot));
+        }
+        let Some(slot) = frames::evict_slot(&frame) else {
+            return Some(frame);
+        };
+        self.slots.remove(&slot);
+        self.held.contains(&slot).then_some(frame)
     }
 
     /// Path A: `frame`, a paint message, was dropped: the tab may lack what it paints.
@@ -249,20 +397,17 @@ impl QueueState {
         }
     }
 
-    /// Path A: `frame` goes to the tab. A cache store reading pixels the tab lacks becomes an
-    /// eviction; a copy of them spreads them; a paint covering them clears them.
+    /// Path A: `frame` goes to the tab (already past [`Self::cache_view`]). A copy of pixels the
+    /// tab lacks spreads them; a paint covering them clears them.
     fn delivered(&mut self, frame: Vec<u8>) -> Vec<u8> {
         let Some(surface) = frames::surface_of(&frame) else {
             return frame;
         };
-        let lacks = |surface: u32, rect: frames::Rect| {
+        let lacks = |source: u32, rect: frames::Rect| {
             self.dirty
-                .get(&surface)
+                .get(&source)
                 .is_some_and(|dirty| dirty.intersects(&rect))
         };
-        if frames::to_cache_rect(&frame).is_some_and(|(_, rect)| lacks(surface, rect)) {
-            return self.evict_instead(frame);
-        }
         if frames::copy_source(&frame).is_some_and(|(source, rect)| lacks(source, rect)) {
             self.missed(&frame);
         } else if let Some(dirty) = self.dirty.get(&surface)
@@ -275,10 +420,10 @@ impl QueueState {
     }
 
     /// The tab is behind: drops every paint message waiting and returns how many. On Path A,
-    /// waiting cache stores become evictions, only the newest frame end is kept, and the
-    /// surfaces whose H.264 chunks were dropped wait for an IDR. Runs only when a paint
-    /// waits, so a queue of kept messages is never read again.
-    fn drop_paints(&mut self) -> u32 {
+    /// waiting cache stores become evictions (or are dropped), only the newest frame end is
+    /// kept, and the surfaces whose H.264 chunks were dropped wait for an IDR from `now` on.
+    /// Runs only when a paint waits, so a queue of kept messages is never read again.
+    fn drop_paints(&mut self, now: Instant) -> u32 {
         let path_a = self.path_a;
         let newest_end = self.index(self.last_end).filter(|_| path_a);
         let waiting = std::mem::take(&mut self.frames);
@@ -297,8 +442,11 @@ impl QueueState {
                 if path_a {
                     self.missed(&frame);
                 }
-                if path_a && frame.first() == Some(&frames::KIND_AVC420) {
-                    self.awaiting_idr.extend(frames::surface_of(&frame));
+                if path_a
+                    && frame.first() == Some(&frames::KIND_AVC420)
+                    && let Some(surface) = frames::surface_of(&frame)
+                {
+                    self.expect_idr(surface, now);
                 }
                 continue;
             }
@@ -309,7 +457,10 @@ impl QueueState {
                 continue;
             }
             let frame = if path_a {
-                self.evict_instead(frame)
+                match self.cache_view(frame, true) {
+                    Some(frame) => frame,
+                    None => continue,
+                }
             } else {
                 frame
             };
@@ -343,8 +494,15 @@ impl QueueState {
         }
     }
 
-    /// Path A: asks the session for the whole picture now, or flags it for the writer.
+    /// Path A: asks the session for the whole picture now, or flags it for the writer, unless a
+    /// request is still outstanding: an overflow per frame must not become a refresh per frame
+    /// (P1). The request stops being outstanding when the awaited IDRs arrived, or after
+    /// [`IDR_TIMEOUT`] through [`Self::expire_idr`].
     fn ask_refresh(&mut self) {
+        if self.refresh_outstanding {
+            return;
+        }
+        self.refresh_outstanding = true;
         let asked = self
             .refresh_to
             .as_ref()
@@ -361,14 +519,21 @@ pub struct FrameQueue {
     state: Mutex<QueueState>,
     ready: Notify,
     budget: usize,
+    clock: Arc<dyn Clock>,
 }
 
 impl FrameQueue {
     pub fn new(budget: usize) -> Arc<Self> {
+        Self::with_clock(budget, Arc::new(SystemClock))
+    }
+
+    /// [`Self::new`] with the clock the IDR timeout is measured with (tests drive it by hand).
+    pub fn with_clock(budget: usize, clock: Arc<dyn Clock>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
             ready: Notify::new(),
             budget,
+            clock,
         })
     }
 
@@ -379,24 +544,39 @@ impl FrameQueue {
 
     /// The next thing to do, without waiting; `None` when nothing is waiting.
     pub fn try_next(&self) -> Option<Next> {
+        let now = self.clock.now();
         let mut state = self.lock();
         if state.closed {
             return Some(Next::Closed);
+        }
+        if state.path_a {
+            state.expire_idr(now);
+        }
+        if state.lost && !state.stall_reported {
+            state.stall_reported = true;
+            return Some(Next::Stalled);
         }
         if state.refresh {
             state.refresh = false;
             return Some(Next::Resync);
         }
         while let Some(frame) = state.pop() {
-            if !frame.is_empty() {
-                return Some(Next::Frame(frame));
+            if frame.is_empty() {
+                continue;
             }
+            if state.path_a {
+                state.hold(&frame);
+            }
+            return Some(Next::Frame(frame));
         }
         if state.stale {
             if state.path_a {
                 // The picture was asked for when the frames were dropped; the tab is whole again
                 // once every H.264 surface got its IDR.
                 state.stale = !state.awaiting_idr.is_empty();
+                if !state.stale {
+                    state.refresh_outstanding = false;
+                }
                 return None;
             }
             state.stale = false;
@@ -405,7 +585,8 @@ impl FrameQueue {
         None
     }
 
-    /// The next thing to do, waiting for it.
+    /// The next thing to do, waiting for it. An H.264 surface's IDR timeout is the only thing
+    /// that can happen with no message, so the wait ends then too ([`IDR_TIMEOUT`]).
     pub async fn next(&self) -> Next {
         loop {
             let ready = self.ready.notified();
@@ -414,8 +595,26 @@ impl FrameQueue {
             if let Some(next) = self.try_next() {
                 return next;
             }
-            ready.await;
+            match self.idr_deadline() {
+                Some(deadline) => {
+                    let deadline = tokio::time::Instant::from_std(deadline);
+                    tokio::select! {
+                        () = ready => {}
+                        () = tokio::time::sleep_until(deadline) => {}
+                    }
+                }
+                None => ready.await,
+            }
         }
+    }
+
+    /// When the earliest IDR wait runs out ([`IDR_TIMEOUT`]).
+    fn idr_deadline(&self) -> Option<Instant> {
+        self.lock()
+            .awaiting_idr
+            .values()
+            .map(|wait| wait.deadline)
+            .min()
     }
 
     /// Where an overflow on Path A asks the session for the whole picture at once
@@ -428,6 +627,17 @@ impl FrameQueue {
     #[cfg(test)]
     pub fn pending_bytes(&self) -> usize {
         self.lock().bytes
+    }
+
+    /// The messages the tab would receive if the queue drained now (tests): each send costs the
+    /// same however many wait, since a collapsed frame end leaves nothing behind but a gap.
+    #[cfg(test)]
+    pub fn pending_messages(&self) -> usize {
+        self.lock()
+            .frames
+            .iter()
+            .filter(|frame| !frame.is_empty())
+            .count()
     }
 
     /// The session ended: the writer stops and closes the socket; later frames are dropped.
@@ -444,6 +654,7 @@ impl FrameQueue {
 
 impl FrameSink for FrameQueue {
     fn send(&self, frame: Vec<u8>) {
+        let now = self.clock.now();
         let mut state = self.lock();
         if state.closed || state.gave_up {
             return;
@@ -456,17 +667,22 @@ impl FrameSink for FrameQueue {
         }
         let path_a = state.path_a;
         if path_a {
-            // Chunks after a surface is (re)created or the output reset start a new stream.
+            // Chunks after a surface is (re)created or the output reset start a new stream; a
+            // slot the server empties is one the tab no longer holds.
             match frames::op_of(&frame) {
                 Some(frames::op::CREATE | frames::op::DELETE) => {
                     if let Some(surface) = frames::surface_of(&frame) {
-                        state.awaiting_idr.remove(&surface);
+                        state.wait_over(surface);
                         state.dirty.remove(&surface);
                     }
                 }
                 Some(frames::op::RESET) => {
+                    let waited = !state.awaiting_idr.is_empty();
                     state.awaiting_idr.clear();
                     state.dirty.clear();
+                    if waited {
+                        state.refresh_outstanding = false;
+                    }
                 }
                 _ => {}
             }
@@ -475,14 +691,18 @@ impl FrameSink for FrameQueue {
             }
             if frame.first() == Some(&frames::KIND_AVC420)
                 && let Some(surface) = frames::surface_of(&frame)
-                && state.awaiting_idr.contains(&surface)
+                && state.awaiting_idr.contains_key(&surface)
             {
                 if !frames::avc_has_idr(&frame) {
-                    // A P-frame needs the pictures that were dropped (P3).
+                    // A P-frame needs the pictures that were dropped (P3). The tab is told, as
+                    // for any other dropped paint.
                     state.missed(&frame);
+                    state.tell_dropped(frames::ts_of(&frame).unwrap_or(0), 1);
+                    drop(state);
+                    self.ready.notify_one();
                     return;
                 }
-                state.awaiting_idr.remove(&surface);
+                state.wait_over(surface);
             }
         }
         let kept = frames::keeps(&frame);
@@ -490,7 +710,7 @@ impl FrameSink for FrameQueue {
             // The tab is behind: drop the waiting paint messages, keep the surface's size and
             // (Path A) the operations later ones depend on.
             let mut dropped = if state.bytes > state.kept_bytes {
-                state.drop_paints()
+                state.drop_paints(now)
             } else {
                 0
             };
@@ -500,8 +720,11 @@ impl FrameSink for FrameQueue {
                 if path_a {
                     state.missed(&frame);
                 }
-                if path_a && frame.first() == Some(&frames::KIND_AVC420) {
-                    state.awaiting_idr.extend(frames::surface_of(&frame));
+                if path_a
+                    && frame.first() == Some(&frames::KIND_AVC420)
+                    && let Some(surface) = frames::surface_of(&frame)
+                {
+                    state.expect_idr(surface, now);
                 }
             }
             if path_a {
@@ -514,15 +737,16 @@ impl FrameSink for FrameQueue {
                 return;
             }
         }
-        let frame = if path_a && state.stale {
-            if frames::op_of(&frame) == Some(frames::op::END_FRAME) {
+        let frame = if path_a {
+            if state.stale && frames::op_of(&frame) == Some(frames::op::END_FRAME) {
                 state.collapse_end();
             }
-            state.evict_instead(frame)
-        } else {
-            frame
-        };
-        let frame = if path_a {
+            let stale = state.stale;
+            let Some(frame) = state.cache_view(frame, stale) else {
+                // A store or an eviction of a slot the tab never held: nothing to do there.
+                drop(state);
+                return;
+            };
             state.delivered(frame)
         } else {
             frame
@@ -1059,6 +1283,13 @@ pub async fn serve(socket: VideoSocket, queue: Arc<FrameQueue>, controls: mpsc::
                 }
                 Next::Resync => {
                     if resync.send(Control::Resync).await.is_err() {
+                        return;
+                    }
+                }
+                Next::Stalled => {
+                    // Nothing will resume the tab's H.264 streams: the session ends on Path A
+                    // and tells the tab to connect again on Path B.
+                    if resync.send(Control::Stalled).await.is_err() {
                         return;
                     }
                 }

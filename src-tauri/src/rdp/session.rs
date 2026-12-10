@@ -809,7 +809,9 @@ fn control_error(stage: &str) -> RdpError {
 /// resync sends the whole desktop again, from the session's image when legacy graphics drew it
 /// (no round trip), else by asking the server for a full redraw. On Path A the redraw is the only
 /// way H.264 gets an IDR to resume from (P3): a server that offers neither Refresh Rect nor
-/// Suppress Output ends the session on Path A ([`GraphicsFailure::PathAKeyFrame`]).
+/// Suppress Output ends the session on Path A ([`GraphicsFailure::PathAKeyFrame`]). So does
+/// [`Control::Stalled`], which the transport sends when a surface never got its IDR within its
+/// second timeout ([`super::transport::IDR_TIMEOUT`]), so the tab connects again on Path B.
 pub fn apply_control(
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
@@ -883,6 +885,9 @@ pub fn apply_control(
                 )
                 .map_err(|_| control_error("redraw"))
         }
+        // Path A: a surface waited out both of its IDR timeouts, so the tab's H.264 stream can
+        // never resume: Path B, whose decoder IronRDP drives, is tried instead (P3, §8.1).
+        Control::Stalled => Err(graphics::fail(GraphicsFailure::PathAKeyFrame)),
     }
 }
 

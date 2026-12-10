@@ -45,15 +45,16 @@
 //! message that does not decode or an H.264 update over the wire's bounds
 //! ([`super::frames::MAX_AVC_BYTES`], [`super::frames::MAX_AVC_REGIONS`])
 //! ([`GraphicsFailure::PathADecoder`]), an update to an unknown surface
-//! ([`GraphicsFailure::PathAUnknownSurface`]), and a queue to the tab that gave up keeping its
+//! ([`GraphicsFailure::PathAUnknownSurface`]), a queue to the tab that gave up keeping its
 //! operations within bounds ([`GraphicsFailure::PathABacklog`], see
-//! [`super::transport::FrameQueue`]).
+//! [`super::transport::FrameQueue`]), and a surface the tab never got an IDR for, even after the
+//! queue asked twice ([`GraphicsFailure::PathAKeyFrame`], arrived as `Control::Stalled`).
 //!
 //! # A tab that falls behind (P1)
 //!
-//! The queue to the tab may turn a cache store into an eviction (its pixels may be stale); after
-//! every PDU this processor forgets those slots ([`FrameSink::take_evicted`]), so later pastes
-//! from them are dropped.
+//! The queue to the tab may turn a cache store into an eviction (its pixels may be stale, and an
+//! eviction always names a slot the tab holds); after every PDU this processor forgets those
+//! slots ([`FrameSink::take_evicted`]), so later pastes from them are dropped.
 //!
 //! Nothing here logs: the bitstream, pixels and addresses never reach the diagnostic log; a
 //! failure is logged by its kind only ([`super::graphics::fail`]).

@@ -244,7 +244,8 @@ pub enum GraphicsFailure {
     /// Path A got an update for a surface that does not exist.
     PathAUnknownSurface,
     /// Path A dropped frames and the server offers no way to send the picture again (neither
-    /// Refresh Rect nor Suppress Output): H.264 would never get an IDR to resume from.
+    /// Refresh Rect nor Suppress Output), or a surface never got the IDR it needs within its
+    /// second timeout ([`super::transport::IDR_TIMEOUT`]): H.264 would never resume.
     PathAKeyFrame,
     /// Path A's queue to the tab held more kept operations than its cap
     /// ([`super::transport::KEPT_CAP`]) while the tab was behind.
@@ -264,7 +265,7 @@ impl GraphicsFailure {
             Self::PathA => "not supported on path A",
             Self::PathADecoder => "decoder error on path A",
             Self::PathAUnknownSurface => "update to an unknown surface on path A",
-            Self::PathAKeyFrame => "frames dropped on path A and no refresh can be asked for",
+            Self::PathAKeyFrame => "frames dropped on path A and no key frame could be had",
             Self::PathABacklog => "kept operations over 64 KiB on path A",
         }
     }
