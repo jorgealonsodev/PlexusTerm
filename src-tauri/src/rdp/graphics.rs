@@ -49,7 +49,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
-use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler, Surface};
+use ironrdp_egfx::client::{
+    BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface,
+};
 use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
@@ -65,6 +67,7 @@ use tokio::sync::mpsc::{
 use super::frames::{self, MAX_SIDE, PixelOrder, Rect, RectsMessage};
 use super::path_a::{PathA, Processed};
 use super::session::RdpError;
+use super::stats::{Codec, Stats};
 use super::transport::FrameSink;
 
 /// The session's monotonic clock, which stamps every frame message (`ts_ns`, P1).
@@ -304,9 +307,11 @@ pub fn fail(kind: GraphicsFailure) -> RdpError {
 /// What the pipeline's handler noticed that ends the session (a limit crossed).
 type Violation = Arc<Mutex<Option<GraphicsFailure>>>;
 
-/// The handler of the pipeline: the capabilities above, and the §9 size limits.
+/// The handler of the pipeline: the capabilities above, the §9 size limits, and what the status
+/// HUD shows of the session (R13).
 struct OutputHandler {
     violation: Violation,
+    stats: Arc<Stats>,
 }
 
 impl OutputHandler {
@@ -319,6 +324,17 @@ impl OutputHandler {
 impl GraphicsPipelineHandler for OutputHandler {
     fn capabilities(&self) -> Vec<CapabilitySet> {
         advertised_capabilities()
+    }
+
+    /// R7's acceptance criterion: the version the server confirmed is what the HUD shows.
+    fn on_capabilities_confirmed(&mut self, caps: &CapabilitySet) {
+        self.stats.capability(caps);
+    }
+
+    /// R13: the codec of the update that drew (after RemoteFX Progressive's tiles, `Uncompressed`,
+    /// as the pipeline reports them).
+    fn on_bitmap_updated(&mut self, update: &BitmapUpdate) {
+        self.stats.codec(Codec::of(update.codec_id));
     }
 
     fn on_reset_graphics(&mut self, width: u32, height: u32) {
@@ -340,6 +356,8 @@ pub struct Graphics {
     pub sink: Arc<dyn FrameSink>,
     pub replies: Option<UnboundedReceiver<GfxReply>>,
     pub clock: Clock,
+    /// What the status HUD shows of the session (R13).
+    pub stats: Arc<Stats>,
 }
 
 impl Graphics {
@@ -350,6 +368,7 @@ impl Graphics {
             sink: Arc::new(super::transport::Discard),
             replies: None,
             clock: Clock::start(),
+            stats: Arc::new(Stats::new()),
         }
     }
 }
@@ -362,6 +381,8 @@ pub struct Pipeline {
     replies: UnboundedSender<GfxReply>,
     receiver: UnboundedReceiver<GfxReply>,
     path: VideoPath,
+    /// What the status HUD shows of the session (R13), shared with the thread.
+    stats: Arc<Stats>,
 }
 
 /// The graphics channel's data the forwarder may hand the graphics thread before the thread has
@@ -428,6 +449,7 @@ fn with_budget(budget: usize, path: VideoPath) -> (GfxForwarder, Pipeline) {
             replies,
             receiver,
             path,
+            stats: Arc::new(Stats::new()),
         },
     )
 }
@@ -436,6 +458,11 @@ impl Pipeline {
     /// The delivery path this pipeline runs.
     pub fn path(&self) -> VideoPath {
         self.path
+    }
+
+    /// What the session's status HUD reads (R13): the same values the graphics thread fills in.
+    pub fn stats(&self) -> Arc<Stats> {
+        self.stats.clone()
     }
 
     /// Starts the graphics thread. `desktop` is the output size until a `ResetGraphics` changes it.
@@ -452,22 +479,32 @@ impl Pipeline {
             replies,
             receiver,
             path,
+            stats,
         } = self;
         std::thread::Builder::new()
             .name("rdp-graphics".to_string())
             .spawn(move || match path {
-                VideoPath::A => run_a(&input, &queued, &replies, sink.as_ref(), clock),
-                VideoPath::B => run(&input, &queued, &replies, sink.as_ref(), clock, desktop),
+                VideoPath::A => run_a(&input, &queued, &replies, sink.as_ref(), clock, &stats),
+                VideoPath::B => run(
+                    &input,
+                    &queued,
+                    &replies,
+                    sink.as_ref(),
+                    clock,
+                    desktop,
+                    &stats,
+                ),
             })?;
         Ok(receiver)
     }
 }
 
 /// A fresh pipeline client: no H.264 decoder (see the module docs).
-fn new_client(violation: &Violation) -> GraphicsPipelineClient {
+fn new_client(violation: &Violation, stats: &Arc<Stats>) -> GraphicsPipelineClient {
     GraphicsPipelineClient::new(
         Box::new(OutputHandler {
             violation: violation.clone(),
+            stats: stats.clone(),
         }),
         None,
     )
@@ -483,6 +520,7 @@ pub fn run(
     sink: &dyn FrameSink,
     clock: Clock,
     desktop: (u16, u16),
+    stats: &Arc<Stats>,
 ) {
     let violation: Violation = Arc::default();
     let mut client: Option<GraphicsPipelineClient> = None;
@@ -490,13 +528,18 @@ pub fn run(
     while let Ok(message) = input.recv() {
         let (channel_id, result) = match message {
             GfxInput::Start(channel_id) => {
-                let fresh = client.insert(new_client(&violation));
+                let fresh = client.insert(new_client(&violation, stats));
                 (channel_id, fresh.start(channel_id))
             }
             GfxInput::Data(channel_id, payload) => {
+                // R13: how long one graphics message (decompression and decode) took.
+                let started = std::time::Instant::now();
                 let result = client
                     .as_mut()
                     .map(|client| client.process(channel_id, &payload));
+                if result.is_some() {
+                    stats.decode(started.elapsed());
+                }
                 // Processed (or ignored): the bytes leave the queue's budget.
                 queued.fetch_sub(payload.len(), Ordering::AcqRel);
                 match result {
@@ -565,12 +608,13 @@ pub fn run_a(
     replies: &UnboundedSender<GfxReply>,
     sink: &dyn FrameSink,
     clock: Clock,
+    stats: &Arc<Stats>,
 ) {
     let mut processor: Option<PathA> = None;
     while let Ok(message) = input.recv() {
         let (channel_id, result) = match message {
             GfxInput::Start(channel_id) => {
-                let fresh = processor.insert(PathA::new());
+                let fresh = processor.insert(PathA::with_stats(stats.clone()));
                 (
                     channel_id,
                     Ok(Processed {
@@ -581,10 +625,15 @@ pub fn run_a(
                 )
             }
             GfxInput::Data(channel_id, payload) => {
+                // R13: the time this message took to decode (the codecs Rust decodes here).
+                let started = std::time::Instant::now();
                 let result = processor
                     .as_mut()
                     .map(|processor| processor.process(&payload, sink, clock.now_ns()));
                 queued.fetch_sub(payload.len(), Ordering::AcqRel);
+                if result.is_some() {
+                    stats.decode(started.elapsed());
+                }
                 match result {
                     Some(result) => (channel_id, result),
                     None => continue,

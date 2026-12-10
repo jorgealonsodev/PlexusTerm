@@ -272,6 +272,35 @@ pub fn safe_component(component: &str) -> Option<&str> {
     Some(component)
 }
 
+/// Creates the folders of `parent` below `dir`, one at a time, refusing any that is already a
+/// symbolic link (L71): a link left inside the chosen folder — by another program, or by the remote
+/// itself earlier in the transfer — would otherwise take the download somewhere else entirely (§9).
+///
+/// A folder that already exists is accepted only if it is a real folder of this tree; one that is
+/// missing is created here, so what this tree holds is known rather than assumed. `parent` must be
+/// `dir` itself or below it: [`destination`] builds it that way.
+fn create_folders(dir: &Path, parent: &Path) -> Result<(), FileFailure> {
+    let rest = parent.strip_prefix(dir).map_err(|_| FileFailure::Name)?;
+    let mut at = dir.to_path_buf();
+    for part in rest.components() {
+        let std::path::Component::Normal(name) = part else {
+            return Err(FileFailure::Name);
+        };
+        at.push(name);
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => return Err(FileFailure::Name),
+            // A file, a device or a FIFO where a folder must be: nothing can be saved through it.
+            Ok(meta) if !meta.is_dir() => return Err(FileFailure::Name),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&at).map_err(|_| FileFailure::Unreadable)?;
+            }
+            Err(_) => return Err(FileFailure::Unreadable),
+        }
+    }
+    Ok(())
+}
+
 /// One file of `dir`, at the remote's relative path, with a name no other file holds: `name (1).ext`
 /// when `name` is taken.
 fn create_safely(dir: &Path, remote: &RemoteFile) -> Result<(File, PathBuf), FileFailure> {
@@ -281,7 +310,7 @@ fn create_safely(dir: &Path, remote: &RemoteFile) -> Result<(File, PathBuf), Fil
     let Some(parent) = path.parent() else {
         return Err(FileFailure::Name);
     };
-    fs::create_dir_all(parent).map_err(|_| FileFailure::Unreadable)?;
+    create_folders(dir, parent)?;
     let stem = path
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -474,7 +503,11 @@ impl Files {
 pub struct FileShare {
     queue: Arc<Mutex<VecDeque<Intent>>>,
     state: Mutex<Files>,
-    cancelled: AtomicBool,
+    /// The offer (R10a) was cancelled: every further `FileContents` request is refused (§9).
+    offer_cancelled: AtomicBool,
+    /// The download (R10c) was cancelled: it stops at the next request. The two directions cancel
+    /// apart, so stopping a save never refuses the files of a drop still being pasted (L71).
+    download_cancelled: AtomicBool,
     /// Resolves when the remote acknowledges (or refuses) the format list of an offer, and
     /// `rdp_copy_files` is waiting for it (R10b: the drop's click and Ctrl+V go after it).
     acknowledged: Mutex<Option<tokio::sync::oneshot::Sender<bool>>>,
@@ -487,7 +520,14 @@ impl std::fmt::Debug for FileShare {
     /// §9: a share never prints a path or a name.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileShare")
-            .field("cancelled", &self.cancelled.load(Ordering::Relaxed))
+            .field(
+                "offer_cancelled",
+                &self.offer_cancelled.load(Ordering::Relaxed),
+            )
+            .field(
+                "download_cancelled",
+                &self.download_cancelled.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -503,7 +543,8 @@ impl FileShare {
         Self {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             state: Mutex::new(Files::new()),
-            cancelled: AtomicBool::new(false),
+            offer_cancelled: AtomicBool::new(false),
+            download_cancelled: AtomicBool::new(false),
             acknowledged: Mutex::new(None),
             wake: Mutex::new(None),
         }
@@ -583,7 +624,7 @@ impl FileShare {
             });
             state.finished = None;
         }
-        self.cancelled.store(false, Ordering::Relaxed);
+        self.offer_cancelled.store(false, Ordering::Relaxed);
         let (acknowledged, answer) = tokio::sync::oneshot::channel();
         {
             let mut slot = self
@@ -667,14 +708,14 @@ impl FileShare {
             cancelled: false,
             failed: None,
         });
-        self.cancelled.store(false, Ordering::Relaxed);
+        self.download_cancelled.store(false, Ordering::Relaxed);
         true
     }
 
     /// The download's next request: a `SIZE` for the file it starts, a `RANGE` for the rest.
     pub fn download_request(&self) -> Option<FileContentsRequest> {
         let mut state = self.lock();
-        let cancelled = self.cancelled.load(Ordering::Relaxed);
+        let cancelled = self.download_cancelled.load(Ordering::Relaxed);
         step(&mut state, cancelled)
     }
 
@@ -683,7 +724,7 @@ impl FileShare {
         &self,
         response: &FileContentsResponse<'_>,
     ) -> Option<FileContentsRequest> {
-        let cancelled = self.cancelled.load(Ordering::Relaxed);
+        let cancelled = self.download_cancelled.load(Ordering::Relaxed);
         let mut state = self.lock();
         if cancelled {
             finish(&mut state, None, true);
@@ -716,7 +757,7 @@ impl FileShare {
     /// the current offer. Anything else is a failure response, so the remote is never left waiting.
     pub fn serve(&self, request: &FileContentsRequest) -> OwnedFileContentsResponse {
         let mut state = self.lock();
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.offer_cancelled.load(Ordering::Relaxed) {
             return FileContentsResponse::new_error(request.stream_id).into_owned();
         }
         let index = usize::try_from(request.index).unwrap_or(usize::MAX);
@@ -773,12 +814,17 @@ impl FileShare {
         self.wake();
     }
 
-    /// The user cancelled the transfer: every further request is answered with a failure, and a
-    /// download stops at once.
+    /// The user cancelled the transfer whose toast they saw: a running download stops at once,
+    /// otherwise the offer is refused from here on (§9). Only one of the two is cancelled, so a
+    /// save never takes the files of a drop that is still being pasted with it (L71).
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
         let mut state = self.lock();
-        finish(&mut state, None, true);
+        if state.download.is_some() {
+            self.download_cancelled.store(true, Ordering::Relaxed);
+            finish(&mut state, None, true);
+            return;
+        }
+        self.offer_cancelled.store(true, Ordering::Relaxed);
         if let Some(offer) = state.offer.as_mut() {
             offer.cancelled = true;
         }
@@ -895,8 +941,8 @@ fn advance(download: &mut Download) -> Advance {
                 let Some(path) = destination(&download.dir, &remote) else {
                     return Advance::Failed(FileFailure::Name);
                 };
-                if fs::create_dir_all(&path).is_err() {
-                    return Advance::Failed(FileFailure::Unreadable);
+                if let Err(failure) = create_folders(&download.dir, &path) {
+                    return Advance::Failed(failure);
                 }
                 download.next = download.next.saturating_add(1);
                 continue;

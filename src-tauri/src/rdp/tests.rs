@@ -3428,7 +3428,7 @@ mod embedded {
         let stray = tokio::spawn(std::future::pending::<()>());
         let (ask, _asked) = tokio::sync::oneshot::channel();
         assert!(
-            !manager.publish("tab-1", first.generation, stray.abort_handle(), ask, None),
+            !manager.publish("tab-1", first.generation, stray.abort_handle(), ask, None, Arc::new(crate::rdp::stats::Stats::new())),
             "an old attempt cannot publish over the newer one"
         );
         assert!(
@@ -3444,7 +3444,7 @@ mod embedded {
         // Its own generation can publish, and then only its own generation removes the session.
         let task = tokio::spawn(std::future::pending::<()>());
         let (sign_out, _asked) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab-1", second.generation, task.abort_handle(), sign_out, None));
+        assert!(manager.publish("tab-1", second.generation, task.abort_handle(), sign_out, None, std::sync::Arc::new(crate::rdp::stats::Stats::new())));
         assert!(!manager.take("tab-1", first.generation));
         assert!(manager.take("tab-1", second.generation));
         assert_eq!(manager.live(), Vec::<String>::new());
@@ -4256,7 +4256,7 @@ mod embedded {
 
         let task = tokio::spawn(std::future::pending::<()>());
         let (ask, mut asked) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab-1", connecting.generation, task.abort_handle(), ask, None));
+        assert!(manager.publish("tab-1", connecting.generation, task.abort_handle(), ask, None, std::sync::Arc::new(crate::rdp::stats::Stats::new())));
         assert!(manager.sign_out("tab-1"));
         assert!(asked.try_recv().is_ok(), "the session is asked");
         assert!(!manager.sign_out("tab-1"), "only once");
@@ -4290,7 +4290,7 @@ mod embedded {
             std::future::pending::<()>().await
         });
         let (ask, _asked) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab-1", attempt.generation, task.abort_handle(), ask, None));
+        assert!(manager.publish("tab-1", attempt.generation, task.abort_handle(), ask, None, std::sync::Arc::new(crate::rdp::stats::Stats::new())));
         let mut running_when_told = None;
         assert!(manager.disconnect("tab-1", || {
             // Time for an aborted task to be dropped on a worker: it must not be aborted yet.
@@ -6246,7 +6246,7 @@ mod video_socket {
             |_| {},
         ));
         let (sign_out, _) = tokio::sync::oneshot::channel();
-        assert!(manager.publish(tab, generation, task.abort_handle(), sign_out, None));
+        assert!(manager.publish(tab, generation, task.abort_handle(), sign_out, None, std::sync::Arc::new(crate::rdp::stats::Stats::new())));
         (task, ticket, queue, dropped)
     }
 
@@ -6323,7 +6323,7 @@ mod video_socket {
             |_| {},
         ));
         let (sign_out, _) = tokio::sync::oneshot::channel();
-        assert!(manager.publish("tab", generation, task.abort_handle(), sign_out, None));
+        assert!(manager.publish("tab", generation, task.abort_handle(), sign_out, None, std::sync::Arc::new(crate::rdp::stats::Stats::new())));
         let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
             .await
             .unwrap();
@@ -6422,7 +6422,7 @@ mod video_socket {
                 },
             ));
             let (sign_out, _) = tokio::sync::oneshot::channel();
-            assert!(manager.publish("tab", generation, task.abort_handle(), sign_out, None));
+            assert!(manager.publish("tab", generation, task.abort_handle(), sign_out, None, std::sync::Arc::new(crate::rdp::stats::Stats::new())));
             let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
                 .await
                 .unwrap();
@@ -6734,6 +6734,7 @@ mod session_controls {
             sink,
             replies: None,
             clock: Clock::start(),
+            stats: Arc::new(crate::rdp::stats::Stats::new()),
         }
     }
 
@@ -7157,6 +7158,64 @@ mod session_controls {
         assert!(monitor.is_primary());
         assert_eq!(monitor.dimensions(), (1280, 720));
         assert_eq!(monitor.desktop_scale_factor(), Some(150));
+    }
+
+    /// R13 (slice 14): a frame the tab presented reaches the HUD's round trip: the session's stamp
+    /// on its `END_FRAME` to the tab's acknowledgement, one clock (§7).
+    #[test]
+    fn a_presented_frame_reaches_the_huds_round_trip() {
+        let (_, _, mut stage, mut image) = stage_pair(false);
+        let stats = Arc::new(crate::rdp::stats::Stats::new());
+        let graphics = Graphics {
+            sink: Arc::new(Collect::default()),
+            replies: None,
+            clock: Clock::start(),
+            stats: stats.clone(),
+        };
+        let mut controls = Controls::none();
+        assert_eq!(stats.view().round_trip_ms, None, "nothing presented yet");
+        // The graphics thread reported a frame on its channel, and the tab closed it with the
+        // stamp the session put on it (an hour in the future: a real latency, not a plausible
+        // clock reading, which is all this measures).
+        let _ = controls.acks.frames(3, &[7]);
+        let stamp = graphics.clock.now_ns();
+        apply_control(
+            &mut stage,
+            &mut image,
+            &mut controls,
+            Control::Ack {
+                frame_id: 7,
+                ts_ns: stamp,
+            },
+            &graphics,
+        )
+        .unwrap();
+        let measured = stats.view().round_trip_ms.expect("a round trip was measured");
+        assert!((0.0..1_000.0).contains(&measured), "{measured} ms");
+    }
+
+    /// R13: a desktop drawn with legacy bitmap updates names its codec (`legacy`), not an EGFX one.
+    #[test]
+    fn a_legacy_desktop_reports_its_codec() {
+        let (_, _, mut stage, mut image) = stage_pair(false);
+        let stats = Arc::new(crate::rdp::stats::Stats::new());
+        let graphics = Graphics {
+            sink: Arc::new(Collect::default()),
+            replies: None,
+            clock: Clock::start(),
+            stats: stats.clone(),
+        };
+        let mut controls = Controls::none();
+        controls.legacy = true;
+        apply_control(
+            &mut stage,
+            &mut image,
+            &mut controls,
+            Control::Resync,
+            &graphics,
+        )
+        .unwrap();
+        assert_eq!(stats.view().codec, Some("legacy"));
     }
 
     /// A size already asked for is not sent again (the tab re-measures on every layout change).
@@ -10461,6 +10520,192 @@ mod path_a {
     }
 }
 
+/// PRD slice 14 (S16): the status HUD's backend side (R13).
+mod hud {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+
+    use ironrdp_egfx::pdu::{
+        CapabilitiesConfirmPdu, CapabilitiesV103Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
+        CapabilitiesV81Flags, CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitySet, Codec1Type,
+        GfxPdu,
+    };
+
+    use crate::rdp::graphics::{self, Clock, GfxInput};
+    use crate::rdp::path_a::PathA;
+    use crate::rdp::stats::{Codec, Stats, capability_version};
+    use crate::rdp::transport::FrameSink;
+
+    /// A sink that keeps nothing: these tests read the session's stats.
+    #[derive(Default)]
+    struct Discard;
+
+    impl FrameSink for Discard {
+        fn send(&self, _frame: Vec<u8>) {}
+    }
+
+    /// A graphics channel payload: the PDUs, as the dynamic channel carries them.
+    fn payload(pdus: &[GfxPdu]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for pdu in pdus {
+            bytes.extend(ironrdp_pdu::encode_vec(pdu).unwrap());
+        }
+        ironrdp_graphics::zgfx::wrap_uncompressed(&bytes)
+    }
+
+    fn confirm_v81() -> GfxPdu {
+        GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+        }))
+    }
+
+    /// R7's acceptance criterion, R13: the HUD names the negotiated capability version by its wire
+    /// number, every set the protocol has.
+    #[test]
+    fn the_hud_names_every_capability_version() {
+        let named = [
+            (CapabilitySet::V8 { flags: CapabilitiesV8Flags::empty() }, "8"),
+            (CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::empty() }, "8.1"),
+            (CapabilitySet::V10 { flags: CapabilitiesV10Flags::empty() }, "10"),
+            (CapabilitySet::V10_1, "10.1"),
+            (CapabilitySet::V10_2 { flags: CapabilitiesV10Flags::empty() }, "10.2"),
+            (CapabilitySet::V10_3 { flags: CapabilitiesV103Flags::empty() }, "10.3"),
+            (CapabilitySet::V10_4 { flags: CapabilitiesV104Flags::empty() }, "10.4"),
+            (CapabilitySet::V10_5 { flags: CapabilitiesV104Flags::empty() }, "10.5"),
+            (CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::empty() }, "10.6"),
+            (CapabilitySet::V10_6Err { flags: CapabilitiesV104Flags::empty() }, "10.6"),
+            (CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::empty() }, "10.7"),
+        ];
+        for (set, version) in named {
+            assert_eq!(capability_version(&set), version, "{set:?}");
+        }
+    }
+
+    /// R13: every codec the pipeline can draw is named for the HUD, and every EGFX codec has a
+    /// name of its own.
+    #[test]
+    fn the_hud_names_every_codec() {
+        let named = [
+            (Codec1Type::Avc420, Codec::Avc420, "avc420"),
+            (Codec1Type::Avc444, Codec::Avc444, "avc444"),
+            (Codec1Type::Avc444v2, Codec::Avc444, "avc444"),
+            (Codec1Type::ClearCodec, Codec::ClearCodec, "clearCodec"),
+            (Codec1Type::Planar, Codec::Planar, "planar"),
+            (Codec1Type::RemoteFx, Codec::RemoteFx, "remoteFx"),
+            (Codec1Type::Alpha, Codec::Alpha, "alpha"),
+            (Codec1Type::Uncompressed, Codec::Uncompressed, "uncompressed"),
+        ];
+        for (wire, codec, token) in named {
+            assert_eq!(Codec::of(wire), codec, "{wire:?}");
+            assert_eq!(codec.token(), token);
+        }
+        assert_eq!(Codec::Legacy.token(), "legacy");
+    }
+
+    /// R13: the HUD shows what was measured, in milliseconds with one decimal; nothing is shown
+    /// until something was (the field is then absent, not zero).
+    #[test]
+    fn the_hud_rounds_its_measurements_to_milliseconds() {
+        let stats = Stats::new();
+        let empty = stats.view();
+        assert_eq!(empty, Default::default(), "nothing measured yet");
+        stats.round_trip(Duration::from_micros(12_345));
+        assert_eq!(stats.view().round_trip_ms, Some(12.3));
+        stats.round_trip(Duration::from_millis(30));
+        assert_eq!(stats.view().round_trip_ms, Some(30.0), "the latest one");
+        // The decode time is smoothed: one slow message moves it a fifth of the way.
+        stats.decode(Duration::from_millis(10));
+        assert_eq!(stats.view().decode_ms, Some(10.0));
+        stats.decode(Duration::from_millis(20));
+        assert_eq!(stats.view().decode_ms, Some(12.0));
+        stats.decode(Duration::from_millis(12));
+        assert_eq!(stats.view().decode_ms, Some(12.0));
+    }
+
+    /// R13: Path B's thread records the capability set the server confirmed and how long a
+    /// graphics message took to decode.
+    #[test]
+    fn path_b_records_the_confirmed_capability_and_its_decode_time() {
+        let stats = Arc::new(Stats::new());
+        let (input, messages) = mpsc::channel();
+        let (replies, _answers) = tokio::sync::mpsc::unbounded_channel();
+        let queued = AtomicUsize::new(0);
+        input.send(GfxInput::Start(3)).expect("the thread starts");
+        let data = payload(&[confirm_v81()]);
+        queued.store(data.len(), Ordering::Relaxed);
+        input
+            .send(GfxInput::Data(3, data))
+            .expect("the message is queued");
+        drop(input);
+        graphics::run(
+            &messages,
+            &queued,
+            &replies,
+            &Discard,
+            Clock::start(),
+            (64, 32),
+            &stats,
+        );
+        let view = stats.view();
+        assert_eq!(view.capability_version, Some("8.1"));
+        assert!(
+            view.decode_ms.is_some(),
+            "the message's decode time is measured"
+        );
+    }
+
+    /// R13: Path A records the capability set it negotiated and the codec of the update it drew.
+    #[test]
+    fn path_a_records_the_confirmed_capability_and_the_codec_it_drew() {
+        let stats = Arc::new(Stats::new());
+        let mut path = PathA::with_stats(stats.clone());
+        let sink = Discard;
+        let _ = path.start();
+        path.process(
+            &payload(&[
+                confirm_v81(),
+                GfxPdu::ResetGraphics(ironrdp_egfx::pdu::ResetGraphicsPdu {
+                    width: 64,
+                    height: 64,
+                    monitors: vec![],
+                }),
+                GfxPdu::CreateSurface(ironrdp_egfx::pdu::CreateSurfacePdu {
+                    surface_id: 1,
+                    width: 64,
+                    height: 64,
+                    pixel_format: ironrdp_egfx::pdu::PixelFormat::XRgb,
+                }),
+            ]),
+            &sink,
+            1,
+        )
+        .expect("the session is ready");
+        assert_eq!(stats.view().capability_version, Some("8.1"));
+        assert_eq!(stats.view().codec, None, "nothing drew yet");
+        path.process(
+            &payload(&[GfxPdu::WireToSurface1(
+                ironrdp_egfx::pdu::WireToSurface1Pdu {
+                    surface_id: 1,
+                    codec_id: Codec1Type::Uncompressed,
+                    pixel_format: ironrdp_egfx::pdu::PixelFormat::XRgb,
+                    destination_rectangle: ironrdp_pdu::geometry::ExclusiveRectangle {
+                        left: 0,
+                        top: 0,
+                        right: 4,
+                        bottom: 4,
+                    },
+                    bitmap_data: vec![0x11; 4 * 4 * 4],
+                },
+            )]),
+            &sink,
+            2,
+        )
+        .expect("the update is accepted");
+        assert_eq!(stats.view().codec, Some("uncompressed"));
+    }
+}
+
 /// PRD slice 13 (S14): the shared clipboard (R10), text and images both ways, and the §9 limits.
 mod clipboard {
     use std::sync::{Arc, Mutex};
@@ -11654,6 +11899,95 @@ mod files_transfer {
             requested_size: size,
             data_id: None,
         }
+    }
+
+    /// PRD §9 (L71): a folder of the chosen destination that is already a symbolic link must not
+    /// take the download out of it: nothing is written through it.
+    #[test]
+    fn a_symlinked_subfolder_does_not_escape_the_destination() {
+        let outside = tempfile::tempdir().expect("a scratch folder");
+        let target = tempfile::tempdir().expect("a scratch folder");
+        if link_dir(outside.path(), &target.path().join("sub")).is_err() {
+            // No symlink support (or no privilege for one): the branch cannot be built here.
+            return;
+        }
+        let share = FileShare::new();
+        assert!(!share.set_remote_list(
+            vec![RemoteFile {
+                name: "notes.txt".to_string(),
+                relative: Some("sub".to_string()),
+                size: 5,
+                is_dir: false,
+            }],
+            None
+        ));
+        assert!(share.begin_download(target.path().to_path_buf()));
+        let size = share.download_request().expect("the SIZE of the file");
+        assert!(
+            share
+                .on_download_response(&FileContentsResponse::new_size_response(size.stream_id, 5))
+                .is_none(),
+            "nothing more is asked for"
+        );
+        let transfer = share.view().transfer.expect("the download");
+        assert_eq!(transfer.failed, Some("name"), "the link is refused as a name");
+        assert!(
+            fs::read_dir(outside.path())
+                .expect("the folder outside")
+                .next()
+                .is_none(),
+            "nothing was written through the link"
+        );
+    }
+
+    /// A symbolic link to a folder at `path`; an error where this machine cannot make one.
+    fn link_dir(to: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(to, path)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(to, path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (to, path);
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        }
+    }
+
+    /// L71: the transfer's two directions cancel apart: stopping a save leaves the file list the
+    /// user dropped (or is pasting) being served.
+    #[test]
+    fn cancelling_a_download_leaves_the_offer_alone() {
+        let dir = folder();
+        let notes = dir.path().join("notes.txt");
+        let share = FileShare::new();
+        let files = files::collect_local(&[notes.to_str().expect("a path").to_string()])
+            .expect("it lists");
+        share.offer(files);
+        let target = tempfile::tempdir().expect("a scratch folder");
+        assert!(!share.set_remote_list(
+            vec![RemoteFile {
+                name: "b.txt".to_string(),
+                relative: None,
+                size: 3,
+                is_dir: false,
+            }],
+            None
+        ));
+        assert!(share.begin_download(target.path().to_path_buf()));
+        assert!(share.download_request().is_some(), "the save starts");
+        share.cancel();
+        assert!(share.download_request().is_none(), "the save stops");
+        assert!(share.view().transfer.expect("the save").cancelled);
+        assert!(
+            !share
+                .serve(&request(4, 0, FileContentsFlags::RANGE, 0, 2))
+                .is_error(),
+            "the files of the offer are still served"
+        );
     }
 
     /// PRD §9: the chunk a `RANGE` answers with is bounded, whatever the remote asks for.

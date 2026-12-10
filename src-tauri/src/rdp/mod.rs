@@ -25,6 +25,10 @@
 //!   session (denied, or no answer within 5 s) and the connection was closed instead. False when
 //!   not connected (or already signing out).
 //! - `rdp_known_hosts()` / `rdp_forget_host(address)`: Settings → Known RDP hosts (R6, R6b).
+//! - `rdp_stats(id)` → `{ capabilityVersion?, codec?, roundTripMs?, decodeMs? } | null`: what the
+//!   live session of `id` measured for the tab's status HUD (R13, [`stats`]). `null` when it is not
+//!   live; a value that was not measured yet is absent, never zero. Nothing in it names a host, a
+//!   user or a byte of the picture.
 //!
 //! # Event `rdp-session`
 //!
@@ -76,6 +80,7 @@ pub mod native;
 pub mod pacing;
 pub mod path_a;
 pub mod session;
+pub mod stats;
 pub mod transport;
 #[cfg(windows)]
 mod windows;
@@ -332,6 +337,8 @@ pub async fn rdp_connect(
     let warning = connected.storage_warning.clone();
     // R10a–R10c: the app's file commands reach the session's transfers through its slot.
     let files = connected.files.clone();
+    // R13: the tab's status HUD reads what the session measured through the same slot.
+    let stats = connected.stats.clone();
     // P1: the session's own loopback socket, opened by this window's tab with the ticket.
     let (video, ticket) = match transport::bind(transport::app_origins()).await {
         Ok(bound) => bound,
@@ -380,6 +387,7 @@ pub async fn rdp_connect(
         task.abort_handle(),
         sign_out_tx,
         files,
+        stats,
     ) {
         task.abort();
         return Err(RdpError::Cancelled);
@@ -550,6 +558,14 @@ pub async fn rdp_copy_files(
         bytes,
         acknowledged: accepted,
     })
+}
+
+/// R13: what the live session of `id` measured for the tab's status HUD: the EGFX capability
+/// version and codec the server settled on, the last frame's round trip and Rust's decode time.
+/// `null` when the session is not live; a value that was not measured yet is absent.
+#[tauri::command]
+pub fn rdp_stats(manager: State<'_, RdpManager>, id: String) -> Option<stats::StatsView> {
+    manager.stats(&id).map(|stats| stats.view())
 }
 
 /// R10a–R10c: how the session's file transfer is going, and whether the remote's clipboard holds

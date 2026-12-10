@@ -101,6 +101,7 @@ use super::input::{self, Control, DesktopRequest};
 use super::known_hosts::{self, KnownHost, KnownHosts};
 use super::native::{Connection, NativeError, NativeTarget, Password, password_endpoint};
 use super::pacing::Acks;
+use super::stats::{Codec, Stats};
 use super::transport::FrameSink;
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
 
@@ -364,6 +365,8 @@ struct Live {
     sign_out: Option<oneshot::Sender<()>>,
     /// The file transfers of its shared clipboard (R10a–R10c), when it shares one.
     files: Option<Arc<FileShare>>,
+    /// What the status HUD shows of it (R13).
+    stats: Arc<Stats>,
 }
 
 /// How a live session ended without failing.
@@ -406,6 +409,7 @@ impl RdpManager {
         task: tokio::task::AbortHandle,
         sign_out: oneshot::Sender<()>,
         files: Option<Arc<FileShare>>,
+        stats: Arc<Stats>,
     ) -> bool {
         let mut slots = self.lock();
         match slots.get(id) {
@@ -418,6 +422,7 @@ impl RdpManager {
                     task,
                     sign_out: Some(sign_out),
                     files,
+                    stats,
                 };
                 slots.insert(id.to_string(), Slot::Live(live));
                 true
@@ -431,6 +436,14 @@ impl RdpManager {
     pub fn files(&self, id: &str) -> Option<Arc<FileShare>> {
         match self.lock().get(id) {
             Some(Slot::Live(live)) => live.files.clone(),
+            _ => None,
+        }
+    }
+
+    /// What the live session of `id` reports for the status HUD (R13): `None` when it is not live.
+    pub fn stats(&self, id: &str) -> Option<Arc<Stats>> {
+        match self.lock().get(id) {
+            Some(Slot::Live(live)) => Some(live.stats.clone()),
             _ => None,
         }
     }
@@ -530,6 +543,8 @@ pub struct Connected {
     pub files: Option<Arc<FileShare>>,
     /// What the server negotiated that input, redraws and reactivation need.
     pub negotiated: Negotiated,
+    /// What the session's status HUD shows (R13): the graphics thread fills it in.
+    pub stats: Arc<Stats>,
 }
 
 /// What the server announced that the session's controls depend on.
@@ -731,6 +746,7 @@ pub async fn connect(
         suppress_output: connected.suppress_output_support,
         activation: connected.activation_factory.clone(),
     };
+    let stats = pipeline.stats();
     let (stage, image) = active_stage(connected);
     Ok(Connected {
         framed,
@@ -743,6 +759,7 @@ pub async fn connect(
         clipboard,
         files,
         negotiated,
+        stats,
     })
 }
 
@@ -782,6 +799,7 @@ pub async fn run(
         pipeline,
         negotiated,
         clipboard,
+        stats,
         ..
     } = connected;
     let mut controls = Controls::new(controls, negotiated);
@@ -797,6 +815,7 @@ pub async fn run(
         sink,
         replies: Some(replies),
         clock,
+        stats,
     };
     drive(
         &mut framed,
@@ -1015,6 +1034,8 @@ pub fn apply_control(
                 if let Some(message) =
                     graphics::legacy_frame(image, &[whole], graphics.clock.now_ns())
                 {
+                    // R13: this desktop is drawn from legacy bitmap updates, not EGFX.
+                    graphics.stats.codec(Codec::Legacy);
                     graphics.sink.send(message);
                 }
                 return Ok(Vec::new());
@@ -1055,6 +1076,10 @@ pub fn apply_control(
                 controls.acks.closed_early(frame_id);
                 return Ok(Vec::new());
             };
+            // R13: the HUD shows the frame's round trip, measured with one clock (§7).
+            if let Some(latency) = controls.acks.last_latency {
+                graphics.stats.round_trip(latency);
+            }
             let Some(channel_id) = controls.acks.channel() else {
                 // The graphics channel was never opened: there is nowhere to acknowledge it.
                 return Ok(Vec::new());
@@ -1565,6 +1590,8 @@ where
         if !damage.is_empty() {
             controls.legacy = true;
             if let Some(message) = graphics::legacy_frame(image, &damage, graphics.clock.now_ns()) {
+                // R13: a server without EGFX draws with legacy bitmap updates.
+                graphics.stats.codec(Codec::Legacy);
                 graphics.sink.send(message);
             }
         }

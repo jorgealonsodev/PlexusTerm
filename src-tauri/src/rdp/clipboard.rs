@@ -826,7 +826,6 @@ pub fn dib_decode(dib: &[u8]) -> Result<Image, Refusal> {
         return Err(Failure::TooLarge);
     }
     let mut offset = usize::try_from(header).map_err(|_| Failure::Malformed)?;
-    let mut opaque = bits == 32 && compression == BI_RGB;
     if compression == BI_BITFIELDS {
         if bits != 32 {
             return Err(Failure::Unsupported);
@@ -846,8 +845,6 @@ pub fn dib_decode(dib: &[u8]) -> Result<Image, Refusal> {
         if header == 40 {
             offset = offset.checked_add(12).ok_or(Failure::Malformed)?;
         }
-        // `BI_BITFIELDS` has no alpha mask either: its fourth byte is padding too.
-        opaque = true;
     }
     // Every row is padded to a multiple of 4 bytes.
     let row = (width as usize)
@@ -888,9 +885,10 @@ pub fn dib_decode(dib: &[u8]) -> Result<Image, Refusal> {
         let out = out.as_chunks_mut::<4>().0;
         if bits == 32 {
             for (pixel, to) in pixels.as_chunks::<4>().0.iter().zip(out.iter_mut()) {
-                // L69 A5: a 32-bit DIB without an alpha mask has padding there, not transparency.
-                let alpha = if opaque { 0xff } else { pixel[3] };
-                to.copy_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
+                // L69 A5: a 32-bit DIB has no alpha of its own, so its fourth byte is padding, not
+                // transparency (a Print Screen leaves zeroes there). Every 32-bit form this side
+                // accepts (`BI_RGB` and the standard `BI_BITFIELDS` masks) is painted opaque.
+                to.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 0xff]);
             }
         } else {
             for (pixel, to) in pixels.as_chunks::<3>().0.iter().zip(out.iter_mut()) {

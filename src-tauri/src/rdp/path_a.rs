@@ -61,6 +61,7 @@
 //! failure is logged by its kind only ([`super::graphics::fail`]).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ironrdp_dvc::DvcMessage;
 use ironrdp_egfx::cache::{SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS};
@@ -79,6 +80,7 @@ use ironrdp_pdu::{Decode as _, ReadCursor};
 
 use super::frames::{self, MAX_SIDE, PixelOrder, Point, Rect, RectsMessage};
 use super::graphics::GraphicsFailure;
+use super::stats::{Codec, Stats};
 use super::transport::FrameSink;
 
 /// All live surfaces together (PRD §9).
@@ -107,6 +109,8 @@ pub struct PathA {
     decompressor: zgfx::Decompressor,
     decompressed: Vec<u8>,
     negotiated: Option<CapabilitySet>,
+    /// What the status HUD shows of this session (R13).
+    stats: Arc<Stats>,
     /// Each surface's (width, height).
     surfaces: BTreeMap<u16, (u16, u16)>,
     surface_bytes: usize,
@@ -166,10 +170,16 @@ fn reply(pdu: GfxPdu) -> DvcMessage {
 
 impl PathA {
     pub fn new() -> Self {
+        Self::with_stats(Arc::new(Stats::new()))
+    }
+
+    /// A processor that reports what the status HUD shows to `stats` (R13).
+    pub fn with_stats(stats: Arc<Stats>) -> Self {
         Self {
             decompressor: zgfx::Decompressor::new(),
             decompressed: Vec::new(),
             negotiated: None,
+            stats,
             surfaces: BTreeMap::new(),
             surface_bytes: 0,
             cache: BTreeMap::new(),
@@ -385,6 +395,7 @@ impl PathA {
             .flatten()
             .filter(advertised)
             .ok_or(GraphicsFailure::PathA)?;
+        self.stats.capability(&set);
         self.negotiated = Some(set);
         Ok(())
     }
@@ -474,6 +485,7 @@ impl PathA {
                 };
                 // An update that does not decode is dropped, as Path B does; the session goes on.
                 if added && let Some(message) = message.finish() {
+                    self.stats.codec(Codec::of(wire.codec_id));
                     sink.send(message);
                 }
                 Ok(())
@@ -525,6 +537,7 @@ impl PathA {
         };
         let message = frames::avc420_message(ts, wire.surface_id, destination, &regions, &annex_b)
             .ok_or(GraphicsFailure::PathADecoder)?;
+        self.stats.codec(Codec::Avc420);
         sink.send(message);
         Ok(())
     }

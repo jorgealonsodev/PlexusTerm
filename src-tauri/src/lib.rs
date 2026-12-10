@@ -1587,6 +1587,7 @@ pub fn run() {
             rdp::rdp_files_state,
             rdp::rdp_files_cancel,
             rdp::rdp_save_files,
+            rdp::rdp_stats,
             sftp_home,
             sftp_list,
             sftp_read_text,
