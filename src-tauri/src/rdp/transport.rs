@@ -19,10 +19,12 @@
 //!   ([`Ticket`]); nothing else ever sees the token, and it is never logged.
 //! - [`VideoServer::accept`] takes the first client whose request path is `/<token>` (compared in
 //!   constant time) and whose `Origin` is one of the app's own pages ([`app_origins`]); any other
-//!   is refused with `403` before the upgrade. Once one client is in, the listener is dropped:
-//!   a second client cannot connect at all.
+//!   is refused with `403` before the upgrade. Handshakes run side by side, so a local process
+//!   that connects and sends nothing cannot delay the tab. Once one client is in, the listener
+//!   and the other pending handshakes are dropped: a second client cannot connect at all.
 //! - [`serve`] writes frames and reads input until the session ends ([`FrameQueue::close`]) or
 //!   the tab goes away; then the socket is closed. Messages from the tab are limited to 64 KiB.
+//!   A socket that ends while the session is alive ends the session (`super::supervise`).
 //!
 //! # Back-pressure
 //!
@@ -67,6 +69,8 @@ impl FrameSink for Discard {
 pub const FRAME_BUDGET: usize = 64 * 1024 * 1024;
 /// How long a client may take to complete the WebSocket handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The handshakes that may wait at once (see [`VideoServer::accept`]).
+const MAX_PENDING_HANDSHAKES: usize = 32;
 /// The largest message the tab may send: input batches and resize requests are far smaller.
 const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
 /// The token's bytes (256 bits).
@@ -258,43 +262,80 @@ impl VideoServer {
     }
 
     /// Waits for the tab: the first client with the token and an app origin. Others are refused
-    /// and waited past. The listener is dropped on return, so no second client can connect.
+    /// and waited past. Handshakes run side by side, each within [`HANDSHAKE_TIMEOUT`], so a
+    /// local process that connects and sends nothing never holds the tab back (at most
+    /// [`MAX_PENDING_HANDSHAKES`] wait at once; past it the oldest is dropped). On return the
+    /// listener and every other pending handshake are dropped, so no second client can connect.
     pub async fn accept(self) -> std::io::Result<WebSocketStream<TcpStream>> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_CONTROL_MESSAGE))
             .max_frame_size(Some(MAX_CONTROL_MESSAGE));
+        let path: Arc<str> = self.path.into();
+        let origins: Arc<[String]> = self.origins.into();
+        // Aborted on drop: returning ends every handshake still pending.
+        let mut pending = tokio::task::JoinSet::new();
+        let mut order: VecDeque<tokio::task::AbortHandle> = VecDeque::new();
         loop {
-            let (tcp, peer) = self.listener.accept().await?;
-            if !peer.ip().is_loopback() {
-                continue;
-            }
-            let _ = tcp.set_nodelay(true);
-            let path = self.path.as_bytes();
-            let origins = &self.origins;
-            #[allow(
-                clippy::result_large_err,
-                reason = "tungstenite's handshake callback answers with its own ErrorResponse"
-            )]
-            let check = |request: &Request, response: Response| {
-                let token = same_bytes(request.uri().path().as_bytes(), path);
-                let origin = request
-                    .headers()
-                    .get("origin")
-                    .and_then(|value| value.to_str().ok())
-                    .is_some_and(|origin| origins.iter().any(|allowed| allowed == origin));
-                if token && origin {
-                    Ok(response)
-                } else {
-                    Err(forbidden())
+            tokio::select! {
+                accepted = self.listener.accept() => {
+                    let (tcp, peer) = accepted?;
+                    if !peer.ip().is_loopback() {
+                        continue;
+                    }
+                    let _ = tcp.set_nodelay(true);
+                    order.retain(|handle| !handle.is_finished());
+                    if order.len() >= MAX_PENDING_HANDSHAKES
+                        && let Some(oldest) = order.pop_front()
+                    {
+                        oldest.abort();
+                    }
+                    let path = path.clone();
+                    let origins = origins.clone();
+                    order.push_back(pending.spawn(async move {
+                        let handshake = handshake(tcp, &path, &origins, config);
+                        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
+                            Ok(Ok(socket)) => Some(socket),
+                            _ => None,
+                        }
+                    }));
                 }
-            };
-            let handshake =
-                tokio_tungstenite::accept_hdr_async_with_config(tcp, check, Some(config));
-            if let Ok(Ok(socket)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
-                return Ok(socket);
+                Some(done) = pending.join_next() => {
+                    if let Ok(Some(socket)) = done {
+                        return Ok(socket);
+                    }
+                }
             }
         }
     }
+}
+
+/// One client's WebSocket handshake: accepted only with the session's token as its path and an
+/// app origin; any other is refused with `403` before the upgrade.
+async fn handshake(
+    tcp: TcpStream,
+    path: &str,
+    origins: &[String],
+    config: WebSocketConfig,
+) -> Result<WebSocketStream<TcpStream>, tokio_tungstenite::tungstenite::Error> {
+    let path = path.as_bytes();
+    #[allow(
+        clippy::result_large_err,
+        reason = "tungstenite's handshake callback answers with its own ErrorResponse"
+    )]
+    let check = |request: &Request, response: Response| {
+        let token = same_bytes(request.uri().path().as_bytes(), path);
+        let origin = request
+            .headers()
+            .get("origin")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|origin| origins.iter().any(|allowed| allowed == origin));
+        if token && origin {
+            Ok(response)
+        } else {
+            Err(forbidden())
+        }
+    };
+    tokio_tungstenite::accept_hdr_async_with_config(tcp, check, Some(config)).await
 }
 
 /// Runs the tab's socket: frames out, input and resize requests in (malformed ones dropped), and

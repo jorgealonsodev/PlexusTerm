@@ -284,6 +284,10 @@ pub enum SessionEvent {
     /// The user chose Sign out and the server kept the session (denied, or no answer in time):
     /// the connection is closed and the remote session may still be signed in (R14a).
     SignOutRefused { id: String },
+    /// The tab's video socket closed while the session was alive (the tab closed it, or a
+    /// webview reload dropped it): the session was ended as Disconnect does, so the remote
+    /// session stays signed in.
+    VideoClosed { id: String },
     /// The connection failed after it was established.
     Failed { id: String, error: RdpError },
 }

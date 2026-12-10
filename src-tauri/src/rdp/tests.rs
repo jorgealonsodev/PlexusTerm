@@ -5913,6 +5913,73 @@ mod video_socket {
         assert!(second.is_err(), "the listener is closed: {second:?}");
     }
 
+    /// L55 / R1-001: a local process that opens a connection and sends nothing does not hold the
+    /// tab back: handshakes run side by side, and the tab is accepted at once.
+    #[tokio::test]
+    async fn an_idle_connection_does_not_delay_the_tab() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let accepting = tokio::spawn(server.accept());
+        let _idle = tokio::net::TcpStream::connect(("127.0.0.1", ticket.port))
+            .await
+            .unwrap();
+        // Let the server take the idle connection first.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        let path = format!("/{}", ticket.token);
+        let tab = tokio::time::timeout(
+            Duration::from_secs(1),
+            client(ticket.port, &path, Some(ORIGIN)),
+        )
+        .await
+        .expect("the tab waited behind the idle connection");
+        assert!(tab.is_ok(), "{tab:?}");
+        let accepted = tokio::time::timeout(Duration::from_secs(1), accepting)
+            .await
+            .expect("accept waited behind the idle connection")
+            .unwrap();
+        assert!(accepted.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// R1-001: many idle connections (more than may wait at once) still do not hold the tab back,
+    /// and once the tab is in, the others are dropped with the listener.
+    #[tokio::test]
+    async fn many_idle_connections_do_not_delay_the_tab() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let accepting = tokio::spawn(server.accept());
+        let mut idle = Vec::new();
+        for _ in 0..80 {
+            idle.push(
+                tokio::net::TcpStream::connect(("127.0.0.1", ticket.port))
+                    .await
+                    .unwrap(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let path = format!("/{}", ticket.token);
+        let tab = tokio::time::timeout(
+            Duration::from_secs(1),
+            client(ticket.port, &path, Some(ORIGIN)),
+        )
+        .await
+        .expect("the tab waited behind idle connections");
+        assert!(tab.is_ok(), "{tab:?}");
+        let accepted = tokio::time::timeout(Duration::from_secs(1), accepting)
+            .await
+            .expect("accept waited behind idle connections")
+            .unwrap();
+        assert!(accepted.is_ok());
+        // The pending handshakes were dropped: every idle connection is closed by the server.
+        use tokio::io::AsyncReadExt as _;
+        for stream in &mut idle {
+            let mut byte = [0u8; 1];
+            let read = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte))
+                .await
+                .expect("an idle connection was left open");
+            assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        }
+    }
+
     /// Frames reach the tab in order as binary messages; the tab's input reaches the session
     /// loop, and a malformed message is dropped without ending anything.
     #[tokio::test]
@@ -6003,6 +6070,168 @@ mod video_socket {
         assert_eq!(queue.try_next(), Some(Next::Frame(rects(500))));
         queue.close();
         assert_eq!(queue.try_next(), Some(Next::Closed));
+    }
+
+    /// What `supervise` runs as the session in these tests.
+    type SessionFuture = std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::rdp::session::Ended, crate::rdp::session::RdpError>,
+                > + Send,
+        >,
+    >;
+
+    /// A live session whose tab never goes away: it holds `held` until it is dropped.
+    fn held_session(
+        held: tokio::sync::oneshot::Sender<()>,
+    ) -> impl FnOnce(std::sync::Arc<dyn FrameSink>, tokio::sync::mpsc::Receiver<Control>) -> SessionFuture
+    {
+        move |_sink, _controls| {
+            Box::pin(async move {
+                let _held = held;
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// Runs `supervise` for the tab `tab` as `rdp_connect` does, with a published slot.
+    async fn live_session(
+        manager: &std::sync::Arc<crate::rdp::session::RdpManager>,
+        tab: &str,
+    ) -> (
+        tokio::task::JoinHandle<Option<crate::rdp::session::SessionEvent>>,
+        Ticket,
+        std::sync::Arc<FrameQueue>,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let attempt = manager.begin(tab).unwrap();
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let queue = FrameQueue::new(FRAME_BUDGET);
+        let (held, dropped) = tokio::sync::oneshot::channel();
+        let releasing = manager.clone();
+        let id = tab.to_string();
+        let generation = attempt.generation;
+        let task = tokio::spawn(crate::rdp::supervise(
+            held_session(held),
+            server,
+            queue.clone(),
+            tab.to_string(),
+            move || releasing.take(&id, generation),
+        ));
+        let (sign_out, _) = tokio::sync::oneshot::channel();
+        assert!(manager.publish(tab, generation, task.abort_handle(), sign_out));
+        (task, ticket, queue, dropped)
+    }
+
+    fn video_closed(event: &Option<crate::rdp::session::SessionEvent>, tab: &str) -> bool {
+        matches!(event, Some(crate::rdp::session::SessionEvent::VideoClosed { id }) if id == tab)
+    }
+
+    /// L55: when the tab closes its video socket while the session is alive, the session ends
+    /// (dropped, as Disconnect does: the remote session stays signed in), its frame queue is
+    /// freed, the tab is told (`videoClosed`), and the slot is free for a new connect.
+    #[tokio::test]
+    async fn the_session_ends_when_the_tab_closes_its_socket() {
+        let manager = std::sync::Arc::new(crate::rdp::session::RdpManager::default());
+        let (task, ticket, queue, dropped) = live_session(&manager, "tab").await;
+        let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
+            .await
+            .unwrap();
+        tab.close(None).await.unwrap();
+        let event = tokio::time::timeout(LIMIT, task)
+            .await
+            .expect("the session outlived its socket")
+            .unwrap();
+        assert!(video_closed(&event, "tab"), "{event:?}");
+        assert!(
+            tokio::time::timeout(LIMIT, dropped).await.unwrap().is_err(),
+            "the session was dropped"
+        );
+        assert_eq!(queue.try_next(), Some(Next::Closed), "the queue is freed");
+        assert!(manager.live().is_empty());
+        assert!(
+            manager.begin("tab").is_ok(),
+            "a reloaded tab can connect again"
+        );
+    }
+
+    /// L55: a webview reload drops the connection without a Close message: same end.
+    #[tokio::test]
+    async fn the_session_ends_when_the_socket_drops() {
+        let manager = std::sync::Arc::new(crate::rdp::session::RdpManager::default());
+        let (task, ticket, queue, dropped) = live_session(&manager, "tab").await;
+        let tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
+            .await
+            .unwrap();
+        drop(tab);
+        let event = tokio::time::timeout(LIMIT, task)
+            .await
+            .expect("the session outlived its socket")
+            .unwrap();
+        assert!(video_closed(&event, "tab"), "{event:?}");
+        assert!(tokio::time::timeout(LIMIT, dropped).await.unwrap().is_err());
+        assert_eq!(queue.try_next(), Some(Next::Closed));
+        assert!(manager.begin("tab").is_ok());
+    }
+
+    /// PRESERVE: a session that ends by itself reports how it ended, and closes the socket.
+    #[tokio::test]
+    async fn a_session_that_ends_by_itself_still_reports_closed() {
+        let manager = std::sync::Arc::new(crate::rdp::session::RdpManager::default());
+        let attempt = manager.begin("tab").unwrap();
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let queue = FrameQueue::new(FRAME_BUDGET);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let releasing = manager.clone();
+        let generation = attempt.generation;
+        let task = tokio::spawn(crate::rdp::supervise(
+            move |_sink, _controls| async move {
+                let _ = ended.await;
+                Ok(crate::rdp::session::Ended::ByServer)
+            },
+            server,
+            queue.clone(),
+            "tab".to_string(),
+            move || releasing.take("tab", generation),
+        ));
+        let (sign_out, _) = tokio::sync::oneshot::channel();
+        assert!(manager.publish("tab", generation, task.abort_handle(), sign_out));
+        let mut tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
+            .await
+            .unwrap();
+        end.send(()).unwrap();
+        let event = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+        assert!(
+            matches!(&event, Some(crate::rdp::session::SessionEvent::Closed { id }) if id == "tab"),
+            "{event:?}"
+        );
+        assert_eq!(queue.try_next(), Some(Next::Closed));
+        match tokio::time::timeout(LIMIT, tab.next()).await.unwrap() {
+            None | Some(Err(_)) | Some(Ok(Message::Close(_))) => {}
+            Some(Ok(other)) => panic!("unexpected {other:?}"),
+        }
+        assert!(manager.begin("tab").is_ok());
+    }
+
+    /// PRESERVE: a session the user closed (its slot already gone) reports nothing.
+    #[tokio::test]
+    async fn a_session_the_user_closed_reports_nothing() {
+        let (server, ticket) = bind(origins()).await.unwrap();
+        let queue = FrameQueue::new(FRAME_BUDGET);
+        let (held, _dropped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(crate::rdp::supervise(
+            held_session(held),
+            server,
+            queue,
+            "tab".to_string(),
+            || false,
+        ));
+        let tab = client(ticket.port, &format!("/{}", ticket.token), Some(ORIGIN))
+            .await
+            .unwrap();
+        drop(tab);
+        let event = tokio::time::timeout(LIMIT, task).await.unwrap().unwrap();
+        assert!(event.is_none(), "{event:?}");
     }
 
     /// The app's own pages, and only them, may open the socket.

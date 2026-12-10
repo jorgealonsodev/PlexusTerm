@@ -30,7 +30,10 @@
 //! itself after connecting: `{ id, kind: "closed" }` when the server closed it, or
 //! `{ id, kind: "failed", error }` with a typed error. A session the user closed emits nothing
 //! (`rdp_close` already told the tab). The tab menu's actions emit `signedOut`,
-//! `signOutRefused` and `disconnected` (see above). Listen with
+//! `signOutRefused` and `disconnected` (see above). `{ id, kind: "videoClosed" }` says the
+//! tab's video socket closed while the session was alive (a webview reload, or the tab closed
+//! it): the session was ended as Disconnect does, so the remote session stays signed in and the
+//! tab may connect again with the same id (see [`supervise`]). Listen with
 //! `getCurrentWebviewWindow().listen`.
 //!
 //! # Event `rdp-native-exited`
@@ -325,35 +328,31 @@ pub async fn rdp_connect(
     let label = window.label().to_string();
     let task_app = app.clone();
     let task_id = id.clone();
+    let task_log_id = log_id.clone();
     let task_generation = generation;
     let (sign_out_tx, sign_out_rx) = tokio::sync::oneshot::channel();
     let queue = transport::FrameQueue::new(transport::FRAME_BUDGET);
-    let sink: std::sync::Arc<dyn transport::FrameSink> = queue.clone();
-    let (controls_tx, controls_rx) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
     let task = tokio::spawn(async move {
-        let socket_queue = queue.clone();
-        // The tab's socket lives as long as the session: the guard aborts it when the session
-        // ends or this task is aborted (the tab closed), which closes the socket.
-        let _socket = AbortOnDrop(tokio::spawn(async move {
-            if let Ok(socket) = video.accept().await {
-                transport::serve(socket, socket_queue, controls_tx).await;
-            }
-        }));
-        let result = session::run(connected, sign_out_rx, sink, controls_rx).await;
-        queue.close();
-        // A session the user closed is already out of the manager: nothing to report.
-        if !task_app
-            .state::<RdpManager>()
-            .take(&task_id, task_generation)
-        {
-            return;
+        let releasing = task_app.clone();
+        let release_id = task_id.clone();
+        let event = supervise(
+            move |sink, controls| session::run(connected, sign_out_rx, sink, controls),
+            video,
+            queue,
+            task_id.clone(),
+            move || {
+                releasing
+                    .state::<RdpManager>()
+                    .take(&release_id, task_generation)
+            },
+        )
+        .await;
+        let Some(event) = event else { return };
+        if matches!(event, SessionEvent::VideoClosed { .. }) {
+            crate::diaglog::info(&format!(
+                "rdp: video socket closed, session ended ({task_log_id})"
+            ));
         }
-        let event = match result {
-            Ok(Ended::ByServer) => SessionEvent::Closed { id: task_id },
-            Ok(Ended::SignedOut) => SessionEvent::SignedOut { id: task_id },
-            Ok(Ended::SignOutRefused) => SessionEvent::SignOutRefused { id: task_id },
-            Err(error) => SessionEvent::Failed { id: task_id, error },
-        };
         let _ = task_app.emit_to(label.as_str(), session::SESSION_EVENT, &event);
     });
     if !manager.publish(&id, generation, task.abort_handle(), sign_out_tx) {
@@ -368,6 +367,61 @@ pub async fn rdp_connect(
         id,
         storage_warning: warning,
         video: ticket,
+    })
+}
+
+/// Runs a live session (`session`, given the frame sink and the tab's requests) next to its
+/// video socket (`video`, see [`transport`]) and says how it ended: the event for the tab, or
+/// `None` when the session was closed by the user (`release` is false: its slot was already
+/// gone, and `rdp_close` told the tab).
+///
+/// `release` removes the session's own slot from the [`RdpManager`]. Whatever ends first ends
+/// both: the session closes the socket, and a socket that ends while the session is alive (the
+/// tab closed it, a webview reload dropped it, or it never came) drops the session, as
+/// Disconnect does, so the remote session stays signed in ([`SessionEvent::VideoClosed`]).
+/// Either way the frame queue is closed, which frees the frames waiting in it.
+pub(crate) async fn supervise<F, Fut>(
+    session: F,
+    video: transport::VideoServer,
+    queue: std::sync::Arc<transport::FrameQueue>,
+    id: String,
+    release: impl FnOnce() -> bool,
+) -> Option<SessionEvent>
+where
+    F: FnOnce(
+        std::sync::Arc<dyn transport::FrameSink>,
+        tokio::sync::mpsc::Receiver<input::Control>,
+    ) -> Fut,
+    Fut: std::future::Future<Output = Result<Ended, RdpError>>,
+{
+    let (controls_tx, controls_rx) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
+    let socket_queue = queue.clone();
+    // The socket runs on its own task, so writing frames never waits for the session loop; the
+    // guard aborts it when the session ends or this task is aborted (the tab closed).
+    let mut socket = AbortOnDrop(tokio::spawn(async move {
+        if let Ok(socket) = video.accept().await {
+            transport::serve(socket, socket_queue, controls_tx).await;
+        }
+    }));
+    let sink: std::sync::Arc<dyn transport::FrameSink> = queue.clone();
+    let running = session(sink, controls_rx);
+    // `None`: the socket ended first; the session future is dropped here, which drops its
+    // connection (the remote session stays signed in).
+    let result = tokio::select! {
+        biased;
+        result = running => Some(result),
+        _ = &mut socket.0 => None,
+    };
+    queue.close();
+    if !release() {
+        return None;
+    }
+    Some(match result {
+        Some(Ok(Ended::ByServer)) => SessionEvent::Closed { id },
+        Some(Ok(Ended::SignedOut)) => SessionEvent::SignedOut { id },
+        Some(Ok(Ended::SignOutRefused)) => SessionEvent::SignOutRefused { id },
+        Some(Err(error)) => SessionEvent::Failed { id, error },
+        None => SessionEvent::VideoClosed { id },
     })
 }
 
