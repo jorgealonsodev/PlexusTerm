@@ -31,17 +31,23 @@
 //!   `[rect destination][u16 count]` then `count` region rectangles, then `[u32 length]` and
 //!   `length` bytes of Annex B (an AVC-format stream is converted). The tab decodes **every**
 //!   chunk, in order (P3), then paints each region from the same coordinates of the decoded
-//!   picture (which starts at the surface's top-left, as IronRDP reads MS-RDPEGFX 2.2.4.4). A
-//!   chunk whose server gave no region has the destination as its one region; a count of 0
-//!   (every region was outside the surface) paints nothing. At most [`MAX_AVC_REGIONS`] regions
-//!   and [`MAX_AVC_BYTES`] bytes.
+//!   picture (which starts at the surface's top-left, as IronRDP reads MS-RDPEGFX 2.2.4.4). The
+//!   destination is the server's, clipped to the surface; a destination that is empty or wholly
+//!   outside the surface is sent as the whole surface (the chunk is still decoded, P3). A
+//!   chunk whose server gave no region has the (clipped) destination as its one region; a count
+//!   of 0 (every region was outside the surface) paints nothing. At most [`MAX_AVC_REGIONS`]
+//!   regions and 1..=[`MAX_AVC_BYTES`] bytes.
 //! - `kind` [`KIND_SURFACE_RECTS`]: pixels decoded in Rust (ClearCodec, Planar, RemoteFX
 //!   Progressive, uncompressed) for `surface`, laid out as [`KIND_RECTS`] (BGRA).
 //! - `kind` [`KIND_SURFACE`]: one operation, `[u8 op]` then its fields ([`op`]):
 //!   - [`op::RESET`] `[u16 width][u16 height]`: the output is (re)created at that size and every
 //!     surface is deleted; cache slots are kept (`ResetGraphics`). `surface` is 0.
-//!   - [`op::CREATE`] `[u16 width][u16 height]`, [`op::DELETE`], [`op::MAP`] `[point]` (the
-//!     surface's top-left on the output).
+//!   - [`op::CREATE`] `[u16 width][u16 height]` (1..=8192 each): a CREATE for an id that already
+//!     exists **replaces** that surface (no DELETE is sent first): its pixels, placement and
+//!     size are gone. [`op::DELETE`]. [`op::MAP`] `[point]`: the surface's top-left on the
+//!     output. The origin is below 8192 on both axes but is **not** clipped to the output: a
+//!     surface may reach past the output's right or bottom edge, and the tab clips it there when
+//!     it composites. A surface never mapped is not shown.
 //!   - [`op::FILL`] `[u8 b][u8 g][u8 r][u8 a][u16 count][rect]…`: solid fill (opaque).
 //!   - [`op::COPY`] `[u16 source][rect][u16 count][point]…`: copies the source surface's
 //!     rectangle to each point of `surface` (read before written, as an overlapping scroll needs).
@@ -51,9 +57,25 @@
 //!   - [`op::END_FRAME`] `[u32 frame id]`: everything since the previous one is one frame, to
 //!     present at once. `surface` is 0.
 //!
+//! - `kind` [`KIND_DROPPED`]: `[u32 count]`, `surface` 0: the tab fell behind and `count` paint
+//!   messages (H.264 chunks, decoded rectangles, fills, copies, pastes) were dropped before it
+//!   got them (a count that would pass `u32::MAX` stays there). What the tab shows may be stale
+//!   until the session's refresh arrives; it needs to do nothing else: every cache slot whose
+//!   pixels may be stale is emptied by an explicit [`op::EVICT`], and an H.264 surface whose
+//!   chunks were dropped gets no chunk until one with an IDR (NAL type 5). Slice 11 shows it
+//!   (or counts it in the HUD). Overflows before the tab read the message add into it.
+//!
+//! On Path A the kinds above still arrive: [`KIND_SIZE`] when the session starts and after a
+//! reactivation (the desktop's size, before or instead of an [`op::RESET`]; the tab sizes its
+//! output to it and a later RESET replaces it), and [`KIND_RECTS`] only when the server draws
+//! with legacy bitmap updates (a server without the graphics pipeline, or a resync of such a
+//! desktop): those rectangles paint the output itself, under every EGFX surface.
+//!
 //! Operations the session cannot keep within these rules (an unknown surface or slot, a
 //! rectangle or point outside its surface) are dropped, never sent ([`super::path_a`]). When the
-//! tab falls behind, the queue drops paint messages but keeps the state ones ([`keeps`]).
+//! tab falls behind, the queue drops paint messages but keeps the state ones ([`keeps`]); on
+//! Path A it then follows the rules of [`super::transport::FrameQueue`] (H.264 resumes at an
+//! IDR, stale cache stores become evictions, frame ends collapse, [`KIND_DROPPED`] is sent).
 
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 
@@ -67,6 +89,8 @@ pub const KIND_AVC420: u8 = 3;
 pub const KIND_SURFACE_RECTS: u8 = 4;
 /// Path A: one surface, cache or frame operation ([`op`]).
 pub const KIND_SURFACE: u8 = 5;
+/// Path A: paint messages were dropped because the tab fell behind (see the module docs).
+pub const KIND_DROPPED: u8 = 6;
 /// The most region rectangles one H.264 chunk may carry; a server sending more ends the session.
 pub const MAX_AVC_REGIONS: usize = 4096;
 /// The largest H.264 chunk; a server sending more ends the session (PRD §9: bytes per PDU are
@@ -418,13 +442,93 @@ pub fn end_frame_message(ts_ns: u64, frame_id: u32) -> Vec<u8> {
     buf
 }
 
+/// `count` paint messages were dropped before the tab got them ([`KIND_DROPPED`]).
+pub fn dropped_message(ts_ns: u64, count: u32) -> Vec<u8> {
+    let mut buf = header(KIND_DROPPED, 0, ts_ns, 4);
+    buf.extend_from_slice(&count.to_le_bytes());
+    buf
+}
+
+/// Rewrites the count of a [`dropped_message`] in place: `added` more were dropped (the count
+/// stays at `u32::MAX` past it). Nothing happens to another message.
+pub fn add_dropped(message: &mut [u8], added: u32) {
+    if message.first() != Some(&KIND_DROPPED) {
+        return;
+    }
+    if let Some(field) = message.get_mut(HEADER_LEN..HEADER_LEN + 4) {
+        let mut count = [0u8; 4];
+        count.copy_from_slice(field);
+        let count = u32::from_le_bytes(count).saturating_add(added);
+        field.copy_from_slice(&count.to_le_bytes());
+    }
+}
+
+/// The [`op`] of a [`KIND_SURFACE`] message; `None` for any other.
+pub fn op_of(message: &[u8]) -> Option<u8> {
+    (message.first() == Some(&KIND_SURFACE))
+        .then(|| message.get(HEADER_LEN).copied())
+        .flatten()
+}
+
+/// The `ts_ns` field of a message's header.
+pub fn ts_of(message: &[u8]) -> Option<u64> {
+    let bytes: [u8; 8] = message.get(5..HEADER_LEN)?.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
+}
+
+/// The `surface` field of a message's header.
+pub fn surface_of(message: &[u8]) -> Option<u32> {
+    let bytes = message.get(1..5)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// The slot of an [`op::TO_CACHE`] message; `None` for any other.
+pub fn to_cache_slot(message: &[u8]) -> Option<u16> {
+    if op_of(message) != Some(op::TO_CACHE) {
+        return None;
+    }
+    let bytes = message.get(HEADER_LEN + 1..HEADER_LEN + 3)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// The Annex B bytes of a [`KIND_AVC420`] message; `None` for any other, or a malformed one.
+fn annex_b_of(message: &[u8]) -> Option<&[u8]> {
+    if message.first() != Some(&KIND_AVC420) {
+        return None;
+    }
+    let at = HEADER_LEN + RECT_HEADER_LEN;
+    let count = message.get(at..at + 2)?;
+    let count = usize::from(u16::from_le_bytes([count[0], count[1]]));
+    let length_at = at + 2 + count * RECT_HEADER_LEN;
+    let length = message.get(length_at..length_at + 4)?;
+    let length = usize::try_from(u32::from_le_bytes([
+        length[0], length[1], length[2], length[3],
+    ]))
+    .ok()?;
+    message.get(length_at + 4..length_at + 4 + length)
+}
+
+/// Whether Annex B `bytes` hold an IDR slice (NAL unit type 5): a picture the decoder can start
+/// from (P3). Reads each NAL unit's header after its start code; never the slice data.
+pub fn annex_b_has_idr(bytes: &[u8]) -> bool {
+    // A start code is 00 00 01 (a 4-byte one ends the same way); the NAL header follows it.
+    bytes
+        .windows(4)
+        .any(|window| window[..3] == [0, 0, 1] && window[3] & 0x1F == 5)
+}
+
+/// Whether a [`KIND_AVC420`] message carries an IDR ([`annex_b_has_idr`]).
+pub fn avc_has_idr(message: &[u8]) -> bool {
+    annex_b_of(message).is_some_and(annex_b_has_idr)
+}
+
 /// Whether a queued message must reach the tab even when it falls behind: the surface sizes and,
 /// on Path A, every operation that changes what later ones refer to (the output, surfaces, their
 /// placement, cache slots) and frame ends. Paint messages (rectangles, H.264, fills, copies,
 /// pastes) may be dropped: the session then asks for the whole desktop again.
 pub fn keeps(message: &[u8]) -> bool {
     match message.first() {
-        Some(&KIND_SIZE) => true,
+        Some(&(KIND_SIZE | KIND_DROPPED)) => true,
         Some(&KIND_SURFACE) => matches!(
             message.get(HEADER_LEN),
             Some(

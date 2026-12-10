@@ -24,20 +24,36 @@
 //! # Limits (PRD §9)
 //!
 //! A surface or output over [`MAX_SIDE`] on a side, or surfaces over [`MAX_SURFACE_BYTES`]
-//! together, end the session with the graphics error, as does a message that does not decode, an
-//! update to an unknown surface and an H.264 update over the wire's bounds
-//! ([`super::frames::MAX_AVC_BYTES`], [`super::frames::MAX_AVC_REGIONS`]). Rectangles are clipped
-//! to their surface; a decoded update outside it is dropped before it is decoded, so a hostile
-//! size never allocates. Cache operations on a slot outside the negotiated cache
-//! (1..=4096 slots with the small cache, 1..=25600 otherwise), on an empty slot, or past the
-//! cache's bytes (16 MiB or 100 MiB) are dropped, as are copies and pastes that would land
-//! outside their surface.
+//! together, end the session with the graphics error. Rectangles are clipped to their surface; a
+//! decoded update outside it, or over [`MAX_DECODED_BYTES`] of pixels, is dropped before it is
+//! decoded, so a hostile size never allocates (Planar's run-length stream, for one, can be far
+//! smaller than its picture). The cache is the small cache whatever the server confirms (4,096
+//! slots, 16 MiB, [`SMALL_CACHE_SLOTS`], [`SMALL_CACHE_BYTES`]): a store to a slot outside it is
+//! dropped, and a store past its bytes empties the slot it would have replaced (the server's
+//! slot no longer holds the old tile, so the tab's must not either). Pastes from an empty slot
+//! and copies and pastes that would land outside their surface are dropped.
+//!
+//! The decompression buffer gives back what a large message took once messages are small again
+//! ([`KEEP_CAPACITY`]).
 //!
 //! # Fallback (§8.1)
 //!
 //! What Path A cannot hand to the tab (an AVC444 update, which V8.1 never allows; RemoteFX and
-//! the Alpha codec, which need the surface's pixels; a scaled output) ends the session with
-//! [`GraphicsFailure::PathA`]: the tab connects again without WebCodecs, on Path B.
+//! the Alpha codec, which need the surface's pixels; a scaled output; a confirmed capability set
+//! Path A did not advertise, such as V10 or one without the small cache) ends the session with
+//! [`GraphicsFailure::PathA`]: the tab connects again without WebCodecs, on Path B. So does a
+//! message that does not decode or an H.264 update over the wire's bounds
+//! ([`super::frames::MAX_AVC_BYTES`], [`super::frames::MAX_AVC_REGIONS`])
+//! ([`GraphicsFailure::PathADecoder`]), an update to an unknown surface
+//! ([`GraphicsFailure::PathAUnknownSurface`]), and a queue to the tab that gave up keeping its
+//! operations within bounds ([`GraphicsFailure::PathABacklog`], see
+//! [`super::transport::FrameQueue`]).
+//!
+//! # A tab that falls behind (P1)
+//!
+//! The queue to the tab may turn a cache store into an eviction (its pixels may be stale); after
+//! every PDU this processor forgets those slots ([`FrameSink::take_evicted`]), so later pastes
+//! from them are dropped.
 //!
 //! Nothing here logs: the bitstream, pixels and addresses never reach the diagnostic log; a
 //! failure is logged by its kind only ([`super::graphics::fail`]).
@@ -45,13 +61,12 @@
 use std::collections::BTreeMap;
 
 use ironrdp_dvc::DvcMessage;
-use ironrdp_egfx::cache::{CACHE_BYTES, CACHE_SLOTS, SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS};
+use ironrdp_egfx::cache::{SMALL_CACHE_BYTES, SMALL_CACHE_SLOTS};
 use ironrdp_egfx::pdu::{
     Avc420BitmapStream, CacheToSurfacePdu, CapabilitiesAdvertisePdu, CapabilitiesV8Flags,
-    CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV104Flags, CapabilitiesV107Flags,
-    CapabilitySet, Codec1Type, FrameAcknowledgePdu, GfxPdu, QueueDepth, RawCapabilitySet,
-    SolidFillPdu, SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface1Pdu, WireToSurface2Pdu,
-    avc_to_annex_b, is_avc_format,
+    CapabilitiesV81Flags, CapabilitySet, Codec1Type, FrameAcknowledgePdu, GfxPdu, QueueDepth,
+    RawCapabilitySet, SolidFillPdu, SurfaceToCachePdu, SurfaceToSurfacePdu, WireToSurface1Pdu,
+    WireToSurface2Pdu, avc_to_annex_b, is_avc_format,
 };
 use ironrdp_graphics::clearcodec::ClearCodecDecoder;
 use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_DIM};
@@ -66,6 +81,13 @@ use super::transport::FrameSink;
 
 /// All live surfaces together (PRD §9).
 pub const MAX_SURFACE_BYTES: usize = 256 * 1024 * 1024;
+/// The most pixels (as BGRA bytes) one update decoded in Rust may have: a 4K surface's whole
+/// picture fits. Larger is dropped before decoding, so one update never allocates more than a
+/// few times this (the decoder's output, a conversion, the message).
+pub const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+/// The decompression buffer's capacity kept between messages; above it, and above 4 times what
+/// the last message used, the rest is given back.
+pub const KEEP_CAPACITY: usize = 1024 * 1024;
 
 /// What one graphics channel message produced besides the frame messages: the replies to write
 /// on the channel (frame acknowledgements) and the output's new size after a `ResetGraphics`.
@@ -80,7 +102,6 @@ pub struct PathA {
     decompressor: zgfx::Decompressor,
     decompressed: Vec<u8>,
     negotiated: Option<CapabilitySet>,
-    small_cache: bool,
     /// Each surface's (width, height).
     surfaces: BTreeMap<u16, (u16, u16)>,
     surface_bytes: usize,
@@ -116,29 +137,22 @@ fn lands_inside(point: Point, size: (u16, u16), bounds: (u16, u16)) -> bool {
         && u32::from(point.y) + u32::from(size.1) <= u32::from(bounds.1)
 }
 
-/// Whether the negotiated set limits the cache to 16 MiB and 4,096 slots (MS-RDPEGFX 3.3.1.4).
-/// An unknown or unreadable confirmation keeps the small cache, the stricter bound.
-fn small_cache(set: Option<&CapabilitySet>) -> bool {
-    match set {
-        Some(CapabilitySet::V8 { flags }) => {
-            flags.intersects(CapabilitiesV8Flags::SMALL_CACHE | CapabilitiesV8Flags::THIN_CLIENT)
-        }
-        Some(CapabilitySet::V8_1 { flags }) => {
-            flags.intersects(CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::THIN_CLIENT)
-        }
-        Some(CapabilitySet::V10 { flags } | CapabilitySet::V10_2 { flags }) => {
-            flags.contains(CapabilitiesV10Flags::SMALL_CACHE)
-        }
-        Some(CapabilitySet::V10_1) => false,
-        Some(CapabilitySet::V10_3 { .. }) | None => true,
-        Some(
-            CapabilitySet::V10_4 { flags }
-            | CapabilitySet::V10_5 { flags }
-            | CapabilitySet::V10_6 { flags }
-            | CapabilitySet::V10_6Err { flags },
-        ) => flags.contains(CapabilitiesV104Flags::SMALL_CACHE),
-        Some(CapabilitySet::V10_7 { flags }) => flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
-    }
+/// Whether a confirmed set is one Path A advertised ([`PathA::capabilities`]): V8.1 or V8 with
+/// the small cache and no flag beyond the advertised ones (MS-RDPEGFX 3.3.5.2: the server picks
+/// one of the sets offered). Anything else (V10, no small cache, an unknown version) would let
+/// the server use a larger cache or codecs the tab cannot take.
+fn advertised(set: &CapabilitySet) -> bool {
+    PathA::capabilities()
+        .iter()
+        .any(|offered| match (offered, set) {
+            (CapabilitySet::V8_1 { flags: offered }, CapabilitySet::V8_1 { flags }) => {
+                offered.contains(*flags) && flags.contains(CapabilitiesV81Flags::SMALL_CACHE)
+            }
+            (CapabilitySet::V8 { flags: offered }, CapabilitySet::V8 { flags }) => {
+                offered.contains(*flags) && flags.contains(CapabilitiesV8Flags::SMALL_CACHE)
+            }
+            _ => false,
+        })
 }
 
 fn reply(pdu: GfxPdu) -> DvcMessage {
@@ -151,7 +165,6 @@ impl PathA {
             decompressor: zgfx::Decompressor::new(),
             decompressed: Vec::new(),
             negotiated: None,
-            small_cache: true,
             surfaces: BTreeMap::new(),
             surface_bytes: 0,
             cache: BTreeMap::new(),
@@ -182,6 +195,12 @@ impl PathA {
         vec![reply(GfxPdu::CapabilitiesAdvertise(advertise))]
     }
 
+    /// The decompression buffer's capacity (tests).
+    #[cfg(test)]
+    pub fn buffer_capacity(&self) -> usize {
+        self.decompressed.capacity()
+    }
+
     /// The capability set the server confirmed, once it did (tests).
     #[cfg(test)]
     pub fn negotiated(&self) -> Option<&CapabilitySet> {
@@ -195,25 +214,65 @@ impl PathA {
         sink: &dyn FrameSink,
         ts_ns: u64,
     ) -> Result<Processed, GraphicsFailure> {
+        let pdus = self.decode(payload);
+        self.release_buffer();
+        let mut processed = Processed::default();
+        for pdu in pdus? {
+            self.apply(pdu, sink, ts_ns, &mut processed)?;
+            self.follow(sink)?;
+        }
+        Ok(processed)
+    }
+
+    /// Decompresses and decodes one message. Every PDU is decoded before any is applied: a
+    /// message that does not decode sends nothing.
+    fn decode(&mut self, payload: &[u8]) -> Result<Vec<GfxPdu>, GraphicsFailure> {
         self.decompressed.clear();
         self.decompressor
             .decompress(payload, &mut self.decompressed)
-            .map_err(|_| GraphicsFailure::Decoder)?;
-        // Every PDU is decoded before any is applied: a message that does not decode sends
-        // nothing.
+            .map_err(|_| GraphicsFailure::PathADecoder)?;
         let mut pdus = Vec::new();
         let mut cursor = ReadCursor::new(&self.decompressed);
         while !cursor.is_empty() {
             pdus.push(
                 ironrdp_pdu::decode_cursor::<GfxPdu>(&mut cursor)
-                    .map_err(|_| GraphicsFailure::Decoder)?,
+                    .map_err(|_| GraphicsFailure::PathADecoder)?,
             );
         }
-        let mut processed = Processed::default();
-        for pdu in pdus {
-            self.apply(pdu, sink, ts_ns, &mut processed)?;
+        Ok(pdus)
+    }
+
+    /// Gives back the decompression buffer's capacity when it is far above what the last
+    /// message used ([`KEEP_CAPACITY`]); a run of large messages keeps it.
+    fn release_buffer(&mut self) {
+        let used = self.decompressed.len();
+        if self.decompressed.capacity() > KEEP_CAPACITY.max(used.saturating_mul(4)) {
+            self.decompressed.clear();
+            self.decompressed.shrink_to(KEEP_CAPACITY.max(used));
         }
-        Ok(processed)
+    }
+
+    /// Follows what the queue to the tab did to stay within its bounds: forgets the cache slots
+    /// it emptied, and ends the session on Path A when it gave up (see the module docs).
+    fn follow(&mut self, sink: &dyn FrameSink) -> Result<(), GraphicsFailure> {
+        for slot in sink.take_evicted() {
+            self.forget_slot(slot);
+        }
+        if sink.gave_up() {
+            return Err(GraphicsFailure::PathABacklog);
+        }
+        Ok(())
+    }
+
+    /// Forgets cache slot `slot`; false when it was empty.
+    fn forget_slot(&mut self, slot: u16) -> bool {
+        match self.cache.remove(&slot) {
+            Some(size) => {
+                self.cache_bytes -= bytes_of(size);
+                true
+            }
+            None => false,
+        }
     }
 
     fn apply(
@@ -224,7 +283,7 @@ impl PathA {
         processed: &mut Processed,
     ) -> Result<(), GraphicsFailure> {
         match pdu {
-            GfxPdu::CapabilitiesConfirm(confirm) => self.confirm(&confirm.0),
+            GfxPdu::CapabilitiesConfirm(confirm) => self.confirm(&confirm.0)?,
             GfxPdu::ResetGraphics(reset) => {
                 let side = |side: u32| {
                     u16::try_from(side)
@@ -306,8 +365,7 @@ impl PathA {
             GfxPdu::SurfaceToCache(store) => self.surface_to_cache(&store, sink, ts),
             GfxPdu::CacheToSurface(paste) => self.cache_to_surface(&paste, sink, ts),
             GfxPdu::EvictCacheEntry(evict) => {
-                if let Some(size) = self.cache.remove(&evict.cache_slot) {
-                    self.cache_bytes -= bytes_of(size);
+                if self.forget_slot(evict.cache_slot) {
                     sink.send(frames::evict_message(ts, evict.cache_slot));
                 }
             }
@@ -318,9 +376,17 @@ impl PathA {
         Ok(())
     }
 
-    fn confirm(&mut self, raw: &RawCapabilitySet) {
-        self.negotiated = raw.parsed().ok().flatten();
-        self.small_cache = small_cache(self.negotiated.as_ref());
+    /// The server's confirmation: a set Path A did not advertise ends the session on Path A
+    /// (see [`advertised`]).
+    fn confirm(&mut self, raw: &RawCapabilitySet) -> Result<(), GraphicsFailure> {
+        let set = raw
+            .parsed()
+            .ok()
+            .flatten()
+            .filter(advertised)
+            .ok_or(GraphicsFailure::PathA)?;
+        self.negotiated = Some(set);
+        Ok(())
     }
 
     /// Forgets surface `id`; false when there was none.
@@ -339,7 +405,7 @@ impl PathA {
         self.surfaces
             .get(&id)
             .copied()
-            .ok_or(GraphicsFailure::Decoder)
+            .ok_or(GraphicsFailure::PathAUnknownSurface)
     }
 
     fn wire_to_surface1(
@@ -351,7 +417,7 @@ impl PathA {
         let bounds = self.surface(wire.surface_id)?;
         let dest = &wire.destination_rectangle;
         if dest.left > dest.right || dest.top > dest.bottom {
-            return Err(GraphicsFailure::Decoder);
+            return Err(GraphicsFailure::PathADecoder);
         }
         match wire.codec_id {
             Codec1Type::Avc420 => self.avc420(&wire, bounds, sink, ts),
@@ -360,11 +426,12 @@ impl PathA {
             | Codec1Type::RemoteFx
             | Codec1Type::Alpha => Err(GraphicsFailure::PathA),
             Codec1Type::ClearCodec | Codec1Type::Planar | Codec1Type::Uncompressed => {
-                // Decoded only when the whole destination is inside the surface (§9): a hostile
-                // size never allocates.
-                let Some(rect) =
-                    Rect::from_exclusive(dest).filter(|rect| rect.within(bounds.0, bounds.1))
-                else {
+                // Decoded only when the whole destination is inside the surface and within
+                // MAX_DECODED_BYTES (§9): a hostile size never allocates.
+                let Some(rect) = Rect::from_exclusive(dest).filter(|rect| {
+                    rect.within(bounds.0, bounds.1)
+                        && bytes_of((rect.width, rect.height)) <= MAX_DECODED_BYTES
+                }) else {
                     return Ok(());
                 };
                 let mut message = RectsMessage::for_surface(
@@ -424,11 +491,11 @@ impl PathA {
     ) -> Result<(), GraphicsFailure> {
         let mut cursor = ReadCursor::new(&wire.bitmap_data);
         let stream =
-            Avc420BitmapStream::decode(&mut cursor).map_err(|_| GraphicsFailure::Decoder)?;
+            Avc420BitmapStream::decode(&mut cursor).map_err(|_| GraphicsFailure::PathADecoder)?;
         if stream.rectangles.len() > frames::MAX_AVC_REGIONS
             || stream.data.len() > frames::MAX_AVC_BYTES
         {
-            return Err(GraphicsFailure::Decoder);
+            return Err(GraphicsFailure::PathADecoder);
         }
         if stream.data.is_empty() {
             return Ok(());
@@ -457,7 +524,7 @@ impl PathA {
             std::borrow::Cow::Borrowed(stream.data)
         };
         let message = frames::avc420_message(ts, wire.surface_id, destination, &regions, &annex_b)
-            .ok_or(GraphicsFailure::Decoder)?;
+            .ok_or(GraphicsFailure::PathADecoder)?;
         sink.send(message);
         Ok(())
     }
@@ -558,42 +625,37 @@ impl PathA {
         }
     }
 
-    fn slots(&self) -> (u16, usize) {
-        if self.small_cache {
-            (SMALL_CACHE_SLOTS, SMALL_CACHE_BYTES)
-        } else {
-            (CACHE_SLOTS, CACHE_BYTES)
-        }
-    }
-
+    /// A cache store. One that cannot be kept (an unknown surface, a rectangle outside it, past
+    /// the cache's bytes) still replaces the slot on the server: the old tile is evicted.
     fn surface_to_cache(&mut self, store: &SurfaceToCachePdu, sink: &dyn FrameSink, ts: u64) {
-        let (slots, budget) = self.slots();
-        let Some(&bounds) = self.surfaces.get(&store.surface_id) else {
-            return;
-        };
-        let Some(rect) = clipped(&store.source_rectangle, bounds) else {
-            return;
-        };
-        if store.cache_slot == 0 || store.cache_slot > slots {
+        let slot = store.cache_slot;
+        if slot == 0 || slot > SMALL_CACHE_SLOTS {
             return;
         }
-        let size = (rect.width, rect.height);
-        let replaced = self
-            .cache
-            .get(&store.cache_slot)
-            .map_or(0, |old| bytes_of(*old));
-        // The replaced tile's bytes are given back: `replaced` is part of `cache_bytes`.
-        let total = (self.cache_bytes - replaced).checked_add(bytes_of(size));
-        let Some(total) = total.filter(|total| *total <= budget) else {
-            return;
-        };
-        let Some(message) = frames::to_cache_message(ts, store.surface_id, store.cache_slot, rect)
-        else {
-            return;
-        };
-        self.cache.insert(store.cache_slot, size);
-        self.cache_bytes = total;
-        sink.send(message);
+        let stored = self
+            .surfaces
+            .get(&store.surface_id)
+            .and_then(|bounds| clipped(&store.source_rectangle, *bounds))
+            .and_then(|rect| {
+                let size = (rect.width, rect.height);
+                let replaced = self.cache.get(&slot).map_or(0, |old| bytes_of(*old));
+                // The replaced tile's bytes are given back: `replaced` is part of `cache_bytes`.
+                let total = (self.cache_bytes - replaced).checked_add(bytes_of(size))?;
+                let message = frames::to_cache_message(ts, store.surface_id, slot, rect)?;
+                (total <= SMALL_CACHE_BYTES).then_some((size, total, message))
+            });
+        match stored {
+            Some((size, total, message)) => {
+                self.cache.insert(slot, size);
+                self.cache_bytes = total;
+                sink.send(message);
+            }
+            None => {
+                if self.forget_slot(slot) {
+                    sink.send(frames::evict_message(ts, slot));
+                }
+            }
+        }
     }
 
     fn cache_to_surface(&self, paste: &CacheToSurfacePdu, sink: &dyn FrameSink, ts: u64) {

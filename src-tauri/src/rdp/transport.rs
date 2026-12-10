@@ -38,9 +38,35 @@
 //! The queue holds at most [`FRAME_BUDGET`] bytes: past it, the waiting rectangles are dropped (the
 //! last surface size is kept) and, once the tab has caught up, the session is asked to send the
 //! whole desktop again ([`Control::Resync`]). A slow tab sees fewer, larger updates instead of a
-//! growing queue, and the session never ends because of it.
+//! growing queue, and the session never ends because of it. The budget is checked against
+//! counters (the bytes waiting, and those of kept messages): the queue is read only when there
+//! are paint messages to drop.
+//!
+//! Path A (the tab composites EGFX surfaces and decodes H.264, [`super::path_a`]) adds rules,
+//! because a dropped message there can break later ones:
+//!
+//! - **H.264 resumes at an IDR.** A surface whose chunk was dropped gets no chunk until one
+//!   whose Annex B holds an IDR (NAL type 5): a P-frame refers to the pictures dropped (P3). A
+//!   CREATE or DELETE of the surface, or a RESET, starts it afresh.
+//! - **The picture is asked for at once**, on the session's control channel
+//!   ([`FrameQueue::on_refresh`]; if it is full, the writer asks before its next frame): the
+//!   session sends Refresh Rect or Suppress Output, which makes the server send the desktop (and
+//!   an IDR) again. MS-RDPEGFX has no key-frame request of its own; a server that offers neither
+//!   ends the session on Path A (`super::session::apply_control`).
+//! - **No stale cache.** A cache store still waiting, or sent before the tab is whole again,
+//!   may read pixels the tab never got: it becomes an eviction of its slot, and the graphics
+//!   thread forgets the slot ([`FrameSink::take_evicted`]), so later pastes from it are dropped.
+//! - **Kept operations stay bounded.** Only the newest frame end waits (the frames between are
+//!   presented as one); past [`KEPT_CAP`] of kept operations waiting while stale, the queue
+//!   gives up ([`FrameSink::gave_up`]) and the session ends on Path A, so the tab reconnects on
+//!   Path B rather than grow memory.
+//! - **The tab is told** with a [`frames::KIND_DROPPED`] message, at the point the frames were
+//!   dropped.
+//!
+//! The queue is stale from an overflow until it has drained and every H.264 surface got its
+//! IDR; on Path A no second resync is asked for when it drains.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +90,19 @@ use super::input::{Control, parse_message};
 /// Takes a session's frame messages. Sending never blocks the pipeline.
 pub trait FrameSink: Send + Sync {
     fn send(&self, frame: Vec<u8>);
+
+    /// The cache slots the sink emptied on the tab since the last call (Path A: a cache store
+    /// dropped with the tab behind became an [`frames::op::EVICT`]). The sender forgets them, so
+    /// later pastes from them are dropped.
+    fn take_evicted(&self) -> Vec<u16> {
+        Vec::new()
+    }
+
+    /// Whether the sink gave up keeping what the tab needs within its bounds (Path A: kept
+    /// operations past [`KEPT_CAP`]): the session must end on Path A.
+    fn gave_up(&self) -> bool {
+        false
+    }
 }
 
 /// Drops every frame: a session without a tab to draw in (tests).
@@ -77,6 +116,9 @@ impl FrameSink for Discard {
 
 /// The bytes of frames that may wait for the tab (see the module docs). One full 4K frame fits.
 pub const FRAME_BUDGET: usize = 64 * 1024 * 1024;
+/// The kept messages (state operations) that may wait past [`FRAME_BUDGET`] on Path A, once
+/// every paint message was dropped; past it the session ends on Path A (see the module docs).
+pub const KEPT_CAP: usize = 64 * 1024;
 /// How long a client may take to complete the WebSocket handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The handshakes that may wait at once (see [`VideoServer::accept`]).
@@ -103,14 +145,167 @@ pub enum Next {
 
 #[derive(Default)]
 struct QueueState {
+    /// The messages waiting, in order. An empty one is a frame end collapsed into a later one
+    /// (see [`FrameQueue`]): it is skipped.
     frames: VecDeque<Vec<u8>>,
     bytes: usize,
-    /// Frames were dropped since the last resync.
+    /// The bytes of the kept messages ([`frames::keeps`]) among `frames`, so the budget is
+    /// checked without reading the queue.
+    kept_bytes: usize,
+    /// The position of `frames[0]` among every message ever queued: positions below stay
+    /// valid while messages leave the front.
+    front: u64,
+    /// Frames were dropped since the last resync (Path B) or since the tab last caught up with
+    /// every H.264 surface whole again (Path A).
     stale: bool,
     closed: bool,
+    /// Path A messages went through: the Path A rules apply (see [`FrameQueue`]).
+    path_a: bool,
+    /// Path A: the position of the newest frame end waiting.
+    last_end: Option<u64>,
+    /// Path A: the position of the [`frames::KIND_DROPPED`] message waiting.
+    dropped_at: Option<u64>,
+    /// Path A: the surfaces whose H.264 chunks were dropped: their chunks are dropped until one
+    /// with an IDR.
+    awaiting_idr: BTreeSet<u32>,
+    /// Path A: the cache slots emptied on the tab that the sender has not forgotten yet.
+    evicted: BTreeSet<u16>,
+    /// Path A: the kept operations passed [`KEPT_CAP`]; nothing more is queued.
+    gave_up: bool,
+    /// Path A: the whole picture must be asked for, and could not be at once: the writer does
+    /// it before the next frame.
+    refresh: bool,
+    /// Where the whole picture is asked for at once ([`FrameQueue::on_refresh`]).
+    refresh_to: Option<mpsc::Sender<Control>>,
 }
 
-/// The frames waiting for the tab, bounded by a byte budget (see the module docs).
+impl QueueState {
+    /// The index in `frames` of the message at `position`, while it waits.
+    fn index(&self, position: Option<u64>) -> Option<usize> {
+        let offset = position?.checked_sub(self.front)?;
+        usize::try_from(offset)
+            .ok()
+            .filter(|index| *index < self.frames.len())
+    }
+
+    /// Queues `frame` at the back, counting its bytes and remembering where it is.
+    fn push(&mut self, frame: Vec<u8>) {
+        let position = self.front + self.frames.len() as u64;
+        if frames::op_of(&frame) == Some(frames::op::END_FRAME) {
+            self.last_end = Some(position);
+        } else if frame.first() == Some(&frames::KIND_DROPPED) {
+            self.dropped_at = Some(position);
+        }
+        self.bytes += frame.len();
+        if frames::keeps(&frame) {
+            self.kept_bytes += frame.len();
+        }
+        self.frames.push_back(frame);
+    }
+
+    /// The message at the front leaves the queue.
+    fn pop(&mut self) -> Option<Vec<u8>> {
+        let frame = self.frames.pop_front()?;
+        self.front += 1;
+        self.bytes -= frame.len();
+        if frames::keeps(&frame) {
+            self.kept_bytes -= frame.len();
+        }
+        Some(frame)
+    }
+
+    /// Path A: a cache store becomes an eviction of its slot (its pixels may be stale), which
+    /// the sender is told to forget ([`FrameSink::take_evicted`]). Any other message is kept.
+    fn evict_instead(&mut self, frame: Vec<u8>) -> Vec<u8> {
+        match frames::to_cache_slot(&frame) {
+            Some(slot) => {
+                self.evicted.insert(slot);
+                frames::evict_message(frames::ts_of(&frame).unwrap_or(0), slot)
+            }
+            None => frame,
+        }
+    }
+
+    /// The tab is behind: drops every paint message waiting and returns how many. On Path A,
+    /// waiting cache stores become evictions, only the newest frame end is kept, and the
+    /// surfaces whose H.264 chunks were dropped wait for an IDR. Runs only when a paint
+    /// waits, so a queue of kept messages is never read again.
+    fn drop_paints(&mut self) -> u32 {
+        let path_a = self.path_a;
+        let newest_end = self.index(self.last_end).filter(|_| path_a);
+        let waiting = std::mem::take(&mut self.frames);
+        self.bytes = 0;
+        self.kept_bytes = 0;
+        self.last_end = None;
+        self.dropped_at = None;
+        let mut dropped = 0u32;
+        for (index, frame) in waiting.into_iter().enumerate() {
+            if frame.is_empty() {
+                // A collapsed frame end: its position goes with it.
+                continue;
+            }
+            if !frames::keeps(&frame) {
+                dropped = dropped.saturating_add(1);
+                if path_a && frame.first() == Some(&frames::KIND_AVC420) {
+                    self.awaiting_idr.extend(frames::surface_of(&frame));
+                }
+                continue;
+            }
+            if path_a
+                && frames::op_of(&frame) == Some(frames::op::END_FRAME)
+                && Some(index) != newest_end
+            {
+                continue;
+            }
+            let frame = if path_a {
+                self.evict_instead(frame)
+            } else {
+                frame
+            };
+            self.push(frame);
+        }
+        dropped
+    }
+
+    /// Path A, while stale: a frame end replaces the one waiting before it (the frames between
+    /// them are presented at once). The one replaced is removed when it is the last message,
+    /// else emptied in place, so this never reads the queue.
+    fn collapse_end(&mut self) {
+        let Some(index) = self.index(self.last_end) else {
+            return;
+        };
+        let old = std::mem::take(&mut self.frames[index]);
+        self.bytes -= old.len();
+        self.kept_bytes -= old.len();
+        if index + 1 == self.frames.len() {
+            self.frames.pop_back();
+        }
+        self.last_end = None;
+    }
+
+    /// Path A: tells the tab that `count` paint messages were dropped, in the message still
+    /// waiting if there is one.
+    fn tell_dropped(&mut self, ts_ns: u64, count: u32) {
+        match self.index(self.dropped_at) {
+            Some(index) => frames::add_dropped(&mut self.frames[index], count),
+            None => self.push(frames::dropped_message(ts_ns, count)),
+        }
+    }
+
+    /// Path A: asks the session for the whole picture now, or flags it for the writer.
+    fn ask_refresh(&mut self) {
+        let asked = self
+            .refresh_to
+            .as_ref()
+            .is_some_and(|controls| controls.try_send(Control::Resync).is_ok());
+        if !asked {
+            self.refresh = true;
+        }
+    }
+}
+
+/// The frames waiting for the tab, bounded by a byte budget, with Path A's rules once Path A
+/// messages go through it (see the module docs).
 pub struct FrameQueue {
     state: Mutex<QueueState>,
     ready: Notify,
@@ -137,11 +332,22 @@ impl FrameQueue {
         if state.closed {
             return Some(Next::Closed);
         }
-        if let Some(frame) = state.frames.pop_front() {
-            state.bytes -= frame.len();
-            return Some(Next::Frame(frame));
+        if state.refresh {
+            state.refresh = false;
+            return Some(Next::Resync);
+        }
+        while let Some(frame) = state.pop() {
+            if !frame.is_empty() {
+                return Some(Next::Frame(frame));
+            }
         }
         if state.stale {
+            if state.path_a {
+                // The picture was asked for when the frames were dropped; the tab is whole again
+                // once every H.264 surface got its IDR.
+                state.stale = !state.awaiting_idr.is_empty();
+                return None;
+            }
             state.stale = false;
             return Some(Next::Resync);
         }
@@ -161,12 +367,25 @@ impl FrameQueue {
         }
     }
 
+    /// Where an overflow on Path A asks the session for the whole picture at once
+    /// ([`Control::Resync`]), without waiting for the writer.
+    pub fn on_refresh(&self, controls: mpsc::Sender<Control>) {
+        self.lock().refresh_to = Some(controls);
+    }
+
+    /// The bytes waiting (tests).
+    #[cfg(test)]
+    pub fn pending_bytes(&self) -> usize {
+        self.lock().bytes
+    }
+
     /// The session ended: the writer stops and closes the socket; later frames are dropped.
     pub fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
         state.frames.clear();
         state.bytes = 0;
+        state.kept_bytes = 0;
         drop(state);
         self.ready.notify_one();
     }
@@ -175,26 +394,95 @@ impl FrameQueue {
 impl FrameSink for FrameQueue {
     fn send(&self, frame: Vec<u8>) {
         let mut state = self.lock();
-        if state.closed {
+        if state.closed || state.gave_up {
             return;
+        }
+        if matches!(
+            frame.first(),
+            Some(&(frames::KIND_AVC420 | frames::KIND_SURFACE_RECTS | frames::KIND_SURFACE))
+        ) {
+            state.path_a = true;
+        }
+        let path_a = state.path_a;
+        if path_a {
+            // Chunks after a surface is (re)created or the output reset start a new stream.
+            match frames::op_of(&frame) {
+                Some(frames::op::CREATE | frames::op::DELETE) => {
+                    if let Some(surface) = frames::surface_of(&frame) {
+                        state.awaiting_idr.remove(&surface);
+                    }
+                }
+                Some(frames::op::RESET) => state.awaiting_idr.clear(),
+                _ => {}
+            }
+            if frame.first() == Some(&frames::KIND_AVC420)
+                && let Some(surface) = frames::surface_of(&frame)
+                && state.awaiting_idr.contains(&surface)
+            {
+                if !frames::avc_has_idr(&frame) {
+                    // A P-frame needs the pictures that were dropped (P3).
+                    return;
+                }
+                state.awaiting_idr.remove(&surface);
+            }
         }
         let kept = frames::keeps(&frame);
         if !state.frames.is_empty() && state.bytes.saturating_add(frame.len()) > self.budget {
             // The tab is behind: drop the waiting paint messages, keep the surface's size and
             // (Path A) the operations later ones depend on.
-            state.frames.retain(|waiting| frames::keeps(waiting));
-            state.bytes = state.frames.iter().map(Vec::len).sum();
+            let mut dropped = if state.bytes > state.kept_bytes {
+                state.drop_paints()
+            } else {
+                0
+            };
             state.stale = true;
+            if !kept {
+                dropped = dropped.saturating_add(1);
+                if path_a && frame.first() == Some(&frames::KIND_AVC420) {
+                    state.awaiting_idr.extend(frames::surface_of(&frame));
+                }
+            }
+            if path_a {
+                state.tell_dropped(frames::ts_of(&frame).unwrap_or(0), dropped);
+                state.ask_refresh();
+            }
             if !kept {
                 drop(state);
                 self.ready.notify_one();
                 return;
             }
         }
-        state.bytes += frame.len();
-        state.frames.push_back(frame);
+        let frame = if path_a && state.stale {
+            if frames::op_of(&frame) == Some(frames::op::END_FRAME) {
+                state.collapse_end();
+            }
+            state.evict_instead(frame)
+        } else {
+            frame
+        };
+        if path_a && kept && state.stale && state.kept_bytes + frame.len() > KEPT_CAP {
+            // Operations the tab must get pile up while it is stalled: Path B instead.
+            state.gave_up = true;
+            state.frames.clear();
+            state.bytes = 0;
+            state.kept_bytes = 0;
+            drop(state);
+            self.ready.notify_one();
+            return;
+        }
+        state.push(frame);
         drop(state);
         self.ready.notify_one();
+    }
+
+    fn take_evicted(&self) -> Vec<u16> {
+        std::mem::take(&mut self.lock().evicted)
+            .into_iter()
+            .collect()
+    }
+
+    fn gave_up(&self) -> bool {
+        self.lock().gave_up
     }
 }
 
@@ -691,6 +979,7 @@ async fn handshake(
 /// a resync request when the queue dropped frames. Ends when the session ends (the socket is
 /// closed) or the tab goes away.
 pub async fn serve(socket: VideoSocket, queue: Arc<FrameQueue>, controls: mpsc::Sender<Control>) {
+    queue.on_refresh(controls.clone());
     let (mut sink, mut stream) = socket.split();
     let resync = controls.clone();
     let writer = async {

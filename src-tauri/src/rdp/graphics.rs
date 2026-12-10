@@ -235,8 +235,20 @@ pub enum GraphicsFailure {
     /// A reply of the graphics thread could not be encoded for the channel.
     Reply,
     /// Path A met what it cannot hand to the tab (AVC444, RemoteFX, the Alpha codec, a scaled
-    /// output): the tab connects again on Path B (PRD §8.1).
+    /// output, a capability set it did not advertise): the tab connects again on Path B (PRD
+    /// §8.1).
     PathA,
+    /// Path A could not decode what the server sent (PRD §8.1: Path B, whose decoder is
+    /// IronRDP's, is tried instead).
+    PathADecoder,
+    /// Path A got an update for a surface that does not exist.
+    PathAUnknownSurface,
+    /// Path A dropped frames and the server offers no way to send the picture again (neither
+    /// Refresh Rect nor Suppress Output): H.264 would never get an IDR to resume from.
+    PathAKeyFrame,
+    /// Path A's queue to the tab held more kept operations than its cap
+    /// ([`super::transport::KEPT_CAP`]) while the tab was behind.
+    PathABacklog,
 }
 
 impl GraphicsFailure {
@@ -250,6 +262,10 @@ impl GraphicsFailure {
             Self::Thread => "thread not started",
             Self::Reply => "reply not encodable",
             Self::PathA => "not supported on path A",
+            Self::PathADecoder => "decoder error on path A",
+            Self::PathAUnknownSurface => "update to an unknown surface on path A",
+            Self::PathAKeyFrame => "frames dropped on path A and no refresh can be asked for",
+            Self::PathABacklog => "kept operations over 64 KiB on path A",
         }
     }
 
@@ -262,7 +278,11 @@ impl GraphicsFailure {
     /// a Path A failure (stage `pathA`), on which the tab connects again on Path B.
     pub fn error(self) -> RdpError {
         let stage = match self {
-            Self::PathA => "pathA",
+            Self::PathA
+            | Self::PathADecoder
+            | Self::PathAUnknownSurface
+            | Self::PathAKeyFrame
+            | Self::PathABacklog => "pathA",
             _ => "graphics",
         };
         RdpError::Protocol {
@@ -409,6 +429,11 @@ fn with_budget(budget: usize, path: VideoPath) -> (GfxForwarder, Pipeline) {
 }
 
 impl Pipeline {
+    /// The delivery path this pipeline runs.
+    pub fn path(&self) -> VideoPath {
+        self.path
+    }
+
     /// Starts the graphics thread. `desktop` is the output size until a `ResetGraphics` changes it.
     /// The thread ends when the forwarder is dropped (the session ended) or the pipeline fails.
     pub fn spawn(

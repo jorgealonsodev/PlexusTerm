@@ -6971,6 +6971,40 @@ mod session_controls {
         assert_eq!(sink.0.lock().unwrap().len(), 1, "nothing drawn locally");
     }
 
+    /// P1, P3: on Path A a resync (frames were dropped) must reach the server, which sends the
+    /// picture and an H.264 IDR again; a server that offers neither Refresh Rect nor Suppress
+    /// Output cannot be asked, so the session ends on `pathA` (the tab connects on Path B).
+    #[test]
+    fn a_path_a_resync_the_server_cannot_answer_ends_on_path_a() {
+        let (_, _, mut stage, mut image) = stage_pair(false);
+        let sink = Arc::new(Collect::default());
+        let graphics = graphics_into(sink.clone());
+        let mut controls = Controls::none();
+        controls.path_a = true;
+        let ended = apply_control(
+            &mut stage,
+            &mut image,
+            &mut controls,
+            Control::Resync,
+            &graphics,
+        );
+        assert!(
+            matches!(&ended, Err(RdpError::Protocol { stage }) if stage == "pathA"),
+            "{ended:?}"
+        );
+        controls.refresh_rect = true;
+        let written = apply_control(
+            &mut stage,
+            &mut image,
+            &mut controls,
+            Control::Resync,
+            &graphics,
+        )
+        .unwrap();
+        assert_eq!(written.len(), 1, "a Refresh Rect for the whole desktop");
+        assert!(sink.0.lock().unwrap().is_empty(), "nothing drawn locally");
+    }
+
     /// R8: after the graphics output grows (ResetGraphics, no reactivation), input reaches its
     /// new area unclamped and a resync asks the server to redraw all of it.
     #[tokio::test]
@@ -7191,19 +7225,20 @@ mod path_a {
 
     use ironrdp_egfx::pdu::{
         Avc420Region, CacheToSurfacePdu, CapabilitiesConfirmPdu, CapabilitiesV8Flags,
-        CapabilitiesV81Flags, CapabilitySet, Codec1Type, Codec2Type, Color, CreateSurfacePdu,
-        DeleteSurfacePdu, EndFramePdu, EvictCacheEntryPdu, GfxPdu, MapSurfaceToOutputPdu,
-        PixelFormat, Point as GfxPoint, QueueDepth, ResetGraphicsPdu, SolidFillPdu, StartFramePdu,
-        SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp, WireToSurface1Pdu, WireToSurface2Pdu,
-        encode_avc420_bitmap_stream,
+        CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitySet, Codec1Type, Codec2Type, Color,
+        CreateSurfacePdu, DeleteSurfacePdu, EndFramePdu, EvictCacheEntryPdu, GfxPdu,
+        MapSurfaceToOutputPdu, PixelFormat, Point as GfxPoint, QueueDepth, ResetGraphicsPdu,
+        SolidFillPdu, StartFramePdu, SurfaceToCachePdu, SurfaceToSurfacePdu, Timestamp,
+        WireToSurface1Pdu, WireToSurface2Pdu, encode_avc420_bitmap_stream,
     };
     use ironrdp_pdu::geometry::ExclusiveRectangle;
 
     use crate::rdp::frames::{self, Point, Rect, op};
     use crate::rdp::graphics::{self, Clock, GfxReply, GraphicsFailure, VideoPath};
+    use crate::rdp::input::Control;
     use crate::rdp::path_a::PathA;
     use crate::rdp::session::RdpError;
-    use crate::rdp::transport::{FrameQueue, FrameSink, Next};
+    use crate::rdp::transport::{self, FrameQueue, FrameSink, Next};
 
     const LIMIT: Duration = Duration::from_secs(5);
     /// Annex B: an SPS, a PPS and an IDR slice header (contents are opaque to Rust).
@@ -7319,6 +7354,7 @@ mod path_a {
         },
         Evict(u16),
         EndFrame(u32),
+        Dropped(u32),
         Other(u8),
     }
 
@@ -7387,6 +7423,7 @@ mod path_a {
                 op::END_FRAME => Wire::EndFrame(r.u32()),
                 other => Wire::Other(other),
             },
+            frames::KIND_DROPPED => Wire::Dropped(r.u32()),
             other => return Wire::Other(other),
         };
         assert!(
@@ -7500,6 +7537,31 @@ mod path_a {
 
     fn wires(sink: &Recorder) -> Vec<Wire> {
         sink.take().iter().map(|message| read(message)).collect()
+    }
+
+    /// The stage a failure ends the session with (`pathA`: the tab connects again on Path B).
+    fn stage(kind: Option<GraphicsFailure>) -> String {
+        match kind.map(GraphicsFailure::error) {
+            Some(RdpError::Protocol { stage }) => stage,
+            other => panic!("not a protocol error: {other:?}"),
+        }
+    }
+
+    fn to_cache(surface_id: u16, cache_slot: u16, source_rectangle: ExclusiveRectangle) -> GfxPdu {
+        GfxPdu::SurfaceToCache(SurfaceToCachePdu {
+            surface_id,
+            cache_key: u64::from(cache_slot),
+            cache_slot,
+            source_rectangle,
+        })
+    }
+
+    fn from_cache(cache_slot: u16, surface_id: u16, points: &[(u16, u16)]) -> GfxPdu {
+        GfxPdu::CacheToSurface(CacheToSurfacePdu {
+            cache_slot,
+            surface_id,
+            destination_points: points.iter().map(|&(x, y)| GfxPoint { x, y }).collect(),
+        })
     }
 
     // ---- the path decision (§8.1)
@@ -7740,8 +7802,8 @@ mod path_a {
         );
     }
 
-    /// §9: an H.264 update the session cannot keep within its rules ends the session with the
-    /// graphics error: an unknown surface, an inverted destination, a truncated metablock, more
+    /// §9, §8.1: an H.264 update the session cannot keep within its rules ends the session on
+    /// `pathA` (the tab tries Path B): an unknown surface, an inverted destination, a truncated metablock, more
     /// regions than the wire allows. An empty bitstream is skipped.
     #[test]
     fn a_malformed_avc_update_ends_the_session() {
@@ -7777,7 +7839,8 @@ mod path_a {
         for case in cases {
             let (mut path, sink) = ready(64, 64);
             let result = path.process(&payload(&[case]), &sink, 1);
-            assert_eq!(result.err(), Some(GraphicsFailure::Decoder));
+            // §8.1: Path A failing at runtime ends on `pathA`, so the tab tries Path B.
+            assert_eq!(stage(result.err()), "pathA");
             assert!(sink.take().is_empty(), "nothing reached the tab");
         }
         let (mut path, sink) = ready(64, 64);
@@ -7848,7 +7911,7 @@ mod path_a {
     }
 
     /// §9: a decoded update outside its surface is dropped before it is decoded (a hostile size
-    /// never allocates), and an update to an unknown surface ends the session (as Path B).
+    /// never allocates), and an update to an unknown surface ends the session on `pathA` (§8.1).
     #[test]
     fn decoded_updates_stay_inside_their_surface() {
         let (mut path, sink) = ready(64, 64);
@@ -7875,7 +7938,9 @@ mod path_a {
             &sink,
             1,
         );
-        assert_eq!(unknown.err(), Some(GraphicsFailure::Decoder));
+        let unknown = unknown.err();
+        assert_eq!(unknown, Some(GraphicsFailure::PathAUnknownSurface));
+        assert_eq!(stage(unknown), "pathA");
     }
 
     /// A Progressive update the decoder cannot read is dropped, as Path B does; the session goes
@@ -8191,7 +8256,8 @@ mod path_a {
         );
     }
 
-    /// A message that is not ZGFX, or whose PDUs do not decode, ends the session (as Path B).
+    /// A message that is not ZGFX, or whose PDUs do not decode, ends the session on `pathA`
+    /// (§8.1: Path B's decoder is tried instead).
     #[test]
     fn a_malformed_message_ends_the_session() {
         for bad in [
@@ -8199,10 +8265,10 @@ mod path_a {
             ironrdp_graphics::zgfx::wrap_uncompressed(&[1, 2, 3]),
         ] {
             let (mut path, sink) = ready(64, 64);
-            assert_eq!(
-                path.process(&bad, &sink, 1).err(),
-                Some(GraphicsFailure::Decoder)
-            );
+            let result = path.process(&bad, &sink, 1);
+            let result = result.err();
+            assert_eq!(result, Some(GraphicsFailure::PathADecoder));
+            assert_eq!(stage(result), "pathA");
         }
     }
 
@@ -8386,8 +8452,10 @@ mod path_a {
     }
 
     /// When the tab falls behind, the queue keeps every operation later ones depend on (the
-    /// output, surfaces, placement, cache, frame ends) and drops paint messages (P1: the session
-    /// then asks for the whole desktop again).
+    /// output, surfaces, placement, evictions, frame ends) and drops paint messages. On Path A a
+    /// cache store still waiting becomes an eviction of its slot (it may have read pixels the tab
+    /// never got), the tab is told how many paint messages were dropped, and the whole picture is
+    /// asked for at once, before the tab caught up (P1).
     #[test]
     fn a_full_queue_keeps_the_state_the_tab_needs() {
         let keep = [
@@ -8408,22 +8476,694 @@ mod path_a {
         ];
         assert!(keep.iter().all(|message| frames::keeps(message)));
         assert!(paint.iter().all(|message| !frames::keeps(message)));
-        let budget: usize = keep.iter().chain(&paint).map(Vec::len).sum();
+        assert!(frames::keeps(&frames::dropped_message(1, 1)));
+        // Everything sent below fits; the next message does not.
+        let budget: usize = keep
+            .iter()
+            .chain(paint.iter().cycle().take(keep.len()))
+            .map(Vec::len)
+            .sum();
         let queue = FrameQueue::new(budget);
         for (state, painted) in keep.iter().zip(paint.iter().cycle()) {
             queue.send(state.clone());
             queue.send(painted.clone());
         }
-        // Past the budget: the paint waiting is dropped, the state kept, a resync asked for.
-        queue.send(vec![frames::KIND_AVC420; budget]);
+        // Past the budget: the 8 paints waiting and this one are dropped.
+        let big = vec![0x88; budget];
+        queue.send(frames::avc420_message(2, 1, rect(0, 0, 8, 8), &[], &big).unwrap());
+        assert_eq!(queue.try_next(), Some(Next::Resync), "asked for at once");
         let mut kept = Vec::new();
         while let Some(next) = queue.try_next() {
             match next {
                 Next::Frame(frame) => kept.push(frame),
-                Next::Resync => break,
-                Next::Closed => panic!("closed"),
+                other => panic!("{other:?}"),
             }
         }
-        assert_eq!(kept, keep.to_vec());
+        let mut expected = keep.to_vec();
+        expected[4] = frames::evict_message(1, 3);
+        expected.push(frames::dropped_message(2, 9));
+        assert_eq!(kept, expected);
+        assert_eq!(queue.take_evicted(), vec![3], "the sender forgets the slot");
+        assert!(!queue.gave_up());
+    }
+
+    /// An Annex B picture that is not an IDR (NAL type 1), `len` bytes long.
+    fn p_frame(len: usize) -> Vec<u8> {
+        let mut bytes = vec![0, 0, 0, 1, 0x41, 0x9A];
+        bytes.resize(len.max(bytes.len()), 0xAA);
+        bytes
+    }
+
+    fn avc_update(h264: &[u8]) -> GfxPdu {
+        wire1(
+            1,
+            Codec1Type::Avc420,
+            exclusive(0, 0, 16, 16),
+            avc420(&[Avc420Region::new(0, 0, 16, 16, 22, 100)], h264),
+        )
+    }
+
+    /// The messages waiting in `queue`, as the tab would read them (a resync is the session's).
+    fn drain(queue: &FrameQueue) -> Vec<Wire> {
+        let mut out = Vec::new();
+        while let Some(next) = queue.try_next() {
+            match next {
+                Next::Frame(frame) => out.push(read(&frame)),
+                Next::Resync => {}
+                Next::Closed => break,
+            }
+        }
+        out
+    }
+
+    /// §9: whatever capability set the server confirms, the tab's cache stays within the small
+    /// cache (4,096 slots, 16 MiB); a set Path A did not advertise (no small cache, V10) ends the
+    /// session on `pathA` at once, so the tab connects again on Path B.
+    #[test]
+    fn the_cache_stays_small_whatever_the_server_confirms() {
+        let confirms = [
+            (
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::empty(),
+                },
+                false,
+            ),
+            (
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED,
+                },
+                false,
+            ),
+            (
+                CapabilitySet::V10 {
+                    flags: CapabilitiesV10Flags::empty(),
+                },
+                false,
+            ),
+            (
+                CapabilitySet::V8 {
+                    flags: CapabilitiesV8Flags::SMALL_CACHE,
+                },
+                true,
+            ),
+            (
+                CapabilitySet::V8_1 {
+                    flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+                },
+                true,
+            ),
+        ];
+        for (set, advertised) in confirms {
+            let mut path = PathA::new();
+            let sink = Recorder::default();
+            let _ = path.start();
+            let confirm = GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&set));
+            let confirmed = path.process(
+                &payload(&[confirm, reset(1024, 768), create(1, 1024, 768)]),
+                &sink,
+                1,
+            );
+            if let Err(kind) = confirmed {
+                assert_eq!(kind, GraphicsFailure::PathA, "{set:?}");
+                assert!(!advertised, "{set:?} was advertised");
+                assert!(sink.take().is_empty(), "nothing reached the tab");
+                continue;
+            }
+            sink.take();
+            // 6,000 tiles of 64×64 (16 KiB each): 1,024 fill 16 MiB.
+            let slots: Vec<u16> = (1..=6000).collect();
+            for batch in slots.chunks(500) {
+                let pdus: Vec<GfxPdu> = batch
+                    .iter()
+                    .map(|slot| to_cache(1, *slot, exclusive(0, 0, 64, 64)))
+                    .collect();
+                path.process(&payload(&pdus), &sink, 1).unwrap();
+            }
+            let stored: Vec<u16> = wires(&sink)
+                .into_iter()
+                .map(|wire| match wire {
+                    Wire::ToCache { slot, .. } => slot,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert!(stored.len() <= 1024, "{set:?}: {} tiles", stored.len());
+            assert!(stored.iter().all(|slot| *slot <= 4096), "{set:?}");
+            assert!(
+                advertised,
+                "{set:?} was not advertised but kept the session"
+            );
+        }
+    }
+
+    /// §9: a cache store refused for the cache's budget still replaces the slot on the server,
+    /// so the old tile is evicted on the tab and forgotten: a later paste from it sends nothing.
+    #[test]
+    fn a_refused_cache_replacement_empties_the_slot() {
+        let (mut path, sink) = ready(1024, 1024);
+        // 1 + 4 + 4 + 4 + 3 MiB: the cache is full.
+        path.process(
+            &payload(&[
+                to_cache(1, 1, exclusive(0, 0, 512, 512)),
+                to_cache(1, 2, exclusive(0, 0, 1024, 1024)),
+                to_cache(1, 3, exclusive(0, 0, 1024, 1024)),
+                to_cache(1, 4, exclusive(0, 0, 1024, 1024)),
+                to_cache(1, 5, exclusive(0, 0, 1024, 768)),
+            ]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        assert_eq!(wires(&sink).len(), 5);
+        // Slot 1 with 4 MiB would pass 16 MiB: refused, and the old tile goes.
+        path.process(
+            &payload(&[
+                to_cache(1, 1, exclusive(0, 0, 1024, 1024)),
+                from_cache(1, 1, &[(0, 0)]),
+            ]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        assert_eq!(wires(&sink), vec![Wire::Evict(1)]);
+        // Its bytes were given back: a 1 MiB tile fits again (15 + 1 MiB).
+        path.process(
+            &payload(&[to_cache(1, 1, exclusive(0, 0, 512, 512))]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            wires(&sink).as_slice(),
+            [Wire::ToCache { slot: 1, .. }]
+        ));
+    }
+
+    /// P1: once the tab is behind, the operations kept for it stay bounded and each send costs
+    /// the same however many wait: frame ends collapse into the last one.
+    #[test]
+    fn kept_operations_stay_bounded() {
+        let budget = 1024;
+        let queue = FrameQueue::new(budget);
+        let fixed = frames::HEADER_LEN + 8 + 2 + 8 + 4;
+        let annex_b = vec![0xAA; 1000 - fixed];
+        let avc = frames::avc420_message(1, 1, rect(0, 0, 16, 16), &[rect(0, 0, 16, 16)], &annex_b)
+            .unwrap();
+        assert_eq!(avc.len(), 1000);
+        let started = std::time::Instant::now();
+        queue.send(avc);
+        let mut most = 0;
+        for id in 0..20_000 {
+            queue.send(frames::end_frame_message(1, id));
+            most = most.max(queue.pending_bytes());
+        }
+        let took = started.elapsed();
+        assert!(most <= budget + transport::KEPT_CAP, "{most} bytes waited");
+        assert!(took < Duration::from_millis(100), "{took:?}");
+        assert!(!queue.gave_up());
+        let tab = drain(&queue);
+        assert!(!tab.iter().any(|wire| matches!(wire, Wire::Avc { .. })));
+        assert_eq!(
+            tab.iter().rfind(|wire| matches!(wire, Wire::EndFrame(_))),
+            Some(&Wire::EndFrame(19_999)),
+            "the last frame end reaches the tab"
+        );
+    }
+
+    /// P1, P3: past the cap, the kept operations end the session on `pathA` (the tab connects
+    /// again on Path B) instead of growing.
+    #[test]
+    fn kept_operations_past_their_cap_end_on_path_a() {
+        let queue = FrameQueue::new(64);
+        let (mut path, _) = ready(64, 64);
+        path.process(&payload(&[avc_update(ANNEX_B)]), queue.as_ref(), 1)
+            .unwrap();
+        let mut ended = None;
+        for _ in 0..100 {
+            // Surfaces created again and again: each must reach the tab, none collapses.
+            let pdus: Vec<GfxPdu> = (0..100u16).map(|i| create(2 + i % 2, 8, 8)).collect();
+            if let Err(kind) = path.process(&payload(&pdus), queue.as_ref(), 1) {
+                ended = Some(kind);
+                break;
+            }
+            assert!(queue.pending_bytes() <= 64 + transport::KEPT_CAP);
+        }
+        assert_eq!(ended, Some(GraphicsFailure::PathABacklog));
+        assert_eq!(stage(ended), "pathA");
+    }
+
+    /// P1, P3: after an overflow no H.264 chunk reaches the tab before one with an IDR (a
+    /// P-frame needs the pictures that were dropped), a cache store that may have read stale
+    /// pixels becomes an eviction (and later pastes from that slot are dropped), the tab is told,
+    /// and the server is asked for the whole picture at once.
+    #[test]
+    fn after_an_overflow_no_p_frame_reaches_the_tab_before_an_idr() {
+        let (mut path, _) = ready(64, 64);
+        let queue = FrameQueue::new(2048);
+        let (tx, mut refresh) = tokio::sync::mpsc::channel(4);
+        queue.on_refresh(tx);
+        let fill = GfxPdu::SolidFill(SolidFillPdu {
+            surface_id: 1,
+            fill_pixel: Color {
+                b: 1,
+                g: 2,
+                r: 3,
+                xa: 0,
+            },
+            rectangles: vec![exclusive(0, 0, 8, 8)],
+        });
+        path.process(
+            &payload(&[start(1), avc_update(ANNEX_B), fill, end(1)]),
+            queue.as_ref(),
+            1,
+        )
+        .unwrap();
+        assert!(refresh.try_recv().is_err(), "nothing dropped yet");
+        path.process(
+            &payload(&[start(2), avc_update(&p_frame(4096)), end(2)]),
+            queue.as_ref(),
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            refresh.try_recv().ok(),
+            Some(Control::Resync),
+            "asked at once"
+        );
+        path.process(
+            &payload(&[
+                start(3),
+                to_cache(1, 7, exclusive(0, 0, 16, 16)),
+                avc_update(&p_frame(16)),
+                from_cache(7, 1, &[(16, 16)]),
+                end(3),
+                start(4),
+                avc_update(ANNEX_B),
+                end(4),
+            ]),
+            queue.as_ref(),
+            3,
+        )
+        .unwrap();
+        let tab = drain(&queue);
+        let mut dropped = false;
+        let mut idr = false;
+        let mut evicted = Vec::new();
+        for wire in &tab {
+            match wire {
+                Wire::Dropped(count) => {
+                    assert!(*count >= 3, "IDR, fill and the large P-frame: {count}");
+                    dropped = true;
+                    idr = false;
+                }
+                Wire::Avc { annex_b, .. } => {
+                    idr |= frames::annex_b_has_idr(annex_b);
+                    assert!(!dropped || idr, "a P-frame before an IDR: {tab:?}");
+                }
+                Wire::Evict(slot) => evicted.push(*slot),
+                Wire::ToCache { slot, .. } => {
+                    assert!(!dropped, "slot {slot} stored from stale pixels: {tab:?}");
+                }
+                Wire::FromCache { slot, .. } => panic!("pasted from evicted slot {slot}"),
+                _ => {}
+            }
+        }
+        assert!(dropped, "the tab is told: {tab:?}");
+        assert_eq!(evicted, vec![7]);
+        assert!(
+            matches!(tab.iter().rev().find(|wire| matches!(wire, Wire::Avc { .. })),
+                Some(Wire::Avc { annex_b, .. }) if annex_b == ANNEX_B),
+            "the IDR reaches the tab: {tab:?}"
+        );
+        assert!(tab.contains(&Wire::EndFrame(4)));
+    }
+
+    /// The decompression buffer does not keep a large message's capacity once messages are small
+    /// again.
+    #[test]
+    fn the_decompression_buffer_is_released_after_a_large_message() {
+        let (mut path, sink) = ready(64, 64);
+        let mut big = ANNEX_B.to_vec();
+        big.resize(8 * 1024 * 1024, 0x88);
+        path.process(&payload(&[avc_update(&big)]), &sink, 1)
+            .unwrap();
+        path.process(&payload(&[start(1), end(1)]), &sink, 1)
+            .unwrap();
+        assert!(
+            path.buffer_capacity() <= 1024 * 1024,
+            "{} bytes kept",
+            path.buffer_capacity()
+        );
+        assert_eq!(sink.take().len(), 2);
+    }
+
+    /// §9: a decoded update is bounded: one over 64 MiB of pixels is dropped before it is
+    /// decoded (Planar's run-length stream can be far smaller than its picture).
+    #[test]
+    fn a_decoded_update_over_its_bound_is_dropped() {
+        let (width, height) = (8192u16, 2049u16);
+        let (mut path, sink) = ready(width, height);
+        let rgb = vec![0u8; usize::from(width) * usize::from(height) * 3];
+        let mut planar = vec![0; 4 * 1024 * 1024];
+        let written = ironrdp_graphics::rdp6::BitmapStreamEncoder::new(
+            usize::from(width),
+            usize::from(height),
+        )
+        .encode_bitmap::<ironrdp_graphics::rdp6::RgbChannels>(&rgb, &mut planar, true)
+        .unwrap();
+        planar.truncate(written);
+        drop(rgb);
+        path.process(
+            &payload(&[wire1(
+                1,
+                Codec1Type::Planar,
+                exclusive(0, 0, width, height),
+                planar,
+            )]),
+            &sink,
+            1,
+        )
+        .unwrap();
+        assert!(sink.take().is_empty());
+    }
+
+    /// A deterministic generator (xorshift): a failure replays.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.below(100) < percent
+        }
+        fn coord(&mut self) -> u16 {
+            if self.chance(90) {
+                self.below(1100) as u16
+            } else {
+                self.next() as u16
+            }
+        }
+        fn surface(&mut self) -> u16 {
+            if self.chance(90) {
+                self.below(4) as u16
+            } else {
+                self.next() as u16
+            }
+        }
+        fn side(&mut self) -> u16 {
+            match self.below(50) {
+                0 => 0,
+                1 => 8193,
+                2 => 8192,
+                _ => 1 + self.below(600) as u16,
+            }
+        }
+        fn rect(&mut self) -> ExclusiveRectangle {
+            let (left, top) = (self.coord(), self.coord());
+            if self.chance(5) {
+                return exclusive(left, top, self.coord(), self.coord());
+            }
+            exclusive(
+                left,
+                top,
+                left.saturating_add(self.below(300) as u16),
+                top.saturating_add(self.below(300) as u16),
+            )
+        }
+        fn point(&mut self) -> GfxPoint {
+            GfxPoint {
+                x: self.coord(),
+                y: self.coord(),
+            }
+        }
+        fn points(&mut self) -> Vec<GfxPoint> {
+            (0..self.below(4)).map(|_| self.point()).collect()
+        }
+        fn slot(&mut self) -> u16 {
+            if self.chance(90) {
+                1 + self.below(40) as u16
+            } else {
+                self.next() as u16
+            }
+        }
+        fn color(&mut self) -> Color {
+            Color {
+                b: self.next() as u8,
+                g: 0,
+                r: 0,
+                xa: 0,
+            }
+        }
+
+        /// A graphics PDU, mostly within the rules.
+        fn pdu(&mut self) -> GfxPdu {
+            match self.below(15) {
+                0 => create(self.surface(), self.side(), self.side()),
+                1 => GfxPdu::DeleteSurface(DeleteSurfacePdu {
+                    surface_id: self.surface(),
+                }),
+                2 => GfxPdu::MapSurfaceToOutput(MapSurfaceToOutputPdu {
+                    surface_id: self.surface(),
+                    output_origin_x: if self.chance(90) {
+                        u32::from(self.coord())
+                    } else {
+                        self.next() as u32
+                    },
+                    output_origin_y: u32::from(self.coord()),
+                }),
+                3 => GfxPdu::SolidFill(SolidFillPdu {
+                    surface_id: self.surface(),
+                    fill_pixel: self.color(),
+                    rectangles: (0..self.below(4)).map(|_| self.rect()).collect(),
+                }),
+                4 => GfxPdu::SurfaceToSurface(SurfaceToSurfacePdu {
+                    source_surface_id: self.surface(),
+                    destination_surface_id: self.surface(),
+                    source_rectangle: self.rect(),
+                    destination_points: self.points(),
+                }),
+                5 | 6 => {
+                    let (surface, slot, rect) = (self.surface(), self.slot(), self.rect());
+                    to_cache(surface, slot, rect)
+                }
+                7 => GfxPdu::CacheToSurface(CacheToSurfacePdu {
+                    cache_slot: self.slot(),
+                    surface_id: self.surface(),
+                    destination_points: self.points(),
+                }),
+                8 => GfxPdu::EvictCacheEntry(EvictCacheEntryPdu {
+                    cache_slot: self.slot(),
+                }),
+                9 => start(self.next() as u32),
+                10 => end(self.next() as u32),
+                11 => {
+                    let regions: Vec<Avc420Region> = (0..self.below(4))
+                        .map(|_| {
+                            let rect = self.rect();
+                            Avc420Region::new(rect.left, rect.top, rect.right, rect.bottom, 22, 100)
+                        })
+                        .collect();
+                    let h264 = match self.below(3) {
+                        0 => ANNEX_B.to_vec(),
+                        1 => p_frame(1 + self.below(64) as usize),
+                        _ => Vec::new(),
+                    };
+                    let (surface, dest) = (self.surface(), self.rect());
+                    wire1(surface, Codec1Type::Avc420, dest, avc420(&regions, &h264))
+                }
+                12 => {
+                    let (left, top) = (self.coord(), self.coord());
+                    let (width, height) = (1 + self.below(8) as u16, 1 + self.below(8) as u16);
+                    let len = usize::from(width) * usize::from(height) * 4;
+                    let len = if self.chance(90) { len } else { len + 1 };
+                    let surface = self.surface();
+                    wire1(
+                        surface,
+                        Codec1Type::Uncompressed,
+                        exclusive(
+                            left,
+                            top,
+                            left.saturating_add(width),
+                            top.saturating_add(height),
+                        ),
+                        vec![0x40; len],
+                    )
+                }
+                13 => {
+                    if self.chance(10) {
+                        reset(1 + self.below(2000) as u32, 1 + self.below(2000) as u32)
+                    } else {
+                        end(self.next() as u32)
+                    }
+                }
+                _ => create(
+                    self.surface(),
+                    1 + self.below(256) as u16,
+                    1 + self.below(256) as u16,
+                ),
+            }
+        }
+    }
+
+    /// What the tab knows, from the messages alone; every message is checked against it.
+    #[derive(Default)]
+    struct Tab {
+        surfaces: std::collections::BTreeMap<u32, (u16, u16)>,
+        slots: std::collections::BTreeMap<u16, (u16, u16)>,
+    }
+
+    fn inside(rect: &Rect, (width, height): (u16, u16)) -> bool {
+        !rect.is_empty() && rect.within(width, height)
+    }
+
+    fn lands(point: &Point, (width, height): (u16, u16), bounds: (u16, u16)) -> bool {
+        u32::from(point.x) + u32::from(width) <= u32::from(bounds.0)
+            && u32::from(point.y) + u32::from(height) <= u32::from(bounds.1)
+    }
+
+    impl Tab {
+        fn surface(&self, id: u32) -> (u16, u16) {
+            *self
+                .surfaces
+                .get(&id)
+                .unwrap_or_else(|| panic!("unknown surface {id}"))
+        }
+
+        fn apply(&mut self, wire: Wire) {
+            let side = |side: u16| (1..=frames::MAX_SIDE).contains(&side);
+            match wire {
+                Wire::Reset(width, height) => {
+                    assert!(side(width) && side(height));
+                    self.surfaces.clear();
+                }
+                Wire::Create(id, width, height) => {
+                    assert!(id <= u32::from(u16::MAX) && side(width) && side(height));
+                    self.surfaces.insert(id, (width, height));
+                    let bytes: usize = self
+                        .surfaces
+                        .values()
+                        .map(|(w, h)| Rect::surface_bytes(*w, *h))
+                        .sum();
+                    assert!(bytes <= 256 * 1024 * 1024, "{bytes} bytes of surfaces");
+                }
+                Wire::Delete(id) => {
+                    assert!(self.surfaces.remove(&id).is_some(), "delete {id}");
+                }
+                Wire::Map(id, origin) => {
+                    self.surface(id);
+                    assert!(origin.x < frames::MAX_SIDE && origin.y < frames::MAX_SIDE);
+                }
+                Wire::Fill { surface, rects, .. } => {
+                    let bounds = self.surface(surface);
+                    assert!(!rects.is_empty());
+                    assert!(rects.iter().all(|rect| inside(rect, bounds)), "{rects:?}");
+                }
+                Wire::Copy {
+                    surface,
+                    source,
+                    rect,
+                    points,
+                } => {
+                    let bounds = self.surface(surface);
+                    assert!(inside(&rect, self.surface(u32::from(source))));
+                    assert!(!points.is_empty());
+                    let size = (rect.width, rect.height);
+                    assert!(points.iter().all(|point| lands(point, size, bounds)));
+                }
+                Wire::ToCache {
+                    surface,
+                    slot,
+                    rect,
+                } => {
+                    assert!(inside(&rect, self.surface(surface)));
+                    assert!((1..=4096).contains(&slot), "slot {slot}");
+                    self.slots.insert(slot, (rect.width, rect.height));
+                    let bytes: usize = self
+                        .slots
+                        .values()
+                        .map(|(w, h)| Rect::surface_bytes(*w, *h))
+                        .sum();
+                    assert!(bytes <= 16 * 1024 * 1024, "{bytes} bytes cached");
+                }
+                Wire::FromCache {
+                    surface,
+                    slot,
+                    points,
+                } => {
+                    let bounds = self.surface(surface);
+                    let tile = *self.slots.get(&slot).expect("a filled slot");
+                    assert!(!points.is_empty());
+                    assert!(points.iter().all(|point| lands(point, tile, bounds)));
+                }
+                Wire::Evict(slot) => {
+                    assert!(self.slots.remove(&slot).is_some(), "evict {slot}");
+                }
+                Wire::EndFrame(_) => {}
+                Wire::Avc {
+                    surface,
+                    destination,
+                    regions,
+                    annex_b,
+                } => {
+                    let bounds = self.surface(surface);
+                    assert!(inside(&destination, bounds));
+                    assert!(regions.len() <= frames::MAX_AVC_REGIONS);
+                    assert!(regions.iter().all(|rect| inside(rect, bounds)));
+                    assert!(!annex_b.is_empty() && annex_b.len() <= frames::MAX_AVC_BYTES);
+                }
+                Wire::Pixels { surface, rects } => {
+                    let bounds = self.surface(surface);
+                    assert!(!rects.is_empty());
+                    assert!(rects.iter().all(|(rect, _)| inside(rect, bounds)));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    /// §8.1, §9 (the verifier's model fuzz): from a fresh session, mostly valid PDUs never make
+    /// the router send the tab something it cannot apply: every surface, slot, rectangle and
+    /// point is known and inside its bounds, surfaces stay within 256 MiB, the cache within
+    /// 4,096 slots and 16 MiB, and H.264 chunks within their regions and bytes.
+    #[test]
+    fn the_router_keeps_the_tabs_model_consistent() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let mut messages = 0usize;
+        for _ in 0..20_000 {
+            let mut path = PathA::new();
+            let sink = Recorder::default();
+            let _ = path.start();
+            let mut setup = vec![confirm_v81(), reset(1024, 768)];
+            for id in 0..rng.below(4) {
+                setup.push(create(
+                    id as u16,
+                    1 + rng.below(1024) as u16,
+                    1 + rng.below(768) as u16,
+                ));
+            }
+            path.process(&payload(&setup), &sink, 1).unwrap();
+            let mut tab = Tab::default();
+            for _ in 0..1 + rng.below(4) {
+                let pdus: Vec<GfxPdu> = (0..1 + rng.below(6)).map(|_| rng.pdu()).collect();
+                let result = path.process(&payload(&pdus), &sink, 1);
+                for message in sink.take() {
+                    messages += 1;
+                    tab.apply(read(&message));
+                }
+                if result.is_err() {
+                    break;
+                }
+            }
+            for message in sink.take() {
+                tab.apply(read(&message));
+            }
+        }
+        assert!(messages > 20_000, "{messages} messages checked");
     }
 }

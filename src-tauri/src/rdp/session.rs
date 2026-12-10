@@ -716,6 +716,7 @@ pub async fn run(
         ..
     } = connected;
     let mut controls = Controls::new(controls, negotiated);
+    controls.path_a = pipeline.path() == graphics::VideoPath::A;
     let clock = graphics::Clock::start();
     let desktop = (image.width(), image.height());
     sink.send(frames::size_message(clock.now_ns(), desktop.0, desktop.1));
@@ -757,6 +758,9 @@ pub struct Controls {
     /// The graphics output's size after a `ResetGraphics` (R8), which the session's image does not
     /// follow: input and redraws cover it. `None` until then, or after a reactivation.
     pub desktop: Option<(u16, u16)>,
+    /// The graphics run on Path A (PRD §8.1): a resync must reach the server, which sends the
+    /// picture (and an H.264 IDR) again.
+    pub path_a: bool,
 }
 
 impl Controls {
@@ -771,6 +775,7 @@ impl Controls {
             asked: None,
             legacy: false,
             desktop: None,
+            path_a: false,
         }
     }
 
@@ -787,6 +792,7 @@ impl Controls {
             asked: None,
             legacy: false,
             desktop: None,
+            path_a: false,
         }
     }
 }
@@ -801,7 +807,9 @@ fn control_error(stage: &str) -> RdpError {
 /// What one of the tab's requests becomes: the frames to write to the server. Input is encoded
 /// for the server's input path; a resize waits for Display Control ([`resize_if_ready`]); a
 /// resync sends the whole desktop again, from the session's image when legacy graphics drew it
-/// (no round trip), else by asking the server for a full redraw.
+/// (no round trip), else by asking the server for a full redraw. On Path A the redraw is the only
+/// way H.264 gets an IDR to resume from (P3): a server that offers neither Refresh Rect nor
+/// Suppress Output ends the session on Path A ([`GraphicsFailure::PathAKeyFrame`]).
 pub fn apply_control(
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
@@ -861,6 +869,9 @@ pub fn apply_control(
                     graphics.sink.send(message);
                 }
                 return Ok(Vec::new());
+            }
+            if controls.path_a && !controls.refresh_rect && !controls.suppress_output {
+                return Err(graphics::fail(GraphicsFailure::PathAKeyFrame));
             }
             let (width, height) = controls.desktop.unwrap_or((width, height));
             stage
