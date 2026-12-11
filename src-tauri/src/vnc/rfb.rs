@@ -8,15 +8,20 @@
 //!   true colour with maxima 255 and shifts 16/8/0. Every pixel is then four bytes on the wire in
 //!   **BGRA** order, which is exactly what [`crate::rdp::frames`] carries, so no conversion happens
 //!   anywhere (P1).
-//! - `SetEncodings`: `Raw` (0), `CopyRect` (1) and the `DesktopSize` pseudo-encoding (−223). Nothing
-//!   else: V3 adds Tight, ZRLE, the cursor encodings, Fence and Continuous Updates.
+//! - `SetEncodings`, in order of preference: `Tight` (7, [`super::tight`]), `CopyRect` (1), `Raw`
+//!   (0), the `DesktopSize` pseudo-encoding (−223), then the Tight JPEG quality (−32..=−23) and
+//!   compression level (−256..=−247) pseudo-encodings of the session's quality
+//!   ([`super::session::VncQuality::levels`]). Tight leads so a server never falls back to `Raw`
+//!   while it can compress; `CopyRect` stays ahead of `Raw` as in V2. ZRLE, the cursor encodings,
+//!   Fence and Continuous Updates come later.
 //! - `FramebufferUpdateRequest`, non-incremental first (the whole desktop) and incremental from then
 //!   on. The next one goes out as soon as an update **starts** (R7), so the server is never waiting
 //!   for the client while the client decodes.
 //!
 //! # Server messages
 //!
-//! `FramebufferUpdate` (rectangles are applied to the shadow framebuffer in the order they arrive),
+//! `FramebufferUpdate` (rectangles are applied to the shadow framebuffer in the order they arrive;
+//! Tight rectangles go through the session's four persistent zlib streams, [`super::tight`]),
 //! and `SetColourMapEntries`, `Bell` and `ServerCutText`, which are skipped safely: their bodies are
 //! read (or discarded in bounded chunks) so the stream stays in step, and their length is checked
 //! before anything is allocated (§9).
@@ -65,6 +70,21 @@ pub const ENCODING_RAW: i32 = 0;
 pub const ENCODING_COPY_RECT: i32 = 1;
 /// Pseudo-encoding −223: the server resized the framebuffer.
 pub const ENCODING_DESKTOP_SIZE: i32 = -223;
+/// Encoding 7: Tight (fill, JPEG and zlib rectangles on four persistent streams), [`super::tight`].
+pub const ENCODING_TIGHT: i32 = 7;
+/// Pseudo-encodings −32..=−23: the JPEG quality level 0..=9 a Tight server uses.
+pub const ENCODING_JPEG_QUALITY_0: i32 = -32;
+/// Pseudo-encodings −256..=−247: the compression level 0..=9 a Tight server uses.
+pub const ENCODING_COMPRESS_LEVEL_0: i32 = -256;
+
+/// The Tight levels a session asks for (both 0..=9; larger values are clamped to 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QualityLevels {
+    /// The JPEG quality level: 0 is the smallest picture, 9 the best.
+    pub jpeg: u8,
+    /// The zlib compression level: 0 is the least server CPU, 9 the fewest bytes.
+    pub compression: u8,
+}
 
 /// The largest desktop name a server may announce (§9).
 pub const MAX_DESKTOP_NAME: usize = 1024;
@@ -238,6 +258,11 @@ pub struct Wire {
 impl Wire {
     pub fn new(stream: TcpStream) -> Self {
         Self { stream }
+    }
+
+    /// The stream itself, for a decoder that reads a body whose length it learns as it goes (Tight).
+    pub fn reader(&mut self) -> &mut TcpStream {
+        &mut self.stream
     }
 
     pub async fn read_into(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
@@ -477,13 +502,21 @@ pub fn set_pixel_format() -> [u8; 20] {
     message
 }
 
-/// The `SetEncodings` message: `Raw`, `CopyRect` and `DesktopSize`, in that order.
-pub fn set_encodings() -> Vec<u8> {
-    let encodings = [ENCODING_RAW, ENCODING_COPY_RECT, ENCODING_DESKTOP_SIZE];
+/// The `SetEncodings` message: `Tight`, `CopyRect`, `Raw` and `DesktopSize`, in that order, then the
+/// JPEG quality and compression level pseudo-encodings of `levels` (each clamped to 0..=9).
+pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
+    let encodings = [
+        ENCODING_TIGHT,
+        ENCODING_COPY_RECT,
+        ENCODING_RAW,
+        ENCODING_DESKTOP_SIZE,
+        ENCODING_JPEG_QUALITY_0 + i32::from(levels.jpeg.min(9)),
+        ENCODING_COMPRESS_LEVEL_0 + i32::from(levels.compression.min(9)),
+    ];
     let mut message = Vec::with_capacity(4 + encodings.len() * 4);
     message.push(2); // SetEncodings
     message.push(0); // padding
-    let count = u16::try_from(encodings.len()).expect("three encodings");
+    let count = u16::try_from(encodings.len()).expect("six encodings");
     message.extend_from_slice(&count.to_be_bytes());
     for encoding in encodings {
         message.extend_from_slice(&encoding.to_be_bytes());
@@ -566,11 +599,13 @@ pub async fn skip_body(wire: &mut Wire, message: Message) -> Result<(), VncError
 }
 
 /// Reads the rectangles of a `FramebufferUpdate` and applies them to `framebuffer` in the order they
-/// arrive. `true` when one of them resized the framebuffer (the caller then sends the new size).
+/// arrive; Tight rectangles use the session's zlib streams in `tight`. `true` when one of them
+/// resized the framebuffer (the caller then sends the new size).
 pub async fn read_update(
     wire: &mut Wire,
     rectangles: u16,
     framebuffer: &mut super::fb::Framebuffer,
+    tight: &mut super::tight::TightState,
 ) -> Result<bool, VncError> {
     let mut resized = false;
     for _ in 0..rectangles {
@@ -602,6 +637,11 @@ pub async fn read_update(
                 framebuffer
                     .copy_rect(source, x, y)
                     .map_err(|_| protocol("rect"))?;
+                framebuffer.damage(rect);
+            }
+            ENCODING_TIGHT => {
+                framebuffer.check(rect).map_err(|_| protocol("rect"))?;
+                super::tight::read_rect(wire.reader(), tight, framebuffer, rect).await?;
                 framebuffer.damage(rect);
             }
             ENCODING_DESKTOP_SIZE => {

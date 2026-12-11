@@ -5,11 +5,12 @@
 //!
 //! [`session::connect`] dials the server with `TCP_NODELAY`, refuses clear text to a non-private peer
 //! (§9, [`rfb::cleartext_allowed`]), runs the version and security handshake and authenticates with
-//! `None` or VNC Authentication ([`des`]), then [`session::run`] drives the update loop: `Raw` and
-//! `CopyRect` rectangles are applied to a CPU shadow framebuffer ([`fb`]) in the server's order, and
-//! the damage is sent to the tab as the RDP frame messages ([`crate::rdp::frames`]) with
-//! `surface = 0` (P1). Nothing here is drawn in the webview: V4 embeds the pane, and V3 adds Tight,
-//! the local cursor and the extensions.
+//! `None` or VNC Authentication ([`des`]), then [`session::run`] drives the update loop: `Raw`,
+//! `CopyRect` and Tight ([`tight`]: fill, JPEG through the pure-Rust `zune-jpeg`, and zlib on four
+//! persistent streams) rectangles are applied to a CPU shadow framebuffer ([`fb`]) in the server's
+//! order, and the damage is sent to the tab as the RDP frame messages ([`crate::rdp::frames`]) with
+//! `surface = 0` (P1). Nothing here is drawn in the webview: V4 embeds the pane, and the rest of V3
+//! adds the local cursor, Continuous Updates and Fence.
 //!
 //! # Transport (P1)
 //!
@@ -37,6 +38,7 @@ pub mod des;
 pub mod fb;
 pub mod rfb;
 pub mod session;
+pub mod tight;
 
 #[cfg(test)]
 mod tests;

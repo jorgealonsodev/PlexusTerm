@@ -9,8 +9,10 @@
 //!
 //! - One `FramebufferUpdateRequest` is always outstanding. The next one goes out **as soon as an
 //!   update starts** — right after its header, before its rectangles are decoded — so the server is
-//!   never idle while the client decodes, and the tab's paint is never waited for. V3 adds
-//!   Continuous Updates and Fence, which remove the request per frame altogether.
+//!   never idle while the client decodes, and the tab's paint is never waited for. Continuous
+//!   Updates and Fence, which remove the request per frame altogether, come later in V3.
+//! - Rectangles are decoded on this task in the server's order: `Raw`, `CopyRect` and Tight
+//!   ([`super::tight`], whose four zlib streams live as long as the session, P4).
 //! - Each applied update becomes one `KIND_RECTS` message. While the tab is behind, the transport
 //!   drops frames and asks for a resync ([`crate::rdp::transport::FrameQueue`]); the session then
 //!   sends the whole shadow framebuffer in one message, because it already holds every pixel — no
@@ -48,6 +50,7 @@ use crate::secrets::{self, PasswordStorage, SharedSecrets};
 use crate::vnc::VncError;
 use crate::vnc::fb::{FbError, Framebuffer};
 use crate::vnc::rfb::{self, Message, Security, Version, Wire};
+use crate::vnc::tight::TightState;
 
 /// The event a tab's window gets about its session: `vnc-session`, mirroring RDP's event.
 pub const SESSION_EVENT: &str = "vnc-session";
@@ -91,8 +94,56 @@ pub enum VncSecurity {
     None,
 }
 
-/// A VNC session's target (R1), read from the tab. The fields V2 does not use yet (the tunnel, the
-/// quality, the scaling) are accepted and left to the slices that implement them.
+/// The picture a session asks for (R9), as `VncTarget["quality"]` spells it. Until V6's quality
+/// controller adapts the levels while a session runs, each choice is one fixed pair of Tight levels
+/// ([`VncQuality::levels`]). A value this version does not know (a newer one wrote it) reads as
+/// `auto`, so an old build still connects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VncQuality {
+    #[default]
+    Auto,
+    /// A fast local network: bandwidth is cheap, so the best JPEG and the least server CPU.
+    Lan,
+    /// A typical internet link: a good picture in fewer bytes.
+    Broadband,
+    /// A slow or metered link: the fewest bytes, at the cost of picture and server CPU.
+    Low,
+}
+
+impl<'de> Deserialize<'de> for VncQuality {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Ok(match text.as_str() {
+            "lan" => Self::Lan,
+            "broadband" => Self::Broadband,
+            "low" => Self::Low,
+            _ => Self::Auto,
+        })
+    }
+}
+
+impl VncQuality {
+    /// The Tight JPEG quality and zlib compression levels of each choice:
+    ///
+    /// | quality     | JPEG | compression | why                                                  |
+    /// |-------------|------|-------------|------------------------------------------------------|
+    /// | `auto`      | 8    | 2           | TigerVNC's own defaults: a sharp picture, cheap CPU  |
+    /// | `lan`       | 9    | 1           | bandwidth is plentiful; spend it on the picture      |
+    /// | `broadband` | 6    | 5           | about half the bytes of `auto`, still readable text  |
+    /// | `low`       | 3    | 9           | the fewest bytes the server can produce              |
+    pub fn levels(self) -> rfb::QualityLevels {
+        let (jpeg, compression) = match self {
+            Self::Auto => (8, 2),
+            Self::Lan => (9, 1),
+            Self::Broadband => (6, 5),
+            Self::Low => (3, 9),
+        };
+        rfb::QualityLevels { jpeg, compression }
+    }
+}
+
+/// A VNC session's target (R1), read from the tab. The fields this version does not use yet (the
+/// tunnel, the scaling) are accepted and left to the slices that implement them.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VncTarget {
@@ -106,6 +157,9 @@ pub struct VncTarget {
     /// R13: the ClientInit shared flag.
     #[serde(default = "shared_by_default")]
     pub shared_session: bool,
+    /// R9: the Tight levels the session asks for ([`VncQuality::levels`]).
+    #[serde(default)]
+    pub quality: VncQuality,
     /// R13: no input is sent, and the picture is the same either way. The input path is V4.
     #[allow(dead_code, reason = "the input path arrives with V4")]
     #[serde(default)]
@@ -181,6 +235,7 @@ pub struct Connected {
     version: Version,
     security: Security,
     init: rfb::ServerInit,
+    quality: VncQuality,
     storage_warning: Option<String>,
 }
 
@@ -293,6 +348,7 @@ pub async fn connect(
         version: handshake.version,
         security: handshake.security,
         init: handshake.init,
+        quality: target.quality,
         storage_warning,
     })
 }
@@ -402,16 +458,19 @@ pub async fn run(
     let Connected {
         mut wire,
         init,
+        quality,
         ..
     } = connected;
     let mut framebuffer = Framebuffer::new(init.width, init.height).map_err(VncError::from)?;
+    // P4: Tight's four zlib streams live for the whole session.
+    let mut tight = TightState::new();
     let started = Instant::now();
     // P1: the tab is told the surface's size before any rectangle reaches it.
     sink.send(framebuffer.size_message(stamp(started)));
     wire.write(&rfb::set_pixel_format())
         .await
         .map_err(rfb::io_error)?;
-    wire.write(&rfb::set_encodings())
+    wire.write(&rfb::set_encodings(quality.levels()))
         .await
         .map_err(rfb::io_error)?;
     // The first request is for the whole desktop.
@@ -458,7 +517,8 @@ pub async fn run(
                         .map_err(rfb::io_error)?;
                     outstanding += 1;
                 }
-                let resized = rfb::read_update(&mut wire, rectangles, &mut framebuffer).await?;
+                let resized =
+                    rfb::read_update(&mut wire, rectangles, &mut framebuffer, &mut tight).await?;
                 if resized {
                     sink.send(framebuffer.size_message(stamp(started)));
                     framebuffer.damage_all();

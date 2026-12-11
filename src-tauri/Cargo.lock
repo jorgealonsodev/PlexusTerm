@@ -4803,6 +4803,7 @@ dependencies = [
  "zbus",
  "zeroize",
  "zmodem2",
+ "zune-jpeg",
 ]
 
 [[package]]

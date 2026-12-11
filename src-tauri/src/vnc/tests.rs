@@ -1,6 +1,6 @@
 //! VNC (RFB) tests: DES and VNC Authentication against published vectors, the private-peer rule of
 //! `docs/vnc-prd.md` §9, the shadow framebuffer, and whole sessions against an in-process mock
-//! RFB 3.8 server (handshake, `None` and VNC Authentication, `Raw` + `CopyRect`, pipelining,
+//! RFB 3.8 server (handshake, `None` and VNC Authentication, `Raw` + `CopyRect`, Tight, pipelining,
 //! `DesktopSize`, bounds and clean endings).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -18,7 +18,8 @@ use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, Next};
 use super::des;
 use super::fb::{FbError, Framebuffer};
 use super::rfb::{self, Version};
-use super::session::{self, VncConnectRequest, VncManager, VncSecurity, VncTarget};
+use super::session::{self, VncConnectRequest, VncManager, VncQuality, VncSecurity, VncTarget};
+use super::tight::{self, TightState};
 use super::VncError;
 
 /// How long a test may take before it counts as hung (a session that waits forever fails here).
@@ -375,7 +376,7 @@ impl Mock {
         assert_eq!(&format[10..13], &[16, 8, 0], "shifts: red, green, blue");
     }
 
-    async fn expect_encodings(&mut self) {
+    async fn expect_encodings(&mut self) -> Vec<i32> {
         let head = self.read(4).await;
         assert_eq!(head[0], 2, "SetEncodings");
         let count = usize::from(u16::from_be_bytes([head[2], head[3]]));
@@ -387,6 +388,7 @@ impl Mock {
         assert!(encodings.contains(&rfb::ENCODING_RAW), "Raw: {encodings:?}");
         assert!(encodings.contains(&rfb::ENCODING_COPY_RECT), "CopyRect: {encodings:?}");
         assert!(encodings.contains(&rfb::ENCODING_DESKTOP_SIZE), "DesktopSize: {encodings:?}");
+        encodings
     }
 
     /// One `FramebufferUpdateRequest`: (incremental, x, y, width, height).
@@ -499,6 +501,7 @@ fn target(port: u16) -> VncTarget {
         username: None,
         security: VncSecurity::Auto,
         shared_session: true,
+        quality: VncQuality::Auto,
         view_only: false,
     }
 }
@@ -1158,3 +1161,556 @@ fn protocol_versions_round_trip() {
     assert_eq!(Version::V3_3.answer(), b"RFB 003.003\n");
 }
 
+
+// ---------------------------------------------------------------- Tight (V3, encoding 7)
+
+/// How long one Tight decode may take before it counts as hung.
+const TIGHT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An 8×8 baseline JPEG (4:4:4, quality 100) of the single colour RGB (200, 40, 20), produced by
+/// ImageMagick (`convert -size 8x8 xc:'rgb(200,40,20)' -strip -quality 100 -sampling-factor 1x1`),
+/// so the decoder is checked against an encoder other than itself.
+const JPEG_8X8: [u8; 287] = [
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0xFF, 0xDB, 0x00, 0x43, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xFF, 0xDB, 0x00, 0x43, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0xFF, 0xC0,
+    0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11,
+    0x01, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xC4, 0x00,
+    0x15, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x09, 0x0A, 0xFF, 0xC4, 0x00, 0x14, 0x11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01,
+    0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00, 0x2B, 0xC6, 0xBA, 0xA4, 0x1F, 0xFF, 0xD9,
+];
+
+fn rect(x: u16, y: u16, width: u16, height: u16) -> frames::Rect {
+    frames::Rect { x, y, width, height }
+}
+
+/// A TPIXEL (R, G, B) as the shadow framebuffer holds it: BGRX, opaque.
+fn bgrx(rgb: [u8; 3]) -> [u8; 4] {
+    [rgb[2], rgb[1], rgb[0], 0xFF]
+}
+
+/// Decodes one Tight rectangle body from `bytes` (bounded by [`TIGHT_TIMEOUT`]) and answers how
+/// many bytes it left unread: a correct decoder reads exactly its rectangle, so the stream stays in
+/// step.
+async fn decode_tight(
+    framebuffer: &mut Framebuffer,
+    state: &mut TightState,
+    area: frames::Rect,
+    bytes: &[u8],
+) -> Result<usize, VncError> {
+    let mut reader = bytes;
+    tokio::time::timeout(
+        TIGHT_TIMEOUT,
+        tight::read_rect(&mut reader, state, framebuffer, area),
+    )
+    .await
+    .expect("the Tight decoder does not hang")?;
+    Ok(reader.len())
+}
+
+/// A Tight compact length (1–3 bytes), written independently of the decoder.
+fn compact(length: usize) -> Vec<u8> {
+    assert!(length < 1 << 22, "a compact length holds 22 bits");
+    let mut bytes = vec![(length & 0x7F) as u8];
+    if length > 0x7F {
+        bytes[0] |= 0x80;
+        bytes.push(((length >> 7) & 0x7F) as u8);
+        if length > 0x3FFF {
+            bytes[1] |= 0x80;
+            bytes.push((length >> 14) as u8);
+        }
+    }
+    bytes
+}
+
+/// A server's zlib stream: every chunk ends with a sync flush, as Tight servers send them, and the
+/// stream continues across chunks.
+struct Deflater(flate2::Compress);
+
+impl Deflater {
+    fn new() -> Self {
+        Self(flate2::Compress::new(flate2::Compression::default(), true))
+    }
+
+    fn chunk(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() * 2 + 1024);
+        let before = self.0.total_in();
+        self.0
+            .compress_vec(data, &mut out, flate2::FlushCompress::Sync)
+            .expect("compress");
+        assert_eq!((self.0.total_in() - before) as usize, data.len(), "all input taken");
+        out
+    }
+}
+
+/// The compact length and the bytes of a zlib chunk.
+fn zlib_body(deflater: &mut Deflater, data: &[u8]) -> Vec<u8> {
+    let compressed = deflater.chunk(data);
+    let mut bytes = compact(compressed.len());
+    bytes.extend_from_slice(&compressed);
+    bytes
+}
+
+/// The pixels of `area`, row by row.
+fn area_pixels(framebuffer: &Framebuffer, area: frames::Rect) -> Vec<[u8; 4]> {
+    let mut pixels = Vec::new();
+    for y in area.y..area.y + area.height {
+        for x in area.x..area.x + area.width {
+            pixels.push(at(framebuffer, x, y));
+        }
+    }
+    pixels
+}
+
+/// The framebuffer is still all zeros: a refused rectangle wrote nothing.
+fn untouched(framebuffer: &Framebuffer) -> bool {
+    framebuffer.pixels().iter().all(|byte| *byte == 0)
+}
+
+fn tight_error(stage: &str) -> Result<usize, VncError> {
+    Err(VncError::Protocol { stage: stage.to_string() })
+}
+
+/// Fill (0x8_): one TPIXEL (R, G, B) paints the whole rectangle, and nothing outside it.
+#[tokio::test]
+async fn tight_fill_paints_the_rectangle() {
+    let mut fb = Framebuffer::new(8, 4).expect("framebuffer");
+    let mut state = TightState::new();
+    let area = rect(2, 1, 3, 2);
+    let left = decode_tight(&mut fb, &mut state, area, &[0x80, 200, 40, 20]).await;
+    assert_eq!(left, Ok(0));
+    assert_eq!(area_pixels(&fb, area), vec![bgrx([200, 40, 20]); 6]);
+    assert_eq!(at(&fb, 1, 1), [0, 0, 0, 0]);
+    assert_eq!(at(&fb, 5, 2), [0, 0, 0, 0]);
+    assert_eq!(at(&fb, 2, 3), [0, 0, 0, 0]);
+}
+
+/// Basic Copy with fewer than 12 bytes of data: the TPIXELs follow uncompressed, with or without
+/// the explicit filter byte.
+#[tokio::test]
+async fn tight_basic_copy_under_twelve_bytes_is_raw() {
+    let pixels: [[u8; 3]; 3] = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+    let data: Vec<u8> = pixels.concat();
+    for prefix in [vec![0x00u8], vec![0x40, 0x00]] {
+        let mut fb = Framebuffer::new(4, 2).expect("framebuffer");
+        let mut state = TightState::new();
+        let mut bytes = prefix.clone();
+        bytes.extend_from_slice(&data);
+        let area = rect(1, 1, 3, 1);
+        assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0), "{prefix:?}");
+        assert_eq!(
+            area_pixels(&fb, area),
+            pixels.iter().copied().map(bgrx).collect::<Vec<_>>(),
+            "{prefix:?}"
+        );
+    }
+}
+
+/// Basic Copy with 12 bytes or more: compact length and zlib data on the stream the control byte
+/// names (here stream 1).
+#[tokio::test]
+async fn tight_basic_copy_is_zlib_compressed_from_twelve_bytes() {
+    let pixels: Vec<[u8; 3]> = (0..8u8).map(|i| [i * 30, 255 - i, i]).collect();
+    let mut deflater = Deflater::new();
+    let mut bytes = vec![0x10];
+    bytes.extend_from_slice(&zlib_body(&mut deflater, &pixels.concat()));
+    let mut fb = Framebuffer::new(6, 3).expect("framebuffer");
+    let mut state = TightState::new();
+    let area = rect(1, 1, 4, 2);
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    assert_eq!(area_pixels(&fb, area), pixels.into_iter().map(bgrx).collect::<Vec<_>>());
+}
+
+/// Palette with two colours: one bit per pixel, most significant bit first, each row padded to a
+/// whole byte.
+#[tokio::test]
+async fn tight_two_colour_palette_is_one_bit_per_pixel() {
+    let colours = [[10u8, 20, 30], [200, 100, 50]];
+    // Row 0: 1 0 1 1 0 0 0 0 | 1 1; row 1: 0 0 0 0 0 0 0 0 | 0 1.
+    let bits = [0b1011_0000u8, 0b1100_0000, 0b0000_0000, 0b0100_0000];
+    let mut bytes = vec![0x60, 0x01, 0x01];
+    bytes.extend_from_slice(&colours.concat());
+    bytes.extend_from_slice(&bits);
+    let mut fb = Framebuffer::new(10, 2).expect("framebuffer");
+    let mut state = TightState::new();
+    let area = rect(0, 0, 10, 2);
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    let expected: Vec<[u8; 4]> = [1, 0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        .iter()
+        .map(|index: &usize| bgrx(colours[*index]))
+        .collect();
+    assert_eq!(area_pixels(&fb, area), expected);
+}
+
+/// Palette with more than two colours: one byte per pixel, here zlib-compressed on stream 3. An
+/// index past the palette is refused before anything is drawn.
+#[tokio::test]
+async fn tight_indexed_palette_maps_each_byte() {
+    let colours = [[1u8, 2, 3], [40, 50, 60], [250, 128, 7]];
+    let indices: Vec<u8> = (0..16u8).map(|i| i % 3).collect();
+    let mut deflater = Deflater::new();
+    let mut bytes = vec![0x70, 0x01, 0x02];
+    bytes.extend_from_slice(&colours.concat());
+    bytes.extend_from_slice(&zlib_body(&mut deflater, &indices));
+    let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+    let mut state = TightState::new();
+    let area = rect(0, 0, 4, 4);
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    let expected: Vec<[u8; 4]> = indices.iter().map(|i| bgrx(colours[usize::from(*i)])).collect();
+    assert_eq!(area_pixels(&fb, area), expected);
+
+    // Three raw indices (under 12 bytes), the last one past the three colours.
+    let mut bytes = vec![0x40, 0x01, 0x02];
+    bytes.extend_from_slice(&colours.concat());
+    bytes.extend_from_slice(&[0, 1, 3]);
+    let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+    let result = decode_tight(&mut fb, &mut TightState::new(), rect(0, 0, 3, 1), &bytes).await;
+    assert_eq!(result, tight_error("tight"));
+    assert!(untouched(&fb), "nothing of a refused palette is drawn");
+}
+
+/// Gradient: each component is predicted from left + above − above-left (clamped to 0..=255,
+/// outside the rectangle counts as 0) and the data is the difference modulo 256.
+#[tokio::test]
+async fn tight_gradient_filter_reverses_the_prediction() {
+    let pixels: Vec<[u8; 3]> = vec![
+        [250, 10, 128],
+        [255, 0, 127],
+        [3, 254, 66],
+        [240, 20, 129],
+        [0, 255, 1],
+        [128, 128, 128],
+    ];
+    let (width, height) = (3usize, 2usize);
+    let sample = |x: isize, y: isize, c: usize| -> i32 {
+        if x < 0 || y < 0 {
+            0
+        } else {
+            i32::from(pixels[y as usize * width + x as usize][c])
+        }
+    };
+    let mut data = Vec::new();
+    for y in 0..height as isize {
+        for x in 0..width as isize {
+            for c in 0..3 {
+                let predicted =
+                    (sample(x - 1, y, c) + sample(x, y - 1, c) - sample(x - 1, y - 1, c)).clamp(0, 255);
+                data.push((sample(x, y, c) - predicted).rem_euclid(256) as u8);
+            }
+        }
+    }
+    let mut deflater = Deflater::new();
+    let mut bytes = vec![0x40, 0x02];
+    bytes.extend_from_slice(&zlib_body(&mut deflater, &data));
+    let mut fb = Framebuffer::new(5, 3).expect("framebuffer");
+    let mut state = TightState::new();
+    let area = rect(2, 1, 3, 2);
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    assert_eq!(area_pixels(&fb, area), pixels.into_iter().map(bgrx).collect::<Vec<_>>());
+}
+
+/// The four zlib streams live for the whole session (P4): a second rectangle continues the first
+/// one's stream without a zlib header, and the reset bit (bits 0–3) starts a fresh one.
+#[tokio::test]
+async fn tight_zlib_streams_persist_until_reset() {
+    let first: Vec<u8> = (0..12u8).collect();
+    let second: Vec<u8> = (100..112u8).collect();
+    let third: Vec<u8> = (200..212u8).collect();
+    let mut fb = Framebuffer::new(4, 1).expect("framebuffer");
+    let mut state = TightState::new();
+    let area = rect(0, 0, 4, 1);
+    let expect = |data: &[u8]| -> Vec<[u8; 4]> {
+        data.chunks_exact(3).map(|rgb| bgrx([rgb[0], rgb[1], rgb[2]])).collect()
+    };
+
+    let mut server = Deflater::new();
+    let mut bytes = vec![0x00];
+    bytes.extend_from_slice(&zlib_body(&mut server, &first));
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    assert_eq!(area_pixels(&fb, area), expect(&first));
+
+    // The same stream continues: no zlib header in this chunk.
+    let mut bytes = vec![0x00];
+    bytes.extend_from_slice(&zlib_body(&mut server, &second));
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    assert_eq!(area_pixels(&fb, area), expect(&second));
+
+    // Another stream (2) is independent of stream 0.
+    let mut other = Deflater::new();
+    let mut bytes = vec![0x20];
+    bytes.extend_from_slice(&zlib_body(&mut other, &first));
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    assert_eq!(area_pixels(&fb, area), expect(&first));
+
+    // The server restarts stream 0 and says so with bit 0: the chunk opens with a fresh header.
+    let mut restarted = Deflater::new();
+    let mut bytes = vec![0x01];
+    bytes.extend_from_slice(&zlib_body(&mut restarted, &third));
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    assert_eq!(area_pixels(&fb, area), expect(&third));
+}
+
+/// JPEG (0x9_): the blob is decoded and its pixels land in the rectangle as BGRX.
+#[tokio::test]
+async fn tight_jpeg_is_decoded_into_the_rectangle() {
+    let mut bytes = vec![0x90];
+    bytes.extend_from_slice(&compact(JPEG_8X8.len()));
+    bytes.extend_from_slice(&JPEG_8X8);
+    let mut fb = Framebuffer::new(16, 16).expect("framebuffer");
+    let mut state = TightState::new();
+    let area = rect(4, 4, 8, 8);
+    assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
+    for pixel in area_pixels(&fb, area) {
+        let close = |value: u8, expected: u8| value.abs_diff(expected) <= 3;
+        assert!(
+            close(pixel[0], 20) && close(pixel[1], 40) && close(pixel[2], 200) && pixel[3] == 0xFF,
+            "BGRX of RGB (200, 40, 20): {pixel:?}"
+        );
+    }
+    assert_eq!(at(&fb, 3, 4), [0, 0, 0, 0]);
+    assert_eq!(at(&fb, 12, 11), [0, 0, 0, 0]);
+}
+
+/// A JPEG whose size is not the rectangle's is refused before a pixel is written (§9).
+#[tokio::test]
+async fn tight_jpeg_of_another_size_is_refused() {
+    for area in [rect(0, 0, 16, 8), rect(0, 0, 8, 4)] {
+        let mut bytes = vec![0x90];
+        bytes.extend_from_slice(&compact(JPEG_8X8.len()));
+        bytes.extend_from_slice(&JPEG_8X8);
+        let mut fb = Framebuffer::new(16, 16).expect("framebuffer");
+        let result = decode_tight(&mut fb, &mut TightState::new(), area, &bytes).await;
+        assert_eq!(result, tight_error("tightJpeg"), "{area:?}");
+        assert!(untouched(&fb), "nothing of a refused JPEG is drawn");
+    }
+    // Bytes that are not a JPEG are refused the same way.
+    let mut bytes = vec![0x90];
+    bytes.extend_from_slice(&compact(4));
+    bytes.extend_from_slice(&[0xFF, 0xD8, 0x00, 0x00]);
+    let mut fb = Framebuffer::new(8, 8).expect("framebuffer");
+    let result = decode_tight(&mut fb, &mut TightState::new(), rect(0, 0, 8, 8), &bytes).await;
+    assert_eq!(result, tight_error("tightJpeg"));
+    assert!(untouched(&fb));
+}
+
+/// The compact length is 1, 2 or 3 bytes (7 + 7 + 8 bits), and reads exactly its own bytes.
+#[tokio::test]
+async fn tight_compact_lengths_take_one_two_or_three_bytes() {
+    let cases: [(&[u8], usize); 8] = [
+        (&[0x00], 0),
+        (&[0x01], 1),
+        (&[0x7F], 127),
+        (&[0x80, 0x01], 128),
+        (&[0xFF, 0x7F], 16_383),
+        (&[0x80, 0x80, 0x01], 16_384),
+        (&[0x90, 0x8F, 0x02], 0x10 | (0x0F << 7) | (0x02 << 14)),
+        (&[0xFF, 0xFF, 0xFF], 4_194_303),
+    ];
+    for (encoded, expected) in cases {
+        let mut bytes = encoded.to_vec();
+        bytes.push(0xAB); // the next field: never read by the length
+        let mut reader = bytes.as_slice();
+        let length = tokio::time::timeout(
+            TIGHT_TIMEOUT,
+            tight::read_compact_length(&mut reader, usize::MAX),
+        )
+        .await
+        .expect("not hung");
+        assert_eq!(length, Ok(expected), "{encoded:02x?}");
+        assert_eq!(reader, &[0xAB], "{encoded:02x?} reads exactly its bytes");
+        assert_eq!(compact(expected), encoded, "the test's own encoder agrees");
+    }
+    // Past the caller's cap: refused.
+    let mut reader: &[u8] = &[0x80, 0x01];
+    let result = tokio::time::timeout(TIGHT_TIMEOUT, tight::read_compact_length(&mut reader, 127))
+        .await
+        .expect("not hung");
+    assert_eq!(result, Err(VncError::Protocol { stage: "tightLength".to_string() }));
+    // A length cut short by the end of the stream is a closed connection.
+    let mut reader: &[u8] = &[0x80];
+    let result = tokio::time::timeout(TIGHT_TIMEOUT, tight::read_compact_length(&mut reader, usize::MAX))
+        .await
+        .expect("not hung");
+    assert_eq!(result, Err(VncError::Connection { reason: "closed".to_string() }));
+}
+
+/// A compressed length past what the rectangle can need (its decompressed size plus a small margin,
+/// never more than 16 MiB) is refused before its data is read.
+#[tokio::test]
+async fn tight_compressed_size_is_capped_by_the_rectangle() {
+    // A 4×4 Copy needs 48 bytes; 5000 compressed bytes can never be honest.
+    assert!(tight::length_cap(48) < 5000);
+    assert_eq!(tight::length_cap(usize::MAX / 2), tight::MAX_COMPRESSED);
+    assert_eq!(tight::MAX_COMPRESSED, 16 * 1024 * 1024);
+    for control in [0x00u8, 0x90] {
+        let mut bytes = vec![control];
+        bytes.extend_from_slice(&compact(5000));
+        let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+        let result = decode_tight(&mut fb, &mut TightState::new(), rect(0, 0, 4, 4), &bytes).await;
+        assert_eq!(result, tight_error("tightLength"), "control {control:#04x}");
+        assert!(untouched(&fb));
+    }
+}
+
+/// Decompression stops at exactly the size the rectangle needs: a stream that inflates to more (a
+/// zlib bomb) or to less is refused, and nothing is drawn.
+#[tokio::test]
+async fn tight_decompressed_size_must_match_the_rectangle() {
+    // A 4×4 Copy needs 48 bytes; this chunk inflates to 64 KiB.
+    let mut deflater = Deflater::new();
+    let mut bytes = vec![0x00];
+    bytes.extend_from_slice(&zlib_body(&mut deflater, &vec![7u8; 64 * 1024]));
+    let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+    let result = decode_tight(&mut fb, &mut TightState::new(), rect(0, 0, 4, 4), &bytes).await;
+    assert_eq!(result, tight_error("tightZlib"));
+    assert!(untouched(&fb));
+
+    // This one inflates to 20 bytes only.
+    let mut deflater = Deflater::new();
+    let mut bytes = vec![0x00];
+    bytes.extend_from_slice(&zlib_body(&mut deflater, &[9u8; 20]));
+    let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+    let result = decode_tight(&mut fb, &mut TightState::new(), rect(0, 0, 4, 4), &bytes).await;
+    assert_eq!(result, tight_error("tightZlib"));
+    assert!(untouched(&fb));
+}
+
+/// Control bytes and filters this client does not know are refused (PNG, the reserved values and
+/// an unknown filter id).
+#[tokio::test]
+async fn tight_unknown_control_bytes_and_filters_are_refused() {
+    for bytes in [vec![0xA0u8, 0, 0, 0], vec![0xB0, 0, 0, 0], vec![0xF0, 0, 0, 0], vec![0x40, 0x03, 0, 0, 0]] {
+        let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+        let result = decode_tight(&mut fb, &mut TightState::new(), rect(0, 0, 1, 1), &bytes).await;
+        assert_eq!(result, tight_error("tight"), "{bytes:02x?}");
+        assert!(untouched(&fb));
+    }
+}
+
+/// `SetEncodings` puts Tight first, before CopyRect and Raw, and carries the JPEG quality and
+/// compression pseudo-encodings of the session's quality.
+#[test]
+fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
+    let decode = |message: &[u8]| -> Vec<i32> {
+        assert_eq!(message[0], 2, "SetEncodings");
+        let count = usize::from(u16::from_be_bytes([message[2], message[3]]));
+        assert_eq!(message.len(), 4 + count * 4);
+        message[4..]
+            .chunks_exact(4)
+            .map(|chunk| i32::from_be_bytes(chunk.try_into().expect("four bytes")))
+            .collect()
+    };
+    let encodings = decode(&rfb::set_encodings(VncQuality::Auto.levels()));
+    assert_eq!(
+        encodings,
+        vec![
+            rfb::ENCODING_TIGHT,
+            rfb::ENCODING_COPY_RECT,
+            rfb::ENCODING_RAW,
+            rfb::ENCODING_DESKTOP_SIZE,
+            -32 + 8,
+            -256 + 2,
+        ]
+    );
+    for (quality, jpeg, compression) in [
+        (VncQuality::Auto, 8, 2),
+        (VncQuality::Lan, 9, 1),
+        (VncQuality::Broadband, 6, 5),
+        (VncQuality::Low, 3, 9),
+    ] {
+        let encodings = decode(&rfb::set_encodings(quality.levels()));
+        assert!(encodings.contains(&(-32 + jpeg)), "{quality:?}: {encodings:?}");
+        assert!(encodings.contains(&(-256 + compression)), "{quality:?}: {encodings:?}");
+    }
+    // Levels past 9 are clamped to the last pseudo-encoding of each range.
+    let clamped = decode(&rfb::set_encodings(rfb::QualityLevels { jpeg: 200, compression: 12 }));
+    assert!(clamped.contains(&-23) && clamped.contains(&-247), "{clamped:?}");
+    // The session model's spellings read, and an unknown one falls back to auto.
+    for (text, expected) in [
+        ("\"auto\"", VncQuality::Auto),
+        ("\"lan\"", VncQuality::Lan),
+        ("\"broadband\"", VncQuality::Broadband),
+        ("\"low\"", VncQuality::Low),
+        ("\"satellite\"", VncQuality::Auto),
+    ] {
+        assert_eq!(serde_json::from_str::<VncQuality>(text).expect("a quality"), expected);
+    }
+}
+
+/// A session against the mock: SetEncodings asks for Tight first, and Tight rectangles (a fill and
+/// a zlib Copy over part of it, applied in the server's order) reach the tab as one `KIND_RECTS`
+/// message.
+#[tokio::test]
+async fn a_tight_update_reaches_the_tab_as_rectangles() {
+    let session = async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let mut mock = Mock::accept(&listener).await;
+            mock.send(b"RFB 003.008\n").await;
+            assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+            mock.send(&[1, rfb::SECURITY_NONE]).await;
+            assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+            mock.send(&0u32.to_be_bytes()).await;
+            assert_eq!(mock.read(1).await, vec![1], "ClientInit");
+            mock.server_init(4, 2, "mock desktop").await;
+            mock.expect_pixel_format().await;
+            let encodings = mock.expect_encodings().await;
+            let position = |encoding: i32| encodings.iter().position(|e| *e == encoding);
+            assert_eq!(position(rfb::ENCODING_TIGHT), Some(0), "Tight first: {encodings:?}");
+            assert!(position(rfb::ENCODING_COPY_RECT) < position(rfb::ENCODING_RAW));
+            assert!(!mock.expect_request().await.0);
+
+            let mut update = update_header(2);
+            for value in [0u16, 0, 4, 2] {
+                update.extend_from_slice(&value.to_be_bytes());
+            }
+            update.extend_from_slice(&rfb::ENCODING_TIGHT.to_be_bytes());
+            update.extend_from_slice(&[0x80, 9, 8, 7]);
+            for value in [0u16, 1, 4, 1] {
+                update.extend_from_slice(&value.to_be_bytes());
+            }
+            update.extend_from_slice(&rfb::ENCODING_TIGHT.to_be_bytes());
+            update.push(0x00);
+            let row: Vec<u8> = (1..=12u8).collect();
+            update.extend_from_slice(&zlib_body(&mut Deflater::new(), &row));
+            mock.send(&update).await;
+            assert!(mock.expect_request().await.0);
+        });
+        let (result, frames) = run_session(port).await;
+        server.await.expect("the server finishes");
+        (result, frames)
+    };
+    let (result, frames) = tokio::time::timeout(TEST_TIMEOUT, session)
+        .await
+        .expect("the Tight session does not hang");
+    assert_eq!(result, Ok(()));
+    assert_eq!(size_of(&frames[0]), (4, 2));
+    assert_eq!(frames.len(), 2, "one message for the update");
+    let rects = rectangles(&frames[1]);
+    let mut picture = vec![0u8; 4 * 2 * 4];
+    for (area, pixels) in rects {
+        for row in 0..usize::from(area.height) {
+            let start = ((usize::from(area.y) + row) * 4 + usize::from(area.x)) * 4;
+            let length = usize::from(area.width) * 4;
+            picture[start..start + length]
+                .copy_from_slice(&pixels[row * length..(row + 1) * length]);
+        }
+    }
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&[7, 8, 9, 255].repeat(4));
+    for rgb in (1..=12u8).collect::<Vec<_>>().chunks_exact(3) {
+        expected.extend_from_slice(&bgrx([rgb[0], rgb[1], rgb[2]]));
+    }
+    assert_eq!(picture, expected);
+}
