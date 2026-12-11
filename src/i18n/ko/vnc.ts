@@ -1,7 +1,41 @@
-/** Remote desktop (VNC) sessions: their form, quick connect, and the pane V1 saves them for. */
+/** Remote desktop (VNC) sessions: their form, quick connect, the embedded pane and its errors. */
 export const vnc = {
   view: {
-    placeholder: "이 VNC 세션은 저장되어 준비되었습니다. 화면을 보여 주는 창은 이후 버전의 VNC 뷰어에서 제공됩니다.",
+    label: "VNC 데스크톱 {address}",
+    desktop: "VNC 원격 데스크톱",
+    keyboard: "VNC 데스크톱 키보드",
+    preview: "미리 보기",
+    previewDetail: "내장 VNC 뷰어는 미리 보기입니다. 암호화, 공유 클립보드, 화질 및 크기 조정 설정, 상태 표시는 이후 버전에서 제공됩니다.",
+    viewOnly: "보기 전용: 이 세션은 키보드나 마우스 입력을 보내지 않습니다.",
+    closed: "VNC 세션이 종료되었습니다.",
+    disconnected: "연결이 끊겼습니다. 원격 데스크톱은 계속 실행 중입니다.",
+    videoClosed: "원격 데스크톱 화면을 전달하는 연결이 닫혀 PlexusTerm이 연결을 끊었습니다.",
+  },
+  error: {
+    invalidField: "이 세션의 필드가 올바르지 않습니다. 세션을 편집한 뒤 다시 시도하세요.",
+    passwordRequired: "연결하려면 비밀번호가 필요합니다.",
+    authFailed: "비밀번호가 올바르지 않습니다.",
+    authFailedReason: "비밀번호가 올바르지 않습니다. 서버 응답: {reason}",
+    unsupportedSecurity: "이 서버는 {name} 인증을 요구하지만 PlexusTerm은 이를 지원하지 않습니다. 네이티브 클라이언트에서 여세요.",
+    insecurePeer: "이 연결은 암호화되지 않으며 서버가 사설 네트워크에 있지 않으므로 PlexusTerm이 연결하지 않았습니다. SSH 세션을 통해 연결하거나, 중간의 모든 네트워크를 신뢰한다면 세션의 보안을 '암호화 없음'으로 설정하세요.",
+    encryptionRequired: "이 세션은 TLS 암호화를 요구하지만 PlexusTerm은 아직 VNC에서 이를 제공하지 않습니다. SSH 세션을 통해 연결하거나 사설 네트워크에서 자동 보안을 사용하세요.",
+    sshTunnelUnavailable: "SSH 세션을 통한 VNC 연결은 이 버전에서 아직 사용할 수 없습니다.",
+    unavailable: "이 세션에는 PlexusTerm이 아직 VNC에서 제공하지 않는 기능이 필요합니다.",
+    unreachable: "서버에 연결할 수 없습니다: {reason}",
+    protocol: "서버가 PlexusTerm이 읽을 수 없는 데이터를 보내 세션이 종료되었습니다.",
+    connection: "서버와의 연결이 끊어졌습니다.",
+    alreadyOpen: "이 원격 데스크톱은 이미 열려 있습니다.",
+    cancelled: "연결이 취소되었습니다.",
+    video: "원격 데스크톱 화면을 전달하는 연결을 열 수 없습니다.",
+    generic: "VNC 연결에 실패했습니다.",
+  },
+  sendKeys: {
+    palette: "원격 데스크톱에 {keys} 보내기",
+    notConnected: "{keys}을(를) 보내지 못했습니다: 원격 데스크톱이 연결되어 있지 않습니다.",
+    viewOnly: "{keys}을(를) 보내지 못했습니다: 이 세션은 보기 전용입니다.",
+  },
+  tab: {
+    signOutUnavailable: "VNC 세션은 원격 컴퓨터에서 로그아웃할 수 없습니다. '연결 끊기'를 사용하고, 필요하면 원격 데스크톱에서 직접 로그아웃하세요.",
   },
   form: {
     host: "원격 호스트",

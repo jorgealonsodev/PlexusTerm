@@ -161,7 +161,9 @@ impl Drop for Schedule {
     }
 }
 
-/// One 8-byte block, encrypted with `key`.
+/// One 8-byte block, encrypted with `key` (the tests check it against the DES vectors; the
+/// handshake reuses one key schedule for both challenge blocks).
+#[cfg(test)]
 pub fn encrypt_block(key: &[u8; KEY_BYTES], block: &[u8; KEY_BYTES]) -> [u8; KEY_BYTES] {
     let schedule = Schedule::new(key);
     encrypt_with(&schedule, block)

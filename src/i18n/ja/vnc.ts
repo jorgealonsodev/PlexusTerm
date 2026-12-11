@@ -1,7 +1,41 @@
-/** Remote desktop (VNC) sessions: their form, quick connect, and the pane V1 saves them for. */
+/** Remote desktop (VNC) sessions: their form, quick connect, the embedded pane and its errors. */
 export const vnc = {
   view: {
-    placeholder: "この VNC セッションは保存済みで準備できています。映像を表示するペインは、後のバージョンの VNC ビューアーで追加されます。",
+    label: "VNC デスクトップ {address}",
+    desktop: "VNC リモートデスクトップ",
+    keyboard: "VNC デスクトップのキーボード",
+    preview: "プレビュー",
+    previewDetail: "埋め込み VNC ビューアーはプレビュー版です。暗号化、共有クリップボード、画質とスケーリングの設定、ステータス表示は今後のバージョンで追加されます。",
+    viewOnly: "表示のみ: このセッションはキーボードやマウスの入力を送信しません。",
+    closed: "VNC セッションが終了しました。",
+    disconnected: "切断しました。リモートデスクトップは動作し続けています。",
+    videoClosed: "リモートデスクトップの画面を運ぶ接続が閉じたため、PlexusTerm は切断しました。",
+  },
+  error: {
+    invalidField: "このセッションの項目が無効です。セッションを編集してもう一度お試しください。",
+    passwordRequired: "接続にはパスワードが必要です。",
+    authFailed: "パスワードが正しくありません。",
+    authFailedReason: "パスワードが正しくありません。サーバーの応答: {reason}",
+    unsupportedSecurity: "このサーバーは {name} 認証を求めていますが、PlexusTerm は対応していません。ネイティブクライアントで開いてください。",
+    insecurePeer: "この接続は暗号化されず、サーバーがプライベートネットワーク上にないため、PlexusTerm は接続しませんでした。SSH セッション経由で接続するか、途中のすべてのネットワークを信頼できる場合はセッションのセキュリティを「暗号化なし」にしてください。",
+    encryptionRequired: "このセッションは TLS 暗号化を求めていますが、PlexusTerm は VNC ではまだ対応していません。SSH セッション経由で接続するか、プライベートネットワークで自動セキュリティを使ってください。",
+    sshTunnelUnavailable: "SSH セッション経由での VNC 接続は、このバージョンではまだ利用できません。",
+    unavailable: "このセッションには、PlexusTerm が VNC でまだ提供していない機能が必要です。",
+    unreachable: "サーバーに到達できませんでした: {reason}",
+    protocol: "サーバーから PlexusTerm が読み取れないデータが送られたため、セッションを終了しました。",
+    connection: "サーバーとの接続が失われました。",
+    alreadyOpen: "このリモートデスクトップはすでに開いています。",
+    cancelled: "接続はキャンセルされました。",
+    video: "リモートデスクトップの画面を運ぶ接続を開けませんでした。",
+    generic: "VNC 接続に失敗しました。",
+  },
+  sendKeys: {
+    palette: "{keys} をリモートデスクトップに送信",
+    notConnected: "{keys} は送信されませんでした: リモートデスクトップに接続されていません。",
+    viewOnly: "{keys} は送信されませんでした: このセッションは表示のみです。",
+  },
+  tab: {
+    signOutUnavailable: "VNC セッションではリモートコンピューターからサインアウトできません。「切断」を使い、必要ならリモートデスクトップ上でサインアウトしてください。",
   },
   form: {
     host: "リモートホスト",

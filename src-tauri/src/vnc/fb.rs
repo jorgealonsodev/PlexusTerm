@@ -73,7 +73,8 @@ impl Framebuffer {
         self.height
     }
 
-    /// The BGRA pixels, `width * 4` bytes per row.
+    /// The BGRA pixels, `width * 4` bytes per row (tests; the session sends them as damage).
+    #[cfg(test)]
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
     }

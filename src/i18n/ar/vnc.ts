@@ -1,7 +1,41 @@
-/** Remote desktop (VNC) sessions: their form, quick connect, and the pane V1 saves them for. */
+/** Remote desktop (VNC) sessions: their form, quick connect, the embedded pane and its errors. */
 export const vnc = {
   view: {
-    placeholder: "جلسة VNC هذه محفوظة وجاهزة. يأتي اللوح الذي يعرض صورتها مع عارض VNC في إصدار لاحق.",
+    label: "سطح مكتب VNC ‏{address}",
+    desktop: "سطح المكتب البعيد VNC",
+    keyboard: "لوحة مفاتيح سطح مكتب VNC",
+    preview: "معاينة",
+    previewDetail: "عارض VNC المدمج نسخة معاينة: يأتي التشفير والحافظة المشتركة وعناصر التحكم في الجودة والتحجيم وعرض الحالة في إصدارات لاحقة.",
+    viewOnly: "عرض فقط: لا ترسل هذه الجلسة أي إدخال من لوحة المفاتيح أو الفأرة.",
+    closed: "انتهت جلسة VNC.",
+    disconnected: "تم قطع الاتصال. يظل سطح المكتب البعيد قيد التشغيل.",
+    videoClosed: "أُغلق الاتصال الذي ينقل صورة سطح المكتب البعيد، لذا قطع PlexusTerm الاتصال.",
+  },
+  error: {
+    invalidField: "أحد حقول هذه الجلسة غير صالح. عدّل الجلسة وحاول مرة أخرى.",
+    passwordRequired: "كلمة المرور مطلوبة للاتصال.",
+    authFailed: "كلمة المرور غير صحيحة.",
+    authFailedReason: "كلمة المرور غير صحيحة. قال الخادم: {reason}",
+    unsupportedSecurity: "يطلب هذا الخادم مصادقة {name}، وهي غير مدعومة في PlexusTerm. افتحه في العميل الأصلي.",
+    insecurePeer: "لن يكون هذا الاتصال مشفرًا، والخادم ليس على شبكة خاصة، لذا لم يتصل PlexusTerm. اتصل عبر جلسة SSH، أو اضبط أمان الجلسة على «بدون تشفير» إن كنت تثق بكل الشبكات بينكما.",
+    encryptionRequired: "تطلب هذه الجلسة تشفير TLS، ولا يوفّره PlexusTerm لـ VNC بعد. اتصل عبر جلسة SSH، أو استخدم الأمان التلقائي على شبكة خاصة.",
+    sshTunnelUnavailable: "الاتصال بـ VNC عبر جلسة SSH غير متاح في هذا الإصدار بعد.",
+    unavailable: "تحتاج هذه الجلسة إلى ميزة لا يوفّرها PlexusTerm لـ VNC بعد.",
+    unreachable: "تعذّر الوصول إلى الخادم: {reason}",
+    protocol: "أرسل الخادم شيئًا لا يستطيع PlexusTerm قراءته، لذا انتهت الجلسة.",
+    connection: "انقطع الاتصال بالخادم.",
+    alreadyOpen: "سطح المكتب البعيد هذا مفتوح بالفعل.",
+    cancelled: "أُلغي الاتصال.",
+    video: "تعذّر فتح الاتصال الذي ينقل صورة سطح المكتب البعيد.",
+    generic: "فشل اتصال VNC.",
+  },
+  sendKeys: {
+    palette: "إرسال {keys} إلى سطح المكتب البعيد",
+    notConnected: "لم يُرسل {keys}: سطح المكتب البعيد غير متصل.",
+    viewOnly: "لم يُرسل {keys}: هذه الجلسة للعرض فقط.",
+  },
+  tab: {
+    signOutUnavailable: "لا يمكن لجلسة VNC تسجيل الخروج من الحاسوب البعيد. استخدم «قطع الاتصال»، ثم سجّل الخروج من سطح المكتب البعيد نفسه إن احتجت.",
   },
   form: {
     host: "المضيف البعيد",

@@ -1305,6 +1305,72 @@ textarea::placeholder {
   display: none;
 }
 
+/* VNC (V4): `fit` and `remote` scale the desktop to the pane, aspect kept (the pointer maths in
+   keyboardCapture.ts' toDesktop accounts for the bars); `none` shows 1:1 pixels with scrollbars. */
+.vnc-pane__desktop--fit {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.vnc-pane__desktop--none {
+  flex: none;
+  max-width: none;
+  max-height: none;
+}
+
+.vnc-pane--none {
+  overflow: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+
+/* R8: a cursor shape too large for CSS, moved under the pointer; it never takes the pointer. */
+.vnc-pane__cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.vnc-pane__cursor[hidden] {
+  display: none;
+}
+
+/* V3: the embedded VNC viewer ships as a preview, labelled in the pane's corner. */
+.vnc-pane__preview {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 1;
+  padding: 1px 6px;
+  border: 1px solid var(--warning);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+/* R13: a view-only session says so at the pane's foot. */
+.vnc-pane__view-only {
+  position: absolute;
+  bottom: 8px;
+  left: 8px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  pointer-events: none;
+}
+
 /* The field that holds the keyboard while the pane has it (R9): focused, never seen. */
 .rdp-pane__keys {
   position: absolute;

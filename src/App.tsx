@@ -144,6 +144,17 @@ import { isRemoteDesktop } from "./features/rdp/rdpTarget";
 import { disconnectRdp, rdpSessionId, signOutRdp, type RdpTabStatus } from "./features/rdp/rdpSession";
 import { filesErrorText, RDP_DROP_EVENT, saveCopiedFiles as saveRdpFiles } from "./features/rdp/rdpFiles";
 import { sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
+import { VncView } from "./features/vnc/VncView";
+import { vncSessionId } from "./features/vnc/vncSession";
+import {
+  disconnectVnc,
+  SEND_KEYS,
+  SEND_KEYS_ACTIONS,
+  SEND_RESULT,
+  sendKeysName,
+  sendVncKeys,
+  type SendKeysAction,
+} from "./features/vnc/vncKeys";
 import { useNativeClient, useNativeLauncher } from "./features/rdp/useNativeLauncher";
 import { NATIVE_EXITED_EVENT, nativeExitNotice, nativeExitOf, type NativeExitNotice } from "./features/rdp/nativeExit";
 import { NativeExitToast } from "./features/rdp/NativeExitToast";
@@ -1400,9 +1411,40 @@ function AppContent() {
       setNotice(t("rdp.files.saveFailed", { reason: filesErrorText(err) }));
     }
   };
-  /** Sends Ctrl+Alt+Del to an RDP tab's pane (R9); says so when nothing could be sent (L55). */
+  /** Whether the tab of `key` is a VNC session (its menu entries reach the VNC pane). */
+  const isVncTab = (key: string) => state.tabs.find((tab) => tab.key === key)?.target.type === "vnc";
+  /** Sends R14b's keys to a VNC tab's pane; says so when nothing could be sent. */
+  const sendVncTabKeys = (key: string, action: SendKeysAction) => {
+    const result = sendVncKeys(vncSessionId(key), action);
+    if (result === SEND_RESULT.SENT) return;
+    const keys = sendKeysName(action);
+    setNotice(
+      result === SEND_RESULT.VIEW_ONLY ? t("vnc.sendKeys.viewOnly", { keys }) : t("vnc.sendKeys.notConnected", { keys }),
+    );
+  };
+  /** Sends Ctrl+Alt+Del to a remote desktop tab's pane (R9, R14b); says so when nothing could be sent (L55). */
   const sendCtrlAltDel = (key: string) => {
+    if (isVncTab(key)) {
+      sendVncTabKeys(key, { kind: SEND_KEYS.CTRL_ALT_DEL });
+      return;
+    }
     if (!sendRdpCtrlAltDel(rdpSessionId(key))) setNotice(t("rdp.tab.ctrlAltDelFailed"));
+  };
+  /** The tab menu's Disconnect (R14a; VNC: R14, which closes the connection and leaves the desktop running). */
+  const disconnectTab = (key: string) => {
+    if (isVncTab(key)) {
+      disconnectVnc(vncSessionId(key));
+      return;
+    }
+    void disconnectRdp(rdpSessionId(key)).catch(() => {});
+  };
+  /** The tab menu's Sign out: RDP only (R14a); VNC has no sign-out, so the tab says what to do instead. */
+  const signOutTab = (key: string) => {
+    if (isVncTab(key)) {
+      setNotice(t("vnc.tab.signOutUnavailable"));
+      return;
+    }
+    void signOutRdp(rdpSessionId(key)).catch(() => {});
   };
   /** Opens an RDP tab's desktop in the system's RDP client, the saved session as it is saved now (R15). */
   const openTabNative = (key: string) => {
@@ -2626,6 +2668,15 @@ function AppContent() {
           },
         ]
       : []),
+    // R14b: a connected VNC tab's other Send keys (Ctrl+Alt+Del is the entry above).
+    ...(activeTab && activeTab.target.type === "vnc" && rdpStatus.get(activeTab.key)?.state === "connected"
+      ? SEND_KEYS_ACTIONS.filter((action) => action.kind !== SEND_KEYS.CTRL_ALT_DEL).map((action) => ({
+          id: `vncSendKeys:${sendKeysName(action)}`,
+          group: "actions" as const,
+          label: t("vnc.sendKeys.palette", { keys: sendKeysName(action) }),
+          run: () => sendVncTabKeys(activeTab.key, action),
+        }))
+      : []),
     { id: "playRecording", group: "actions" as const, label: t("terminal.player.open"), run: () => void playRecording() },
     { id: "saveTabSet", group: "actions" as const, label: t("app.tabSets.saveAs"), run: () => void saveTabSet() },
     { id: "tabSets", group: "actions" as const, label: t("app.tabSets.menu"), run: () => setModal({ kind: "tabSets" }) },
@@ -3155,8 +3206,8 @@ function AppContent() {
             rdpHud={rdpHud}
             onRdpToggleHud={toggleRdpHud}
             onRdpSaveFiles={(key) => void saveRdpCopiedFiles(key)}
-            onRdpSignOut={(key) => void signOutRdp(rdpSessionId(key)).catch(() => {})}
-            onRdpDisconnect={(key) => void disconnectRdp(rdpSessionId(key)).catch(() => {})}
+            onRdpSignOut={signOutTab}
+            onRdpDisconnect={disconnectTab}
             onRdpCtrlAltDel={sendCtrlAltDel}
             shared={sharedTabs}
             onShare={openShare}
@@ -3296,8 +3347,8 @@ function AppContent() {
                       }
                       const excluded = paneMeta[paneId]?.excluded ?? false;
                       if (tab.target.type === "vnc") {
-                        // A VNC session opened here is a remote desktop, never a terminal (V1 has no
-                        // viewer yet: V2–V4 build it), so the pane says so instead of falling through.
+                        // A VNC session is a remote desktop, never a terminal (R2): its embedded pane
+                        // (V4) reports its state to the tab's icon and menu as an RDP pane does (R14a).
                         return (
                           <div className="pane-stack">
                             <div
@@ -3305,9 +3356,13 @@ function AppContent() {
                               data-drop-pane={paneId}
                               data-vnc-pane={tab.key}
                             >
-                              <p className="muted" role="status">
-                                {t("vnc.view.placeholder")}
-                              </p>
+                              <VncView
+                                target={tab.target}
+                                active={active}
+                                tabKey={tab.key}
+                                sessionId={tab.savedId}
+                                onStateChange={(status) => reportRdpStatus(tab.key, status)}
+                              />
                             </div>
                           </div>
                         );

@@ -1,7 +1,41 @@
-/** Remote desktop (VNC) sessions: their form, quick connect, and the pane V1 saves them for. */
+/** Remote desktop (VNC) sessions: their form, quick connect, the embedded pane and its errors. */
 export const vnc = {
   view: {
-    placeholder: "此 VNC 会话已保存并准备就绪。显示画面的窗格将在后续版本的 VNC 查看器中提供。",
+    label: "VNC 桌面 {address}",
+    desktop: "VNC 远程桌面",
+    keyboard: "VNC 桌面键盘",
+    preview: "预览",
+    previewDetail: "内嵌 VNC 查看器是预览版：加密、共享剪贴板、画质和缩放控制以及状态显示将在后续版本中提供。",
+    viewOnly: "仅查看：此会话不发送键盘或鼠标输入。",
+    closed: "VNC 会话已结束。",
+    disconnected: "已断开连接。远程桌面仍在运行。",
+    videoClosed: "传输远程桌面画面的连接已关闭，因此 PlexusTerm 已断开连接。",
+  },
+  error: {
+    invalidField: "此会话的某个字段无效。请编辑会话后重试。",
+    passwordRequired: "连接需要密码。",
+    authFailed: "密码不正确。",
+    authFailedReason: "密码不正确。服务器返回：{reason}",
+    unsupportedSecurity: "此服务器要求 {name} 身份验证，PlexusTerm 不支持。请在本机客户端中打开。",
+    insecurePeer: "此连接不会加密，且服务器不在专用网络中，因此 PlexusTerm 未连接。请通过 SSH 会话连接；如果你信任途经的所有网络，也可以将会话的安全性设为“不加密”。",
+    encryptionRequired: "此会话要求 TLS 加密，PlexusTerm 目前尚未为 VNC 提供。请通过 SSH 会话连接，或在专用网络中使用自动安全性。",
+    sshTunnelUnavailable: "此版本尚不支持通过 SSH 会话连接 VNC。",
+    unavailable: "此会话需要 PlexusTerm 尚未为 VNC 提供的功能。",
+    unreachable: "无法访问服务器：{reason}",
+    protocol: "服务器发送了 PlexusTerm 无法读取的内容，因此会话已结束。",
+    connection: "与服务器的连接已断开。",
+    alreadyOpen: "此远程桌面已打开。",
+    cancelled: "连接已取消。",
+    video: "无法打开传输远程桌面画面的连接。",
+    generic: "VNC 连接失败。",
+  },
+  sendKeys: {
+    palette: "向远程桌面发送 {keys}",
+    notConnected: "未发送 {keys}：远程桌面未连接。",
+    viewOnly: "未发送 {keys}：此会话为仅查看。",
+  },
+  tab: {
+    signOutUnavailable: "VNC 会话无法注销远程计算机。请使用“断开连接”，如有需要，请在远程桌面上自行注销。",
   },
   form: {
     host: "远程主机",

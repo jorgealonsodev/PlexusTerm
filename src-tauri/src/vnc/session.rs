@@ -75,7 +75,9 @@ use crate::vnc::VncError;
 use crate::vnc::cursor::CursorShape;
 use crate::vnc::fb::{FbError, Framebuffer};
 use crate::vnc::input::VncInput;
-use crate::vnc::rfb::{self, Message, Security, Version, Wire};
+use crate::vnc::rfb::{self, Message, Wire};
+#[cfg(test)]
+use crate::vnc::rfb::{Security, Version};
 use crate::vnc::tight::TightState;
 
 /// The event a tab's window gets about its session: `vnc-session`, mirroring RDP's event.
@@ -258,7 +260,10 @@ pub struct VncConnectRequest {
 /// A connection that finished its handshake: the socket, and what the server announced.
 pub struct Connected {
     wire: Wire,
+    /// What the handshake settled on; only the tests read them (the tab is told none of it).
+    #[cfg(test)]
     version: Version,
+    #[cfg(test)]
     security: Security,
     init: rfb::ServerInit,
     quality: VncQuality,
@@ -268,25 +273,32 @@ pub struct Connected {
 }
 
 impl Connected {
-    /// The RFB version the session runs on.
+    /// The RFB version the session runs on (tests).
+    #[cfg(test)]
     pub fn version(&self) -> Version {
         self.version
     }
 
-    /// The security type the session settled on.
+    /// The security type the session settled on (tests).
+    #[cfg(test)]
     pub fn security(&self) -> Security {
         self.security
     }
 
-    /// The desktop name the server announced (R13: it becomes the tab's title in V9).
+    /// The desktop name the server announced (tests). R13 makes it the tab's title in V9, which adds
+    /// it to `vnc_connect`'s answer; until then the tab is not told it.
+    #[cfg(test)]
     pub fn name(&self) -> &str {
         &self.init.name
     }
 
+    /// The desktop's size the server announced (tests); the tab learns it from `KIND_SIZE`.
+    #[cfg(test)]
     pub fn width(&self) -> u16 {
         self.init.width
     }
 
+    #[cfg(test)]
     pub fn height(&self) -> u16 {
         self.init.height
     }
@@ -373,7 +385,9 @@ pub async fn connect(
     let storage_warning = store_password(request, secrets).await;
     Ok(Connected {
         wire,
+        #[cfg(test)]
         version: handshake.version,
+        #[cfg(test)]
         security: handshake.security,
         init: handshake.init,
         quality: target.quality,

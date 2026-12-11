@@ -1,9 +1,53 @@
-/** Remote desktop (VNC) sessions: their form, quick connect, and the pane V1 saves them for. */
+/** Remote desktop (VNC) sessions: their form, quick connect, the embedded pane and its errors. */
 export const vnc = {
-  /** The pane of a VNC tab, until the embedded viewer arrives (V2–V4). */
+  /** The embedded pane of a VNC tab (V4). Texts it shares with RDP's pane come from `rdp.view`. */
   view: {
-    placeholder:
-      "This VNC session is saved and ready. The pane that shows its picture arrives with the VNC viewer, in a later version.",
+    label: "VNC desktop {address}",
+    desktop: "VNC remote desktop",
+    /** The hidden field that holds the keyboard while the pane has it (R11). */
+    keyboard: "VNC desktop keyboard",
+    /** V3–V9: the embedded VNC viewer ships as a preview. */
+    preview: "Preview",
+    previewDetail:
+      "The embedded VNC viewer is a preview: encryption, the shared clipboard, quality and scaling controls and the status display arrive in later versions.",
+    /** R13: a view-only session sends no input. */
+    viewOnly: "View only: this session sends no keyboard or mouse input.",
+    closed: "The VNC session ended.",
+    disconnected: "Disconnected. The remote desktop keeps running.",
+    videoClosed: "The connection that carries the remote desktop's picture closed, so PlexusTerm disconnected.",
+  },
+  /** Why a VNC connection failed (`VncError` in src-tauri/src/vnc/mod.rs). */
+  error: {
+    invalidField: "A field of this session is not valid. Edit the session and try again.",
+    passwordRequired: "The password is needed to connect.",
+    authFailed: "The password is incorrect.",
+    authFailedReason: "The password is incorrect. The server said: {reason}",
+    unsupportedSecurity:
+      "This server asks for {name} authentication, which PlexusTerm does not support. Open it in the native client.",
+    insecurePeer:
+      "This connection would not be encrypted, and the server is not on a private network, so PlexusTerm did not connect. Connect through an SSH session, or set the session's Security to No encryption if you trust every network in between.",
+    encryptionRequired:
+      "This session asks for TLS encryption, which PlexusTerm does not offer for VNC yet. Connect through an SSH session, or use Automatic security on a private network.",
+    sshTunnelUnavailable: "Connecting to VNC through an SSH session is not available in this version yet.",
+    unavailable: "This session needs a feature PlexusTerm does not offer for VNC yet.",
+    unreachable: "The server could not be reached: {reason}",
+    protocol: "The server sent something PlexusTerm cannot read, so the session ended.",
+    connection: "The connection to the server was lost.",
+    alreadyOpen: "This remote desktop is already open.",
+    cancelled: "The connection was cancelled.",
+    video: "The connection that carries the remote desktop's picture could not be opened.",
+    generic: "The VNC connection failed.",
+  },
+  /** R14b: Send keys, from the tab menu and the palette. */
+  sendKeys: {
+    palette: "Send {keys} to the remote desktop",
+    notConnected: "{keys} was not sent: the remote desktop is not connected.",
+    viewOnly: "{keys} was not sent: this session is view only.",
+  },
+  /** A VNC tab's menu, whose entries are shared with RDP's. */
+  tab: {
+    signOutUnavailable:
+      "A VNC session cannot sign out of the remote computer. Use Disconnect, and sign out on the remote desktop itself if you need to.",
   },
   form: {
     host: "Remote host",

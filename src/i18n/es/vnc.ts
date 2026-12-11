@@ -1,7 +1,41 @@
-/** Remote desktop (VNC) sessions: their form, quick connect, and the pane V1 saves them for. */
+/** Remote desktop (VNC) sessions: their form, quick connect, the embedded pane and its errors. */
 export const vnc = {
   view: {
-    placeholder: "Esta sesión VNC está guardada y lista. El panel que muestra su imagen llega con el visor VNC, en una versión posterior.",
+    label: "Escritorio VNC {address}",
+    desktop: "Escritorio remoto VNC",
+    keyboard: "Teclado del escritorio VNC",
+    preview: "Vista previa",
+    previewDetail: "El visor VNC integrado es una vista previa: el cifrado, el portapapeles compartido, los controles de calidad y escalado y el indicador de estado llegan en versiones posteriores.",
+    viewOnly: "Solo lectura: esta sesión no envía teclado ni ratón.",
+    closed: "La sesión VNC terminó.",
+    disconnected: "Desconectado. El escritorio remoto sigue en marcha.",
+    videoClosed: "Se cerró la conexión que transporta la imagen del escritorio remoto, así que PlexusTerm se desconectó.",
+  },
+  error: {
+    invalidField: "Un campo de esta sesión no es válido. Edita la sesión y vuelve a intentarlo.",
+    passwordRequired: "Se necesita la contraseña para conectar.",
+    authFailed: "La contraseña es incorrecta.",
+    authFailedReason: "La contraseña es incorrecta. El servidor dijo: {reason}",
+    unsupportedSecurity: "Este servidor pide autenticación {name}, que PlexusTerm no admite. Ábrelo en el cliente nativo.",
+    insecurePeer: "Esta conexión no estaría cifrada y el servidor no está en una red privada, así que PlexusTerm no se conectó. Conéctate a través de una sesión SSH, o pon la Seguridad de la sesión en Sin cifrado si confías en todas las redes intermedias.",
+    encryptionRequired: "Esta sesión pide cifrado TLS, que PlexusTerm aún no ofrece para VNC. Conéctate a través de una sesión SSH, o usa la seguridad Automática en una red privada.",
+    sshTunnelUnavailable: "Conectar a VNC a través de una sesión SSH aún no está disponible en esta versión.",
+    unavailable: "Esta sesión necesita una función que PlexusTerm aún no ofrece para VNC.",
+    unreachable: "No se pudo llegar al servidor: {reason}",
+    protocol: "El servidor envió algo que PlexusTerm no puede leer, así que la sesión terminó.",
+    connection: "Se perdió la conexión con el servidor.",
+    alreadyOpen: "Este escritorio remoto ya está abierto.",
+    cancelled: "Se canceló la conexión.",
+    video: "No se pudo abrir la conexión que transporta la imagen del escritorio remoto.",
+    generic: "La conexión VNC falló.",
+  },
+  sendKeys: {
+    palette: "Enviar {keys} al escritorio remoto",
+    notConnected: "No se envió {keys}: el escritorio remoto no está conectado.",
+    viewOnly: "No se envió {keys}: esta sesión es de solo lectura.",
+  },
+  tab: {
+    signOutUnavailable: "Una sesión VNC no puede cerrar la sesión del equipo remoto. Usa Desconectar y, si lo necesitas, cierra la sesión en el propio escritorio remoto.",
   },
   form: {
     host: "Equipo remoto",
