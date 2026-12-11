@@ -29,6 +29,14 @@
 //!   live session of `id` measured for the tab's status HUD (R13, [`stats`]). `null` when it is not
 //!   live; a value that was not measured yet is absent, never zero. Nothing in it names a host, a
 //!   user or a byte of the picture.
+//! - `rdp_openh264_status()` → `{ installed, supportedPlatform, version, binaryName?, downloadUrl? }`:
+//!   whether the verified Cisco OpenH264 library Path B needs for H.264 is installed, and where it
+//!   would come from (S19a, [`openh264`]).
+//! - `rdp_download_openh264()`: downloads the pinned Cisco archive of this platform, checks its
+//!   SHA-256 and installs it; answers the same status. Only this call downloads anything, and only
+//!   the pinned URL is ever fetched: nothing about it comes from the webview.
+//! - `rdp_remove_openh264()`: deletes the installed library (never following a symlink) and answers
+//!   the same status. The next session advertises AVC disabled again.
 //!
 //! # Event `rdp-session`
 //!
@@ -77,6 +85,7 @@ pub mod graphics;
 pub mod input;
 pub mod known_hosts;
 pub mod native;
+pub mod openh264;
 pub mod pacing;
 pub mod path_a;
 pub mod session;
@@ -98,6 +107,7 @@ use native::{
     CLEANUP_AFTER, ClientOs, CredentialUse, EarlyExit, NativeClientInfo, NativeError,
     NativeLaunchRequest, OnEarlyExit, SystemProbe,
 };
+use openh264::{OpenH264Error, Status as OpenH264Status};
 use session::{
     Attempt, Ended, RdpConnectRequest, RdpConnected, RdpError, RdpManager, SessionEvent,
 };
@@ -120,6 +130,17 @@ fn launch_dir(app: &AppHandle) -> Option<PathBuf> {
         std::env::var_os("XDG_RUNTIME_DIR"),
         app.path().app_local_data_dir().ok(),
     )
+}
+
+/// The folder the verified Cisco OpenH264 library lives in (S19a), or [`OpenH264Error::File`] when
+/// the platform has no local data folder.
+fn openh264_dir(app: &AppHandle) -> Result<PathBuf, OpenH264Error> {
+    app.path()
+        .app_local_data_dir()
+        .map(|dir| openh264::folder(&dir))
+        .map_err(|_| OpenH264Error::File {
+            reason: "unusable".to_string(),
+        })
 }
 
 /// Removes what earlier runs left behind (a crash before the cleanup): connection files and,
@@ -318,7 +339,16 @@ pub async fn rdp_connect(
     let local =
         Some(Box::new(clipboard::AppClipboard::new(app.clone()))
             as Box<dyn clipboard::SystemClipboard>);
-    let mut connecting = Box::pin(session::connect(&request, &secrets, &path, local));
+    // S19a: Path B advertises AVC only when this folder holds a verified OpenH264 library. The
+    // path comes from the app's own data folder, never from the tab.
+    let openh264_dir = openh264_dir(&app).ok();
+    let mut connecting = Box::pin(session::connect(
+        &request,
+        &secrets,
+        &path,
+        local,
+        openh264_dir.as_deref(),
+    ));
     let connected = tokio::select! {
         result = &mut connecting => result,
         _ = cancel => Err(RdpError::Cancelled),
@@ -621,6 +651,43 @@ pub fn rdp_save_files(
         log_id(&id)
     ));
     Ok(())
+}
+
+/// S19a: whether the verified Cisco OpenH264 library Path B needs for H.264 is installed, and
+/// where it would be downloaded from. Read-only: nothing is fetched or written.
+#[tauri::command]
+pub fn rdp_openh264_status(app: AppHandle) -> Result<OpenH264Status, OpenH264Error> {
+    Ok(openh264::status(&openh264_dir(&app)?))
+}
+
+/// S19a: downloads this platform's pinned Cisco archive, verifies its SHA-256 and installs it next
+/// to the app's data. Only the pinned URL is fetched, and only archives under the size cap.
+#[tauri::command]
+pub async fn rdp_download_openh264(app: AppHandle) -> Result<OpenH264Status, OpenH264Error> {
+    let dir = openh264_dir(&app)?;
+    let status = openh264::download_and_install(&dir).await;
+    match &status {
+        Ok(status) => crate::diaglog::info(&format!(
+            "rdp: OpenH264 {} installed ({})",
+            openh264::VERSION,
+            status.binary_name.as_deref().unwrap_or("no binary")
+        )),
+        Err(err) => crate::diaglog::warn(&format!("rdp: OpenH264 not installed: {err}")),
+    }
+    status
+}
+
+/// S19a: removes the installed OpenH264 library. A symlink is left alone (whatever it points at is
+/// not ours to delete); the next session advertises AVC disabled again.
+#[tauri::command]
+pub fn rdp_remove_openh264(app: AppHandle) -> Result<OpenH264Status, OpenH264Error> {
+    let dir = openh264_dir(&app)?;
+    let was_installed = openh264::status(&dir).installed;
+    let status = openh264::remove(&dir)?;
+    if was_installed {
+        crate::diaglog::info("rdp: OpenH264 removed");
+    }
+    Ok(status)
 }
 
 /// The session id as a log line may carry it: the webview chooses it, so control characters never

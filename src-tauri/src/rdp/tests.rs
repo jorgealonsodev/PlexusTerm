@@ -3666,6 +3666,7 @@ mod embedded {
                 &secrets,
                 &store_path,
                 None,
+                None,
             )
             .await
             .err()
@@ -3714,6 +3715,7 @@ mod embedded {
                 &secrets,
                 &store_path,
                 None,
+                None,
             )
             .await
             .err()
@@ -3760,6 +3762,7 @@ mod embedded {
             &secrets,
             &store_path,
             None,
+            None,
         )
         .await
         .map(|_| ());
@@ -3787,6 +3790,7 @@ mod embedded {
             &request("tab-pin", target("127.0.0.1", port, false), Some("pw")),
             &secrets,
             &store_path,
+            None,
             None,
         )
         .await
@@ -3816,7 +3820,7 @@ mod embedded {
         let mut accepted = request("tab-pin", target("127.0.0.1", port, false), Some("pw"));
         accepted.trusted_fingerprint = Some(server.fingerprint.clone());
         accepted.trust = Trust::Always;
-        let _ = connect(&accepted, &secrets, &store_path, None)
+        let _ = connect(&accepted, &secrets, &store_path, None, None)
             .await
             .map(|_| ());
         let seen = tokio::time::timeout(Duration::from_secs(5), server.after_handshake)
@@ -3847,7 +3851,7 @@ mod embedded {
         remembered(&store_path, &address, "AA:BB:CC");
         let mut asked = request("tab-changed", target("127.0.0.1", port, false), Some("pw"));
         asked.trusted_fingerprint = Some(server.fingerprint.clone());
-        let err = connect(&asked, &secrets, &store_path, None)
+        let err = connect(&asked, &secrets, &store_path, None, None)
             .await
             .err()
             .expect("a changed key never connects");
@@ -3920,6 +3924,7 @@ mod embedded {
             &secrets,
             &dir.path().join("rdp_known_hosts.json"),
             None,
+            None,
         )
         .await
         .err()
@@ -3973,6 +3978,7 @@ mod embedded {
             &request("tab-rdp-sec", target("127.0.0.1", port, false), Some("pw")),
             &secrets,
             &dir.path().join("rdp_known_hosts.json"),
+            None,
             None,
         )
         .await
@@ -5002,7 +5008,7 @@ mod path_b {
             !sets.contains(&CapabilitySet::V10_1),
             "10.1 always implies AVC444"
         );
-        assert_eq!(graphics::advertised_capabilities(), sets);
+        assert_eq!(graphics::advertised_capabilities(false), sets);
     }
 
     fn confirm() -> GfxPdu {
@@ -8377,7 +8383,7 @@ mod path_a {
     async fn each_path_advertises_its_own_capabilities() {
         use ironrdp_dvc::DvcProcessor as _;
         for (path, avc) in [(VideoPath::A, true), (VideoPath::B, false)] {
-            let (mut forwarder, pipeline) = graphics::channel_for(path);
+            let (mut forwarder, pipeline) = graphics::channel_for(path, None);
             let (tx, _frames) = mpsc::channel::<Vec<u8>>();
             struct ToChannel(Mutex<mpsc::Sender<Vec<u8>>>);
             impl FrameSink for ToChannel {
@@ -9054,7 +9060,7 @@ mod path_a {
     #[tokio::test]
     async fn path_a_runs_on_the_graphics_thread() {
         use ironrdp_dvc::DvcProcessor as _;
-        let (mut forwarder, pipeline) = graphics::channel_for(VideoPath::A);
+        let (mut forwarder, pipeline) = graphics::channel_for(VideoPath::A, None);
         let sink = Arc::new(Recorder::default());
         let mut replies = pipeline
             .spawn(sink.clone(), Clock::start(), (64, 32))
@@ -10646,6 +10652,7 @@ mod hud {
             Clock::start(),
             (64, 32),
             &stats,
+            None,
         );
         let view = stats.view();
         assert_eq!(view.capability_version, Some("8.1"));
@@ -12153,5 +12160,452 @@ mod files_transfer {
         assert_eq!(answer.data().len(), CHUNK as usize, "a chunk, not the file");
         let rest = share.serve(&request(2, 0, FileContentsFlags::RANGE, u64::from(CHUNK), 10));
         assert_eq!(rest.data().len(), 10);
+    }
+}
+
+/// S19a: Cisco's OpenH264 for Path B, without the network. The archive below is a real bzip2
+/// stream (made with `bzip2 -9` at development time, so the test needs no compressor and no
+/// download) holding exactly [`OPENH264_PAYLOAD`].
+mod cisco_openh264 {
+    use std::path::Path;
+
+    use crate::rdp::graphics;
+    use crate::rdp::openh264::{self, Blob, MAX_COMPRESSED, MAX_DECOMPRESSED, OpenH264Error};
+
+    /// What the archive holds: a stand-in for the library, 34 bytes.
+    const OPENH264_PAYLOAD: &[u8] = b"PlexusTerm OpenH264 test payload\n";
+
+    /// `bzip2 -9` of [`OPENH264_PAYLOAD`]; its decompressed SHA-256 is [`PAYLOAD_SHA256`].
+    const OPENH264_BZ2: &[u8] = &[
+        66, 90, 104, 57, 49, 65, 89, 38, 83, 89, 76, 127, 246, 146, 0, 0, 4, 223, 128, 0, 16, 64,
+        0, 21, 0, 0, 64, 196, 0, 38, 7, 222, 96, 32, 0, 49, 64, 6, 35, 77, 52, 104, 83, 70, 134,
+        134, 64, 105, 165, 147, 179, 34, 44, 214, 189, 223, 52, 26, 62, 109, 149, 68, 214, 62, 4,
+        22, 138, 124, 93, 201, 20, 225, 66, 65, 49, 255, 218, 72,
+    ];
+
+    const PAYLOAD_SHA256: &str = "b7da1b1625e79b61e288e1fe4f933203dc1b7efa265ea901a28c40d65fbc09c5";
+
+    /// The blob this machine installs, with the test archive's digest: the install and the status
+    /// then work on the real file name of this platform.
+    fn test_blob() -> Blob {
+        let platform = openh264::spec().expect("this platform has a pinned OpenH264 blob");
+        Blob {
+            binary_name: platform.binary_name,
+            archive_url: platform.archive_url,
+            sha256: PAYLOAD_SHA256,
+        }
+    }
+
+    fn scratch() -> tempfile::TempDir {
+        tempfile::tempdir().expect("a scratch folder")
+    }
+
+    /// What a `.bz2` decompresses to no longer matters to the caller: the pin is the digest.
+    #[test]
+    fn a_verified_archive_installs_the_binary() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        let blob = test_blob();
+        openh264::install_from_bz2_bytes(&dir, OPENH264_BZ2, &blob).expect("it installs");
+
+        let installed = dir.join(blob.binary_name);
+        assert_eq!(
+            std::fs::read(&installed).expect("the library is there"),
+            OPENH264_PAYLOAD
+        );
+        assert!(
+            openh264::status(&dir).installed,
+            "a regular file of the pinned name is what counts as installed"
+        );
+    }
+
+    /// A downloaded library has to be loadable by another process, so it is `0755` on Unix.
+    #[cfg(unix)]
+    #[test]
+    fn the_installed_binary_is_executable_and_the_folder_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        let blob = test_blob();
+        openh264::install_from_bz2_bytes(&dir, OPENH264_BZ2, &blob).expect("it installs");
+
+        let mode = std::fs::metadata(dir.join(blob.binary_name))
+            .expect("the library is there")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+        let folder = std::fs::metadata(&dir)
+            .expect("the folder is there")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(folder, 0o700);
+    }
+
+    /// A mismatch is the whole point of the pin: nothing is written, so the next session finds no
+    /// library to load and keeps AVC disabled.
+    #[test]
+    fn a_hash_mismatch_installs_nothing() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        let platform = openh264::spec().expect("a pinned platform");
+        let wrong = Blob {
+            binary_name: platform.binary_name,
+            archive_url: platform.archive_url,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        };
+        let err = openh264::install_from_bz2_bytes(&dir, OPENH264_BZ2, &wrong)
+            .expect_err("the digest does not match");
+        assert!(matches!(err, OpenH264Error::Checksum), "{err:?}");
+        assert!(
+            !dir.exists() || std::fs::read_dir(&dir).expect("a folder").next().is_none(),
+            "no binary and no temporary file is left behind"
+        );
+        assert!(!openh264::status(&dir).installed);
+    }
+
+    /// An archive past the cap is refused before anything is decompressed.
+    #[test]
+    fn an_archive_over_the_size_cap_is_refused() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        let huge = vec![0u8; MAX_COMPRESSED + 1];
+        let err = openh264::install_from_bz2_bytes(&dir, &huge, &test_blob())
+            .expect_err("past the compressed cap");
+        assert!(matches!(err, OpenH264Error::TooLarge), "{err:?}");
+        assert!(!openh264::status(&dir).installed);
+    }
+
+    /// A bzip2 bomb is what the decompressed cap is for: the output stops one byte past it and the
+    /// archive is refused, so neither memory nor disk grows with what the stream claims to hold.
+    #[test]
+    fn a_decompression_bomb_is_refused() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        // The same small archive, with a cap under what it holds.
+        let err = openh264::install_bounded(&dir, OPENH264_BZ2, &test_blob(), MAX_COMPRESSED, 8)
+            .expect_err("the output goes past the cap");
+        assert!(matches!(err, OpenH264Error::TooLarge), "{err:?}");
+        assert!(
+            !dir.exists() || std::fs::read_dir(&dir).expect("a folder").next().is_none(),
+            "nothing is written"
+        );
+    }
+
+    /// The caps are the ones the spec names, not whatever a test happened to pass.
+    #[test]
+    fn the_caps_are_ten_and_twenty_five_mebibytes() {
+        assert_eq!(MAX_COMPRESSED, 10 * 1024 * 1024);
+        assert_eq!(MAX_DECOMPRESSED, 25 * 1024 * 1024);
+    }
+
+    /// Bytes that are not a bzip2 stream are an archive error, never a panic.
+    #[test]
+    fn garbage_is_an_archive_error() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        let err = openh264::install_from_bz2_bytes(&dir, b"not a bzip2 stream", &test_blob())
+            .expect_err("it cannot decompress");
+        assert!(matches!(err, OpenH264Error::Archive), "{err:?}");
+    }
+
+    /// Removing puts the session back on AVC disabled, and is safe to repeat.
+    #[test]
+    fn remove_deletes_the_binary_and_reports_it() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        let blob = test_blob();
+        openh264::install_from_bz2_bytes(&dir, OPENH264_BZ2, &blob).expect("it installs");
+        let removed = openh264::remove(&dir).expect("it removes");
+        assert!(!removed.installed);
+        assert!(!dir.join(blob.binary_name).exists());
+        // Nothing installed: still no error.
+        assert!(!openh264::remove(&dir).expect("nothing to remove").installed);
+    }
+
+    /// A symlink is not a library PlexusTerm installed: it never counts as installed, it is never
+    /// followed, and removing never deletes what it points at.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_binary_is_neither_installed_nor_deleted_through() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        std::fs::create_dir_all(&dir).expect("the folder");
+        let blob = test_blob();
+        let elsewhere = scratch.path().join("elsewhere.so");
+        std::fs::write(&elsewhere, OPENH264_PAYLOAD).expect("a file to point at");
+        let link = dir.join(blob.binary_name);
+        std::os::unix::fs::symlink(&elsewhere, &link).expect("a symlink");
+
+        assert!(
+            !openh264::status(&dir).installed,
+            "a link to a library is not an installed library"
+        );
+        assert!(!openh264::remove(&dir).expect("it removes").installed);
+        assert!(
+            std::fs::symlink_metadata(&link).is_ok(),
+            "the link itself is left alone"
+        );
+        assert!(elsewhere.exists(), "what it points at is not deleted");
+    }
+
+    /// A folder that is a symlink is refused: the install never writes through a link an attacker
+    /// (or a stray tool) planted in the app's data folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_folder_is_refused() {
+        let scratch = scratch();
+        let real = scratch.path().join("real");
+        std::fs::create_dir_all(&real).expect("the folder");
+        let link = scratch.path().join("openh264");
+        std::os::unix::fs::symlink(&real, &link).expect("a symlink");
+
+        let err = openh264::install_from_bz2_bytes(&link, OPENH264_BZ2, &test_blob())
+            .expect_err("a linked folder is not a folder to install into");
+        assert!(matches!(err, OpenH264Error::File { .. }), "{err:?}");
+        assert_eq!(
+            std::fs::read_dir(&real).expect("the folder").count(),
+            0,
+            "nothing is written through the link"
+        );
+    }
+
+    /// Path B degrades instead of failing: no library (or one that does not load) is `None`.
+    #[test]
+    fn a_missing_or_unloadable_library_is_no_decoder() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        assert!(
+            openh264::try_load_decoder(&dir).is_none(),
+            "no library installed"
+        );
+
+        // A file of the pinned name that is not Cisco's library: `from_blob_path` refuses the
+        // digest, and Path B keeps AVC disabled rather than ending the session.
+        let blob = test_blob();
+        std::fs::create_dir_all(&dir).expect("the folder");
+        std::fs::write(dir.join(blob.binary_name), OPENH264_PAYLOAD).expect("a file");
+        assert!(openh264::try_load_decoder(&dir).is_none());
+    }
+
+    /// Every pinned row is Cisco's URL of exactly that binary, and a 2.7.0 digest.
+    #[test]
+    fn every_pinned_blob_is_ciscos_and_named_after_its_binary() {
+        assert_eq!(
+            openh264::BLOBS.len(),
+            6,
+            "linux, macos and windows, 64 and 32 bit"
+        );
+        for (os, arch, blob) in openh264::BLOBS {
+            assert_eq!(
+                blob.archive_url,
+                format!("https://ciscobinary.openh264.org/{}.bz2", blob.binary_name),
+                "{os}/{arch}"
+            );
+            assert!(
+                blob.binary_name.contains(openh264::VERSION),
+                "{os}/{arch} is not a {} binary: {}",
+                openh264::VERSION,
+                blob.binary_name
+            );
+            assert_eq!(blob.sha256.len(), 64, "{os}/{arch}");
+            assert!(
+                blob.sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                "{os}/{arch} is not lower-case hex: {}",
+                blob.sha256
+            );
+        }
+    }
+
+    /// The table is `openh264-sys2` 0.9.10's `hashes-2.7.0.txt`, row by row: a binary of another
+    /// release (or another platform's name) would be refused by `from_blob_path` after the
+    /// download, and the user would have downloaded a library that never loads.
+    #[test]
+    fn the_table_matches_openh264_sys2s_allowlist() {
+        let expected = [
+            (
+                "linux",
+                "x86_64",
+                "libopenh264-2.7.0-linux64.8.so",
+                "1522f873a482923c5ec018a4415e1866898197528828c50f90fd300c94620df3",
+            ),
+            (
+                "linux",
+                "aarch64",
+                "libopenh264-2.7.0-linux-arm64.8.so",
+                "9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16ad15de1ffd82",
+            ),
+            (
+                "macos",
+                "x86_64",
+                "libopenh264-2.7.0-mac-x64.dylib",
+                "31d38bcbe9348e9b44ca38dd08fa1e2af79ffce6521276449ef05e3cd39136f4",
+            ),
+            (
+                "macos",
+                "aarch64",
+                "libopenh264-2.7.0-mac-arm64.dylib",
+                "2e1ae3cd10c08328ca03a1f304fd2a1a2a7e5658c6d5a8582101a963f7995ef0",
+            ),
+            (
+                "windows",
+                "x86_64",
+                "openh264-2.7.0-win64.dll",
+                "0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288",
+            ),
+            (
+                "windows",
+                "x86",
+                "openh264-2.7.0-win32.dll",
+                "ee34d9606c5cc96cdea694a6bc95ed1b6230b9854689f56c7fa30d211daf48b0",
+            ),
+        ];
+        for (os, arch, name, sha) in expected {
+            let blob = openh264::spec_for(os, arch).unwrap_or_else(|| panic!("{os}/{arch}"));
+            assert_eq!(blob.binary_name, name, "{os}/{arch}");
+            assert_eq!(blob.sha256, sha, "{os}/{arch}");
+            assert_eq!(
+                blob.archive_url,
+                format!("https://ciscobinary.openh264.org/{name}.bz2"),
+                "{os}/{arch}"
+            );
+        }
+    }
+
+    /// A platform Cisco publishes nothing for is reported as such, and offers no download.
+    #[test]
+    fn an_unsupported_platform_offers_no_download() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        assert!(openh264::spec_for("linux", "riscv64").is_none());
+        assert!(openh264::spec_for("freebsd", "x86_64").is_none());
+        let status = openh264::status_for("linux", "riscv64", &dir);
+        assert!(!status.supported_platform);
+        assert!(!status.installed);
+        assert_eq!(status.version, openh264::VERSION);
+        assert_eq!(status.binary_name, None);
+        assert_eq!(status.download_url, None);
+    }
+
+    /// What the tab shows before any download: supported, not installed, with the URL it would use.
+    #[test]
+    fn the_status_before_a_download_names_the_pinned_url() {
+        let scratch = scratch();
+        let dir = openh264::folder(scratch.path());
+        let platform = openh264::spec().expect("a pinned platform");
+        let status = openh264::status(&dir);
+        assert!(status.supported_platform);
+        assert!(!status.installed, "nothing is installed yet");
+        assert_eq!(status.version, openh264::VERSION);
+        assert_eq!(status.binary_name.as_deref(), Some(platform.binary_name));
+        assert_eq!(status.download_url.as_deref(), Some(platform.archive_url));
+    }
+
+    /// The library lives next to the rest of the app's own data, under `openh264/`.
+    #[test]
+    fn the_folder_is_inside_the_app_data_folder() {
+        assert_eq!(
+            openh264::folder(Path::new("/data/plexusterm")),
+            Path::new("/data/plexusterm/openh264")
+        );
+    }
+
+    // ---- Path B capabilities (S19a)
+
+    /// With a verified decoder, Path B may receive H.264: every version it advertises enables AVC,
+    /// and V8.1 (the fallback) asks for AVC420 explicitly. V8 never implies AVC, so it stays as the
+    /// last resort that always draws.
+    #[test]
+    fn with_a_decoder_every_advertised_set_allows_avc() {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
+            CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
+        };
+        let sets = graphics::advertised_capabilities(true);
+        assert!(
+            matches!(sets.first(), Some(CapabilitySet::V10_7 { .. })),
+            "the newest version first: {sets:?}"
+        );
+        for set in &sets {
+            match set {
+                CapabilitySet::V10_7 { flags } => {
+                    assert!(
+                        !flags.contains(CapabilitiesV107Flags::AVC_DISABLED),
+                        "{set:?}"
+                    );
+                    assert!(
+                        flags.contains(CapabilitiesV107Flags::SMALL_CACHE),
+                        "{set:?}"
+                    );
+                }
+                CapabilitySet::V10_6 { flags }
+                | CapabilitySet::V10_5 { flags }
+                | CapabilitySet::V10_4 { flags } => {
+                    assert!(
+                        !flags.contains(CapabilitiesV104Flags::AVC_DISABLED),
+                        "{set:?}"
+                    );
+                    assert!(
+                        flags.contains(CapabilitiesV104Flags::SMALL_CACHE),
+                        "{set:?}"
+                    );
+                }
+                CapabilitySet::V10_3 { flags } => {
+                    assert!(
+                        !flags.contains(CapabilitiesV103Flags::AVC_DISABLED),
+                        "{set:?}"
+                    );
+                }
+                CapabilitySet::V10_2 { flags } | CapabilitySet::V10 { flags } => {
+                    assert!(
+                        !flags.contains(CapabilitiesV10Flags::AVC_DISABLED),
+                        "{set:?}"
+                    );
+                }
+                CapabilitySet::V8_1 { flags } => {
+                    assert!(
+                        flags.contains(CapabilitiesV81Flags::AVC420_ENABLED),
+                        "{set:?}"
+                    );
+                }
+                CapabilitySet::V8 { .. } => {}
+                other => panic!("unexpected version {other:?}"),
+            }
+        }
+        assert!(
+            !sets.contains(&CapabilitySet::V10_1),
+            "10.1 has no small cache, as without a decoder"
+        );
+    }
+
+    /// The decoder makes the difference, and nothing else: the same versions, AVC disabled on every
+    /// set that can imply it when there is none (L3).
+    #[test]
+    fn without_a_decoder_the_same_versions_disable_avc() {
+        use ironrdp_egfx::pdu::CapabilitySet;
+        let with = graphics::advertised_capabilities(true);
+        let without = graphics::advertised_capabilities(false);
+        assert_eq!(with.len(), without.len());
+        for (with, without) in with.iter().zip(without.iter()) {
+            assert_eq!(
+                std::mem::discriminant(with),
+                std::mem::discriminant(without),
+                "the same version at the same position"
+            );
+        }
+        assert_ne!(with, without, "the flags are what differ");
+        // `GraphicsPipelineClient` filters what a decoder cannot honor, so a set that implies AVC
+        // must not be advertised without one.
+        assert!(
+            !without.iter().any(|set| matches!(
+                set,
+                CapabilitySet::V8_1 { flags }
+                    if flags.contains(ironrdp_egfx::pdu::CapabilitiesV81Flags::AVC420_ENABLED)
+            )),
+            "{without:?}"
+        );
     }
 }

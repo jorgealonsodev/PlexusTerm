@@ -14,12 +14,15 @@
 //! `EndFrame`, as `GraphicsPipelineClient` does; Path A's acknowledgements are paced by what the
 //! tab presents ([`super::pacing`], slice 12).
 //!
-//! # No H.264 without a decoder
+//! # H.264 only with a verified decoder (S19a)
 //!
-//! No H.264 decoder is given to the pipeline: OpenH264 must be Cisco's binary, downloaded with the
-//! user's consent (L3, PRD §12), which is not built yet. Every capability set this client
-//! advertises therefore says AVC is disabled ([`advertised_capabilities`]), so the server uses the
-//! other codecs and the session always draws.
+//! OpenH264 is Cisco's prebuilt binary, downloaded with the user's consent into the app's data
+//! folder and verified before it is loaded ([`super::openh264`]); nothing is bundled or built from
+//! source (PRD §12). When that library loads, the pipeline gets it
+//! ([`ironrdp_egfx::client::GraphicsPipelineClient`] takes an
+//! [`ironrdp_egfx::decode::H264Decoder`]) and every capability set advertised enables AVC
+//! ([`advertised_capabilities`] with `true`). When it is absent or fails to load, the sets say AVC
+//! is disabled (`false`), so the server uses the other codecs and the session always draws.
 //!
 //! # Path A (slice 10)
 //!
@@ -43,6 +46,7 @@
 //! [`legacy_frame`] turns one update's damage into one message, clipped to the image and then
 //! coalesced.
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -52,6 +56,7 @@ use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp_egfx::client::{
     BitmapUpdate, GraphicsPipelineClient, GraphicsPipelineHandler, Surface,
 };
+use ironrdp_egfx::decode::H264Decoder;
 use ironrdp_egfx::pdu::{
     CapabilitiesV8Flags, CapabilitiesV10Flags, CapabilitiesV81Flags, CapabilitiesV103Flags,
     CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitySet,
@@ -187,39 +192,76 @@ impl DvcProcessor for GfxForwarder {
 
 impl DvcClientProcessor for GfxForwarder {}
 
-/// The capability sets advertised without an H.264 decoder: every version IronRDP knows, newest
-/// first, each with AVC disabled, then V8.1 without AVC420 and V8. Version 10.1 is left out because
-/// it has no flags and always implies AVC444.
-pub fn advertised_capabilities() -> Vec<CapabilitySet> {
-    vec![
-        CapabilitySet::V10_7 {
-            flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::AVC_DISABLED,
-        },
-        CapabilitySet::V10_6 {
-            flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
-        },
-        CapabilitySet::V10_5 {
-            flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
-        },
-        CapabilitySet::V10_4 {
-            flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
-        },
-        CapabilitySet::V10_3 {
-            flags: CapabilitiesV103Flags::AVC_DISABLED,
-        },
-        CapabilitySet::V10_2 {
-            flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
-        },
-        CapabilitySet::V10 {
-            flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
-        },
-        CapabilitySet::V8_1 {
-            flags: CapabilitiesV81Flags::SMALL_CACHE,
-        },
-        CapabilitySet::V8 {
-            flags: CapabilitiesV8Flags::SMALL_CACHE,
-        },
-    ]
+/// The capability sets this client advertises: every version IronRDP knows, newest first, then V8.1
+/// and V8. Version 10.1 is left out because it has no flags and always implies AVC444, and because
+/// it has no small cache, which the session's cache budget (and Path A's ledger) assume.
+///
+/// `has_h264` is whether the verified OpenH264 library loaded ([`super::openh264::try_load_decoder`]).
+/// With it, the V10 versions leave `AVC_DISABLED` out (AVC444 and AVC420) and V8.1 sets
+/// `AVC420_ENABLED`; without it every version says AVC is disabled, so the server uses the other
+/// codecs and the session always draws.
+pub fn advertised_capabilities(has_h264: bool) -> Vec<CapabilitySet> {
+    if !has_h264 {
+        vec![
+            CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_5 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE | CapabilitiesV10Flags::AVC_DISABLED,
+            },
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    } else {
+        vec![
+            CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_6 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_5 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10_3 {
+                flags: CapabilitiesV103Flags::empty(),
+            },
+            CapabilitySet::V10_2 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V10 {
+                flags: CapabilitiesV10Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    }
 }
 
 /// Why the graphics ended the session. Only this kind is logged ([`GraphicsFailure::log_line`]):
@@ -312,6 +354,8 @@ type Violation = Arc<Mutex<Option<GraphicsFailure>>>;
 struct OutputHandler {
     violation: Violation,
     stats: Arc<Stats>,
+    /// A verified OpenH264 loaded for this pipeline: AVC is advertised (S19a).
+    has_h264: bool,
 }
 
 impl OutputHandler {
@@ -323,7 +367,7 @@ impl OutputHandler {
 
 impl GraphicsPipelineHandler for OutputHandler {
     fn capabilities(&self) -> Vec<CapabilitySet> {
-        advertised_capabilities()
+        advertised_capabilities(self.has_h264)
     }
 
     /// R7's acceptance criterion: the version the server confirmed is what the HUD shows.
@@ -381,6 +425,9 @@ pub struct Pipeline {
     replies: UnboundedSender<GfxReply>,
     receiver: UnboundedReceiver<GfxReply>,
     path: VideoPath,
+    /// Where a verified OpenH264 library would be, when the session had one to offer Path B
+    /// ([`super::openh264::try_load_decoder`], S19a).
+    decoder_dir: Option<PathBuf>,
     /// What the status HUD shows of the session (R13), shared with the thread.
     stats: Arc<Stats>,
 }
@@ -416,21 +463,26 @@ pub fn video_path(web_codecs_h264: bool) -> VideoPath {
 /// A forwarder to register on the dynamic channel, and the pipeline it feeds (Path B, tests).
 #[cfg(test)]
 pub fn channel() -> (GfxForwarder, Pipeline) {
-    with_budget(MAX_QUEUED_BYTES, VideoPath::B)
+    with_budget(MAX_QUEUED_BYTES, VideoPath::B, None)
 }
 
-/// [`channel`] for the session's path.
-pub fn channel_for(path: VideoPath) -> (GfxForwarder, Pipeline) {
-    with_budget(MAX_QUEUED_BYTES, path)
+/// [`channel`] for the session's path, and where its verified OpenH264 library is (S19a: `None`
+/// when the session has none to offer, which keeps AVC disabled).
+pub fn channel_for(path: VideoPath, decoder_dir: Option<PathBuf>) -> (GfxForwarder, Pipeline) {
+    with_budget(MAX_QUEUED_BYTES, path, decoder_dir)
 }
 
 /// [`channel`] with another byte budget (tests).
 #[cfg(test)]
 pub fn channel_with_budget(budget: usize) -> (GfxForwarder, Pipeline) {
-    with_budget(budget, VideoPath::B)
+    with_budget(budget, VideoPath::B, None)
 }
 
-fn with_budget(budget: usize, path: VideoPath) -> (GfxForwarder, Pipeline) {
+fn with_budget(
+    budget: usize,
+    path: VideoPath,
+    decoder_dir: Option<PathBuf>,
+) -> (GfxForwarder, Pipeline) {
     let (tx, rx) = mpsc::channel();
     let (replies, receiver) = unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
@@ -449,6 +501,7 @@ fn with_budget(budget: usize, path: VideoPath) -> (GfxForwarder, Pipeline) {
             replies,
             receiver,
             path,
+            decoder_dir,
             stats: Arc::new(Stats::new()),
         },
     )
@@ -479,6 +532,7 @@ impl Pipeline {
             replies,
             receiver,
             path,
+            decoder_dir,
             stats,
         } = self;
         std::thread::Builder::new()
@@ -493,26 +547,36 @@ impl Pipeline {
                     clock,
                     desktop,
                     &stats,
+                    decoder_dir.as_deref(),
                 ),
             })?;
         Ok(receiver)
     }
 }
 
-/// A fresh pipeline client: no H.264 decoder (see the module docs).
-fn new_client(violation: &Violation, stats: &Arc<Stats>) -> GraphicsPipelineClient {
+/// A fresh pipeline client: the verified H.264 decoder when one was loaded (S19a), else none.
+fn new_client(
+    violation: &Violation,
+    stats: &Arc<Stats>,
+    decoder: Option<Box<dyn H264Decoder>>,
+) -> GraphicsPipelineClient {
     GraphicsPipelineClient::new(
         Box::new(OutputHandler {
             violation: violation.clone(),
             stats: stats.clone(),
+            has_h264: decoder.is_some(),
         }),
-        None,
+        decoder,
     )
 }
 
 /// The graphics thread: every message is processed in order, replies go back to the session, and
 /// each completed frame's output regions become one message. The bytes of each data message are
 /// given back to the forwarder's budget once processed.
+///
+/// `decoder_dir` is where a verified OpenH264 library would live ([`super::openh264`]): it is
+/// loaded when the channel starts, so a fresh channel (or one the server restarted) advertises
+/// exactly what this pipeline can decode.
 pub fn run(
     input: &mpsc::Receiver<GfxInput>,
     queued: &AtomicUsize,
@@ -521,6 +585,7 @@ pub fn run(
     clock: Clock,
     desktop: (u16, u16),
     stats: &Arc<Stats>,
+    decoder_dir: Option<&Path>,
 ) {
     let violation: Violation = Arc::default();
     let mut client: Option<GraphicsPipelineClient> = None;
@@ -528,7 +593,8 @@ pub fn run(
     while let Ok(message) = input.recv() {
         let (channel_id, result) = match message {
             GfxInput::Start(channel_id) => {
-                let fresh = client.insert(new_client(&violation, stats));
+                let decoder = decoder_dir.and_then(super::openh264::try_load_decoder);
+                let fresh = client.insert(new_client(&violation, stats, decoder));
                 (channel_id, fresh.start(channel_id))
             }
             GfxInput::Data(channel_id, payload) => {

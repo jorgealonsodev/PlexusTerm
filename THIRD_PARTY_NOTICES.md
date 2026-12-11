@@ -111,6 +111,27 @@ Licensed under the MIT License: permission is hereby granted, free of charge, to
 
 ## IronRDP (embedded RDP sessions)
 
-The embedded remote desktop of an RDP tab is an [IronRDP](https://github.com/Devolutions/IronRDP) client (Devolutions and the IronRDP contributors, MIT OR Apache-2.0), built from its `ironrdp-tls`, `ironrdp-connector`, `ironrdp-session`, `ironrdp-tokio`, `ironrdp-pdu`, `ironrdp-graphics`, `ironrdp-egfx`, `ironrdp-dvc`, `ironrdp-svc`, `ironrdp-cliprdr` (the shared clipboard and its file transfer, MS-RDPECLIP) and `ironrdp-displaycontrol` (the remote desktop resize, MS-RDPEDISP) crates under `src-tauri/src/rdp/`. No H.264 decoder is included: OpenH264 is not bundled or built from source. The TLS upgrade accepts any certificate on purpose: PlexusTerm pins the SHA-256 of the server's certificate public key itself (`rdp_known_hosts.json`, Settings → Known RDP hosts) and only then runs IronRDP's CredSSP (NTLM) exchange. `rcgen` (MIT OR Apache-2.0) generates the self-signed certificates of the tests only and is not compiled into the application.
+The embedded remote desktop of an RDP tab is an [IronRDP](https://github.com/Devolutions/IronRDP) client (Devolutions and the IronRDP contributors, MIT OR Apache-2.0), built from its `ironrdp-tls`, `ironrdp-connector`, `ironrdp-session`, `ironrdp-tokio`, `ironrdp-pdu`, `ironrdp-graphics`, `ironrdp-egfx`, `ironrdp-dvc`, `ironrdp-svc`, `ironrdp-cliprdr` (the shared clipboard and its file transfer, MS-RDPECLIP) and `ironrdp-displaycontrol` (the remote desktop resize, MS-RDPEDISP) crates under `src-tauri/src/rdp/`. No H.264 decoder is bundled or built from source: the optional OpenH264 library is Cisco's own binary, downloaded from Cisco only with the user's consent (see below). The TLS upgrade accepts any certificate on purpose: PlexusTerm pins the SHA-256 of the server's certificate public key itself (`rdp_known_hosts.json`, Settings → Known RDP hosts) and only then runs IronRDP's CredSSP (NTLM) exchange. `rcgen` (MIT OR Apache-2.0) generates the self-signed certificates of the tests only and is not compiled into the application.
 
 Test fixture: `src-tauri/src/rdp/testdata/fixture-cert.der` is a self-signed certificate made for the tests with OpenSSL; it holds no private key and is used only to pin the fingerprint format (SHA-256 over the SubjectPublicKeyInfo).
+
+## OpenH264 (optional, downloaded from Cisco)
+
+H.264 decoding in an embedded RDP session (Path B) needs the OpenH264 library. PlexusTerm **never
+bundles it and never builds it from source**: the library is downloaded from Cisco Systems, Inc.
+only when the user asks for it (Settings → Connections, or the prompt an RDP tab shows), from the
+pinned address `https://ciscobinary.openh264.org/`, and is installed in the app's own data folder
+only after its SHA-256 matches the value PlexusTerm ships. Nothing is downloaded without that
+explicit consent, and removing it puts the session back on the codecs Rust decodes itself.
+
+OpenH264 - https://www.openh264.org/
+Copyright (c) Cisco Systems, Inc.
+The binary is distributed by Cisco under the terms of the
+[BSD License](https://github.com/cisco/openh264/blob/master/LICENSE) for the binary form: Cisco pays
+the royalties of the MPEG-LA AVC patent portfolio license for the binary it distributes. A build from
+source carries no such coverage, which is why PlexusTerm does not offer one.
+
+The Rust crates that load it (`openh264`, `openh264-sys2`, both BSD-2-Clause) and the pure-Rust
+bzip2 decompressor used to unpack Cisco's `.bz2` archive (`bzip2-rs`, MIT/Apache-2.0) are compiled
+into the application and are listed with their license texts in **Settings → About → Open-source
+licenses**.

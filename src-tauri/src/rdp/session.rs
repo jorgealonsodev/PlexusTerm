@@ -614,12 +614,15 @@ pub fn pin_decision(
 /// check, then CredSSP. Any failure is a typed [`RdpError`].
 ///
 /// `local` is the OS clipboard the session may share (R10); it is only used, and the CLIPRDR
-/// channel only offered, when the session has its `clipboard` switch on.
+/// channel only offered, when the session has its `clipboard` switch on. `openh264_dir` is where a
+/// verified Cisco OpenH264 library would be (S19a, [`super::openh264`]): Path B loads it when the
+/// session starts, and advertises AVC only when that worked. The webview never chooses this path.
 pub async fn connect(
     request: &RdpConnectRequest,
     secrets: &SharedSecrets,
     known_hosts_path: &Path,
     local: Option<Box<dyn SystemClipboard>>,
+    openh264_dir: Option<&Path>,
 ) -> Result<Connected, RdpError> {
     let conn = request.target.validate()?;
     let address = conn.address();
@@ -655,8 +658,11 @@ pub async fn connect(
     })?;
     let mut connector = ClientConnector::new(config, client_addr);
     // The graphics pipeline (EGFX) runs on its own thread; the channel only forwards to it (P5).
-    let (forwarder, pipeline) =
-        graphics::channel_for(graphics::video_path(request.web_codecs_h264));
+    // S19a: Path B advertises AVC only when the verified OpenH264 library loads there.
+    let (forwarder, pipeline) = graphics::channel_for(
+        graphics::video_path(request.web_codecs_h264),
+        openh264_dir.map(Path::to_path_buf),
+    );
     // Display Control resizes the desktop to the pane (R8); its capabilities need no answer.
     let display = DisplayControlClient::new(|_| Ok(Vec::new()));
     connector.attach_static_channel(

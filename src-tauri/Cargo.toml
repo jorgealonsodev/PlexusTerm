@@ -51,6 +51,9 @@ encoding_rs = "0.8.42"
 sha2 = "0.11"
 flate2 = "1"
 tar = "0.4"
+# Cisco ships OpenH264 as a `.bz2` archive. Pure Rust (no C `libbz2`), so the download works the
+# same on Linux, macOS and Windows.
+bzip2-rs = "0.1"
 # Terminal sharing through plexusterm-relay: the sans-IO sharer engine and its wire types,
 # over a TLS WebSocket (the relay is only reachable over wss://).
 plexusterm-share-client = { git = "https://github.com/jorgealonsodev/plexusterm-relay", rev = "5b330608fbfa3b4625826f6f3c0b42f0aec583eb" }
@@ -73,9 +76,10 @@ ironrdp-pdu = "0.11.0"
 # `PixelFormat` for the session's decoded desktop surface, painted from slice 8 on.
 ironrdp-graphics = "0.11.0"
 # Path B rendering (slice 8): the EGFX pipeline on its own thread behind a forwarding dynamic
-# channel. No `openh264*` feature: H.264 needs Cisco's binary, downloaded with consent (L3), which
-# is not built yet, so AVC is never advertised.
-ironrdp-egfx = { version = "0.5.0", default-features = false }
+# channel. `openh264-libloading` (never `openh264-bundled`): OpenH264 is Cisco's prebuilt binary,
+# downloaded only with the user's consent into the app's data folder (S19, L3) and verified against
+# the hashes `openh264-sys2` allows before it is loaded.
+ironrdp-egfx = { version = "0.5.0", default-features = false, features = ["openh264-libloading"] }
 ironrdp-dvc = "0.10.0"
 # Resizing the remote desktop to the pane (R8, slice 9): the Display Control dynamic channel.
 ironrdp-displaycontrol = "0.10.0"
