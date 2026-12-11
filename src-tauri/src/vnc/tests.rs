@@ -1,7 +1,7 @@
 //! VNC (RFB) tests: DES and VNC Authentication against published vectors, the private-peer rule of
 //! `docs/vnc-prd.md` §9, the shadow framebuffer, and whole sessions against an in-process mock
 //! RFB 3.8 server (handshake, `None` and VNC Authentication, `Raw` + `CopyRect`, Tight, pipelining,
-//! `DesktopSize`, bounds and clean endings).
+//! `DesktopSize`, Continuous Updates and Fence, the local cursor, bounds and clean endings).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -1621,6 +1621,13 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
             rfb::ENCODING_DESKTOP_SIZE,
             -32 + 8,
             -256 + 2,
+            // R8: Cursor With Alpha, then Cursor, then XCursor.
+            -314,
+            -239,
+            -240,
+            // R7: Continuous Updates and Fence.
+            -313,
+            -312,
         ]
     );
     for (quality, jpeg, compression) in [
@@ -1713,4 +1720,472 @@ async fn a_tight_update_reaches_the_tab_as_rectangles() {
         expected.extend_from_slice(&bgrx([rgb[0], rgb[1], rgb[2]]));
     }
     assert_eq!(picture, expected);
+}
+
+// ---------------------------------------------------------------- Continuous Updates, Fence (R7)
+
+/// How long one V3 session test may take before it counts as hung.
+const V3_TIMEOUT: Duration = Duration::from_secs(5);
+/// Fence flags (rfbproto §7.7.5), spelled out here independently of the client.
+const FENCE_BLOCK_BEFORE: u32 = 0x0000_0001;
+const FENCE_BLOCK_AFTER: u32 = 0x0000_0002;
+const FENCE_SYNC_NEXT: u32 = 0x0000_0004;
+const FENCE_REQUEST: u32 = 0x8000_0000;
+
+/// Runs `test` within [`V3_TIMEOUT`]: a session or a mock that waits forever fails here.
+async fn bounded<T>(test: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(V3_TIMEOUT, test)
+        .await
+        .expect("the test does not hang")
+}
+
+impl Mock {
+    /// The whole opening of a `None` session of `width` × `height`, up to the first
+    /// (non-incremental) request; answers the encodings the client asked for.
+    async fn open(listener: &TcpListener, width: u16, height: u16) -> (Self, Vec<i32>) {
+        let mut mock = Mock::accept(listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        assert_eq!(mock.read(1).await, vec![1], "ClientInit");
+        mock.server_init(width, height, "mock desktop").await;
+        mock.expect_pixel_format().await;
+        let encodings = mock.expect_encodings().await;
+        let (incremental, x, y, w, h) = mock.expect_request().await;
+        assert!(!incremental, "the first request is not incremental");
+        assert_eq!((x, y, w, h), (0, 0, width, height));
+        (mock, encodings)
+    }
+
+    /// One `EnableContinuousUpdates` (client message 150): (enable, x, y, width, height).
+    async fn expect_enable(&mut self) -> (bool, u16, u16, u16, u16) {
+        let message = self.read(10).await;
+        assert_eq!(message[0], 150, "EnableContinuousUpdates, got {message:?}");
+        let field = |at: usize| u16::from_be_bytes([message[at], message[at + 1]]);
+        (message[1] != 0, field(2), field(4), field(6), field(8))
+    }
+
+    /// One client `Fence` (message 248): (flags, payload).
+    async fn expect_fence(&mut self) -> (u32, Vec<u8>) {
+        let head = self.read(9).await;
+        assert_eq!(head[0], 248, "Fence, got {head:?}");
+        assert_eq!(&head[1..4], &[0, 0, 0], "padding");
+        let flags = u32::from_be_bytes(head[4..8].try_into().expect("flags"));
+        let payload = self.read(usize::from(head[8])).await;
+        (flags, payload)
+    }
+
+    /// Closes the server's side and answers every byte the client sent after that point: a client
+    /// that sends nothing more answers an empty list.
+    async fn finish(mut self) -> Vec<u8> {
+        self.stream.shutdown().await.expect("shutdown");
+        let mut rest = Vec::new();
+        let _ = self.stream.read_to_end(&mut rest).await;
+        rest
+    }
+}
+
+/// A server `Fence` (message 248) with `flags` and `payload`; the length byte is the payload's,
+/// whatever it is, so an oversized one can be built.
+fn server_fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![248, 0, 0, 0];
+    bytes.extend_from_slice(&flags.to_be_bytes());
+    bytes.push(u8::try_from(payload.len()).expect("a length byte"));
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+/// `EndOfContinuousUpdates` (server message 150): the type byte alone.
+const END_OF_CONTINUOUS_UPDATES: [u8; 1] = [150];
+
+/// A `DesktopSize` rectangle of `width` × `height`.
+fn desktop_size(width: u16, height: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for value in [0u16, 0, width, height] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&rfb::ENCODING_DESKTOP_SIZE.to_be_bytes());
+    bytes
+}
+
+/// R7 with a server that confirms both extensions: after the first update the client enables
+/// continuous updates for the whole framebuffer and stops asking for updates; a `DesktopSize`
+/// change re-enables them at the new size, still without a `FramebufferUpdateRequest`.
+#[tokio::test]
+async fn continuous_updates_replace_the_request_pipeline() {
+    let (result, frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 8, 4).await;
+            // TigerVNC confirms Fence with a fence of its own and Continuous Updates with
+            // EndOfContinuousUpdates, both straight after SetEncodings.
+            mock.send(&server_fence(FENCE_REQUEST, &[])).await;
+            assert_eq!(mock.expect_fence().await, (0, Vec::new()));
+            mock.send(&END_OF_CONTINUOUS_UPDATES).await;
+            // The first update: its pipelined request still goes out (continuous mode is not on
+            // yet), and once it is applied the client enables continuous updates.
+            let mut update = update_header(1);
+            update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0]]));
+            mock.send(&update).await;
+            let (incremental, _, _, w, h) = mock.expect_request().await;
+            assert!(incremental);
+            assert_eq!((w, h), (8, 4));
+            assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 4));
+            // Continuous: the server pushes, and the client asks for nothing.
+            let mut update = update_header(1);
+            update.extend_from_slice(&raw_rect(1, 1, &[[4, 5, 6, 0]]));
+            mock.send(&update).await;
+            // A resize re-enables continuous updates at the new size: the next bytes the client
+            // sends are that, not a request for the update above.
+            let mut update = update_header(1);
+            update.extend_from_slice(&desktop_size(6, 3));
+            mock.send(&update).await;
+            assert_eq!(mock.expect_enable().await, (true, 0, 0, 6, 3));
+            let mut update = update_header(1);
+            update.extend_from_slice(&raw_rect(0, 2, &[[7, 8, 9, 0]]));
+            mock.send(&update).await;
+            assert_eq!(mock.finish().await, Vec::<u8>::new(), "no request while continuous");
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(size_of(&frames[0]), (8, 4));
+    assert_eq!(rectangles(&frames[1])[0].1, vec![1, 2, 3, 255]);
+    assert_eq!(rectangles(&frames[2])[0].1, vec![4, 5, 6, 255]);
+    assert_eq!(size_of(&frames[3]), (6, 3));
+    let resized = rectangles(&frames[4]);
+    assert_eq!(
+        resized[0].0,
+        frames::Rect { x: 0, y: 0, width: 6, height: 3 },
+        "the resized picture is sent whole"
+    );
+    assert_eq!(rectangles(&frames[5])[0].1, vec![7, 8, 9, 255]);
+    assert_eq!(frames.len(), 6);
+}
+
+/// R7's fallback: a server without Continuous Updates keeps V2's pipeline, one incremental request
+/// per update, and never sees an `EnableContinuousUpdates`.
+#[tokio::test]
+async fn without_continuous_updates_the_request_pipeline_stays() {
+    let (result, _frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 4, 2).await;
+            for value in 1..=3u8 {
+                let mut update = update_header(1);
+                update.extend_from_slice(&raw_rect(0, 0, &[[value, value, value, 0]]));
+                mock.send(&update).await;
+                let (incremental, x, y, w, h) = mock.expect_request().await;
+                assert!(incremental, "update {value}");
+                assert_eq!((x, y, w, h), (0, 0, 4, 2));
+            }
+            assert_eq!(mock.finish().await, Vec::<u8>::new(), "nothing else is sent");
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R7: Continuous Updates are only used once Fence is confirmed too (TigerVNC refuses them to a
+/// client without Fence), so `EndOfContinuousUpdates` alone keeps the request pipeline.
+#[tokio::test]
+async fn continuous_updates_wait_for_a_server_fence() {
+    let (result, _frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 4, 2).await;
+            mock.send(&END_OF_CONTINUOUS_UPDATES).await;
+            for value in 1..=2u8 {
+                let mut update = update_header(1);
+                update.extend_from_slice(&raw_rect(0, 0, &[[value, value, value, 0]]));
+                mock.send(&update).await;
+                assert!(mock.expect_request().await.0, "update {value}");
+            }
+            assert_eq!(mock.finish().await, Vec::<u8>::new(), "never enabled without a fence");
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// A fence with the Request bit is answered with the same payload, the flags this client honours
+/// (BlockBefore and BlockAfter) and Request cleared; SyncNext and unknown bits are cleared too. A
+/// fence without Request (a reply) is not answered.
+#[tokio::test]
+async fn a_fence_request_is_echoed_with_request_cleared() {
+    let (result, _frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 4, 2).await;
+            let payload: Vec<u8> = (0..64u8).collect();
+            let flags =
+                FENCE_REQUEST | FENCE_BLOCK_BEFORE | FENCE_BLOCK_AFTER | FENCE_SYNC_NEXT | 0x100;
+            mock.send(&server_fence(flags, &payload)).await;
+            let (answered, echoed) = mock.expect_fence().await;
+            assert_eq!(answered, FENCE_BLOCK_BEFORE | FENCE_BLOCK_AFTER);
+            assert_eq!(echoed, payload);
+            mock.send(&server_fence(FENCE_REQUEST | FENCE_BLOCK_BEFORE, &[9, 8, 7])).await;
+            assert_eq!(mock.expect_fence().await, (FENCE_BLOCK_BEFORE, vec![9, 8, 7]));
+            // A reply-shaped fence gets no answer: the next thing the client sends is the
+            // request of the update that follows.
+            mock.send(&server_fence(FENCE_BLOCK_BEFORE, &[1])).await;
+            let mut update = update_header(1);
+            update.extend_from_slice(&raw_rect(0, 0, &[[1, 1, 1, 0]]));
+            mock.send(&update).await;
+            assert!(mock.expect_request().await.0);
+            assert_eq!(mock.finish().await, Vec::<u8>::new());
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// A fence payload over 64 bytes ends the session with a protocol error (rfbproto bounds it, §9).
+#[tokio::test]
+async fn a_fence_payload_over_64_bytes_ends_the_session() {
+    let (result, frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 4, 2).await;
+            mock.send(&server_fence(FENCE_REQUEST, &[0u8; 65])).await;
+            assert_eq!(mock.finish().await, Vec::<u8>::new(), "no reply to a refused fence");
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Err(VncError::Protocol { stage: "fence".to_string() }));
+    assert_eq!(frames.len(), 1, "only the initial size");
+}
+
+// ---------------------------------------------------------------- local cursor (R8)
+
+/// The wire kind of a cursor message (P1 header, then `[u16 w][u16 h][u16 hot_x][u16 hot_y]` and
+/// straight RGBA), spelled out independently of the client.
+const CURSOR_KIND: u8 = 7;
+
+/// A rectangle header: position, size and encoding.
+fn rect_header(x: u16, y: u16, width: u16, height: u16, encoding: i32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for value in [x, y, width, height] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&encoding.to_be_bytes());
+    bytes
+}
+
+/// The (width, height, hot_x, hot_y, rgba) of a cursor message, after checking its P1 header.
+fn cursor_of(message: &[u8]) -> (u16, u16, u16, u16, Vec<u8>) {
+    assert_eq!(message[0], CURSOR_KIND, "kind");
+    assert_eq!(frames::surface_of(message), Some(0), "surface 0 (P1)");
+    let field = |at: usize| u16::from_le_bytes([message[at], message[at + 1]]);
+    let at = frames::HEADER_LEN;
+    let (width, height) = (field(at), field(at + 2));
+    let rgba = message[at + 8..].to_vec();
+    assert_eq!(rgba.len(), usize::from(width) * usize::from(height) * 4, "pixel bytes");
+    (width, height, field(at + 4), field(at + 6), rgba)
+}
+
+/// Runs a session that receives each of `rects` (cursor rectangles) as its own update, and answers
+/// the session's result and the frames it delivered.
+async fn cursor_session(rects: Vec<Vec<u8>>) -> (Result<(), VncError>, Vec<Vec<u8>>) {
+    bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, encodings) = Mock::open(&listener, 4, 4).await;
+            let position = |encoding: i32| encodings.iter().position(|e| *e == encoding);
+            // R8: Cursor With Alpha, then Cursor, then XCursor.
+            assert!(position(-314).is_some(), "Cursor With Alpha: {encodings:?}");
+            assert!(position(-314) < position(-239) && position(-239) < position(-240));
+            for rect in rects {
+                let mut update = update_header(1);
+                update.extend_from_slice(&rect);
+                mock.send(&update).await;
+                assert!(mock.expect_request().await.0);
+            }
+            let _ = mock.finish().await;
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await
+}
+
+/// Cursor With Alpha carries a Raw RGBA rectangle with pre-multiplied alpha; the tab gets straight
+/// RGBA, the hot spot from the rectangle's position, and the exact P1 bytes.
+#[tokio::test]
+async fn cursor_with_alpha_reaches_the_tab_as_straight_rgba() {
+    let mut rect = rect_header(1, 0, 3, 1, -314);
+    rect.extend_from_slice(&rfb::ENCODING_RAW.to_be_bytes());
+    // Opaque, half transparent (pre-multiplied), fully transparent.
+    rect.extend_from_slice(&[10, 20, 30, 255, 100, 50, 0, 128, 0, 0, 0, 0]);
+    let (result, frames) = cursor_session(vec![rect]).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(frames.len(), 2, "the size, then the cursor (a cursor damages no pixel)");
+    let message = &frames[1];
+    let rgba = [10u8, 20, 30, 255, 199, 100, 0, 128, 0, 0, 0, 0];
+    let mut expected = vec![CURSOR_KIND, 0, 0, 0, 0];
+    expected.extend_from_slice(&message[5..13]); // ts_ns, the session's clock
+    expected.extend_from_slice(&[3, 0, 1, 0, 1, 0, 0, 0]); // w 3, h 1, hot (1, 0)
+    expected.extend_from_slice(&rgba);
+    assert_eq!(message, &expected);
+    assert_eq!(cursor_of(message), (3, 1, 1, 0, rgba.to_vec()));
+    assert_eq!(frames::KIND_CURSOR, CURSOR_KIND);
+}
+
+/// Cursor carries pixels in the session's pixel format (BGRX) and a 1-bit mask whose rows are
+/// padded to whole bytes; masked-out pixels become transparent.
+#[tokio::test]
+async fn cursor_pixels_and_mask_become_rgba() {
+    // 9 × 2: each mask row takes two bytes, the second padded.
+    let mut rect = rect_header(2, 1, 9, 2, -239);
+    let pixel = |index: u8| [index, index + 1, index + 2, 0]; // B, G, R, X
+    for index in 0..18u8 {
+        rect.extend_from_slice(&pixel(index * 3));
+    }
+    // Row 0: pixels 0, 2 and 8 visible; row 1: pixels 1 and 7.
+    rect.extend_from_slice(&[0b1010_0000, 0b1000_0000, 0b0100_0001, 0b0000_0000]);
+    let (result, frames) = cursor_session(vec![rect]).await;
+    assert_eq!(result, Ok(()));
+    let (width, height, hot_x, hot_y, rgba) = cursor_of(&frames[1]);
+    assert_eq!((width, height, hot_x, hot_y), (9, 2, 2, 1));
+    let visible = [0usize, 2, 8, 9 + 1, 9 + 7];
+    for index in 0..18usize {
+        let got = &rgba[index * 4..index * 4 + 4];
+        let base = u8::try_from(index * 3).expect("small");
+        if visible.contains(&index) {
+            assert_eq!(got, &[base + 2, base + 1, base, 255], "pixel {index}");
+        } else {
+            assert_eq!(got, &[0, 0, 0, 0], "pixel {index}");
+        }
+    }
+}
+
+/// XCursor carries a foreground and a background colour, then the image and mask bitmaps.
+#[tokio::test]
+async fn xcursor_bitmaps_become_rgba() {
+    let mut rect = rect_header(2, 1, 3, 2, -240);
+    rect.extend_from_slice(&[255, 0, 0]); // foreground: red
+    rect.extend_from_slice(&[0, 0, 255]); // background: blue
+    rect.extend_from_slice(&[0b1000_0000, 0b0110_0000]); // image
+    rect.extend_from_slice(&[0b1100_0000, 0b0110_0000]); // mask
+    let (result, frames) = cursor_session(vec![rect]).await;
+    assert_eq!(result, Ok(()));
+    let (width, height, hot_x, hot_y, rgba) = cursor_of(&frames[1]);
+    assert_eq!((width, height, hot_x, hot_y), (3, 2, 2, 1));
+    let red = [255u8, 0, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    let clear = [0u8; 4];
+    let expected: Vec<u8> = [red, blue, clear, clear, red, red].concat();
+    assert_eq!(rgba, expected);
+}
+
+/// A 0 × 0 cursor in any of the three encodings is a hidden cursor: the tab gets an empty shape.
+/// 256 × 256, the largest R8 allows, is accepted.
+#[tokio::test]
+async fn hidden_and_largest_cursors_are_accepted() {
+    let mut alpha = rect_header(0, 0, 0, 0, -314);
+    alpha.extend_from_slice(&rfb::ENCODING_RAW.to_be_bytes());
+    let plain = rect_header(0, 0, 0, 0, -239);
+    let xcursor = rect_header(0, 0, 0, 0, -240);
+    let mut largest = rect_header(0, 0, 256, 256, -240);
+    largest.extend_from_slice(&[1, 2, 3, 4, 5, 6]);
+    largest.extend_from_slice(&vec![0xFF; 32 * 256]);
+    largest.extend_from_slice(&vec![0xFF; 32 * 256]);
+    let (result, frames) = cursor_session(vec![alpha, plain, xcursor, largest]).await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(frames.len(), 5, "the size and four cursors");
+    for message in &frames[1..4] {
+        assert_eq!(cursor_of(message), (0, 0, 0, 0, Vec::new()));
+    }
+    let (width, height, _, _, rgba) = cursor_of(&frames[4]);
+    assert_eq!((width, height), (256, 256));
+    assert!(rgba.chunks_exact(4).all(|pixel| pixel == [1, 2, 3, 255]));
+}
+
+/// A cursor past 256 on either side is a protocol error, refused before anything is allocated.
+#[tokio::test]
+async fn a_cursor_past_256_is_refused() {
+    for encoding in [-314, -239, -240] {
+        let (result, frames) = bounded(async {
+            let (listener, port) = listening().await;
+            let server = tokio::spawn(async move {
+                let (mut mock, _) = Mock::open(&listener, 4, 4).await;
+                let mut update = update_header(1);
+                update.extend_from_slice(&rect_header(0, 0, 257, 1, encoding));
+                mock.send(&update).await;
+                let _ = mock.finish().await;
+            });
+            let outcome = run_session(port).await;
+            server.await.expect("the server finishes");
+            outcome
+        })
+        .await;
+        assert_eq!(
+            result,
+            Err(VncError::Protocol { stage: "cursor".to_string() }),
+            "encoding {encoding}"
+        );
+        assert!(frames.iter().all(|message| message[0] != CURSOR_KIND));
+    }
+}
+
+/// The transport may drop a cursor message while the tab is behind (it is not a kept message), so
+/// a resync sends the last shape again with the whole picture. A hot spot outside the shape is
+/// clamped into it.
+#[tokio::test]
+async fn a_resync_sends_the_cursor_again() {
+    let (result, frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let (resync, resynced) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 4, 4).await;
+            let mut update = update_header(1);
+            // A 1 × 1 shape whose hot spot (5, 9) lies outside it.
+            update.extend_from_slice(&rect_header(5, 9, 1, 1, -239));
+            update.extend_from_slice(&[30, 20, 10, 0, 0b1000_0000]);
+            mock.send(&update).await;
+            assert!(mock.expect_request().await.0);
+            resync.send(()).expect("the test waits");
+            let (incremental, _, _, w, h) = mock.expect_request().await;
+            assert!(!incremental, "the resync asks for the whole desktop");
+            assert_eq!((w, h), (4, 4));
+            let _ = mock.finish().await;
+        });
+        let connected = session::connect(&request(port), None).await.expect("connected");
+        let queue = FrameQueue::new(FRAME_BUDGET);
+        let sink: Arc<dyn FrameSink> = queue.clone();
+        let (controls, receiver) = mpsc::channel(8);
+        let running = tokio::spawn(session::run(connected, sink, receiver));
+        resynced.await.expect("the cursor arrived");
+        controls.send(Control::Resync).await.expect("ask for a resync");
+        let result = running.await.expect("the session task");
+        server.await.expect("the server finishes");
+        (result, drain(&queue))
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    let cursors: Vec<_> = frames
+        .iter()
+        .filter(|message| message[0] == CURSOR_KIND)
+        .map(|message| cursor_of(message))
+        .collect();
+    let shape = (1, 1, 0, 0, vec![10, 20, 30, 255]);
+    assert_eq!(cursors, vec![shape.clone(), shape]);
 }

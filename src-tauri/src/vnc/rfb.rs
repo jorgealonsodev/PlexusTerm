@@ -12,8 +12,12 @@
 //!   (0), the `DesktopSize` pseudo-encoding (−223), then the Tight JPEG quality (−32..=−23) and
 //!   compression level (−256..=−247) pseudo-encodings of the session's quality
 //!   ([`super::session::VncQuality::levels`]). Tight leads so a server never falls back to `Raw`
-//!   while it can compress; `CopyRect` stays ahead of `Raw` as in V2. ZRLE, the cursor encodings,
-//!   Fence and Continuous Updates come later.
+//!   while it can compress; `CopyRect` stays ahead of `Raw` as in V2. Then the cursor
+//!   pseudo-encodings in R8's order, Cursor With Alpha (−314), Cursor (−239) and XCursor (−240)
+//!   ([`super::cursor`]), and R7's Continuous Updates (−313) and Fence (−312). ZRLE comes later.
+//! - `EnableContinuousUpdates` (150) for the whole framebuffer, once the server confirmed both
+//!   Continuous Updates and Fence (R7, [`super::session`]), and again after a `DesktopSize` change.
+//! - `Fence` (248): the answer to a server fence with the Request bit ([`fence_reply_flags`]).
 //! - `FramebufferUpdateRequest`, non-incremental first (the whole desktop) and incremental from then
 //!   on. The next one goes out as soon as an update **starts** (R7), so the server is never waiting
 //!   for the client while the client decodes.
@@ -21,8 +25,9 @@
 //! # Server messages
 //!
 //! `FramebufferUpdate` (rectangles are applied to the shadow framebuffer in the order they arrive;
-//! Tight rectangles go through the session's four persistent zlib streams, [`super::tight`]),
-//! and `SetColourMapEntries`, `Bell` and `ServerCutText`, which are skipped safely: their bodies are
+//! Tight rectangles go through the session's four persistent zlib streams, [`super::tight`]; cursor
+//! rectangles become the update's cursor shape, [`super::cursor`]), `EndOfContinuousUpdates` (150),
+//! `Fence` (248, a payload of at most [`MAX_FENCE_PAYLOAD`] bytes), and `SetColourMapEntries`, `Bell` and `ServerCutText`, which are skipped safely: their bodies are
 //! read (or discarded in bounded chunks) so the stream stays in step, and their length is checked
 //! before anything is allocated (§9).
 //!
@@ -76,7 +81,31 @@ pub const ENCODING_TIGHT: i32 = 7;
 pub const ENCODING_JPEG_QUALITY_0: i32 = -32;
 /// Pseudo-encodings −256..=−247: the compression level 0..=9 a Tight server uses.
 pub const ENCODING_COMPRESS_LEVEL_0: i32 = -256;
+/// Pseudo-encoding −314: the cursor shape as pre-multiplied RGBA (R8, [`super::cursor`]).
+pub const ENCODING_CURSOR_WITH_ALPHA: i32 = -314;
+/// Pseudo-encoding −239: the cursor shape in the pixel format, with a 1-bit mask (R8).
+pub const ENCODING_CURSOR: i32 = -239;
+/// Pseudo-encoding −240: a two-colour cursor shape with a 1-bit mask (R8).
+pub const ENCODING_XCURSOR: i32 = -240;
+/// Pseudo-encoding −313: the server may push updates without a request per frame (R7).
+pub const ENCODING_CONTINUOUS_UPDATES: i32 = -313;
+/// Pseudo-encoding −312: the client understands `Fence` messages (R7).
+pub const ENCODING_FENCE: i32 = -312;
 
+/// Server message 150: the server supports Continuous Updates, or has stopped sending them.
+pub const MESSAGE_END_OF_CONTINUOUS_UPDATES: u8 = 150;
+/// Client message 150: enables or disables Continuous Updates for an area.
+pub const MESSAGE_ENABLE_CONTINUOUS_UPDATES: u8 = 150;
+/// Server and client message 248: a fence.
+pub const MESSAGE_FENCE: u8 = 248;
+/// Fence flag: everything sent before the fence is handled before the fence is.
+pub const FENCE_BLOCK_BEFORE: u32 = 0x0000_0001;
+/// Fence flag: nothing sent after the fence is handled before the fence's reply is sent.
+pub const FENCE_BLOCK_AFTER: u32 = 0x0000_0002;
+/// Fence flag: the fence asks for a reply; a reply has it cleared.
+pub const FENCE_REQUEST: u32 = 0x8000_0000;
+/// The largest fence payload rfbproto allows; a server sending more ends the session (§9).
+pub const MAX_FENCE_PAYLOAD: usize = 64;
 /// The Tight levels a session asks for (both 0..=9; larger values are clamped to 9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QualityLevels {
@@ -503,7 +532,9 @@ pub fn set_pixel_format() -> [u8; 20] {
 }
 
 /// The `SetEncodings` message: `Tight`, `CopyRect`, `Raw` and `DesktopSize`, in that order, then the
-/// JPEG quality and compression level pseudo-encodings of `levels` (each clamped to 0..=9).
+/// JPEG quality and compression level pseudo-encodings of `levels` (each clamped to 0..=9), the
+/// cursor pseudo-encodings in R8's order (Cursor With Alpha, Cursor, XCursor), and R7's Continuous
+/// Updates and Fence.
 pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
     let encodings = [
         ENCODING_TIGHT,
@@ -512,11 +543,16 @@ pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
         ENCODING_DESKTOP_SIZE,
         ENCODING_JPEG_QUALITY_0 + i32::from(levels.jpeg.min(9)),
         ENCODING_COMPRESS_LEVEL_0 + i32::from(levels.compression.min(9)),
+        ENCODING_CURSOR_WITH_ALPHA,
+        ENCODING_CURSOR,
+        ENCODING_XCURSOR,
+        ENCODING_CONTINUOUS_UPDATES,
+        ENCODING_FENCE,
     ];
     let mut message = Vec::with_capacity(4 + encodings.len() * 4);
     message.push(2); // SetEncodings
     message.push(0); // padding
-    let count = u16::try_from(encodings.len()).expect("six encodings");
+    let count = u16::try_from(encodings.len()).expect("eleven encodings");
     message.extend_from_slice(&count.to_be_bytes());
     for encoding in encodings {
         message.extend_from_slice(&encoding.to_be_bytes());
@@ -536,6 +572,43 @@ pub fn update_request(incremental: bool, rect: Rect) -> [u8; 10] {
     message
 }
 
+/// One `EnableContinuousUpdates` (client message 150) for `rect`: `enable` turns them on (R7).
+pub fn enable_continuous_updates(enable: bool, rect: Rect) -> [u8; 10] {
+    let mut message = [0u8; 10];
+    message[0] = MESSAGE_ENABLE_CONTINUOUS_UPDATES;
+    message[1] = u8::from(enable);
+    message[2..4].copy_from_slice(&rect.x.to_be_bytes());
+    message[4..6].copy_from_slice(&rect.y.to_be_bytes());
+    message[6..8].copy_from_slice(&rect.width.to_be_bytes());
+    message[8..10].copy_from_slice(&rect.height.to_be_bytes());
+    message
+}
+
+/// One client `Fence` (message 248) with `flags` and `payload` (at most [`MAX_FENCE_PAYLOAD`] bytes,
+/// which the server's own fence guaranteed).
+pub fn fence(flags: u32, payload: &[u8]) -> Vec<u8> {
+    let length = payload.len().min(MAX_FENCE_PAYLOAD);
+    let mut message = Vec::with_capacity(9 + length);
+    message.extend_from_slice(&[MESSAGE_FENCE, 0, 0, 0]);
+    message.extend_from_slice(&flags.to_be_bytes());
+    message.push(u8::try_from(length).unwrap_or(0));
+    message.extend_from_slice(&payload[..length]);
+    message
+}
+
+/// The flags of the reply to a server fence that carries `flags` (with Request): the ones this
+/// client honours, and Request cleared. Unknown bits are cleared, as rfbproto asks.
+///
+/// - **BlockBefore** is honoured: the reader handles messages strictly in order, so every earlier
+///   rectangle is decoded and handed to the transport before the fence is even read (R7).
+/// - **BlockAfter** is honoured: the reply is written before the next message is read.
+/// - **SyncNext** (`0x4`) is cleared: it asks that the message after the fence be handled atomically with it,
+///   which matters for a pixel-format change; this client sends none during a session yet (V6), so
+///   it does not claim it (TigerVNC's viewer clears it in its replies too).
+pub fn fence_reply_flags(flags: u32) -> u32 {
+    flags & (FENCE_BLOCK_BEFORE | FENCE_BLOCK_AFTER)
+}
+
 /// A server message this client handles (§7.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Message {
@@ -547,6 +620,27 @@ pub enum Message {
     Bell,
     /// `ServerCutText` with this many bytes, which are skipped (the clipboard is V9).
     CutText { length: u32 },
+    /// `EndOfContinuousUpdates`: the server supports them (the first one), or stopped sending them.
+    EndOfContinuousUpdates,
+    /// `Fence`: its flags and its payload (`length` bytes of `payload`, at most
+    /// [`MAX_FENCE_PAYLOAD`]).
+    Fence {
+        flags: u32,
+        length: u8,
+        payload: [u8; MAX_FENCE_PAYLOAD],
+    },
+}
+
+impl Message {
+    /// A fence's payload; empty for any other message.
+    pub fn fence_payload(&self) -> &[u8] {
+        match self {
+            Self::Fence {
+                length, payload, ..
+            } => &payload[..usize::from(*length)],
+            _ => &[],
+        }
+    }
 }
 
 /// Reads one server message, whose type byte the caller already read (so a session can answer the
@@ -579,6 +673,26 @@ pub async fn read_message(wire: &mut Wire, kind: u8) -> Result<Message, VncError
             }
             Ok(Message::CutText { length })
         }
+        MESSAGE_END_OF_CONTINUOUS_UPDATES => Ok(Message::EndOfContinuousUpdates),
+        MESSAGE_FENCE => {
+            let mut header = [0u8; 8];
+            wire.read_into(&mut header).await.map_err(io_error)?;
+            let flags = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
+            let length = header[7];
+            // §9: checked before a byte of the payload is read.
+            if usize::from(length) > MAX_FENCE_PAYLOAD {
+                return Err(protocol("fence"));
+            }
+            let mut payload = [0u8; MAX_FENCE_PAYLOAD];
+            wire.read_into(&mut payload[..usize::from(length)])
+                .await
+                .map_err(io_error)?;
+            Ok(Message::Fence {
+                flags,
+                length,
+                payload,
+            })
+        }
         _ => Err(protocol("message")),
     }
 }
@@ -594,20 +708,33 @@ pub async fn skip_body(wire: &mut Wire, message: Message) -> Result<(), VncError
             .skip(usize::try_from(length).unwrap_or(usize::MAX))
             .await
             .map_err(io_error),
-        Message::Bell | Message::Update { .. } => Ok(()),
+        Message::Bell
+        | Message::Update { .. }
+        | Message::EndOfContinuousUpdates
+        | Message::Fence { .. } => Ok(()),
     }
 }
 
+/// What one `FramebufferUpdate` changed besides the pixels.
+#[derive(Debug, Default)]
+pub struct UpdateOutcome {
+    /// A `DesktopSize` rectangle resized the framebuffer (the caller then sends the new size).
+    pub resized: bool,
+    /// The last cursor shape the update carried, if any (R8): earlier ones in the same update were
+    /// replaced before the tab could show them.
+    pub cursor: Option<super::cursor::CursorShape>,
+}
+
 /// Reads the rectangles of a `FramebufferUpdate` and applies them to `framebuffer` in the order they
-/// arrive; Tight rectangles use the session's zlib streams in `tight`. `true` when one of them
-/// resized the framebuffer (the caller then sends the new size).
+/// arrive; Tight rectangles use the session's zlib streams in `tight`, and cursor rectangles become
+/// the outcome's cursor shape.
 pub async fn read_update(
     wire: &mut Wire,
     rectangles: u16,
     framebuffer: &mut super::fb::Framebuffer,
     tight: &mut super::tight::TightState,
-) -> Result<bool, VncError> {
-    let mut resized = false;
+) -> Result<UpdateOutcome, VncError> {
+    let mut outcome = UpdateOutcome::default();
     for _ in 0..rectangles {
         let x = wire.read_u16().await?;
         let y = wire.read_u16().await?;
@@ -650,12 +777,18 @@ pub async fn read_update(
                     return Err(protocol("rect"));
                 }
                 framebuffer.resize(width, height).map_err(|_| protocol("rect"))?;
-                resized = true;
+                outcome.resized = true;
+            }
+            // R8: the rectangle is the cursor's shape, its position the hot spot; it is never
+            // checked against the framebuffer, and touches none of it.
+            encoding if super::cursor::is_cursor_encoding(encoding) => {
+                outcome.cursor =
+                    Some(super::cursor::read_cursor(wire.reader(), encoding, rect).await?);
             }
             _ => return Err(protocol("encoding")),
         }
     }
-    Ok(resized)
+    Ok(outcome)
 }
 
 /// Reads one `Raw` rectangle's pixels straight into the shadow framebuffer: rows that are whole rows

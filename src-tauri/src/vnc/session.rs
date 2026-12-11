@@ -7,10 +7,27 @@
 //! UI thread. It owns the socket, the shadow framebuffer ([`super::fb`]) and the frame sink, and it
 //! runs without a round trip per frame:
 //!
-//! - One `FramebufferUpdateRequest` is always outstanding. The next one goes out **as soon as an
-//!   update starts** — right after its header, before its rectangles are decoded — so the server is
-//!   never idle while the client decodes, and the tab's paint is never waited for. Continuous
-//!   Updates and Fence, which remove the request per frame altogether, come later in V3.
+//! - **Continuous Updates** (R7): `SetEncodings` asks for Continuous Updates and Fence. The server
+//!   confirms Fence with a `Fence` of its own and Continuous Updates with `EndOfContinuousUpdates`;
+//!   once both are confirmed, the client sends `EnableContinuousUpdates` for the whole framebuffer
+//!   after the first update (or as soon as the second confirmation arrives, when the first update
+//!   came earlier). From then on the server pushes updates as the screen changes and the client
+//!   sends no `FramebufferUpdateRequest` at all; a `DesktopSize` change re-enables them at the new
+//!   size. A later `EndOfContinuousUpdates` means the server stopped them: the client falls back to
+//!   the request pipeline below for the rest of the session.
+//! - **Without them** (LibVNCServer servers, QEMU, macOS, or a server that confirms only one of the
+//!   two), one `FramebufferUpdateRequest` is always outstanding. The next one goes out **as soon as
+//!   an update starts** — right after its header, before its rectangles are decoded — so the server
+//!   is never idle while the client decodes, and the tab's paint is never waited for.
+//! - **Fences** (R7): a server fence with the Request bit is answered with its payload and the flags
+//!   of [`rfb::fence_reply_flags`]. The reader handles messages in order, so the answer goes out
+//!   once every earlier rectangle is decoded and handed to the transport, and never waits for the
+//!   tab's `requestAnimationFrame`. R7 also holds replies back while P6's in-flight limit is
+//!   reached; that limit is counted from the tab's acks, which arrive with the embedded pane in V4,
+//!   so until then the reply is not held back (the transport drops frames and asks for a resync
+//!   instead, which costs no server round trip).
+//! - The local cursor's shape (R8, [`super::cursor`]) becomes one `KIND_CURSOR` message; the last
+//!   one is sent again after a resync, because the transport may have dropped it.
 //! - Rectangles are decoded on this task in the server's order: `Raw`, `CopyRect` and Tight
 //!   ([`super::tight`], whose four zlib streams live as long as the session, P4).
 //! - Each applied update becomes one `KIND_RECTS` message. While the tab is behind, the transport
@@ -48,6 +65,7 @@ use crate::rdp::native::Password;
 use crate::rdp::transport::{FrameSink, Ticket};
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
 use crate::vnc::VncError;
+use crate::vnc::cursor::CursorShape;
 use crate::vnc::fb::{FbError, Framebuffer};
 use crate::vnc::rfb::{self, Message, Security, Version, Wire};
 use crate::vnc::tight::TightState;
@@ -480,6 +498,9 @@ pub async fn run(
         .map_err(rfb::io_error)?;
     let mut controls = controls;
     let mut controls_open = true;
+    let mut continuous = Continuous::default();
+    // The last cursor shape, sent again after a resync (the transport may have dropped it).
+    let mut cursor: Option<CursorShape> = None;
     loop {
         // Wait for the server, answering the tab meanwhile. Only one byte is abandoned at most when
         // the tab speaks first, so no message is ever lost (R7).
@@ -488,7 +509,12 @@ pub async fn run(
                 biased;
                 control = controls.recv(), if controls_open => match control {
                     Some(control) => {
-                        serve_local(control, &mut wire, &mut framebuffer, &sink, &mut outstanding, started)
+                        let local = Local {
+                            continuous: continuous.enabled,
+                            cursor: cursor.as_ref(),
+                            started,
+                        };
+                        serve_local(control, &mut wire, &mut framebuffer, &sink, &mut outstanding, local)
                             .await?;
                     }
                     None => controls_open = false,
@@ -508,56 +534,149 @@ pub async fn run(
         };
         match rfb::read_message(&mut wire, kind).await? {
             Message::Update { rectangles } => {
-                // R7: the next request goes out as soon as the update starts, before its rectangles
-                // are decoded, so the server is never waiting for the client.
+                // R7: without continuous updates, the next request goes out as soon as the update
+                // starts, before its rectangles are decoded, so the server is never waiting for the
+                // client. With them, the server needs no request at all.
                 outstanding = outstanding.saturating_sub(1);
-                if outstanding < MAX_IN_FLIGHT {
+                if !continuous.enabled && outstanding < MAX_IN_FLIGHT {
                     wire.write(&rfb::update_request(true, whole(&framebuffer)?))
                         .await
                         .map_err(rfb::io_error)?;
                     outstanding += 1;
                 }
-                let resized =
+                let outcome =
                     rfb::read_update(&mut wire, rectangles, &mut framebuffer, &mut tight).await?;
-                if resized {
+                if outcome.resized {
                     sink.send(framebuffer.size_message(stamp(started)));
                     framebuffer.damage_all();
-                    // The new size has to be asked for whole: what arrives incrementally is damage
-                    // inside a picture the tab never drew.
-                    wire.write(&rfb::update_request(false, whole(&framebuffer)?))
-                        .await
-                        .map_err(rfb::io_error)?;
-                    outstanding = 1;
+                    if continuous.enabled {
+                        // The server keeps pushing; it only needs the new area (R7).
+                        wire.write(&rfb::enable_continuous_updates(true, whole(&framebuffer)?))
+                            .await
+                            .map_err(rfb::io_error)?;
+                    } else {
+                        // The new size has to be asked for whole: what arrives incrementally is
+                        // damage inside a picture the tab never drew.
+                        wire.write(&rfb::update_request(false, whole(&framebuffer)?))
+                            .await
+                            .map_err(rfb::io_error)?;
+                        outstanding = 1;
+                    }
+                }
+                if let Some(shape) = outcome.cursor {
+                    sink.send(shape.message(stamp(started)));
+                    cursor = Some(shape);
                 }
                 if let Some(message) = framebuffer.damage_message(stamp(started)) {
                     sink.send(message);
                 }
+                continuous.updated = true;
+                continuous.enable_when_ready(&mut wire, &framebuffer).await?;
+            }
+            Message::EndOfContinuousUpdates => {
+                if continuous.enabled {
+                    // The server stopped pushing: back to the request pipeline, for good.
+                    continuous.enabled = false;
+                    continuous.ended = true;
+                    wire.write(&rfb::update_request(true, whole(&framebuffer)?))
+                        .await
+                        .map_err(rfb::io_error)?;
+                    outstanding = 1;
+                } else {
+                    continuous.supported = true;
+                    continuous.enable_when_ready(&mut wire, &framebuffer).await?;
+                }
+            }
+            fence @ Message::Fence { flags, .. } => {
+                continuous.fence = true;
+                // BlockBefore holds by construction: every earlier message was handled before this
+                // one was read. BlockAfter holds too: the reply is written before the next read.
+                if flags & rfb::FENCE_REQUEST != 0 {
+                    wire.write(&rfb::fence(
+                        rfb::fence_reply_flags(flags),
+                        fence.fence_payload(),
+                    ))
+                    .await
+                    .map_err(rfb::io_error)?;
+                }
+                continuous.enable_when_ready(&mut wire, &framebuffer).await?;
             }
             other => rfb::skip_body(&mut wire, other).await?,
         }
     }
 }
 
+/// R7's state: what the server confirmed, and whether continuous updates are on.
+#[derive(Debug, Default)]
+struct Continuous {
+    /// The server sent a `Fence`: it speaks Fence.
+    fence: bool,
+    /// The server sent `EndOfContinuousUpdates` while they were off: it speaks Continuous Updates.
+    supported: bool,
+    /// The first update was applied (R7 enables continuous updates only after it).
+    updated: bool,
+    /// `EnableContinuousUpdates` was sent: the server pushes, and no request goes out.
+    enabled: bool,
+    /// The server stopped them after they were on: they are never enabled again in this session.
+    ended: bool,
+}
+
+impl Continuous {
+    /// Enables continuous updates for the whole framebuffer once both extensions are confirmed and
+    /// the first update was applied (R7).
+    async fn enable_when_ready(
+        &mut self,
+        wire: &mut Wire,
+        framebuffer: &Framebuffer,
+    ) -> Result<(), VncError> {
+        if self.enabled || self.ended || !(self.fence && self.supported && self.updated) {
+            return Ok(());
+        }
+        wire.write(&rfb::enable_continuous_updates(true, whole(framebuffer)?))
+            .await
+            .map_err(rfb::io_error)?;
+        self.enabled = true;
+        Ok(())
+    }
+}
+
+/// What [`serve_local`] needs of the session's state.
+struct Local<'a> {
+    /// Continuous updates are on: the server needs no request.
+    continuous: bool,
+    /// The last cursor shape, sent again with a resync.
+    cursor: Option<&'a CursorShape>,
+    started: Instant,
+}
+
 /// Handles what the tab asks for while the server is quiet.
 ///
 /// A resync (P6: the transport dropped frames the tab was too slow to take) sends the whole shadow
 /// framebuffer in one message — every pixel is already here, so nothing is asked of the server — and
-/// asks the server for a whole picture once, in case the client's copy is behind. Input, visibility
-/// and acks belong to the slices that implement them (V4, V9) and are ignored here.
+/// the last cursor shape, which may have been dropped too. Without continuous updates it also asks
+/// the server for a whole picture once, in case the client's copy is behind; with them the server
+/// keeps pushing and no request goes out (R7). Input, visibility and acks belong to the slices that
+/// implement them (V4, V9) and are ignored here.
 async fn serve_local(
     control: Control,
     wire: &mut Wire,
     framebuffer: &mut Framebuffer,
     sink: &Arc<dyn FrameSink>,
     outstanding: &mut u8,
-    started: Instant,
+    local: Local<'_>,
 ) -> Result<(), VncError> {
     if !matches!(control, Control::Resync) {
         return Ok(());
     }
     framebuffer.damage_all();
-    if let Some(message) = framebuffer.damage_message(stamp(started)) {
+    if let Some(message) = framebuffer.damage_message(stamp(local.started)) {
         sink.send(message);
+    }
+    if let Some(shape) = local.cursor {
+        sink.send(shape.message(stamp(local.started)));
+    }
+    if local.continuous {
+        return Ok(());
     }
     wire.write(&rfb::update_request(false, whole(framebuffer)?))
         .await

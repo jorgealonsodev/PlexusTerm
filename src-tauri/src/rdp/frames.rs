@@ -11,6 +11,10 @@
 //! - `kind` [`KIND_RECTS`]: the damaged rectangles of one frame, `[u32 count]` then for each
 //!   `[u16 x][u16 y][u16 width][u16 height]` and its `width * height * 4` bytes of **BGRA**, rows top
 //!   to bottom with no padding. One EGFX frame (or one legacy update PDU) is one message (P7).
+//! - `kind` [`KIND_CURSOR`] (VNC only, `docs/vnc-prd.md` R8): the local cursor's shape,
+//!   `[u16 width][u16 height][u16 hot_x][u16 hot_y]` then `width * height * 4` bytes of straight
+//!   (non-premultiplied) **RGBA**, rows top to bottom with no padding. `surface` is 0; a 0 × 0 shape
+//!   hides the cursor. RDP never sends it.
 //!
 //! `surface` is [`OUTPUT_SURFACE`] on Path B: IronRDP's compositor maps every EGFX surface onto the
 //! graphics output, so the tab keeps one texture. `ts_ns` is the session's monotonic clock when the
@@ -96,6 +100,8 @@ pub const KIND_SURFACE_RECTS: u8 = 4;
 pub const KIND_SURFACE: u8 = 5;
 /// Path A: paint messages were dropped because the tab fell behind (see the module docs).
 pub const KIND_DROPPED: u8 = 6;
+/// VNC: the local cursor's shape and hot spot, straight RGBA ([`cursor_message`]).
+pub const KIND_CURSOR: u8 = 7;
 /// The most region rectangles one H.264 chunk may carry; a server sending more ends the session.
 pub const MAX_AVC_REGIONS: usize = 4096;
 /// The largest H.264 chunk; a server sending more ends the session (PRD §9: bytes per PDU are
@@ -267,6 +273,24 @@ pub fn size_message(ts_ns: u64, width: u16, height: u16) -> Vec<u8> {
     let mut buf = header(KIND_SIZE, OUTPUT_SURFACE, ts_ns, 4);
     buf.extend_from_slice(&width.to_le_bytes());
     buf.extend_from_slice(&height.to_le_bytes());
+    buf
+}
+
+/// The local cursor's shape ([`KIND_CURSOR`]): `width` × `height` straight RGBA pixels in `rgba`
+/// (`width * height * 4` bytes; the caller guarantees it) with the hot spot at (`hot_x`, `hot_y`).
+pub fn cursor_message(
+    width: u16,
+    height: u16,
+    hot_x: u16,
+    hot_y: u16,
+    rgba: &[u8],
+    ts_ns: u64,
+) -> Vec<u8> {
+    let mut buf = header(KIND_CURSOR, OUTPUT_SURFACE, ts_ns, 8 + rgba.len());
+    for value in [width, height, hot_x, hot_y] {
+        put_u16(&mut buf, value);
+    }
+    buf.extend_from_slice(rgba);
     buf
 }
 

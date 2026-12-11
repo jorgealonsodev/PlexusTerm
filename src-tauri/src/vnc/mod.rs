@@ -9,8 +9,11 @@
 //! `CopyRect` and Tight ([`tight`]: fill, JPEG through the pure-Rust `zune-jpeg`, and zlib on four
 //! persistent streams) rectangles are applied to a CPU shadow framebuffer ([`fb`]) in the server's
 //! order, and the damage is sent to the tab as the RDP frame messages ([`crate::rdp::frames`]) with
-//! `surface = 0` (P1). Nothing here is drawn in the webview: V4 embeds the pane, and the rest of V3
-//! adds the local cursor, Continuous Updates and Fence.
+//! `surface = 0` (P1). V3 adds Continuous Updates and Fence (R7: with a server that confirms both,
+//! the server pushes updates and no request goes out per frame; [`session`]) and the local cursor
+//! (R8, [`cursor`]: Cursor With Alpha, Cursor and XCursor shapes sent to the tab as straight RGBA
+//! `KIND_CURSOR` messages). Nothing here is drawn in the webview: V4 embeds the pane and decides how
+//! the cursor is shown.
 //!
 //! # Transport (P1)
 //!
@@ -34,6 +37,7 @@
 //! typed error, or `{ id, kind: "videoClosed" }` when the tab's video socket closed while the session
 //! was alive. A session the user closed with `vnc_close` emits nothing.
 
+pub mod cursor;
 pub mod des;
 pub mod fb;
 pub mod rfb;
