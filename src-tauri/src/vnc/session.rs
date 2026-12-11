@@ -1,0 +1,651 @@
+//! An embedded VNC session: its target, the connection to the server, the RFB loop that turns
+//! updates into frames, and the manager that gives the tab its handle.
+//!
+//! # The loop (R7, P4, P6)
+//!
+//! The RFB reader is one tokio task (`vnc_connect` spawns it), so nothing of the network touches the
+//! UI thread. It owns the socket, the shadow framebuffer ([`super::fb`]) and the frame sink, and it
+//! runs without a round trip per frame:
+//!
+//! - One `FramebufferUpdateRequest` is always outstanding. The next one goes out **as soon as an
+//!   update starts** — right after its header, before its rectangles are decoded — so the server is
+//!   never idle while the client decodes, and the tab's paint is never waited for. V3 adds
+//!   Continuous Updates and Fence, which remove the request per frame altogether.
+//! - Each applied update becomes one `KIND_RECTS` message. While the tab is behind, the transport
+//!   drops frames and asks for a resync ([`crate::rdp::transport::FrameQueue`]); the session then
+//!   sends the whole shadow framebuffer in one message, because it already holds every pixel — no
+//!   round trip, no memory beyond the one framebuffer, and no chance of a queue that grows.
+//! - `DesktopSize` resizes the shadow framebuffer, sends `KIND_SIZE` and asks for the new picture
+//!   whole. The session starts with `KIND_SIZE` too, before any rectangle.
+//!
+//! # Security (§9, R5, R5b)
+//!
+//! V2 speaks the two clear-text security types, so the peer rule is enforced before the handshake:
+//! after the TCP connection, the **actual peer address** must be private (or loopback), unless the
+//! session's `security` is explicitly `none`. A session with `security: "tls"` or `"ssh-tunnel"` is
+//! refused rather than silently downgraded: those land in V7 and V8.
+//!
+//! Passwords come from the request (typed) or from the keyring, keyed by the same
+//! `vnc:user@host:port` endpoint R18 uses; they are held in [`Zeroizing`] buffers, never logged, and
+//! a VNC Authentication challenge is zeroed after it is answered ([`super::des`]).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
+use zeroize::Zeroizing;
+
+use crate::rdp::frames::Rect;
+use crate::rdp::input::Control;
+use crate::rdp::native::Password;
+use crate::rdp::transport::{FrameSink, Ticket};
+use crate::secrets::{self, PasswordStorage, SharedSecrets};
+use crate::vnc::VncError;
+use crate::vnc::fb::{FbError, Framebuffer};
+use crate::vnc::rfb::{self, Message, Security, Version, Wire};
+
+/// The event a tab's window gets about its session: `vnc-session`, mirroring RDP's event.
+pub const SESSION_EVENT: &str = "vnc-session";
+
+/// How long resolving and connecting may take before the host counts as unreachable.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long one TCP connection attempt may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the whole handshake may take: a server that stalls mid-negotiation is dropped instead of
+/// keeping the tab waiting.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The keyring update after a successful login (as RDP's).
+const STORAGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The requests that may be outstanding at once (R7, P6): one is always in flight, and the next goes
+/// out when an update starts, so this is only a safety cap.
+const MAX_IN_FLIGHT: u8 = 2;
+
+/// The default display number: `host` alone reaches 5900 (R1).
+fn default_port() -> u16 {
+    5900
+}
+
+/// R13: sessions are shared by default, so another viewer stays connected.
+fn shared_by_default() -> bool {
+    true
+}
+
+/// The encryption chosen for the RFB stream (R5), as `VncTarget["security"]` spells it. V2 speaks
+/// only the clear-text types, so `tls` and `ssh-tunnel` are refused until V7 and V8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VncSecurity {
+    /// Take the strongest the server offers.
+    #[default]
+    Auto,
+    /// An encrypted stream (VeNCrypt or anonymous TLS): V7.
+    Tls,
+    /// Through a saved SSH session's `direct-tcpip` channel: V8.
+    SshTunnel,
+    /// Clear text on purpose: the only way to reach a public peer in this version.
+    None,
+}
+
+/// A VNC session's target (R1), read from the tab. The fields V2 does not use yet (the tunnel, the
+/// quality, the scaling) are accepted and left to the slices that implement them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VncTarget {
+    pub host: String,
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub security: VncSecurity,
+    /// R13: the ClientInit shared flag.
+    #[serde(default = "shared_by_default")]
+    pub shared_session: bool,
+    /// R13: no input is sent, and the picture is the same either way. The input path is V4.
+    #[allow(dead_code, reason = "the input path arrives with V4")]
+    #[serde(default)]
+    pub view_only: bool,
+}
+
+impl VncTarget {
+    /// Refuses a target whose fields could not be used safely: an empty host, control characters
+    /// (they would reach the handshake and the log), or a port of 0.
+    pub fn validate(&self) -> Result<(), VncError> {
+        let host = self.host.trim();
+        if host.is_empty() || host.chars().any(char::is_control) {
+            return Err(VncError::InvalidField {
+                field: "host".to_string(),
+                reason: "empty".to_string(),
+            });
+        }
+        if self.port == 0 {
+            return Err(VncError::InvalidField {
+                field: "port".to_string(),
+                reason: "range".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// `host:port` for a log line, IPv6 between brackets. Never carries a password.
+    pub fn address(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host.trim(), self.port)
+        } else {
+            format!("{}:{}", self.host.trim(), self.port)
+        }
+    }
+
+    /// Where a password for this session is saved (R18): `vnc:user@host:port`, or `vnc:host:port`
+    /// without a user name.
+    pub fn password_endpoint(&self) -> String {
+        match self
+            .username
+            .as_deref()
+            .map(str::trim)
+            .filter(|user| !user.is_empty())
+        {
+            Some(user) => format!("vnc:{user}@{}", self.address()),
+            None => format!("vnc:{}", self.address()),
+        }
+    }
+}
+
+/// `vnc_connect`'s request: the tab's id, the target, and where the password comes from (a typed one
+/// wins over the session's saved one).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VncConnectRequest {
+    /// The session this connection belongs to, chosen by the tab (also `vnc_close`'s id).
+    pub id: String,
+    pub target: VncTarget,
+    /// The saved session, whose saved password the backend may use.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// A typed password; wins over the saved one.
+    #[serde(default)]
+    pub password: Option<Password>,
+    /// What to do with the password after a successful login (R18).
+    #[serde(default)]
+    pub storage: Option<PasswordStorage>,
+}
+
+/// A connection that finished its handshake: the socket, and what the server announced.
+pub struct Connected {
+    wire: Wire,
+    version: Version,
+    security: Security,
+    init: rfb::ServerInit,
+    storage_warning: Option<String>,
+}
+
+impl Connected {
+    /// The RFB version the session runs on.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// The security type the session settled on.
+    pub fn security(&self) -> Security {
+        self.security
+    }
+
+    /// The desktop name the server announced (R13: it becomes the tab's title in V9).
+    pub fn name(&self) -> &str {
+        &self.init.name
+    }
+
+    pub fn width(&self) -> u16 {
+        self.init.width
+    }
+
+    pub fn height(&self) -> u16 {
+        self.init.height
+    }
+
+    /// The keyring failure after a successful login, if any (never the password).
+    pub fn storage_warning(&self) -> Option<String> {
+        self.storage_warning.clone()
+    }
+}
+
+/// The result of `vnc_connect`: the id and where the tab opens the session's video socket.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VncConnected {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_warning: Option<String>,
+    /// The same loopback WebSocket ticket RDP hands its tab (P1).
+    pub video: Ticket,
+}
+
+/// What a live session's window is told when it ends by itself (`vnc-session`).
+#[derive(Debug, serde::Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum VncEvent {
+    /// The server closed the session.
+    Closed { id: String },
+    /// The tab's video socket closed while the session was alive (the tab closed it, or a webview
+    /// reload dropped it): the session was ended as a disconnect would end it.
+    VideoClosed { id: String },
+    /// The connection failed after it was established.
+    Failed { id: String, error: VncError },
+}
+
+/// Opens the session of `request`: dial, the peer rule, the handshake (and authentication), then the
+/// saved-password update. Every failure is a typed [`VncError`]; no error carries a password or a
+/// challenge.
+///
+/// `secrets` is the keyring the session may read a saved password from and write a typed one to; a
+/// test passes `None`.
+pub async fn connect(
+    request: &VncConnectRequest,
+    secrets: Option<&SharedSecrets>,
+) -> Result<Connected, VncError> {
+    let target = &request.target;
+    target.validate()?;
+    // §9: this version speaks only clear text. A session that demands encryption is refused here,
+    // before anything is sent, rather than silently downgraded.
+    match target.security {
+        VncSecurity::Tls => return Err(VncError::EncryptionRequired),
+        VncSecurity::SshTunnel => {
+            return Err(VncError::Unavailable {
+                feature: "sshTunnel".to_string(),
+            });
+        }
+        VncSecurity::Auto | VncSecurity::None => {}
+    }
+    let password = session_password(request, secrets).await?;
+    let stream = dial(&target.host, target.port).await?;
+    // R5b/§9: the peer the socket actually reached decides, never the host name.
+    let peer = stream.peer_addr().map_err(rfb::io_error)?;
+    if !rfb::cleartext_allowed(peer.ip(), target.security == VncSecurity::None) {
+        return Err(VncError::InsecurePeer);
+    }
+    // R11: pointer moves are sent as soon as they arrive (V4); TCP_NODELAY is set here, once.
+    let _ = stream.set_nodelay(true);
+    let mut wire = Wire::new(stream);
+    let handshake = timeout(
+        HANDSHAKE_TIMEOUT,
+        rfb::handshake(
+            &mut wire,
+            password.as_ref().map(|password| password.as_str()),
+            target.shared_session,
+        ),
+    )
+    .await
+    .map_err(|_| VncError::Unreachable {
+        reason: "timeout".to_string(),
+    })??;
+    let storage_warning = store_password(request, secrets).await;
+    Ok(Connected {
+        wire,
+        version: handshake.version,
+        security: handshake.security,
+        init: handshake.init,
+        storage_warning,
+    })
+}
+
+/// The password the handshake may use: the typed one, else the one saved for this session when it
+/// was saved for this very endpoint.
+async fn session_password(
+    request: &VncConnectRequest,
+    secrets: Option<&SharedSecrets>,
+) -> Result<Option<Zeroizing<String>>, VncError> {
+    if let Some(password) = &request.password {
+        let typed = password.expose();
+        if !typed.is_empty() {
+            return Ok(Some(Zeroizing::new(typed.to_string())));
+        }
+    }
+    let (Some(secrets), Some(session_id)) = (secrets, request.session_id.clone()) else {
+        return Ok(None);
+    };
+    let endpoint = request.target.password_endpoint();
+    let value = secrets::run(secrets, move |store| store.get(&session_id))
+        .await
+        .map_err(|_| VncError::PasswordRequired)?;
+    Ok(value
+        .as_deref()
+        .and_then(|value| secrets::saved_password_for(value, &endpoint))
+        .map(Zeroizing::new))
+}
+
+/// Saves or forgets the password after a successful login (R18). A keyring failure becomes the
+/// returned warning; it never fails the connection and never carries the password.
+async fn store_password(
+    request: &VncConnectRequest,
+    secrets: Option<&SharedSecrets>,
+) -> Option<String> {
+    let secrets = secrets?;
+    let storage = request.storage.clone()?;
+    let endpoint = request.target.password_endpoint();
+    let typed = request
+        .password
+        .as_ref()
+        .map(|password| password.expose().to_string());
+    secrets::apply_storage(secrets, Some(storage), typed, endpoint, STORAGE_TIMEOUT).await
+}
+
+/// Resolves `host` and connects, with a bound on the whole lookup and on each attempt. An error is a
+/// typed code, never the OS's own text.
+async fn dial(host: &str, port: u16) -> Result<TcpStream, VncError> {
+    let host = host.trim();
+    let addresses = timeout(DIAL_TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| VncError::Unreachable {
+            reason: "timeout".to_string(),
+        })?
+        .map_err(|_| VncError::Unreachable {
+            reason: "dns".to_string(),
+        })?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err(VncError::Unreachable {
+            reason: "dns".to_string(),
+        });
+    }
+    let mut failure = None;
+    for address in addresses {
+        match timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) => failure = Some(err),
+            Err(_) => {
+                failure = Some(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+        }
+    }
+    Err(VncError::Unreachable {
+        reason: reach_reason(failure.as_ref()).to_string(),
+    })
+}
+
+/// The reason code of a failed connection (R12's reconnect decisions read it).
+fn reach_reason(err: Option<&std::io::Error>) -> &'static str {
+    use std::io::ErrorKind;
+    match err.map(std::io::Error::kind) {
+        Some(ErrorKind::ConnectionRefused) => "refused",
+        Some(ErrorKind::TimedOut) => "timeout",
+        Some(ErrorKind::AddrNotAvailable)
+        | Some(ErrorKind::NetworkUnreachable)
+        | Some(ErrorKind::HostUnreachable) => "unreachable",
+        Some(ErrorKind::InvalidInput) | Some(ErrorKind::AddrInUse) => "failed",
+        _ => "failed",
+    }
+}
+
+/// The session's monotonic clock, as the frames' `ts_ns` (P1: the tab echoes it in its acks).
+fn stamp(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Runs a connected session until the server closes it: the RFB loop of the module docs.
+///
+/// Every frame goes to `sink`; `controls` carries what the tab asks for, and only a resync matters in
+/// this version (P6).
+pub async fn run(
+    connected: Connected,
+    sink: Arc<dyn FrameSink>,
+    controls: mpsc::Receiver<Control>,
+) -> Result<(), VncError> {
+    let Connected {
+        mut wire,
+        init,
+        ..
+    } = connected;
+    let mut framebuffer = Framebuffer::new(init.width, init.height).map_err(VncError::from)?;
+    let started = Instant::now();
+    // P1: the tab is told the surface's size before any rectangle reaches it.
+    sink.send(framebuffer.size_message(stamp(started)));
+    wire.write(&rfb::set_pixel_format())
+        .await
+        .map_err(rfb::io_error)?;
+    wire.write(&rfb::set_encodings())
+        .await
+        .map_err(rfb::io_error)?;
+    // The first request is for the whole desktop.
+    let mut outstanding: u8 = 1;
+    wire.write(&rfb::update_request(false, whole(&framebuffer)?))
+        .await
+        .map_err(rfb::io_error)?;
+    let mut controls = controls;
+    let mut controls_open = true;
+    loop {
+        // Wait for the server, answering the tab meanwhile. Only one byte is abandoned at most when
+        // the tab speaks first, so no message is ever lost (R7).
+        let kind = loop {
+            tokio::select! {
+                biased;
+                control = controls.recv(), if controls_open => match control {
+                    Some(control) => {
+                        serve_local(control, &mut wire, &mut framebuffer, &sink, &mut outstanding, started)
+                            .await?;
+                    }
+                    None => controls_open = false,
+                },
+                byte = wire.read_byte() => match byte {
+                    Ok(byte) => break byte,
+                    // The server ended the session: a clean end, not a failure.
+                    Err(err) => {
+                        let error = rfb::io_error(err);
+                        if is_close(&error) {
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                },
+            }
+        };
+        match rfb::read_message(&mut wire, kind).await? {
+            Message::Update { rectangles } => {
+                // R7: the next request goes out as soon as the update starts, before its rectangles
+                // are decoded, so the server is never waiting for the client.
+                outstanding = outstanding.saturating_sub(1);
+                if outstanding < MAX_IN_FLIGHT {
+                    wire.write(&rfb::update_request(true, whole(&framebuffer)?))
+                        .await
+                        .map_err(rfb::io_error)?;
+                    outstanding += 1;
+                }
+                let resized = rfb::read_update(&mut wire, rectangles, &mut framebuffer).await?;
+                if resized {
+                    sink.send(framebuffer.size_message(stamp(started)));
+                    framebuffer.damage_all();
+                    // The new size has to be asked for whole: what arrives incrementally is damage
+                    // inside a picture the tab never drew.
+                    wire.write(&rfb::update_request(false, whole(&framebuffer)?))
+                        .await
+                        .map_err(rfb::io_error)?;
+                    outstanding = 1;
+                }
+                if let Some(message) = framebuffer.damage_message(stamp(started)) {
+                    sink.send(message);
+                }
+            }
+            other => rfb::skip_body(&mut wire, other).await?,
+        }
+    }
+}
+
+/// Handles what the tab asks for while the server is quiet.
+///
+/// A resync (P6: the transport dropped frames the tab was too slow to take) sends the whole shadow
+/// framebuffer in one message — every pixel is already here, so nothing is asked of the server — and
+/// asks the server for a whole picture once, in case the client's copy is behind. Input, visibility
+/// and acks belong to the slices that implement them (V4, V9) and are ignored here.
+async fn serve_local(
+    control: Control,
+    wire: &mut Wire,
+    framebuffer: &mut Framebuffer,
+    sink: &Arc<dyn FrameSink>,
+    outstanding: &mut u8,
+    started: Instant,
+) -> Result<(), VncError> {
+    if !matches!(control, Control::Resync) {
+        return Ok(());
+    }
+    framebuffer.damage_all();
+    if let Some(message) = framebuffer.damage_message(stamp(started)) {
+        sink.send(message);
+    }
+    wire.write(&rfb::update_request(false, whole(framebuffer)?))
+        .await
+        .map_err(rfb::io_error)?;
+    *outstanding = 1;
+    Ok(())
+}
+
+/// The whole framebuffer as the rectangle a request names; an empty framebuffer cannot happen
+/// ([`Framebuffer::new`] refuses zero sides).
+fn whole(framebuffer: &Framebuffer) -> Result<Rect, VncError> {
+    framebuffer
+        .whole()
+        .ok_or_else(|| VncError::from(FbError::TooLarge))
+}
+
+fn is_close(error: &VncError) -> bool {
+    matches!(error, VncError::Connection { reason } if reason == "closed")
+}
+
+/// An id as a log line may carry it: the webview chooses it, so control characters never reach the
+/// diagnostic log.
+pub fn log_id(id: &str) -> String {
+    id.chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
+/// The manager's slots: a session is either still connecting (and can be cancelled) or live (and can
+/// be aborted). RDP's manager keeps its sessions the same way.
+#[derive(Default)]
+pub struct VncManager {
+    slots: Mutex<HashMap<String, Slot>>,
+    /// The next claim's generation (see [`Attempt`]).
+    claims: AtomicU64,
+}
+
+/// A claimed session id: which claim it is, and the channel that tells it the tab closed.
+pub struct Attempt {
+    /// Only its own generation may publish into or remove the slot, so an attempt that failed after
+    /// the tab reconnected cannot take the newer session down.
+    pub generation: u64,
+    /// Told when the tab closes while this attempt is connecting.
+    pub cancel: oneshot::Receiver<()>,
+}
+
+enum Slot {
+    Connecting {
+        generation: u64,
+        cancel: oneshot::Sender<()>,
+    },
+    Live(Live),
+}
+
+impl Slot {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Connecting { generation, .. } | Self::Live(Live { generation, .. }) => *generation,
+        }
+    }
+}
+
+/// A running session: its task.
+struct Live {
+    generation: u64,
+    task: tokio::task::AbortHandle,
+}
+
+impl VncManager {
+    /// Claims `id` for a new connection; the returned attempt is told when the tab closes meanwhile.
+    pub fn begin(&self, id: &str) -> Result<Attempt, VncError> {
+        let mut slots = self.lock();
+        if slots.contains_key(id) {
+            return Err(VncError::AlreadyOpen);
+        }
+        let generation = self.claims.fetch_add(1, Ordering::Relaxed);
+        let (cancel, cancelled) = oneshot::channel();
+        slots.insert(
+            id.to_string(),
+            Slot::Connecting {
+                generation,
+                cancel,
+            },
+        );
+        Ok(Attempt {
+            generation,
+            cancel: cancelled,
+        })
+    }
+
+    /// Turns `generation`'s connecting slot into a live one. False when the tab was closed meanwhile,
+    /// or the slot already belongs to a newer attempt: the caller then drops the session.
+    pub fn publish(&self, id: &str, generation: u64, task: tokio::task::AbortHandle) -> bool {
+        let mut slots = self.lock();
+        match slots.get(id) {
+            Some(Slot::Connecting {
+                generation: claimed,
+                ..
+            }) if *claimed == generation => {
+                slots.insert(id.to_string(), Slot::Live(Live { generation, task }));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Removes the slot of `id` when it still belongs to `generation`.
+    pub fn take(&self, id: &str, generation: u64) -> bool {
+        let mut slots = self.lock();
+        match slots.get(id) {
+            Some(slot) if slot.generation() == generation => slots.remove(id).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Closes the session of `id`: a connecting one is cancelled, a live one aborted (which drops its
+    /// socket). False when there was none.
+    pub fn close(&self, id: &str) -> bool {
+        match self.lock().remove(id) {
+            Some(Slot::Connecting { cancel, .. }) => {
+                let _ = cancel.send(());
+                true
+            }
+            Some(Slot::Live(live)) => {
+                live.task.abort();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The ids of the live sessions (tests).
+    #[cfg(test)]
+    pub fn live(&self) -> Vec<String> {
+        let slots = self.lock();
+        let mut ids: Vec<String> = slots
+            .iter()
+            .filter(|(_, slot)| matches!(slot, Slot::Live(_)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Slot>> {
+        // Every operation is one insert or remove, so a panic while locked cannot leave the map
+        // inconsistent: recovering the guard is better than taking the whole app down.
+        self.slots.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}

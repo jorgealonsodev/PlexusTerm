@@ -1,0 +1,1160 @@
+//! VNC (RFB) tests: DES and VNC Authentication against published vectors, the private-peer rule of
+//! `docs/vnc-prd.md` §9, the shadow framebuffer, and whole sessions against an in-process mock
+//! RFB 3.8 server (handshake, `None` and VNC Authentication, `Raw` + `CopyRect`, pipelining,
+//! `DesktopSize`, bounds and clean endings).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+use crate::rdp::frames;
+use crate::rdp::input::Control;
+use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, Next};
+
+use super::des;
+use super::fb::{FbError, Framebuffer};
+use super::rfb::{self, Version};
+use super::session::{self, VncConnectRequest, VncManager, VncSecurity, VncTarget};
+use super::VncError;
+
+/// How long a test may take before it counts as hung (a session that waits forever fails here).
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+// ---------------------------------------------------------------- DES and VNC Authentication
+
+/// The FIPS 46-3 / DES known-answer vectors, all produced independently of this crate.
+#[test]
+fn des_matches_the_published_vectors() {
+    let cases: [([u8; 8], [u8; 8], [u8; 8]); 3] = [
+        (
+            0x1334_5779_9BBC_DFF1u64.to_be_bytes(),
+            0x0123_4567_89AB_CDEFu64.to_be_bytes(),
+            0x85E8_1354_0F0A_B405u64.to_be_bytes(),
+        ),
+        (
+            0u64.to_be_bytes(),
+            0u64.to_be_bytes(),
+            0x8CA6_4DE9_C1B1_23A7u64.to_be_bytes(),
+        ),
+        // "Now is t" under key 0x0123456789ABCDEF (the classic worked example).
+        (
+            0x0123_4567_89AB_CDEFu64.to_be_bytes(),
+            *b"Now is t",
+            [0x3F, 0xA4, 0x0E, 0x8A, 0x98, 0x4D, 0x48, 0x15],
+        ),
+    ];
+    for (key, block, expected) in cases {
+        assert_eq!(des::encrypt_block(&key, &block), expected, "key {key:02x?}");
+    }
+}
+
+/// VNC Authentication reverses the bits of each key byte before DES (RFC 6143 §7.2.2).
+#[test]
+fn vnc_authentication_reverses_every_key_bit() {
+    let key = [0x01, 0x80, 0x0F, 0xF0, 0xAA, 0x55, 0x00, 0xFF];
+    assert_eq!(
+        des::reverse_key_bits(&key),
+        [0x80, 0x01, 0xF0, 0x0F, 0x55, 0xAA, 0x00, 0xFF]
+    );
+}
+
+/// The 16-byte challenge is encrypted as two independent 8-byte ECB blocks. The expected response
+/// was produced by OpenSSL's DES (`openssl enc -provider legacy -des-ecb -nopad`), not by this
+/// code, so a defect on either side shows.
+#[test]
+fn vnc_authentication_encrypts_both_halves_of_the_challenge() {
+    let challenge = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+        0xFF,
+    ];
+    assert_eq!(
+        des::vnc_auth_response("password", &challenge),
+        [
+            0xB7, 0xB9, 0xC8, 0x77, 0x77, 0x66, 0x1A, 0x7A, 0x22, 0x99, 0x73, 0x32, 0x09, 0xBF,
+            0xDF, 0xCE,
+        ]
+    );
+    // An empty password is eight zero bytes, whose bits are already reversed.
+    assert_eq!(
+        des::vnc_auth_response("", &[0u8; 16]),
+        [0x8C, 0xA6, 0x4D, 0xE9, 0xC1, 0xB1, 0x23, 0xA7]
+            .iter()
+            .cycle()
+            .copied()
+            .take(16)
+            .collect::<Vec<u8>>()
+            .as_slice()
+    );
+}
+
+/// VNC Authentication only ever uses eight bytes of the password: the rest is ignored (R6), and a
+/// shorter one is padded with zeros.
+#[test]
+fn vnc_authentication_uses_exactly_eight_password_bytes() {
+    let challenge = [0x42u8; 16];
+    let long = des::vnc_auth_response("password-ignored", &challenge);
+    assert_eq!(long, des::vnc_auth_response("password", &challenge));
+    assert_eq!(
+        des::vnc_auth_response("p", &challenge),
+        des::vnc_auth_response("p\0\0\0\0\0\0\0", &challenge)
+    );
+    assert_eq!(des::vnc_auth_response("", &challenge), des::vnc_auth_response("\0\0\0\0\0\0\0\0", &challenge));
+}
+
+// ---------------------------------------------------------------- the private-peer rule (§9, R5b)
+
+/// R5b: loopback, RFC 1918, link-local and unique-local addresses are private; CGNAT
+/// (100.64/10) and every public range are not.
+#[test]
+fn the_private_ranges_are_exactly_the_prds() {
+    let private = [
+        "127.0.0.1",
+        "127.9.9.9",
+        "10.0.0.1",
+        "10.255.255.254",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.0.1",
+        "169.254.10.10",
+        "::1",
+        "fe80::1",
+        "febf::1",
+        "fc00::1",
+        "fd12:3456::1",
+    ];
+    for address in private {
+        assert!(
+            rfb::is_private_peer(address.parse().expect("address")),
+            "{address} is private"
+        );
+    }
+    let public = [
+        "8.8.8.8",
+        "1.1.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "172.15.0.1",
+        "172.32.0.1",
+        "11.0.0.1",
+        "192.169.0.1",
+        "169.255.0.1",
+        "0.0.0.0",
+        "2001:db8::1",
+        "::ffff:8.8.8.8",
+    ];
+    for address in public {
+        assert!(
+            !rfb::is_private_peer(address.parse().expect("address")),
+            "{address} is not private"
+        );
+    }
+    // An IPv4-mapped IPv6 peer is judged as the IPv4 address it is.
+    assert!(rfb::is_private_peer("::ffff:192.168.1.1".parse().unwrap()));
+}
+
+/// Clear text reaches a private peer with `security: "auto"`, and a public one only when the
+/// session says `security: "none"` (R5, §9).
+#[test]
+fn clear_text_needs_a_private_peer_or_an_explicit_choice() {
+    let private: IpAddr = "192.168.1.10".parse().unwrap();
+    let public: IpAddr = "203.0.113.7".parse().unwrap();
+    assert!(rfb::cleartext_allowed(private, false));
+    assert!(!rfb::cleartext_allowed(public, false));
+    assert!(rfb::cleartext_allowed(public, true));
+    assert!(rfb::cleartext_allowed(private, true));
+    assert!(!rfb::is_private_peer(Ipv4Addr::new(203, 0, 113, 7).into()));
+    assert!(rfb::is_private_peer(Ipv6Addr::LOCALHOST.into()));
+}
+
+// ---------------------------------------------------------------- the shadow framebuffer (P6)
+
+/// A pixel as the framebuffer and the wire carry it: bytes of a 32-bit little-endian BGRA pixel.
+fn pixel(x: u16, y: u16) -> [u8; 4] {
+    [x as u8, y as u8, 0xA5, 0xFF]
+}
+
+/// Writes one pixel through the same accessor the update reader uses.
+fn put(fb: &mut Framebuffer, x: u16, y: u16, value: [u8; 4]) {
+    fb.row_mut(y, x, 1).expect("pixel inside").copy_from_slice(&value);
+}
+
+/// The pixel at (`x`, `y`).
+fn at(fb: &Framebuffer, x: u16, y: u16) -> [u8; 4] {
+    let stride = fb.stride();
+    let start = usize::from(y) * stride + usize::from(x) * 4;
+    fb.pixels()[start..start + 4].try_into().expect("four bytes")
+}
+
+/// A `width` × `height` framebuffer whose every pixel names its own position.
+fn filled(width: u16, height: u16) -> Framebuffer {
+    let mut fb = Framebuffer::new(width, height).expect("framebuffer");
+    for y in 0..height {
+        for x in 0..width {
+            put(&mut fb, x, y, pixel(x, y));
+        }
+    }
+    fb
+}
+
+#[test]
+fn raw_rectangles_write_the_shadow_and_mark_damage() {
+    let mut fb = Framebuffer::new(8, 6).expect("framebuffer");
+    let rect = frames::Rect { x: 2, y: 1, width: 3, height: 2 };
+    fb.damage(rect);
+    for y in 1..3u16 {
+        for x in 2..5u16 {
+            put(&mut fb, x, y, [1, 2, 3, 4]);
+        }
+    }
+    assert_eq!(at(&fb, 2, 1), [1, 2, 3, 4]);
+    assert_eq!(at(&fb, 4, 2), [1, 2, 3, 4]);
+    assert_eq!(at(&fb, 5, 2), [0, 0, 0, 0]);
+    let message = fb.damage_message(7).expect("a message");
+    assert_eq!(frames::surface_of(&message), Some(0));
+    // The fourth byte is the pixel format's padding, not an alpha: it is sent opaque (BGRX).
+    assert_eq!(rectangles(&message), vec![(rect, vec![
+        1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255,
+    ])]);
+    // The damage was taken: a second message has nothing left to send.
+    assert!(fb.damage_message(8).is_none());
+}
+
+/// A `CopyRect` reads the pixels before it writes them, in every direction two rectangles can
+/// overlap (a scroll up, down, left and right).
+#[test]
+fn copy_rect_is_overlap_safe_in_all_four_directions() {
+    let source = frames::Rect { x: 2, y: 2, width: 4, height: 4 };
+    let expected: Vec<[u8; 4]> = (2..6u16)
+        .flat_map(|y| (2..6u16).map(move |x| pixel(x, y)))
+        .collect();
+    for (dest_x, dest_y) in [(3u16, 3u16), (1, 3), (3, 1), (1, 1)] {
+        let mut fb = filled(10, 10);
+        fb.copy_rect(source, dest_x, dest_y).expect("copy");
+        let mut copied: Vec<[u8; 4]> = Vec::new();
+        for y in dest_y..dest_y + 4 {
+            for x in dest_x..dest_x + 4 {
+                copied.push(at(&fb, x, y));
+            }
+        }
+        assert_eq!(copied, expected, "copied to ({dest_x}, {dest_y})");
+    }
+    // Down-right by one: every destination pixel is the source's, never a written one.
+    let mut fb = filled(10, 10);
+    fb.copy_rect(source, 3, 3).expect("copy");
+    assert_eq!(at(&fb, 3, 3), pixel(2, 2));
+    assert_eq!(at(&fb, 6, 6), pixel(5, 5));
+}
+
+#[test]
+fn rectangles_outside_the_framebuffer_are_refused() {
+    let mut fb = Framebuffer::new(16, 12).expect("framebuffer");
+    let outside = frames::Rect { x: 14, y: 0, width: 4, height: 2 };
+    assert_eq!(fb.check(outside), Err(FbError::OutOfBounds));
+    assert_eq!(fb.check(frames::Rect { x: 0, y: 11, width: 1, height: 2 }), Err(FbError::OutOfBounds));
+    assert_eq!(fb.check(frames::Rect { x: 0, y: 0, width: 0, height: 2 }), Err(FbError::OutOfBounds));
+    assert_eq!(
+        fb.copy_rect(frames::Rect { x: 15, y: 0, width: 2, height: 1 }, 0, 0),
+        Err(FbError::OutOfBounds)
+    );
+    assert_eq!(fb.copy_rect(frames::Rect { x: 0, y: 0, width: 2, height: 1 }, 15, 0), Err(FbError::OutOfBounds));
+}
+
+#[test]
+fn framebuffer_sides_are_bounded_and_never_zero() {
+    assert_eq!(Framebuffer::new(0, 10).err(), Some(FbError::TooLarge));
+    assert_eq!(Framebuffer::new(10, 0).err(), Some(FbError::TooLarge));
+    assert_eq!(Framebuffer::new(8193, 10).err(), Some(FbError::TooLarge));
+    assert_eq!(Framebuffer::new(10, 8193).err(), Some(FbError::TooLarge));
+    assert!(Framebuffer::new(8192, 1).is_ok());
+    assert!(Framebuffer::new(1, 8192).is_ok());
+}
+
+#[test]
+fn resizing_clears_the_picture_and_marks_everything() {
+    let mut fb = filled(8, 8);
+    fb.resize(4, 3).expect("resize");
+    assert_eq!((fb.width(), fb.height()), (4, 3));
+    assert_eq!(fb.pixels().len(), 4 * 3 * 4);
+    assert_eq!(at(&fb, 0, 0), [0, 0, 0, 0]);
+    let message = fb.damage_message(1).expect("a message");
+    assert_eq!(rectangles(&message).len(), 1);
+    assert_eq!(rectangles(&message)[0].0, frames::Rect { x: 0, y: 0, width: 4, height: 3 });
+    assert_eq!(fb.resize(8193, 1).err(), Some(FbError::TooLarge));
+}
+
+/// Damage is merged the way the legacy path merges it: bounded in count (a slow tab can never grow
+/// memory, §9), and covering everything that changed.
+#[test]
+fn damage_is_coalesced_and_bounded() {
+    let mut fb = Framebuffer::new(256, 256).expect("framebuffer");
+    for index in 0..200u16 {
+        fb.damage(frames::Rect { x: index, y: index, width: 1, height: 1 });
+    }
+    let message = fb.damage_message(2).expect("a message");
+    let rects: Vec<frames::Rect> = rectangles(&message).into_iter().map(|(r, _)| r).collect();
+    assert!(rects.len() <= frames::MAX_LEGACY_RECTS, "bounded count: {}", rects.len());
+    assert_eq!(
+        frames::bounding_box(&rects),
+        Some(frames::Rect { x: 0, y: 0, width: 200, height: 200 }),
+        "everything that changed is covered"
+    );
+    // Nearby rectangles merge into one; a far one stays separate.
+    let mut fb = Framebuffer::new(64, 64).expect("framebuffer");
+    fb.damage(frames::Rect { x: 0, y: 0, width: 2, height: 2 });
+    fb.damage(frames::Rect { x: 2, y: 0, width: 2, height: 2 });
+    fb.damage(frames::Rect { x: 40, y: 40, width: 2, height: 2 });
+    let message = fb.damage_message(3).expect("a message");
+    let rects = rectangles(&message);
+    assert_eq!(rects.len(), 2);
+    assert_eq!(rects[0].0, frames::Rect { x: 0, y: 0, width: 4, height: 2 });
+    for (rect, pixels) in rects {
+        assert_eq!(pixels.len(), rect.area() as usize * 4);
+    }
+}
+
+// ---------------------------------------------------------------- sessions against a mock server
+
+/// An in-process RFB server: the client side talks to it over loopback TCP exactly as it would to
+/// a real server.
+struct Mock {
+    stream: TcpStream,
+}
+
+impl Mock {
+    async fn accept(listener: &TcpListener) -> Self {
+        let (stream, _) = listener.accept().await.expect("a connection");
+        Self { stream }
+    }
+
+    async fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).await.expect("write");
+    }
+
+    async fn read(&mut self, count: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; count];
+        self.stream.read_exact(&mut bytes).await.expect("read");
+        bytes
+    }
+
+    /// The server's `ServerInit`: size, pixel format and desktop name.
+    async fn server_init(&mut self, width: u16, height: u16, name: &str) {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&rfb::bgra32_pixel_format());
+        bytes.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        self.send(&bytes).await;
+    }
+
+    /// ClientInit, then the three messages every session starts with.
+    async fn client_init_and_requests(&mut self, width: u16, height: u16, shared: bool) {
+        assert_eq!(self.read(1).await, vec![u8::from(shared)], "ClientInit");
+        self.server_init(width, height, "mock desktop").await;
+        self.expect_pixel_format().await;
+        self.expect_encodings().await;
+        let (incremental, x, y, w, h) = self.expect_request().await;
+        assert!(!incremental, "the first request is not incremental");
+        assert_eq!((x, y, w, h), (0, 0, width, height));
+    }
+
+    async fn expect_pixel_format(&mut self) {
+        let message = self.read(20).await;
+        assert_eq!(message[0], 0, "SetPixelFormat");
+        assert_eq!(&message[1..4], &[0, 0, 0]);
+        let format = &message[4..];
+        assert_eq!(format[0], 32, "bits per pixel");
+        assert_eq!(format[1], 24, "depth");
+        assert_eq!(format[2], 0, "little-endian");
+        assert_eq!(format[3], 1, "true colour");
+        assert_eq!(&format[4..10], &[0, 255, 0, 255, 0, 255], "maxima");
+        assert_eq!(&format[10..13], &[16, 8, 0], "shifts: red, green, blue");
+    }
+
+    async fn expect_encodings(&mut self) {
+        let head = self.read(4).await;
+        assert_eq!(head[0], 2, "SetEncodings");
+        let count = usize::from(u16::from_be_bytes([head[2], head[3]]));
+        let body = self.read(count * 4).await;
+        let encodings: Vec<i32> = body
+            .chunks_exact(4)
+            .map(|chunk| i32::from_be_bytes(chunk.try_into().expect("four bytes")))
+            .collect();
+        assert!(encodings.contains(&rfb::ENCODING_RAW), "Raw: {encodings:?}");
+        assert!(encodings.contains(&rfb::ENCODING_COPY_RECT), "CopyRect: {encodings:?}");
+        assert!(encodings.contains(&rfb::ENCODING_DESKTOP_SIZE), "DesktopSize: {encodings:?}");
+    }
+
+    /// One `FramebufferUpdateRequest`: (incremental, x, y, width, height).
+    async fn expect_request(&mut self) -> (bool, u16, u16, u16, u16) {
+        let message = self.read(10).await;
+        assert_eq!(message[0], 3, "FramebufferUpdateRequest");
+        (
+            message[1] != 0,
+            u16::from_be_bytes([message[2], message[3]]),
+            u16::from_be_bytes([message[4], message[5]]),
+            u16::from_be_bytes([message[6], message[7]]),
+            u16::from_be_bytes([message[8], message[9]]),
+        )
+    }
+}
+
+/// A `FramebufferUpdate` header: `count` rectangles follow.
+fn update_header(count: u16) -> Vec<u8> {
+    let mut bytes = vec![0, 0];
+    bytes.extend_from_slice(&count.to_be_bytes());
+    bytes
+}
+
+/// One `Raw` rectangle and its BGRA pixels.
+fn raw_rect(x: u16, y: u16, pixels: &[[u8; 4]]) -> Vec<u8> {
+    let width = u16::try_from(pixels.len()).expect("width");
+    let mut bytes = Vec::new();
+    for value in [x, y, width, 1] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&rfb::ENCODING_RAW.to_be_bytes());
+    for pixel in pixels {
+        bytes.extend_from_slice(pixel);
+    }
+    bytes
+}
+
+/// One `CopyRect` rectangle: 4×1 pixels from (`source_x`, `source_y`) to (`x`, `y`).
+fn copy_rect(x: u16, y: u16, source_x: u16, source_y: u16, width: u16) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for value in [x, y, width, 1] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&rfb::ENCODING_COPY_RECT.to_be_bytes());
+    bytes.extend_from_slice(&source_x.to_be_bytes());
+    bytes.extend_from_slice(&source_y.to_be_bytes());
+    bytes
+}
+
+/// The `KIND_RECTS` rectangles of `message`, with their pixels.
+fn rectangles(message: &[u8]) -> Vec<(frames::Rect, Vec<u8>)> {
+    assert_eq!(message[0], frames::KIND_RECTS, "kind");
+    assert_eq!(frames::surface_of(message), Some(0), "surface 0 (P1)");
+    let count = u32::from_le_bytes(
+        message[frames::HEADER_LEN..frames::HEADER_LEN + 4]
+            .try_into()
+            .expect("count"),
+    );
+    let mut at = frames::HEADER_LEN + 4;
+    let mut rects = Vec::new();
+    for _ in 0..count {
+        let field = |offset: usize| {
+            u16::from_le_bytes(
+                message[at + offset..at + offset + 2]
+                    .try_into()
+                    .expect("a rectangle field"),
+            )
+        };
+        let rect = frames::Rect {
+            x: field(0),
+            y: field(2),
+            width: field(4),
+            height: field(6),
+        };
+        at += frames::RECT_HEADER_LEN;
+        let length = rect.area() as usize * 4;
+        rects.push((rect, message[at..at + length].to_vec()));
+        at += length;
+    }
+    rects
+}
+
+/// The (width, height) of a `KIND_SIZE` message.
+fn size_of(message: &[u8]) -> (u16, u16) {
+    assert_eq!(message[0], frames::KIND_SIZE, "kind");
+    assert_eq!(frames::surface_of(message), Some(0), "surface 0 (P1)");
+    (
+        u16::from_le_bytes(message[13..15].try_into().expect("width")),
+        u16::from_le_bytes(message[15..17].try_into().expect("height")),
+    )
+}
+
+/// Every frame the queue holds, in order.
+fn drain(queue: &Arc<FrameQueue>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    loop {
+        match queue.try_next() {
+            Some(Next::Frame(frame)) => frames.push(frame),
+            Some(Next::Closed) | None => break,
+            Some(other) => panic!("unexpected queue item {other:?}"),
+        }
+    }
+    frames
+}
+
+fn target(port: u16) -> VncTarget {
+    VncTarget {
+        host: Ipv4Addr::LOCALHOST.to_string(),
+        port,
+        username: None,
+        security: VncSecurity::Auto,
+        shared_session: true,
+        view_only: false,
+    }
+}
+
+fn request(port: u16) -> VncConnectRequest {
+    VncConnectRequest {
+        id: "vnc-test".to_string(),
+        target: target(port),
+        session_id: None,
+        password: None,
+        storage: None,
+    }
+}
+
+/// Binds a mock server on loopback and answers with its port and the listening socket.
+async fn listening() -> (TcpListener, u16) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    (listener, port)
+}
+
+/// Connects a session to the mock and runs it against a real [`FrameQueue`], returning the frames
+/// it delivered.
+async fn run_session(port: u16) -> (Result<(), VncError>, Vec<Vec<u8>>) {
+    run_session_with(port, None).await
+}
+
+async fn run_session_with(
+    port: u16,
+    password: Option<&str>,
+) -> (Result<(), VncError>, Vec<Vec<u8>>) {
+    let mut request = request(port);
+    request.password = password.map(|password| crate::rdp::native::Password::from(password.to_string()));
+    match session::connect(&request, None).await {
+        Ok(connected) => {
+            let queue = FrameQueue::new(FRAME_BUDGET);
+            let sink: Arc<dyn FrameSink> = queue.clone();
+            // The tab sends nothing in these tests: the receiver's sender is dropped, which the
+            // session must take as "no requests" rather than spin.
+            let (controls, receiver) = mpsc::channel(8);
+            drop(controls);
+            let result = tokio::time::timeout(TEST_TIMEOUT, session::run(connected, sink, receiver))
+                .await
+                .expect("the session ends");
+            (result, drain(&queue))
+        }
+        Err(error) => (Err(error), Vec::new()),
+    }
+}
+
+/// A session with `None` security delivers `KIND_SIZE` and the `Raw` and `CopyRect` rectangles it
+/// received, as one frame message per update and with `surface = 0` (P1).
+#[tokio::test]
+async fn none_security_delivers_size_and_rectangles() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(8, 4, true).await;
+        let first = [[1, 2, 3, 0], [4, 5, 6, 0]];
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(1, 0, &first));
+        mock.send(&update).await;
+        let (incremental, _, _, w, h) = mock.expect_request().await;
+        assert!(incremental, "the next request is incremental");
+        assert_eq!((w, h), (8, 4));
+        let mut update = update_header(1);
+        update.extend_from_slice(&copy_rect(4, 3, 1, 0, 2));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0);
+        // The server closes the session: the client reports a clean end.
+    });
+    let (result, frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Ok(()), "the server closed the session");
+    assert_eq!(size_of(&frames[0]), (8, 4));
+    let first = rectangles(&frames[1]);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, frames::Rect { x: 1, y: 0, width: 2, height: 1 });
+    // The padding byte is not an alpha: it is sent opaque (BGRX).
+    assert_eq!(first[0].1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    let copied = rectangles(&frames[2]);
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied[0].0, frames::Rect { x: 4, y: 3, width: 2, height: 1 });
+    assert_eq!(copied[0].1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+}
+
+/// VNC Authentication: the client answers the server's challenge with the DES response for the
+/// password, and the session runs after a successful `SecurityResult`.
+#[tokio::test]
+async fn vnc_authentication_answers_the_challenge() {
+    let (listener, port) = listening().await;
+    let challenge = [
+        0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
+        0xEE, 0xFF,
+    ];
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_VNC_AUTH]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_VNC_AUTH]);
+        mock.send(&challenge).await;
+        let response = mock.read(16).await;
+        assert_eq!(
+            response,
+            vec![
+                0xB7, 0xB9, 0xC8, 0x77, 0x77, 0x66, 0x1A, 0x7A, 0x22, 0x99, 0x73, 0x32, 0x09, 0xBF,
+                0xDF, 0xCE,
+            ],
+            "the DES response for \"password\""
+        );
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(4, 2, true).await;
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[9, 8, 7, 0], [6, 5, 4, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0);
+    });
+    let (result, frames) = run_session_with(port, Some("password")).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Ok(()));
+    assert_eq!(size_of(&frames[0]), (4, 2));
+    assert_eq!(
+        rectangles(&frames[1])[0].1,
+        vec![9, 8, 7, 255, 6, 5, 4, 255]
+    );
+}
+
+/// R6: a rejected password shows the server's bounded reason and nothing is drawn.
+#[tokio::test]
+async fn a_rejected_password_carries_the_servers_reason() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_VNC_AUTH]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_VNC_AUTH]);
+        mock.send(&[0u8; 16]).await;
+        assert_eq!(mock.read(16).await.len(), 16);
+        mock.send(&1u32.to_be_bytes()).await;
+        let reason = b"Too many security failures";
+        mock.send(&(reason.len() as u32).to_be_bytes()).await;
+        mock.send(reason).await;
+        // The client closes at once.
+        let mut rest = Vec::new();
+        let _ = mock.stream.read_to_end(&mut rest).await;
+        assert!(rest.is_empty(), "nothing else is sent: {rest:?}");
+    });
+    let (result, frames) = run_session_with(port, Some("wrong")).await;
+    server.await.expect("the server finishes");
+    assert_eq!(
+        result,
+        Err(VncError::AuthFailed {
+            reason: Some("Too many security failures".to_string())
+        })
+    );
+    assert!(frames.is_empty());
+}
+
+/// An unsupported security type is refused with its name (R6), never guessed.
+#[tokio::test]
+async fn an_unsupported_security_type_is_refused() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[2, 19, 30]).await;
+        // The client closes without choosing.
+        let mut rest = Vec::new();
+        let _ = mock.stream.read_to_end(&mut rest).await;
+        assert!(rest.is_empty(), "nothing else is sent: {rest:?}");
+    });
+    let (result, frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert!(
+        matches!(&result, Err(VncError::UnsupportedSecurity { requested }) if requested == "VeNCrypt"),
+        "{result:?}"
+    );
+    assert!(frames.is_empty());
+}
+
+/// No security type at all is a refusal: the server's reason travels with it.
+#[tokio::test]
+async fn an_empty_security_list_is_a_refusal() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[0]).await;
+        let reason = b"no security types supported";
+        mock.send(&(reason.len() as u32).to_be_bytes()).await;
+        mock.send(reason).await;
+    });
+    let (result, _frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Err(VncError::Protocol { stage: "security".to_string() }));
+}
+
+/// A server that offers only VNC Authentication and a client without a password stops before
+/// sending a challenge response.
+#[tokio::test]
+async fn vnc_authentication_without_a_password_asks_for_it() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_VNC_AUTH]).await;
+        let mut rest = Vec::new();
+        let _ = mock.stream.read_to_end(&mut rest).await;
+        assert!(rest.is_empty(), "no type is chosen: {rest:?}");
+    });
+    let (result, _frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Err(VncError::PasswordRequired));
+}
+
+/// RFB 3.3 and 3.7 servers are accepted, answered with their own version, and driven to the same
+/// `ServerInit` (RFC 6143 §7.1).
+#[tokio::test]
+async fn older_protocol_versions_are_accepted() {
+    for (server_version, client_version) in [
+        (b"RFB 003.003\n".as_slice(), b"RFB 003.003\n".as_slice()),
+        (b"RFB 003.007\n".as_slice(), b"RFB 003.007\n".as_slice()),
+    ] {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let mut mock = Mock::accept(&listener).await;
+            mock.send(server_version).await;
+            assert_eq!(mock.read(12).await, client_version);
+            if server_version == b"RFB 003.003\n" {
+                // 3.3 names the type with a word, and always sends a SecurityResult.
+                mock.send(&(rfb::SECURITY_NONE as u32).to_be_bytes()).await;
+                mock.send(&0u32.to_be_bytes()).await;
+            } else {
+                // 3.7 lists the types, and sends no SecurityResult for `None`.
+                mock.send(&[1, rfb::SECURITY_NONE]).await;
+                assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+            }
+            mock.client_init_and_requests(2, 2, true).await;
+            let mut update = update_header(1);
+            update.extend_from_slice(&raw_rect(0, 0, &[[1, 1, 1, 0], [2, 2, 2, 0]]));
+            mock.send(&update).await;
+            assert!(mock.expect_request().await.0);
+        });
+        let (result, frames) = run_session(port).await;
+        server.await.expect("the server finishes");
+        assert_eq!(result, Ok(()), "{server_version:?}");
+        assert_eq!(size_of(&frames[0]), (2, 2));
+    }
+}
+
+/// A version this client cannot speak is refused before anything is negotiated.
+#[tokio::test]
+async fn an_unknown_protocol_version_is_refused() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 002.000\n").await;
+    });
+    let (result, _frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Err(VncError::Protocol { stage: "version".to_string() }));
+}
+
+/// R7: the next incremental request goes out as soon as an update starts, so the server is never
+/// waiting for the client while the client decodes. The mock withholds the rectangles until that
+/// request arrives; a client that waited for the whole update would hang here.
+#[tokio::test]
+async fn the_next_request_goes_out_before_the_rectangles_arrive() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(4, 4, true).await;
+        // The update starts: only its header reaches the client.
+        mock.send(&update_header(1)).await;
+        let (incremental, _, _, w, h) = mock.expect_request().await;
+        assert!(incremental);
+        assert_eq!((w, h), (4, 4));
+        // Now the rectangle, which the client is still reading.
+        mock.send(&raw_rect(0, 0, &[[1, 1, 1, 0], [2, 2, 2, 0]])).await;
+        // The client has one request outstanding (the one above) and asks for nothing more until
+        // the next update starts: the server closes the session here.
+    });
+    let (result, frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Ok(()));
+    assert_eq!(rectangles(&frames[1])[0].1, vec![1, 1, 1, 255, 2, 2, 2, 255]);
+}
+
+/// A rectangle outside the framebuffer ends the session before a byte of it is read (§9).
+#[tokio::test]
+async fn a_rectangle_outside_the_framebuffer_ends_the_session() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(8, 4, true).await;
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(6, 0, &[[0u8; 4]; 4]));
+        mock.send(&update).await;
+        let mut rest = Vec::new();
+        let _ = mock.stream.read_to_end(&mut rest).await;
+    });
+    let (result, frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Err(VncError::Protocol { stage: "rect".to_string() }));
+    // Only the initial size reached the tab: the refused rectangle drew nothing.
+    assert_eq!(frames.len(), 1);
+}
+
+/// A framebuffer larger than 8192 on either side is refused before it is allocated (§9).
+#[tokio::test]
+async fn an_oversized_framebuffer_is_refused() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        assert_eq!(mock.read(1).await, vec![1]);
+        mock.server_init(9000, 100, "too big").await;
+    });
+    let (result, frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Err(VncError::Protocol { stage: "serverInit".to_string() }));
+    assert!(frames.is_empty());
+}
+
+/// The desktop name is bounded: a server announcing more than 1 KiB ends the session.
+#[tokio::test]
+async fn the_desktop_name_is_bounded() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        assert_eq!(mock.read(1).await, vec![1]);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&8u16.to_be_bytes());
+        bytes.extend_from_slice(&8u16.to_be_bytes());
+        bytes.extend_from_slice(&rfb::bgra32_pixel_format());
+        bytes.extend_from_slice(&5000u32.to_be_bytes());
+        mock.send(&bytes).await;
+    });
+    let (result, _frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Err(VncError::Protocol { stage: "serverInit".to_string() }));
+}
+
+/// `DesktopSize` resizes the picture: the tab is told the new size and gets it whole (§9, R10).
+#[tokio::test]
+async fn desktop_size_resizes_the_framebuffer() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(8, 4, true).await;
+        let mut bytes = update_header(1);
+        for value in [0u16, 0, 6, 3] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.extend_from_slice(&rfb::ENCODING_DESKTOP_SIZE.to_be_bytes());
+        mock.send(&bytes).await;
+        // The request that went out as the update started names the old size (R7: it is sent
+        // before the rectangles are even read, so the resize cannot be known yet); the resize then
+        // asks for the new size whole.
+        let (incremental, _, _, w, h) = mock.expect_request().await;
+        assert!(incremental, "the pipelined request is incremental");
+        assert_eq!((w, h), (8, 4));
+        let (incremental, _, _, w, h) = mock.expect_request().await;
+        assert!(!incremental, "the new size is asked for whole");
+        assert_eq!((w, h), (6, 3));
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[7, 7, 7, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0);
+    });
+    let (result, frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Ok(()));
+    assert_eq!(size_of(&frames[0]), (8, 4));
+    assert_eq!(size_of(&frames[1]), (6, 3));
+    let whole = rectangles(&frames[2]);
+    assert_eq!(whole.len(), 1);
+    assert_eq!(whole[0].0, frames::Rect { x: 0, y: 0, width: 6, height: 3 });
+}
+
+/// P6: while the tab is behind, the transport asks for a resync; the shadow framebuffer already
+/// holds every pixel, so the session sends it whole in one message instead of asking the server
+/// again.
+#[tokio::test]
+async fn a_resync_sends_the_whole_shadow_framebuffer() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(4, 2, true).await;
+        // The transport asks for a resync: the client answers from its shadow framebuffer and
+        // asks the server for a whole picture (a non-incremental request).
+        let (incremental, _, _, w, h) = mock.expect_request().await;
+        assert!(!incremental, "the resync asks for the whole desktop");
+        assert_eq!((w, h), (4, 2));
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[3, 2, 1, 0], [6, 5, 4, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0);
+    });
+    let mut request = request(port);
+    request.target.shared_session = true;
+    let connected = session::connect(&request, None).await.expect("connected");
+    let queue = FrameQueue::new(FRAME_BUDGET);
+    let sink: Arc<dyn FrameSink> = queue.clone();
+    let (controls, receiver) = mpsc::channel(8);
+    controls.send(Control::Resync).await.expect("ask for a resync");
+    let result = tokio::time::timeout(TEST_TIMEOUT, session::run(connected, sink, receiver))
+        .await
+        .expect("the session ends");
+    server.await.expect("the server finishes");
+    assert_eq!(result, Ok(()));
+    let frames = drain(&queue);
+    assert!(frames.iter().any(|message| {
+        message[0] == frames::KIND_RECTS
+            && rectangles(message)
+                .iter()
+                .any(|(rect, _)| *rect == frames::Rect { x: 0, y: 0, width: 4, height: 2 })
+    }));
+}
+
+/// A server that ends the connection without a word ends the session cleanly (no error).
+#[tokio::test]
+async fn a_server_that_closes_ends_the_session_cleanly() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(2, 2, true).await;
+        drop(mock);
+    });
+    let (result, frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Ok(()));
+    assert_eq!(size_of(&frames[0]), (2, 2));
+}
+
+/// `SetColourMapEntries`, `Bell` and `ServerCutText` are skipped without disturbing the picture
+/// (V2 does not use them; skipping them must stay safe, §9).
+#[tokio::test]
+async fn other_server_messages_are_skipped_safely() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(4, 2, true).await;
+        // SetColourMapEntries: first colour 0, two entries.
+        let mut colour = vec![1, 0];
+        colour.extend_from_slice(&0u16.to_be_bytes());
+        colour.extend_from_slice(&2u16.to_be_bytes());
+        colour.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        mock.send(&colour).await;
+        mock.send(&[2]).await;
+        let text = b"hello";
+        let mut cut = vec![3, 0, 0, 0];
+        cut.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        cut.extend_from_slice(text);
+        mock.send(&cut).await;
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0], [4, 5, 6, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0);
+    });
+    let (result, frames) = run_session(port).await;
+    server.await.expect("the server finishes");
+    assert_eq!(result, Ok(()));
+    assert_eq!(rectangles(&frames[1])[0].1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+}
+
+/// `security: "tls"` cannot be honoured yet: the connection is refused instead of falling back to
+/// clear text (R5, §9).
+#[tokio::test]
+async fn a_session_that_demands_encryption_is_refused_while_tls_is_unavailable() {
+    let (listener, port) = listening().await;
+    let mut request = request(port);
+    request.target.security = VncSecurity::Tls;
+    let result = session::connect(&request, None).await;
+    drop(listener);
+    assert_eq!(result.err(), Some(VncError::EncryptionRequired));
+}
+
+/// A port with nothing listening is an unreachable host, typed like RDP's.
+#[tokio::test]
+async fn a_refused_connection_is_unreachable() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    drop(listener);
+    let result = session::connect(&request(port), None).await;
+    assert_eq!(
+        result.err(),
+        Some(VncError::Unreachable { reason: "refused".to_string() })
+    );
+}
+
+/// What the handshake established is what the rest of the session uses: the version, the security
+/// type, the desktop name and the size the server announced.
+#[tokio::test]
+async fn the_handshake_reports_what_the_server_announced() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_VNC_AUTH]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_VNC_AUTH]);
+        mock.send(&[7u8; 16]).await;
+        assert_eq!(mock.read(16).await.len(), 16);
+        mock.send(&0u32.to_be_bytes()).await;
+        assert_eq!(mock.read(1).await, vec![1], "ClientInit shared");
+        let name = "mock desktop";
+        let mut init = Vec::new();
+        init.extend_from_slice(&64u16.to_be_bytes());
+        init.extend_from_slice(&48u16.to_be_bytes());
+        init.extend_from_slice(&rfb::bgra32_pixel_format());
+        init.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        init.extend_from_slice(name.as_bytes());
+        mock.send(&init).await;
+    });
+    let mut request = request(port);
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    let connected = session::connect(&request, None).await.expect("connected");
+    assert_eq!(connected.version(), Version::V3_8);
+    assert_eq!(connected.security(), rfb::Security::VncAuth);
+    assert_eq!(connected.name(), "mock desktop");
+    assert_eq!((connected.width(), connected.height()), (64, 48));
+    assert_eq!(connected.storage_warning(), None);
+    server.await.expect("the server finishes");
+}
+
+/// The manager keeps one slot per id and never lets an older attempt take a newer session down.
+#[tokio::test]
+async fn the_manager_claims_one_slot_per_session() {
+    let manager = VncManager::default();
+    let attempt = manager.begin("vnc-1").expect("a claim");
+    assert_eq!(manager.begin("vnc-1").err(), Some(VncError::AlreadyOpen));
+    let task = tokio::spawn(async {});
+    assert!(manager.publish("vnc-1", attempt.generation, task.abort_handle()));
+    assert_eq!(manager.live(), vec!["vnc-1".to_string()]);
+    // An attempt that failed after the tab reconnected must not remove the newer session.
+    assert!(!manager.take("vnc-1", attempt.generation + 1));
+    assert!(manager.take("vnc-1", attempt.generation));
+    assert!(manager.live().is_empty());
+    let attempt = manager.begin("vnc-2").expect("a claim");
+    assert!(!manager.publish("vnc-2", attempt.generation + 1, task.abort_handle()));
+    assert!(manager.close("vnc-2"));
+    assert!(!manager.close("vnc-2"));
+}
+
+/// The target reads the session model's own strings (R1): `security` keeps the form's spelling
+/// (`ssh-tunnel`), a session that omits a field gets its default, and the password endpoint is the
+/// one R18 saves under.
+#[test]
+fn the_target_reads_the_sessions_fields() {
+    let target: VncTarget = serde_json::from_str(
+        r#"{"host":"desk.example","port":5901,"username":"ana","security":"ssh-tunnel",
+            "tunnelVia":"s1","quality":"lan","viewOnly":true,"sharedSession":false,
+            "mode":"embedded","scaling":"fit","clipboard":false}"#,
+    )
+    .expect("a target with the fields of the session model");
+    assert_eq!(target.port, 5901);
+    assert_eq!(target.security, VncSecurity::SshTunnel);
+    assert!(!target.shared_session);
+    assert!(target.view_only);
+    assert_eq!(target.address(), "desk.example:5901");
+    assert_eq!(target.password_endpoint(), "vnc:ana@desk.example:5901");
+
+    let defaults: VncTarget = serde_json::from_str(r#"{"host":"desk.example"}"#).expect("defaults");
+    assert_eq!(defaults.port, 5900);
+    assert_eq!(defaults.security, VncSecurity::Auto);
+    assert!(defaults.shared_session);
+    assert!(!defaults.view_only);
+    assert_eq!(defaults.password_endpoint(), "vnc:desk.example:5900");
+
+    // Every security of the form reads, and an IPv6 literal is bracketed.
+    for (text, expected) in [
+        ("\"auto\"", VncSecurity::Auto),
+        ("\"tls\"", VncSecurity::Tls),
+        ("\"ssh-tunnel\"", VncSecurity::SshTunnel),
+        ("\"none\"", VncSecurity::None),
+    ] {
+        assert_eq!(serde_json::from_str::<VncSecurity>(text).expect("a security"), expected);
+    }
+    let v6: VncTarget = serde_json::from_str(r#"{"host":"::1","port":5902}"#).expect("a target");
+    assert_eq!(v6.address(), "[::1]:5902");
+    assert_eq!(v6.password_endpoint(), "vnc:[::1]:5902");
+
+    // A target that cannot be used is refused before anything is dialled.
+    let blank: VncTarget = serde_json::from_str(r#"{"host":"  "}"#).expect("a target");
+    assert!(blank.validate().is_err());
+    let violin: VncTarget = serde_json::from_str("{\"host\":\"desk.example\",\"port\":0}").expect("a target");
+    assert!(violin.validate().is_err());
+    let control: VncTarget = serde_json::from_str(r#"{"host":"desk\u0000.example"}"#).expect("a target");
+    assert!(control.validate().is_err());
+}
+
+/// The version enum maps the server's word to what is answered.
+#[test]
+fn protocol_versions_round_trip() {
+    assert_eq!(Version::from_word(b"RFB 003.008\n"), Some(Version::V3_8));
+    assert_eq!(Version::from_word(b"RFB 003.007\n"), Some(Version::V3_7));
+    assert_eq!(Version::from_word(b"RFB 003.003\n"), Some(Version::V3_3));
+    // A newer minor of the same major is spoken as 3.8 (RFC 6143: a client and a server use the
+    // lower of the two versions).
+    assert_eq!(Version::from_word(b"RFB 003.889\n"), Some(Version::V3_8));
+    assert_eq!(Version::from_word(b"RFB 002.000\n"), None);
+    assert_eq!(Version::from_word(b"HTTP/1.1 200"), None);
+    assert_eq!(Version::V3_8.answer(), b"RFB 003.008\n");
+    assert_eq!(Version::V3_7.answer(), b"RFB 003.007\n");
+    assert_eq!(Version::V3_3.answer(), b"RFB 003.003\n");
+}
+

@@ -1,0 +1,280 @@
+//! Embedded VNC (RFB) sessions (`docs/vnc-prd.md` V2): an RFB 3.8 client written here, drawing into
+//! the same tab transport RDP uses.
+//!
+//! # What V2 is
+//!
+//! [`session::connect`] dials the server with `TCP_NODELAY`, refuses clear text to a non-private peer
+//! (§9, [`rfb::cleartext_allowed`]), runs the version and security handshake and authenticates with
+//! `None` or VNC Authentication ([`des`]), then [`session::run`] drives the update loop: `Raw` and
+//! `CopyRect` rectangles are applied to a CPU shadow framebuffer ([`fb`]) in the server's order, and
+//! the damage is sent to the tab as the RDP frame messages ([`crate::rdp::frames`]) with
+//! `surface = 0` (P1). Nothing here is drawn in the webview: V4 embeds the pane, and V3 adds Tight,
+//! the local cursor and the extensions.
+//!
+//! # Transport (P1)
+//!
+//! A session's frames reach its tab exactly as an RDP session's do: [`crate::rdp::transport::bind`]
+//! opens a loopback WebSocket with a fresh 256-bit token, [`crate::rdp::transport::VideoServer`]
+//! accepts only this app's origin with that token, and [`crate::rdp::transport::FrameQueue`] holds
+//! the frames within [`crate::rdp::transport::FRAME_BUDGET`] until the tab takes them. The tab writes
+//! its input and requests back on the same socket ([`crate::rdp::input::Control`]).
+//!
+//! # Commands
+//!
+//! - `vnc_connect(request)` → `{ id, storageWarning?, video: { port, token } }`: opens the session.
+//!   The tab then opens `ws://127.0.0.1:<port>/<token>`. A failure is a typed [`VncError`]; no error
+//!   carries a password or a challenge.
+//! - `vnc_close(id)`: closes or cancels it; dropping the socket is the disconnect.
+//!
+//! # Event `vnc-session`
+//!
+//! [`session::SESSION_EVENT`] is emitted to the window that opened the session when it ends by
+//! itself: `{ id, kind: "closed" }` when the server closed it, `{ id, kind: "failed", error }` with a
+//! typed error, or `{ id, kind: "videoClosed" }` when the tab's video socket closed while the session
+//! was alive. A session the user closed with `vnc_close` emits nothing.
+
+pub mod des;
+pub mod fb;
+pub mod rfb;
+pub mod session;
+
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::rdp::input::Control;
+use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, VideoServer};
+use crate::secrets::SharedSecrets;
+use fb::FbError;
+use session::{Attempt, VncConnectRequest, VncConnected, VncEvent, VncManager};
+
+/// The tab's requests that may wait for the session loop; past it the socket stops reading, so the
+/// tab's own send buffer holds them (as RDP).
+const CONTROL_QUEUE: usize = 64;
+
+/// Every way a VNC session can fail, typed so the UI translates it. `reason`, `stage` and `feature`
+/// hold fixed codes from this module; the only server text that travels is the security failure
+/// reason (R6: "The server's reason … is shown verbatim"), bounded and stripped of control
+/// characters. No error ever carries a password, a challenge or a key.
+#[derive(Debug, thiserror::Error, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum VncError {
+    /// A session field the connection cannot use safely; `field` uses the session's names.
+    #[error("The {field} is not valid: {reason}.")]
+    InvalidField { field: String, reason: String },
+    /// The server asks for VNC Authentication and no password was typed or saved.
+    #[error("The password is needed to connect.")]
+    PasswordRequired,
+    /// The server rejected the authentication; on RFB 3.8 it says why (R6).
+    #[error("The server rejected the connection.")]
+    AuthFailed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The server offers only security types this client does not speak (R6); `requested` is the
+    /// first offered type's name.
+    #[error("This server asks for {requested} authentication, which PlexusTerm does not support.")]
+    UnsupportedSecurity { requested: String },
+    /// Clear text to a peer that is not private, and the session did not choose it (§9, R5b).
+    #[error("This connection would not be encrypted.")]
+    InsecurePeer,
+    /// The session asks for encryption, which this version does not offer yet (V7, V8).
+    #[error("This connection needs encryption, which PlexusTerm does not offer yet.")]
+    EncryptionRequired,
+    /// A session setting this version does not implement yet; `feature` is a fixed code.
+    #[error("This connection needs {feature}, which PlexusTerm does not offer yet.")]
+    Unavailable { feature: String },
+    /// The host could not be reached; `reason` is `refused`, `timeout`, `dns`, `unreachable` or
+    /// `failed`.
+    #[error("The server could not be reached ({reason}).")]
+    Unreachable { reason: String },
+    /// The RFB stream was not what the protocol requires; `stage` names the step.
+    #[error("The RFB protocol failed ({stage}).")]
+    Protocol { stage: String },
+    /// The connection ended or failed while it was running; `reason` is `closed`, `aborted`,
+    /// `timeout` or `failed`.
+    #[error("The connection failed ({reason}).")]
+    Connection { reason: String },
+    /// A session with this id is already connecting or connected.
+    #[error("This remote desktop is already open.")]
+    AlreadyOpen,
+    /// The tab was closed while connecting.
+    #[error("The connection was cancelled.")]
+    Cancelled,
+}
+
+impl From<FbError> for VncError {
+    fn from(err: FbError) -> Self {
+        let stage = match err {
+            FbError::TooLarge => "framebuffer",
+            FbError::OutOfBounds => "rect",
+        };
+        Self::Protocol {
+            stage: stage.to_string(),
+        }
+    }
+}
+
+/// Runs a live session (`session`, given the frame sink and the tab's requests) next to its video
+/// socket (`video`), exactly as [`crate::rdp::supervise`] does for RDP.
+///
+/// `release` removes the session's own slot from the [`VncManager`]; `announce` tells the tab how the
+/// session ended, after the slot is released and before the socket closes, so the tab never sees its
+/// socket close before the reason. Whatever ends first ends both: the session closes the socket, and
+/// a socket that ends while the session is alive (the tab closed it, or a webview reload dropped it)
+/// drops the session ([`VncEvent::VideoClosed`]). Either way the frame queue is closed, which frees
+/// the frames waiting in it.
+async fn supervise<F, Fut>(
+    session: F,
+    video: VideoServer,
+    queue: Arc<FrameQueue>,
+    id: String,
+    release: impl FnOnce() -> bool,
+    announce: impl FnOnce(&VncEvent),
+) -> Option<VncEvent>
+where
+    F: FnOnce(Arc<dyn FrameSink>, tokio::sync::mpsc::Receiver<Control>) -> Fut,
+    Fut: std::future::Future<Output = Result<(), VncError>>,
+{
+    let (controls, receiver) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
+    let socket_queue = queue.clone();
+    // The socket runs on its own task, so writing frames never waits for the session loop; the guard
+    // aborts it when the session ends or this task is aborted (the tab closed).
+    let mut socket = AbortOnDrop(tokio::spawn(async move {
+        if let Ok(socket) = video.accept().await {
+            crate::rdp::transport::serve(socket, socket_queue, controls).await;
+        }
+    }));
+    let sink: Arc<dyn FrameSink> = queue.clone();
+    let running = session(sink, receiver);
+    let result = tokio::select! {
+        biased;
+        result = running => Some(result),
+        _ = &mut socket.0 => None,
+    };
+    // The slot is released and the tab told how the session ended before its socket closes.
+    if !release() {
+        queue.close();
+        return None;
+    }
+    let event = match result {
+        Some(Ok(())) => VncEvent::Closed { id },
+        Some(Err(error)) => VncEvent::Failed { id, error },
+        None => VncEvent::VideoClosed { id },
+    };
+    announce(&event);
+    queue.close();
+    Some(event)
+}
+
+/// Aborts a task when dropped: the session's socket ends with the session.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Opens the embedded session of `request`. The id is the tab's, so `vnc_close` can cancel the
+/// connection while it is still being made. The password never reaches the webview, a log line, an
+/// error or disk in clear text.
+#[tauri::command]
+pub async fn vnc_connect(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request: VncConnectRequest,
+    secrets: State<'_, SharedSecrets>,
+    manager: State<'_, VncManager>,
+) -> Result<VncConnected, VncError> {
+    let id = request.id.clone();
+    let address = request.target.address();
+    // A claim, not just the id: only this attempt may publish or remove its slot.
+    let Attempt { generation, cancel } = manager.begin(&id)?;
+    let log_id = session::log_id(&id);
+    crate::diaglog::info(&format!("vnc: session {log_id} connecting ({address})"));
+    let mut connecting = Box::pin(session::connect(&request, Some(&*secrets)));
+    let connected = tokio::select! {
+        result = &mut connecting => result,
+        _ = cancel => Err(VncError::Cancelled),
+    };
+    let connected = match connected {
+        Ok(connected) => connected,
+        Err(err) => {
+            manager.take(&id, generation);
+            crate::diaglog::warn(&format!(
+                "vnc: session {log_id} to {address} failed: {err}"
+            ));
+            return Err(err);
+        }
+    };
+    let warning = connected.storage_warning();
+    // P1: the session's own loopback socket, opened by this window's tab with the ticket.
+    let (video, ticket) = match crate::rdp::transport::bind(crate::rdp::transport::app_origins()).await
+    {
+        Ok(bound) => bound,
+        Err(_) => {
+            manager.take(&id, generation);
+            crate::diaglog::warn(&format!("vnc: session {log_id} has no video socket"));
+            return Err(VncError::Protocol {
+                stage: "transport".to_string(),
+            });
+        }
+    };
+    let label = window.label().to_string();
+    let task_app = app.clone();
+    let task_id = id.clone();
+    let task_log_id = log_id.clone();
+    let queue = FrameQueue::new(FRAME_BUDGET);
+    let task = tokio::spawn(async move {
+        let releasing = task_app.clone();
+        let release_id = task_id.clone();
+        supervise(
+            move |sink, controls| session::run(connected, sink, controls),
+            video,
+            queue,
+            task_id.clone(),
+            move || {
+                releasing
+                    .state::<VncManager>()
+                    .take(&release_id, generation)
+            },
+            move |event| {
+                if matches!(event, VncEvent::VideoClosed { .. }) {
+                    crate::diaglog::info(&format!(
+                        "vnc: video socket closed, session ended ({task_log_id})"
+                    ));
+                }
+                let _ = task_app.emit_to(label.as_str(), session::SESSION_EVENT, event);
+            },
+        )
+        .await;
+    });
+    if !manager.publish(&id, generation, task.abort_handle()) {
+        task.abort();
+        return Err(VncError::Cancelled);
+    }
+    crate::diaglog::info(&format!("vnc: session {log_id} connected to {address}"));
+    Ok(VncConnected {
+        id,
+        storage_warning: warning,
+        video: ticket,
+    })
+}
+
+/// Closes or cancels the session of `id`; the remote desktop keeps running on the server.
+#[tauri::command]
+pub fn vnc_close(id: String, manager: State<'_, VncManager>) -> bool {
+    let closed = manager.close(&id);
+    if closed {
+        crate::diaglog::info(&format!("vnc: session {} closed", session::log_id(&id)));
+    }
+    closed
+}

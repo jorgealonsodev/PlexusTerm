@@ -27,6 +27,7 @@ mod tools;
 mod tunnels;
 mod updates;
 mod usage;
+mod vnc;
 mod zmodem;
 
 use mosh::{MoshLauncher, MoshRequest};
@@ -1446,6 +1447,7 @@ pub fn run() {
         .manage(SerialManager::default())
         .manage(TelnetManager::default())
         .manage(rdp::session::RdpManager::default())
+        .manage(vnc::session::VncManager::default())
         .manage(MoshLauncher::default())
         .manage(tools::scan::ScanManager::default())
         .manage(sftp::edit::TempFiles::default())
@@ -1591,6 +1593,8 @@ pub fn run() {
             rdp::rdp_openh264_status,
             rdp::rdp_download_openh264,
             rdp::rdp_remove_openh264,
+            vnc::vnc_connect,
+            vnc::vnc_close,
             sftp_home,
             sftp_list,
             sftp_read_text,

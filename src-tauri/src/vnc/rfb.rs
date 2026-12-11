@@ -1,0 +1,645 @@
+//! The RFB protocol, as `docs/vnc-prd.md` V2 needs it: the version handshake, security negotiation
+//! (`None` and VNC Authentication), the initialisation phase, the client messages a session sends
+//! and the server messages it reads.
+//!
+//! # What a session sends
+//!
+//! - `SetPixelFormat`, immediately after `ServerInit`: 32 bits per pixel, depth 24, little-endian,
+//!   true colour with maxima 255 and shifts 16/8/0. Every pixel is then four bytes on the wire in
+//!   **BGRA** order, which is exactly what [`crate::rdp::frames`] carries, so no conversion happens
+//!   anywhere (P1).
+//! - `SetEncodings`: `Raw` (0), `CopyRect` (1) and the `DesktopSize` pseudo-encoding (−223). Nothing
+//!   else: V3 adds Tight, ZRLE, the cursor encodings, Fence and Continuous Updates.
+//! - `FramebufferUpdateRequest`, non-incremental first (the whole desktop) and incremental from then
+//!   on. The next one goes out as soon as an update **starts** (R7), so the server is never waiting
+//!   for the client while the client decodes.
+//!
+//! # Server messages
+//!
+//! `FramebufferUpdate` (rectangles are applied to the shadow framebuffer in the order they arrive),
+//! and `SetColourMapEntries`, `Bell` and `ServerCutText`, which are skipped safely: their bodies are
+//! read (or discarded in bounded chunks) so the stream stays in step, and their length is checked
+//! before anything is allocated (§9).
+//!
+//! # Bound checks (§9)
+//!
+//! Untrusted server data is never trusted: a framebuffer side past [`crate::rdp::frames::MAX_SIDE`],
+//! a rectangle that is empty or reaches outside the framebuffer, a rectangle count past
+//! [`MAX_RECTS_PER_UPDATE`], a desktop name past [`MAX_DESKTOP_NAME`], a security failure reason past
+//! [`MAX_SECURITY_REASON`], cut text past [`MAX_CUT_TEXT`] or an encoding that was not requested all
+//! end the session with a typed error. No rectangle is buffered before its bounds are checked, so
+//! none of them can allocate anything.
+//!
+//! # Clear text (§9, R5b)
+//!
+//! Both security types this module speaks are clear text, so [`cleartext_allowed`] decides, from the
+//! **socket peer address** (`RemoteAddr` after DNS, never the host name), whether a session may run:
+//! private and loopback peers always, any other only when the session's `security` is explicitly
+//! `none`.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::rdp::frames::{self, Rect};
+
+use super::VncError;
+use zeroize::Zeroize;
+
+/// The version a 3.8 client announces.
+pub const PROTOCOL_VERSION_3_8: &[u8; 12] = b"RFB 003.008\n";
+/// A 3.7 server's answer.
+pub const PROTOCOL_VERSION_3_7: &[u8; 12] = b"RFB 003.007\n";
+/// A 3.3 server's answer (RFC 6143 §7.1: the client answers with the version it will speak).
+pub const PROTOCOL_VERSION_3_3: &[u8; 12] = b"RFB 003.003\n";
+
+/// Security type 1: no authentication (RFC 6143 §7.1.2).
+pub const SECURITY_NONE: u8 = 1;
+/// Security type 2: VNC Authentication, the DES challenge (RFC 6143 §7.2.2).
+pub const SECURITY_VNC_AUTH: u8 = 2;
+
+/// Encoding 0: uncompressed pixels in the current pixel format.
+pub const ENCODING_RAW: i32 = 0;
+/// Encoding 1: a copy of pixels already on the screen.
+pub const ENCODING_COPY_RECT: i32 = 1;
+/// Pseudo-encoding −223: the server resized the framebuffer.
+pub const ENCODING_DESKTOP_SIZE: i32 = -223;
+
+/// The largest desktop name a server may announce (§9).
+pub const MAX_DESKTOP_NAME: usize = 1024;
+/// The largest security failure reason a server may send; a longer one ends the session.
+pub const MAX_SECURITY_REASON: usize = 1024;
+/// The largest cut text this client skips: V9 implements the clipboard and bounds it the same way.
+pub const MAX_CUT_TEXT: u32 = 16 * 1024 * 1024;
+/// The rectangles one update may carry; a server sending more ends the session.
+pub const MAX_RECTS_PER_UPDATE: u16 = 4096;
+/// How many bytes the skips read at a time, so a long body costs no allocation.
+const SKIP_CHUNK: usize = 64 * 1024;
+
+/// The protocol version a session speaks, which decides the shape of the security phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    /// 3.3: the server names one security type, and always sends a `SecurityResult`.
+    V3_3,
+    /// 3.7: the server lists the types; `SecurityResult` only follows VNC Authentication.
+    V3_7,
+    /// 3.8: the list, a `SecurityResult` for every type, and a reason when it fails.
+    V3_8,
+}
+
+impl Version {
+    /// The version a server's `ProtocolVersion` announces, or `None` when it is not a version this
+    /// client can speak (RFC 6143 §7.1: the lower of the two versions is used).
+    pub fn from_word(word: &[u8]) -> Option<Self> {
+        let word: &[u8; 12] = word.try_into().ok()?;
+        if &word[0..4] != b"RFB " || word[7] != b'.' || word[11] != b'\n' {
+            return None;
+        }
+        let major = decimal(&word[4..7])?;
+        let minor = decimal(&word[8..11])?;
+        // Only 3.x exists; 3.4–3.6 are answered with 3.3, as 3.3 servers expect.
+        match major {
+            3 => Some(match minor {
+                0..=6 => Self::V3_3,
+                7 => Self::V3_7,
+                _ => Self::V3_8,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What the client answers.
+    pub fn answer(&self) -> &'static [u8; 12] {
+        match self {
+            Self::V3_3 => PROTOCOL_VERSION_3_3,
+            Self::V3_7 => PROTOCOL_VERSION_3_7,
+            Self::V3_8 => PROTOCOL_VERSION_3_8,
+        }
+    }
+}
+
+/// Three ASCII digits.
+fn decimal(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() != 3 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(
+        bytes
+            .iter()
+            .fold(0u32, |acc, byte| acc * 10 + u32::from(byte - b'0')),
+    )
+}
+
+/// The pixel format every session asks for: 32 bits per pixel, depth 24, little-endian, true colour
+/// with 8 bits per channel and blue in the lowest byte, which puts BGRA on the wire.
+pub fn bgra32_pixel_format() -> [u8; 16] {
+    let mut format = [0u8; 16];
+    format[0] = 32; // bits per pixel
+    format[1] = 24; // depth
+    format[2] = 0; // big-endian flag: false
+    format[3] = 1; // true-colour flag: true
+    format[4..6].copy_from_slice(&255u16.to_be_bytes()); // red maximum
+    format[6..8].copy_from_slice(&255u16.to_be_bytes()); // green maximum
+    format[8..10].copy_from_slice(&255u16.to_be_bytes()); // blue maximum
+    format[10] = 16; // red shift
+    format[11] = 8; // green shift
+    format[12] = 0; // blue shift
+    format
+}
+
+/// What a session authenticated with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Security {
+    /// Security type 1: nothing.
+    None,
+    /// Security type 2: the DES challenge.
+    VncAuth,
+}
+
+/// What the server announced in `ServerInit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInit {
+    pub width: u16,
+    pub height: u16,
+    /// The server's name for the desktop, bounded and stripped of control characters.
+    pub name: String,
+}
+
+/// Everything the handshake established.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handshake {
+    pub version: Version,
+    pub security: Security,
+    pub init: ServerInit,
+}
+
+/// A name for a security type this client does not speak, for R6's message.
+pub fn security_name(kind: u8) -> String {
+    let name = match kind {
+        0 => "an invalid type",
+        1 => "None",
+        2 => "VNC Authentication",
+        16 => "Tight",
+        18 => "TLS",
+        19 => "VeNCrypt",
+        20 => "SASL",
+        21 => "MD5 hash",
+        22 => "XVP",
+        30 => "Apple Remote Desktop",
+        129 => "RSA-AES",
+        130 => "RSA-AES (unencrypted)",
+        133 => "RSA-AES 256",
+        _ => return format!("type {kind}"),
+    };
+    name.to_string()
+}
+
+/// Whether a session may send RFB in clear text to `peer` (§9, R5b): private and loopback addresses
+/// always, anything else only when the session's `security` is explicitly `none`.
+///
+/// The address is the one the socket reports after DNS, never the host name the user typed, so a
+/// name that resolves differently later cannot move a session onto a public network. 100.64/10
+/// (CGNAT, which carriers and Tailscale use) is not private: those reach a tunnel or an explicit
+/// choice.
+pub fn cleartext_allowed(peer: IpAddr, explicitly_allowed: bool) -> bool {
+    explicitly_allowed || is_private_peer(peer)
+}
+
+/// Whether `peer` is in one of R5b's private ranges: 10/8, 172.16/12, 192.168/16, 127/8,
+/// 169.254/16, `::1`, `fe80::/10` or `fc00::/7`. An IPv4-mapped IPv6 address is judged as the IPv4
+/// address it is.
+pub fn is_private_peer(peer: IpAddr) -> bool {
+    match peer {
+        IpAddr::V4(address) => private_v4(address),
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return private_v4(mapped);
+            }
+            let first = address.segments()[0];
+            address.is_loopback()
+                || first & 0xffc0 == 0xfe80 // link-local fe80::/10
+                || first & 0xfe00 == 0xfc00 // unique-local fc00::/7
+        }
+    }
+}
+
+/// The IPv4 ranges of R5b.
+fn private_v4(address: Ipv4Addr) -> bool {
+    address.is_loopback() || address.is_private() || address.is_link_local()
+}
+
+/// The session's TCP stream, with every read and write the protocol needs. Reads are exact: nothing
+/// is buffered between messages, so a message half read is never lost.
+pub struct Wire {
+    stream: TcpStream,
+}
+
+impl Wire {
+    pub fn new(stream: TcpStream) -> Self {
+        Self { stream }
+    }
+
+    pub async fn read_into(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        self.stream.read_exact(buf).await.map(|_| ())
+    }
+
+    /// One byte, on its own: the only read a session may abandon when the tab speaks first.
+    pub async fn read_byte(&mut self) -> std::io::Result<u8> {
+        let mut byte = [0u8; 1];
+        self.stream.read_exact(&mut byte).await?;
+        Ok(byte[0])
+    }
+
+    pub async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream.write_all(bytes).await
+    }
+
+    /// Discards `length` bytes in bounded chunks, so a long body costs nothing.
+    pub async fn skip(&mut self, length: usize) -> std::io::Result<()> {
+        let mut chunk = vec![0u8; length.min(SKIP_CHUNK)];
+        let mut left = length;
+        while left > 0 {
+            let take = left.min(chunk.len());
+            self.read_into(&mut chunk[..take]).await?;
+            left -= take;
+        }
+        Ok(())
+    }
+
+    async fn read_u16(&mut self) -> Result<u16, VncError> {
+        let mut bytes = [0u8; 2];
+        self.read_into(&mut bytes).await.map_err(io_error)?;
+        Ok(u16::from_be_bytes(bytes))
+    }
+
+    async fn read_u32(&mut self) -> Result<u32, VncError> {
+        let mut bytes = [0u8; 4];
+        self.read_into(&mut bytes).await.map_err(io_error)?;
+        Ok(u32::from_be_bytes(bytes))
+    }
+
+    async fn read_i32(&mut self) -> Result<i32, VncError> {
+        let mut bytes = [0u8; 4];
+        self.read_into(&mut bytes).await.map_err(io_error)?;
+        Ok(i32::from_be_bytes(bytes))
+    }
+}
+
+/// A socket failure, typed: `closed` when the server ended the connection, `failed` otherwise. It
+/// never carries the server's own error text.
+pub fn io_error(err: std::io::Error) -> VncError {
+    let reason = match err.kind() {
+        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset => "closed",
+        std::io::ErrorKind::ConnectionAborted => "aborted",
+        std::io::ErrorKind::TimedOut => "timeout",
+        _ => "failed",
+    };
+    VncError::Connection {
+        reason: reason.to_string(),
+    }
+}
+
+fn protocol(stage: &str) -> VncError {
+    VncError::Protocol {
+        stage: stage.to_string(),
+    }
+}
+
+/// Runs the whole handshake of `wire`: `ProtocolVersion`, security negotiation and authentication
+/// (`password`, when the session has one), `ClientInit` (`shared`, R13) and `ServerInit`.
+pub async fn handshake(
+    wire: &mut Wire,
+    password: Option<&str>,
+    shared: bool,
+) -> Result<Handshake, VncError> {
+    let mut word = [0u8; 12];
+    wire.read_into(&mut word).await.map_err(io_error)?;
+    let version = Version::from_word(&word).ok_or_else(|| protocol("version"))?;
+    wire.write(version.answer()).await.map_err(io_error)?;
+
+    let security = negotiate_security(wire, version, password).await?;
+    wire.write(&[u8::from(shared)])
+        .await
+        .map_err(io_error)?;
+    let init = read_server_init(wire).await?;
+    Ok(Handshake {
+        version,
+        security,
+        init,
+    })
+}
+
+/// The security phase: what the server offers, what this client chooses, and the result.
+async fn negotiate_security(
+    wire: &mut Wire,
+    version: Version,
+    password: Option<&str>,
+) -> Result<Security, VncError> {
+    let security: u8 = match version {
+        // 3.3 names one type with a word; the result always follows.
+        Version::V3_3 => {
+            let named = wire.read_u32().await?;
+            if named == 0 {
+                // The server refused the connection and says why; nothing of it is used.
+                let _ = read_reason(wire).await;
+                return Err(protocol("security"));
+            }
+            let kind = u8::try_from(named).map_err(|_| protocol("security"))?;
+            choose_from(&[kind], password)?
+        }
+        Version::V3_7 | Version::V3_8 => {
+            let count = wire.read_byte().await.map_err(io_error)?;
+            if count == 0 {
+                let _ = read_reason(wire).await;
+                return Err(protocol("security"));
+            }
+            let mut offered = vec![0u8; usize::from(count)];
+            wire.read_into(&mut offered).await.map_err(io_error)?;
+            let chosen = choose_from(&offered, password)?;
+            wire.write(&[chosen]).await.map_err(io_error)?;
+            chosen
+        }
+    };
+    if security == SECURITY_VNC_AUTH {
+        let password = password.ok_or(VncError::PasswordRequired)?;
+        let mut challenge = [0u8; 16];
+        wire.read_into(&mut challenge).await.map_err(io_error)?;
+        let mut response = super::des::vnc_auth_response(password, &challenge);
+        wire.write(&response).await.map_err(io_error)?;
+        // Neither the server's challenge nor the response outlives the answer: nothing of either is
+        // logged, formatted or kept.
+        challenge.zeroize();
+        response.zeroize();
+    }
+    // 3.8 always sends a result; 3.3 always does; 3.7 only after VNC Authentication.
+    if version != Version::V3_7 || security == SECURITY_VNC_AUTH {
+        read_security_result(wire, version == Version::V3_8).await?;
+    }
+    Ok(if security == SECURITY_VNC_AUTH {
+        Security::VncAuth
+    } else {
+        Security::None
+    })
+}
+
+/// The type this client picks out of `offered`: VNC Authentication when the server offers it and
+/// the session has a password (authentication is preferred over `None`), `None` otherwise; anything
+/// else is refused by name (R6). A server that offers VNC Authentication and no password in the
+/// session answers [`VncError::PasswordRequired`], which is what asks the tab for one — even when
+/// `None` is also offered, because a typed password is the safer of the two.
+fn choose_from(offered: &[u8], password: Option<&str>) -> Result<u8, VncError> {
+    let has = |kind: u8| offered.contains(&kind);
+    if has(SECURITY_VNC_AUTH) {
+        return if password.is_some() {
+            Ok(SECURITY_VNC_AUTH)
+        } else {
+            Err(VncError::PasswordRequired)
+        };
+    }
+    if has(SECURITY_NONE) {
+        return Ok(SECURITY_NONE);
+    }
+    Err(VncError::UnsupportedSecurity {
+        requested: offered
+            .first()
+            .map(|kind| security_name(*kind))
+            .unwrap_or_else(|| "no security type".to_string()),
+    })
+}
+
+/// `SecurityResult`: 0 is success; anything else fails, with the server's bounded reason on 3.8.
+async fn read_security_result(wire: &mut Wire, with_reason: bool) -> Result<(), VncError> {
+    let status = wire.read_u32().await?;
+    if status == 0 {
+        return Ok(());
+    }
+    let reason = if with_reason {
+        read_reason(wire).await.ok()
+    } else {
+        None
+    };
+    Err(VncError::AuthFailed { reason })
+}
+
+/// The reason string that follows a refused handshake, bounded and stripped of control characters.
+async fn read_reason(wire: &mut Wire) -> Result<String, VncError> {
+    let length = wire.read_u32().await?;
+    let length = usize::try_from(length).map_err(|_| protocol("security"))?;
+    if length > MAX_SECURITY_REASON {
+        return Err(protocol("security"));
+    }
+    let mut bytes = vec![0u8; length];
+    wire.read_into(&mut bytes).await.map_err(io_error)?;
+    Ok(sanitize(&bytes))
+}
+
+/// Text from the server: UTF-8 (lossily), without control characters, trimmed, and never longer
+/// than what the caller allowed.
+fn sanitize(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// `ServerInit`: the framebuffer's size, the server's pixel format (ignored: the client sends its
+/// own straight after) and the desktop name.
+async fn read_server_init(wire: &mut Wire) -> Result<ServerInit, VncError> {
+    let width = wire.read_u16().await?;
+    let height = wire.read_u16().await?;
+    if width == 0 || height == 0 || width > frames::MAX_SIDE || height > frames::MAX_SIDE {
+        return Err(protocol("serverInit"));
+    }
+    let mut format = [0u8; 16];
+    wire.read_into(&mut format).await.map_err(io_error)?;
+    let length = wire.read_u32().await?;
+    let length = usize::try_from(length).map_err(|_| protocol("serverInit"))?;
+    if length > MAX_DESKTOP_NAME {
+        return Err(protocol("serverInit"));
+    }
+    let mut name = vec![0u8; length];
+    wire.read_into(&mut name).await.map_err(io_error)?;
+    Ok(ServerInit {
+        width,
+        height,
+        name: sanitize(&name),
+    })
+}
+
+/// The `SetPixelFormat` message every session starts with ([`bgra32_pixel_format`]).
+pub fn set_pixel_format() -> [u8; 20] {
+    let mut message = [0u8; 20];
+    // message[0] is the type (0) and message[1..4] the padding, already zero.
+    message[4..].copy_from_slice(&bgra32_pixel_format());
+    message
+}
+
+/// The `SetEncodings` message: `Raw`, `CopyRect` and `DesktopSize`, in that order.
+pub fn set_encodings() -> Vec<u8> {
+    let encodings = [ENCODING_RAW, ENCODING_COPY_RECT, ENCODING_DESKTOP_SIZE];
+    let mut message = Vec::with_capacity(4 + encodings.len() * 4);
+    message.push(2); // SetEncodings
+    message.push(0); // padding
+    let count = u16::try_from(encodings.len()).expect("three encodings");
+    message.extend_from_slice(&count.to_be_bytes());
+    for encoding in encodings {
+        message.extend_from_slice(&encoding.to_be_bytes());
+    }
+    message
+}
+
+/// One `FramebufferUpdateRequest` for `rect`.
+pub fn update_request(incremental: bool, rect: Rect) -> [u8; 10] {
+    let mut message = [0u8; 10];
+    message[0] = 3; // FramebufferUpdateRequest
+    message[1] = u8::from(incremental);
+    message[2..4].copy_from_slice(&rect.x.to_be_bytes());
+    message[4..6].copy_from_slice(&rect.y.to_be_bytes());
+    message[6..8].copy_from_slice(&rect.width.to_be_bytes());
+    message[8..10].copy_from_slice(&rect.height.to_be_bytes());
+    message
+}
+
+/// A server message this client handles (§7.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Message {
+    /// `FramebufferUpdate` with this many rectangles: its rectangles are read next.
+    Update { rectangles: u16 },
+    /// `SetColourMapEntries`: skipped, `entries` colours follow.
+    ColourMap { entries: u16 },
+    /// `Bell`: nothing to do (V9 bounds it to one per second).
+    Bell,
+    /// `ServerCutText` with this many bytes, which are skipped (the clipboard is V9).
+    CutText { length: u32 },
+}
+
+/// Reads one server message, whose type byte the caller already read (so a session can answer the
+/// tab while it waits, without losing a byte of the message that follows).
+pub async fn read_message(wire: &mut Wire, kind: u8) -> Result<Message, VncError> {
+    match kind {
+        0 => {
+            let mut header = [0u8; 3];
+            wire.read_into(&mut header).await.map_err(io_error)?;
+            let rectangles = u16::from_be_bytes([header[1], header[2]]);
+            if rectangles > MAX_RECTS_PER_UPDATE {
+                return Err(protocol("update"));
+            }
+            Ok(Message::Update { rectangles })
+        }
+        1 => {
+            let mut header = [0u8; 5];
+            wire.read_into(&mut header).await.map_err(io_error)?;
+            Ok(Message::ColourMap {
+                entries: u16::from_be_bytes([header[3], header[4]]),
+            })
+        }
+        2 => Ok(Message::Bell),
+        3 => {
+            let mut header = [0u8; 7];
+            wire.read_into(&mut header).await.map_err(io_error)?;
+            let length = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
+            if length > MAX_CUT_TEXT {
+                return Err(protocol("cutText"));
+            }
+            Ok(Message::CutText { length })
+        }
+        _ => Err(protocol("message")),
+    }
+}
+
+/// Skips the body of a message this client does not use, so the stream stays in step.
+pub async fn skip_body(wire: &mut Wire, message: Message) -> Result<(), VncError> {
+    match message {
+        Message::ColourMap { entries } => wire
+            .skip(usize::from(entries) * 6)
+            .await
+            .map_err(io_error),
+        Message::CutText { length } => wire
+            .skip(usize::try_from(length).unwrap_or(usize::MAX))
+            .await
+            .map_err(io_error),
+        Message::Bell | Message::Update { .. } => Ok(()),
+    }
+}
+
+/// Reads the rectangles of a `FramebufferUpdate` and applies them to `framebuffer` in the order they
+/// arrive. `true` when one of them resized the framebuffer (the caller then sends the new size).
+pub async fn read_update(
+    wire: &mut Wire,
+    rectangles: u16,
+    framebuffer: &mut super::fb::Framebuffer,
+) -> Result<bool, VncError> {
+    let mut resized = false;
+    for _ in 0..rectangles {
+        let x = wire.read_u16().await?;
+        let y = wire.read_u16().await?;
+        let width = wire.read_u16().await?;
+        let height = wire.read_u16().await?;
+        let encoding = wire.read_i32().await?;
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        match encoding {
+            ENCODING_RAW => {
+                framebuffer.check(rect).map_err(|_| protocol("rect"))?;
+                read_pixels(wire, framebuffer, rect).await?;
+                framebuffer.damage(rect);
+            }
+            ENCODING_COPY_RECT => {
+                let source_x = wire.read_u16().await?;
+                let source_y = wire.read_u16().await?;
+                let source = Rect {
+                    x: source_x,
+                    y: source_y,
+                    ..rect
+                };
+                framebuffer
+                    .copy_rect(source, x, y)
+                    .map_err(|_| protocol("rect"))?;
+                framebuffer.damage(rect);
+            }
+            ENCODING_DESKTOP_SIZE => {
+                // The rectangle names the whole new framebuffer, anchored at its origin.
+                if x != 0 || y != 0 {
+                    return Err(protocol("rect"));
+                }
+                framebuffer.resize(width, height).map_err(|_| protocol("rect"))?;
+                resized = true;
+            }
+            _ => return Err(protocol("encoding")),
+        }
+    }
+    Ok(resized)
+}
+
+/// Reads one `Raw` rectangle's pixels straight into the shadow framebuffer: rows that are whole rows
+/// of the picture are read in one piece, the others row by row.
+async fn read_pixels(
+    wire: &mut Wire,
+    framebuffer: &mut super::fb::Framebuffer,
+    rect: Rect,
+) -> Result<(), VncError> {
+    let whole_rows = rect.x == 0 && usize::from(rect.width) == framebuffer.stride() / 4;
+    if whole_rows {
+        let stride = framebuffer.stride();
+        let start = usize::from(rect.y) * stride;
+        let length = usize::from(rect.height) * stride;
+        wire.read_into(&mut framebuffer.pixels_mut()[start..start + length])
+            .await
+            .map_err(io_error)?;
+        return Ok(());
+    }
+    for row in rect.y..rect.y.saturating_add(rect.height) {
+        let line = framebuffer
+            .row_mut(row, rect.x, rect.width)
+            .map_err(|_| protocol("rect"))?;
+        wire.read_into(line).await.map_err(io_error)?;
+    }
+    Ok(())
+}
