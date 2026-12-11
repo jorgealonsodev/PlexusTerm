@@ -1,7 +1,7 @@
 /**
  * R13 (PRD slice 14): the status HUD of an embedded remote desktop.
  *
- * A small panel over the bottom-left corner of the pane (a chip the pointer never reaches) that
+ * A small panel over the top-left corner of the pane (a chip the pointer never reaches) that
  * shows what the pane and the session measured: the connection state, which path the picture
  * travels (A, decoded on the GPU, or B, decoded in Rust), the EGFX capability version and codec the
  * server confirmed, the frames presented per second, the decode time, the frame's round trip, and
@@ -27,6 +27,8 @@ import type { RdpTabStatus } from "./rdpSession";
 export interface RdpHudValues {
   /** The connection state, in the tab's own words (`rdp.tab.*`). */
   state: RdpTabStatus["state"];
+  /** R12: the attempt a lost connection is on, for the state's own words. */
+  attempt?: number;
   path: HudPath;
   capabilityVersion: string | null;
   codec: string | null;
@@ -96,7 +98,14 @@ export function RdpStatusHud({ values }: { values: RdpHudValues }) {
     <div className="rdp-hud" role="status" aria-label={t("rdp.hud.title")} data-rdp-hud={values.path}>
       <p className="rdp-hud__title">{t("rdp.hud.title")}</p>
       <dl className="rdp-hud__values">
-        <Row name={t("rdp.hud.state")} value={t(`rdp.tab.${values.state}`)} />
+        <Row
+          name={t("rdp.hud.state")}
+          value={
+            values.state === "reconnecting"
+              ? t("rdp.tab.reconnecting", { attempt: values.attempt ?? 1 })
+              : t(`rdp.tab.${values.state}`)
+          }
+        />
         <Row name={t("rdp.hud.path")} value={pathText(t, values.path)} />
         <Row name={t("rdp.hud.capability")} value={values.capabilityVersion ?? HUD_UNKNOWN} />
         <Row name={t("rdp.hud.codec")} value={codecText(t, values.codec)} />

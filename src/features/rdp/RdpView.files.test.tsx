@@ -300,6 +300,38 @@ describe("the transfer's progress (R10a–R10c)", () => {
     expect(screen.getByText(/The transfer could not finish/)).toBeTruthy();
   });
 
+  it("shows an identical failure again after the dismissed one was retried (S18)", async () => {
+    const failed = {
+      direction: "download",
+      files: 1,
+      filesDone: 0,
+      bytes: 10,
+      bytesDone: 0,
+      cancelled: false,
+      failed: "refused",
+    };
+    await connected({ remoteFiles: false, transfer: failed });
+    expect(screen.getByText(/The transfer could not finish/)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    });
+    expect(screen.queryByText(/The transfer could not finish/)).toBeNull();
+    // The user retries the same save: the pane polls the new, running transfer.
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === "rdp_files_state"
+        ? { remoteFiles: false, transfer: { ...failed, failed: null } }
+        : null,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(1100));
+    expect(screen.getByText("Saving from the remote desktop: 0 of 1 files, 0 B of 10 B")).toBeTruthy();
+    // It fails the same way again: that failure is news again, not swallowed by the dismissal.
+    vi.mocked(invoke).mockImplementation(async (cmd: string) =>
+      cmd === "rdp_files_state" ? { remoteFiles: false, transfer: failed } : null,
+    );
+    await act(() => vi.advanceTimersByTimeAsync(1100));
+    expect(screen.getByText(/The transfer could not finish/)).toBeTruthy();
+  });
+
   it("leaves a running transfer's toast alone: it has no Dismiss (L71)", async () => {
     await connected({
       remoteFiles: false,

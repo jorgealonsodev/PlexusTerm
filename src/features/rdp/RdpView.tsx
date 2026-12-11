@@ -1436,6 +1436,11 @@ export function RdpView({
     : `${transfer.direction}:${transfer.files}:${transfer.bytes}:${transfer.cancelled ? "cancelled" : ""}:${transfer.failed ?? ""}`;
   const transferFinished = transfer !== null && (transfer.cancelled || transfer.failed !== null);
   const transferDismissed = transferFinished && dismissedTransfer === transferKey;
+  // L71 (S18): a dismissal silences only the transfer it was for. Once a new attempt starts (a
+  // running transfer, or none), the next failure is news again even when it is identical.
+  useEffect(() => {
+    if (!transferFinished) setDismissedTransfer(null);
+  }, [transferFinished]);
   // A transfer that finished well closes its toast; one that failed or was cancelled stays until
   // it is dismissed (L71), and the pane stops offering Cancel for it.
   const showTransfer = transfer !== null && transferActive(transfer) && !transferDismissed;
@@ -1455,6 +1460,7 @@ export function RdpView({
   /** R13: what the status HUD shows, when the tab has it on. */
   const hudValues: RdpHudValues = {
     state: phase.kind === "lost" ? "reconnecting" : tabState,
+    attempt: phase.kind === "lost" ? phase.attempt + 1 : undefined,
     path: pathAOn.current ? HUD_PATH.A : HUD_PATH.B,
     capabilityVersion: hudStats?.capabilityVersion ?? null,
     codec: hudStats?.codec ?? null,

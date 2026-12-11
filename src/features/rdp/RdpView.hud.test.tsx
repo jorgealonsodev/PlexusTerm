@@ -12,7 +12,16 @@ import type { RdpTarget } from "../sessions/types";
 import { RdpView } from "./RdpView";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
+/** The event listeners the pane registers: a test ends the session through its handler. */
+const listeners = vi.hoisted(() => ({
+  registered: [] as { event: string; handler: (event: { payload: unknown }) => void }[],
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (event: string, handler: (event: { payload: unknown }) => void) => {
+    listeners.registered.push({ event, handler });
+    return () => {};
+  }),
+}));
 vi.mock("./frameTransport", () => ({ openVideo: () => ({ send: () => {}, close: () => {} }) }));
 
 const TICKET = { port: 41234, token: "ab".repeat(32) };
@@ -37,6 +46,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  listeners.registered.length = 0;
   vi.mocked(invoke).mockReset();
   vi.mocked(invoke).mockImplementation(async () => null);
   vi.useRealTimers();
@@ -105,6 +115,22 @@ describe("the status HUD (R13)", () => {
     const rows = hudRows();
     expect(rows["EGFX version"]).toBe("—");
     expect(rows["Round trip"]).toBe("—");
+  });
+
+  it("names the attempt number while it reconnects, never the placeholder (S16)", async () => {
+    backend({});
+    render(<RdpView target={target} active tabKey="pane-1" hud />);
+    await settle();
+    await act(async () => {
+      for (const { handler } of listeners.registered) {
+        handler({
+          payload: { id: "rdp:pane-1", kind: "failed", error: { kind: "unreachable", reason: "timeout" } },
+        });
+      }
+    });
+    const connection = hudRows().Connection ?? "";
+    expect(connection).toBe("Reconnecting… attempt 1");
+    expect(connection).not.toContain("{");
   });
 
   it("is in the pane's markup as a status region that takes no pointer input", async () => {

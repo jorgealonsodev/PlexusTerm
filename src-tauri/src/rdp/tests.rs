@@ -11940,6 +11940,138 @@ mod files_transfer {
         );
     }
 
+    /// L71/S18: a regular file where an ancestor folder of the download belongs is refused as a
+    /// name, with nothing written through or beside it.
+    #[test]
+    fn a_file_where_a_folder_belongs_is_refused() {
+        let target = tempfile::tempdir().expect("a scratch folder");
+        let blocker = target.path().join("sub");
+        fs::write(&blocker, b"not a folder").expect("a file");
+        let share = FileShare::new();
+        assert!(!share.set_remote_list(
+            vec![RemoteFile {
+                name: "notes.txt".to_string(),
+                relative: Some("sub".to_string()),
+                size: 5,
+                is_dir: false,
+            }],
+            None
+        ));
+        assert!(share.begin_download(target.path().to_path_buf()));
+        let size = share.download_request().expect("the SIZE of the file");
+        assert!(
+            share
+                .on_download_response(&FileContentsResponse::new_size_response(size.stream_id, 5))
+                .is_none(),
+            "nothing more is asked for"
+        );
+        assert_eq!(
+            share.view().transfer.expect("the download").failed,
+            Some("name"),
+            "the file in the folder's place is refused as a name"
+        );
+        let meta = fs::symlink_metadata(&blocker).expect("the file is still there");
+        assert!(meta.is_file(), "the file was left as a file");
+        assert_eq!(
+            fs::read(&blocker).expect("the file"),
+            b"not a folder".to_vec(),
+            "its bytes were not touched"
+        );
+    }
+
+    /// L71/S18: a symbolic link to a file as an ancestor of the download is refused as a name, so
+    /// nothing is ever written through it.
+    #[test]
+    fn a_symlinked_file_as_ancestor_is_refused() {
+        let outside = tempfile::tempdir().expect("a scratch folder");
+        let target = tempfile::tempdir().expect("a scratch folder");
+        let real = outside.path().join("real.txt");
+        fs::write(&real, b"keep").expect("a file");
+        if link_file(&real, &target.path().join("sub")).is_err() {
+            // No symlink support (or no privilege for one): the branch cannot be built here.
+            return;
+        }
+        let share = FileShare::new();
+        assert!(!share.set_remote_list(
+            vec![RemoteFile {
+                name: "notes.txt".to_string(),
+                relative: Some("sub".to_string()),
+                size: 5,
+                is_dir: false,
+            }],
+            None
+        ));
+        assert!(share.begin_download(target.path().to_path_buf()));
+        let size = share.download_request().expect("the SIZE of the file");
+        assert!(
+            share
+                .on_download_response(&FileContentsResponse::new_size_response(size.stream_id, 5))
+                .is_none(),
+            "nothing more is asked for"
+        );
+        assert_eq!(
+            share.view().transfer.expect("the download").failed,
+            Some("name"),
+            "the link is refused as a name"
+        );
+        assert_eq!(
+            fs::read(&real).expect("the file outside"),
+            b"keep".to_vec(),
+            "nothing was written through the link"
+        );
+        assert_eq!(
+            fs::read_dir(outside.path())
+                .expect("the folder outside")
+                .count(),
+            1,
+            "no file appeared beside the link's target"
+        );
+    }
+
+    /// L71/S18: a deeper symbolic link (`sub/inner`) below the destination is refused as a name,
+    /// even when the folders above it are real, so nothing is written outside.
+    #[test]
+    fn a_deeper_symlinked_ancestor_is_refused() {
+        let outside = tempfile::tempdir().expect("a scratch folder");
+        let target = tempfile::tempdir().expect("a scratch folder");
+        let sub = target.path().join("sub");
+        fs::create_dir(&sub).expect("a real folder");
+        if link_dir(outside.path(), &sub.join("inner")).is_err() {
+            // No symlink support (or no privilege for one): the branch cannot be built here.
+            return;
+        }
+        let share = FileShare::new();
+        assert!(!share.set_remote_list(
+            vec![RemoteFile {
+                name: "notes.txt".to_string(),
+                relative: Some("sub/inner".to_string()),
+                size: 5,
+                is_dir: false,
+            }],
+            None
+        ));
+        assert!(share.begin_download(target.path().to_path_buf()));
+        let size = share.download_request().expect("the SIZE of the file");
+        assert!(
+            share
+                .on_download_response(&FileContentsResponse::new_size_response(size.stream_id, 5))
+                .is_none(),
+            "nothing more is asked for"
+        );
+        assert_eq!(
+            share.view().transfer.expect("the download").failed,
+            Some("name"),
+            "the deeper link is refused as a name"
+        );
+        assert!(
+            fs::read_dir(outside.path())
+                .expect("the folder outside")
+                .next()
+                .is_none(),
+            "nothing was written through the deeper link"
+        );
+    }
+
     /// A symbolic link to a folder at `path`; an error where this machine cannot make one.
     fn link_dir(to: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
         #[cfg(unix)]
@@ -11949,6 +12081,23 @@ mod files_transfer {
         #[cfg(windows)]
         {
             std::os::windows::fs::symlink_dir(to, path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (to, path);
+            Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+        }
+    }
+
+    /// A symbolic link to a file at `path`; an error where this machine cannot make one.
+    fn link_file(to: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(to, path)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(to, path)
         }
         #[cfg(not(any(unix, windows)))]
         {
