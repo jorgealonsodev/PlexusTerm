@@ -89,6 +89,45 @@ export const rdp: Messages<typeof en> = {
     },
   },
   /** Settings → Known RDP hosts (R6, R6b). */
+  /** Cisco OpenH264（S19b、PRD §12）: 同意ダイアログ、パス B での提案、設定。 */
+  openH264: {
+    title: "H.264 ビデオ（Cisco OpenH264）",
+    body: "H.264（AVC420 と AVC444）は低いビットレートでも動画を鮮明に保ちますが、特許のため PlexusTerm はデコーダーを同梱することもソースからビルドすることもできません。Cisco が OpenH264 を公開し、その特許料を負担しているため、PlexusTerm はあなたが求めたときだけダウンロードします。",
+    attribution: "OpenH264 Video Codec provided by Cisco Systems, Inc.",
+    source: "{url} からダウンロードします",
+    verify:
+      "バージョン {version}。PlexusTerm はダウンロードしたファイルを固定の SHA-256 ハッシュと照合し、一致したときだけインストールします。アプリに同梱されることはありません。",
+    download: "ダウンロードして有効化",
+    downloading: "ダウンロード中…",
+    retry: "再試行",
+    notNow: "今はしない",
+    banner:
+      "H.264 ビデオはこの CPU パスで Cisco の OpenH264 コーデックを必要としますが、インストールされていません。インストールするとビデオの帯域幅が少なくて済みます。",
+    bannerEnable: "H.264 を有効化…",
+    bannerReady: "H.264（Cisco OpenH264 {version}）がインストールされました。このセッションで使うには再接続してください。",
+    bannerLater: "後で",
+    settings: {
+      loading: "OpenH264 のインストール状況を読み取り中…",
+      installed: "インストール済み: OpenH264 {version}",
+      notInstalled: "未インストールです。CPU パス（パス B）が H.264 ビデオを受信するには Cisco の OpenH264 が必要です。",
+      unsupported: "このプラットフォーム向けの Cisco OpenH264 は公開されていないため、CPU パスは H.264 ビデオなしのままです。",
+      download: "ダウンロード",
+      remove: "削除",
+      removing: "削除中…",
+      downloaded: "OpenH264 {version} をインストールしました。次にリモートデスクトップへ接続するときに使われます。",
+      removed: "OpenH264 を削除しました。次にリモートデスクトップへ接続するときは H.264 を通知しません。",
+      loadFailed: "OpenH264 のインストール状況を読み取れませんでした。",
+    },
+    error: {
+      unsupportedPlatform: "このプラットフォーム向けの Cisco OpenH264 は公開されていません。",
+      tooLarge: "ダウンロードが Cisco の OpenH264 アーカイブより大きすぎます。",
+      archive: "ダウンロードしたアーカイブを読み取れませんでした。",
+      checksum: "ダウンロードしたライブラリが期待するチェックサムと一致しないため、何もインストールされていません。",
+      file: "ライブラリを保存できませんでした。",
+      network: "ダウンロードに失敗しました。接続を確認して再試行してください。",
+      generic: "Cisco OpenH264 をインストールできませんでした。",
+    },
+  },
   knownHosts: {
     title: "既知の RDP ホスト",
     help: "各ホストの証明書キーは最初に信頼したときに記憶されます。キーが変わると、ここで削除するまで拒否されます。",

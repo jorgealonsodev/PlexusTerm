@@ -89,6 +89,45 @@ export const rdp: Messages<typeof en> = {
     },
   },
   /** Settings → Known RDP hosts (R6, R6b). */
+  /** Cisco OpenH264 (S19b, PRD §12): o consentimento, a oferta do caminho B e as configurações. */
+  openH264: {
+    title: "Vídeo H.264 (Cisco OpenH264)",
+    body: "H.264 (AVC420 e AVC444) mantém uma imagem em movimento nítida com bitrate baixo, mas as patentes impedem que o PlexusTerm inclua um decodificador ou o compile a partir do código-fonte. A Cisco publica o OpenH264 e paga os royalties por ele, então o PlexusTerm só o baixa quando você pede.",
+    attribution: "OpenH264 Video Codec provided by Cisco Systems, Inc.",
+    source: "Baixado de {url}",
+    verify:
+      "Versão {version}. O PlexusTerm confere o arquivo baixado com o hash SHA-256 fixado e só o instala quando eles coincidem; ele nunca vem junto com o aplicativo.",
+    download: "Baixar e ativar",
+    downloading: "Baixando…",
+    retry: "Tentar de novo",
+    notNow: "Agora não",
+    banner:
+      "O vídeo H.264 precisa do codec OpenH264 da Cisco neste caminho de CPU, e ele não está instalado. Instalá-lo faz o vídeo usar menos banda.",
+    bannerEnable: "Ativar H.264…",
+    bannerReady: "H.264 (Cisco OpenH264 {version}) está instalado. Reconecte para usá-lo nesta sessão.",
+    bannerLater: "Depois",
+    settings: {
+      loading: "Lendo a instalação do OpenH264…",
+      installed: "Instalado: OpenH264 {version}",
+      notInstalled: "Não instalado. O caminho de CPU (caminho B) precisa do OpenH264 da Cisco para receber vídeo H.264.",
+      unsupported: "O Cisco OpenH264 não é publicado para esta plataforma, então o caminho de CPU fica sem vídeo H.264.",
+      download: "Baixar",
+      remove: "Remover",
+      removing: "Removendo…",
+      downloaded: "O OpenH264 {version} está instalado. A próxima conexão de área de trabalho remota vai usá-lo.",
+      removed: "O OpenH264 foi removido. A próxima conexão de área de trabalho remota deixa de anunciar H.264.",
+      loadFailed: "Não foi possível ler a instalação do OpenH264.",
+    },
+    error: {
+      unsupportedPlatform: "O Cisco OpenH264 não é publicado para esta plataforma.",
+      tooLarge: "O download é maior que o arquivo OpenH264 da Cisco.",
+      archive: "Não foi possível ler o arquivo baixado.",
+      checksum: "A biblioteca baixada não corresponde à soma de verificação esperada, então nada foi instalado.",
+      file: "Não foi possível salvar a biblioteca.",
+      network: "O download falhou. Verifique a conexão e tente de novo.",
+      generic: "Não foi possível instalar o Cisco OpenH264.",
+    },
+  },
   knownHosts: {
     title: "Hosts RDP conhecidos",
     help: "A chave do certificado de cada host é memorizada na primeira vez que se confia nele; uma chave alterada é recusada até ser esquecida aqui.",

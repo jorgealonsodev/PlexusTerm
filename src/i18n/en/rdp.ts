@@ -122,6 +122,51 @@ export const rdp = {
       failed: "the connection failed",
     },
   },
+  /**
+   * Cisco's OpenH264 (S19b, PRD §12): the consent dialog, the Path B offer and Settings →
+   * Connections. H.264 is patent-encumbered, so PlexusTerm downloads Cisco's binary only when the
+   * user asks for it, and Cisco's credit is shown wherever the download is offered.
+   */
+  openH264: {
+    title: "H.264 video (Cisco OpenH264)",
+    body: "H.264 (AVC420 and AVC444) keeps a moving picture sharp at a small bitrate, but its patents mean PlexusTerm cannot include a decoder or build one from source. Cisco publishes OpenH264 and pays the royalties for it, so PlexusTerm downloads it only when you ask for it.",
+    attribution: "OpenH264 Video Codec provided by Cisco Systems, Inc.",
+    source: "Downloaded from {url}",
+    verify:
+      "Version {version}. PlexusTerm checks the downloaded file against its pinned SHA-256 hash and installs it only when they match; it is never bundled with the app.",
+    download: "Download and enable",
+    downloading: "Downloading…",
+    retry: "Try again",
+    notNow: "Not now",
+    banner:
+      "H.264 video needs Cisco's OpenH264 codec on this CPU path, and it is not installed. Installing it makes video use less bandwidth.",
+    bannerEnable: "Enable H.264…",
+    bannerReady: "H.264 (Cisco OpenH264 {version}) is installed. Reconnect to use it in this session.",
+    bannerLater: "Later",
+    settings: {
+      loading: "Reading the OpenH264 installation…",
+      installed: "Installed: OpenH264 {version}",
+      notInstalled: "Not installed. The CPU path (Path B) needs Cisco's OpenH264 to receive H.264 video.",
+      unsupported:
+        "Cisco OpenH264 is not published for this platform, so the CPU path stays without H.264 video.",
+      download: "Download",
+      remove: "Remove",
+      removing: "Removing…",
+      downloaded: "OpenH264 {version} is installed. The next remote desktop connection uses it.",
+      removed: "OpenH264 was removed. The next remote desktop connection stops advertising H.264.",
+      loadFailed: "The OpenH264 installation could not be read.",
+    },
+    /** Why an install, a download or a removal failed (`OpenH264Error`). */
+    error: {
+      unsupportedPlatform: "Cisco OpenH264 is not published for this platform.",
+      tooLarge: "The download is larger than Cisco's OpenH264 archive.",
+      archive: "The downloaded archive could not be read.",
+      checksum: "The downloaded library does not match the expected checksum, so nothing was installed.",
+      file: "The library could not be saved.",
+      network: "The download failed. Check the connection and try again.",
+      generic: "Cisco OpenH264 could not be installed.",
+    },
+  },
   /** Settings → Known RDP hosts (R6, R6b). */
   knownHosts: {
     title: "Known RDP hosts",

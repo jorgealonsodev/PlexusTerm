@@ -1578,6 +1578,63 @@ textarea::placeholder {
   overflow-wrap: anywhere;
 }
 
+/* Cisco's OpenH264 (S19b, PRD §12): the consent dialog, the pane's offer and Settings. */
+.rdp-openh264 {
+  max-width: 560px;
+}
+
+.rdp-openh264__title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rdp-openh264__attribution {
+  margin: 0;
+  color: var(--text);
+  font-weight: 600;
+}
+
+.rdp-openh264__url {
+  margin: 0;
+  font-family: var(--mono, monospace);
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+
+.rdp-openh264__binary {
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+
+/* The pane's non-blocking offer: it sits with the other notices, over the desktop. */
+.rdp-openh264-offer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: min(560px, 90%);
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: center;
+}
+
+.rdp-openh264-offer__text {
+  margin: 0;
+  color: var(--muted);
+}
+
+/* Settings → Connections → Cisco OpenH264. */
+.openh264-card {
+  gap: 6px;
+}
+
+.openh264-card .rdp-openh264__url {
+  font-family: var(--mono, monospace);
+}
+
 .tree-row__label {
   flex: 1;
   overflow: hidden;

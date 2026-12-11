@@ -11,6 +11,14 @@ import { listenHere } from "../windows/currentWindow";
 import type { PathDrag } from "../drop/pathDrag";
 import { RdpStatusHud, type RdpHudValues } from "./RdpStatusHud";
 import { RdpTrustPrompt } from "./RdpTrustPrompt";
+import { RdpOpenH264Prompt } from "./RdpOpenH264Prompt";
+import {
+  clearOpenH264PromptDismissed,
+  dismissOpenH264Prompt,
+  isOpenH264PromptDismissed,
+  rdpOpenH264Status,
+  type OpenH264Status,
+} from "./rdpOpenH264";
 import { isNetworkLoss, reconnectDelayMs, RDP_RECONNECT_MAX_ATTEMPTS } from "./rdpReconnect";
 import {
   DECODING,
@@ -347,6 +355,13 @@ export function RdpView({
   const [hudDecoding, setHudDecoding] = useState<Decoding>(DECODING.UNKNOWN);
   /** The finished transfer whose toast was dismissed (L71); the next one shows again. */
   const [dismissedTransfer, setDismissedTransfer] = useState<string | null>(null);
+  /**
+   * S19b: what a live Path B session offers of Cisco's OpenH264, when it is worth offering. The
+   * pane never downloads anything itself: the consent dialog's button does.
+   */
+  const [openH264, setOpenH264] = useState<OpenH264Status | null>(null);
+  /** Whether the consent dialog is open on top of the pane. */
+  const [openH264Prompt, setOpenH264Prompt] = useState(false);
   /**
    * R12: the automatic attempts of the current outage. It only goes back to zero once the desktop
    * is on screen again (a session that accepts the login and drops before drawing has not reached
@@ -799,6 +814,51 @@ export function RdpView({
     };
   }, [hud, phase.kind]);
 
+  /**
+   * S19b: a live Path B session offers Cisco's OpenH264 when it is not installed, and says nothing
+   * when the user dismissed the offer before or when Cisco publishes no binary here. Nothing is
+   * downloaded by this effect: it only reads `rdp_openh264_status`.
+   */
+  const openH264Offered = phase.kind === "connected" && !pathAOn.current;
+  useEffect(() => {
+    if (!openH264Offered) {
+      setOpenH264Prompt(false);
+      return;
+    }
+    if (isOpenH264PromptDismissed()) return;
+    let live = true;
+    rdpOpenH264Status()
+      .then((status) => {
+        if (!live || !mounted.current) return;
+        if (status.supportedPlatform && !status.installed) setOpenH264(status);
+        // Installed: a session opened after the install already advertises AVC, so the offer is
+        // over; one opened before it is offered the reconnect by `installOpenH264`.
+        else if (status.installed) setOpenH264(null);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [openH264Offered]);
+
+  /** **Not now** on the offer: later sessions stay quiet (Settings still allows downloading). */
+  const dismissOpenH264Offer = () => {
+    dismissOpenH264Prompt();
+    setOpenH264Prompt(false);
+    setOpenH264(null);
+  };
+
+  /**
+   * The library was installed from the dialog during this session. That session was opened before
+   * it existed and advertises AVC disabled, so the offer becomes a one-click reconnect that uses
+   * it; the same credentials are reused, so nothing is asked again (as R12's attempts do).
+   */
+  const installOpenH264 = (status: OpenH264Status) => {
+    clearOpenH264PromptDismissed();
+    setOpenH264Prompt(false);
+    setOpenH264(status);
+  };
+
   // The tab menu and the palette read it from the tab: only a remote clipboard that offers files
   // makes Save copied files… available, and nothing is ever downloaded without that click (R10c).
   const filesAvailable = files?.remoteFiles === true;
@@ -1223,8 +1283,7 @@ export function RdpView({
   };
 
   /** The first attempt of the tab: the saved password when there is one, else the prompt. */
-  const begin = async () => {
-    // The session the pane ended is still being closed: a new one would find it open (R4-002).
+  const begin = async () => {    // The session the pane ended is still being closed: a new one would find it open (R4-002).
     if (closingNow.current > 0) return;
     // A new sequence asks up to three times again (R6c): Reconnect after "Login failed." is not
     // the fourth rejection of the old one. The user starting over also clears R12's count.
@@ -1243,6 +1302,17 @@ export function RdpView({
     }
     // No user name: NLA cannot run, and only a session allowing TLS without it connects.
     void connect({});
+  };
+
+  /**
+   * S19b: the session was opened before OpenH264 was installed, so it never advertised AVC. The
+   * reconnect uses the credentials it was connected with (as R12's attempts do), so nothing is
+   * asked again and the new session can use H.264.
+   */
+  const reconnectWithOpenH264 = () => {
+    if (closingNow.current > 0) return;
+    const credentials = { ...attempt.current };
+    void connect({ ...credentials });
   };
 
   /**
@@ -1593,6 +1663,36 @@ export function RdpView({
           )}
           {phase.warning && <p className="form-error rdp-pane__notice">{phase.warning}</p>}
           {pathBNotice && <p className="form-error rdp-pane__notice">{t("rdp.view.pathB")}</p>}
+          {/* S19b: the offer of Cisco's OpenH264, which never downloads anything by itself. */}
+          {openH264 && (
+            <div className="rdp-pane__notice rdp-openh264-offer" role="status" data-rdp-openh264-offer="">
+              <p className="rdp-openh264-offer__text">
+                {openH264.installed
+                  ? t("rdp.openH264.bannerReady", { version: openH264.version })
+                  : t("rdp.openH264.banner")}
+              </p>
+              <div className="rdp-pane__actions">
+                {openH264.installed ? (
+                  <button type="button" className="btn" disabled={closing} onClick={reconnectWithOpenH264}>
+                    {t("rdp.view.reconnect")}
+                  </button>
+                ) : (
+                  <button type="button" className="btn" onClick={() => setOpenH264Prompt(true)}>
+                    {t("rdp.openH264.bannerEnable")}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn"
+                  // Once installed the offer is over: hiding the reconnect hint is not a preference
+                  // about downloading, so nothing is remembered.
+                  onClick={openH264.installed ? () => setOpenH264(null) : dismissOpenH264Offer}
+                >
+                  {t("rdp.openH264.bannerLater")}
+                </button>
+              </div>
+            </div>
+          )}
         </>
       )}
       {phase.kind === "error" && (
@@ -1728,6 +1828,10 @@ export function RdpView({
       )}
       {/* R13: the status HUD, while the tab has it on. */}
       {hud && <RdpStatusHud values={hudValues} />}
+      {/* S19b: the explicit Cisco consent, over the pane it was opened from. */}
+      {openH264Prompt && openH264 && (
+        <RdpOpenH264Prompt status={openH264} onInstalled={installOpenH264} onDismiss={dismissOpenH264Offer} />
+      )}
     </div>
   );
 }

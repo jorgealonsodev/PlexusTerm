@@ -89,6 +89,45 @@ export const rdp: Messages<typeof en> = {
     },
   },
   /** Settings → Known RDP hosts (R6, R6b). */
+  /** Cisco OpenH264 (S19b, PRD §12) : le consentement, l'offre du chemin B et les réglages. */
+  openH264: {
+    title: "Vidéo H.264 (Cisco OpenH264)",
+    body: "H.264 (AVC420 et AVC444) garde une image animée nette à faible débit, mais ses brevets empêchent PlexusTerm d'inclure un décodeur ou d'en compiler un depuis les sources. Cisco publie OpenH264 et paie les redevances, donc PlexusTerm ne le télécharge que si vous le demandez.",
+    attribution: "OpenH264 Video Codec provided by Cisco Systems, Inc.",
+    source: "Téléchargé depuis {url}",
+    verify:
+      "Version {version}. PlexusTerm vérifie le fichier téléchargé avec son empreinte SHA-256 fixée et ne l'installe que si elles correspondent ; il n'est jamais fourni avec l'application.",
+    download: "Télécharger et activer",
+    downloading: "Téléchargement…",
+    retry: "Réessayer",
+    notNow: "Pas maintenant",
+    banner:
+      "La vidéo H.264 a besoin du codec OpenH264 de Cisco sur ce chemin CPU, et il n'est pas installé. L'installer réduit la bande passante utilisée par la vidéo.",
+    bannerEnable: "Activer H.264…",
+    bannerReady: "H.264 (Cisco OpenH264 {version}) est installé. Reconnectez-vous pour l'utiliser dans cette session.",
+    bannerLater: "Plus tard",
+    settings: {
+      loading: "Lecture de l'installation d'OpenH264…",
+      installed: "Installé : OpenH264 {version}",
+      notInstalled: "Non installé. Le chemin CPU (chemin B) a besoin d'OpenH264 de Cisco pour recevoir la vidéo H.264.",
+      unsupported: "Cisco OpenH264 n'est pas publié pour cette plateforme : le chemin CPU reste sans vidéo H.264.",
+      download: "Télécharger",
+      remove: "Supprimer",
+      removing: "Suppression…",
+      downloaded: "OpenH264 {version} est installé. La prochaine connexion à un bureau distant l'utilisera.",
+      removed: "OpenH264 a été supprimé. La prochaine connexion à un bureau distant cessera d'annoncer H.264.",
+      loadFailed: "L'installation d'OpenH264 n'a pas pu être lue.",
+    },
+    error: {
+      unsupportedPlatform: "Cisco OpenH264 n'est pas publié pour cette plateforme.",
+      tooLarge: "Le téléchargement est plus gros que l'archive OpenH264 de Cisco.",
+      archive: "L'archive téléchargée n'a pas pu être lue.",
+      checksum: "La bibliothèque téléchargée ne correspond pas à la somme de contrôle attendue : rien n'a été installé.",
+      file: "La bibliothèque n'a pas pu être enregistrée.",
+      network: "Le téléchargement a échoué. Vérifiez la connexion et réessayez.",
+      generic: "Cisco OpenH264 n'a pas pu être installé.",
+    },
+  },
   knownHosts: {
     title: "Hôtes RDP connus",
     help: "La clé du certificat de chaque hôte est mémorisée lors de la première confiance ; une clé modifiée est refusée jusqu'à ce qu'elle soit oubliée ici.",

@@ -103,6 +103,7 @@ import { ICON_PACKS, isIconPack } from "../files/iconPacks";
 import { diagnosticLogDefaultDir } from "../diagnostics/useDiagnosticLog";
 import { HighlightRulesEditor } from "./HighlightRulesEditor";
 import { KnownRdpHosts } from "./KnownRdpHosts";
+import { OpenH264Card } from "./OpenH264Card";
 import { RdpClientField } from "./RdpClientField";
 import { PopupCommandsEditor } from "../popup/PopupCommandsEditor";
 import { cleanPopupCommands } from "../popup/popupCommands";
@@ -1888,6 +1889,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
             <RdpClientField value={rdpClientPath} onChange={setRdpClientPath} active={section === "ssh"} />
             <h3 className="settings__group">{t("rdp.knownHosts.title")}</h3>
             <KnownRdpHosts active={section === "ssh"} />
+            <h3 className="settings__group">{t("rdp.openH264.title")}</h3>
+            <OpenH264Card active={section === "ssh"} />
           </div>
 
           <div {...panel("files")}>
