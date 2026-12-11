@@ -14,7 +14,14 @@
 //!   ([`super::session::VncQuality::levels`]). Tight leads so a server never falls back to `Raw`
 //!   while it can compress; `CopyRect` stays ahead of `Raw` as in V2. Then the cursor
 //!   pseudo-encodings in R8's order, Cursor With Alpha (−314), Cursor (−239) and XCursor (−240)
-//!   ([`super::cursor`]), and R7's Continuous Updates (−313) and Fence (−312). ZRLE comes later.
+//!   ([`super::cursor`]), and R7's Continuous Updates (−313) and Fence (−312). Then R11's input
+//!   extensions (V4, [`super::input`]): QEMU Extended Key Event (−258), QEMU Pointer Motion Change
+//!   (−257), QEMU LED State (−261) and ExtendedMouseButtons (−316), after every earlier entry, as
+//!   R9 orders them. ZRLE comes later.
+//! - `PointerEvent` (5), `KeyEvent` (4) and QEMU Extended Key Event (255/0), from the tab's input
+//!   ([`super::input`]). They go through the [`Wire`]'s input outbox: written at once without
+//!   waiting, and queued (moves coalesced) only while the socket does not take them. Every other
+//!   write first waits for that queue to drain, so no message is ever interleaved with another.
 //! - `EnableContinuousUpdates` (150) for the whole framebuffer, once the server confirmed both
 //!   Continuous Updates and Fence (R7, [`super::session`]), and again after a `DesktopSize` change.
 //! - `Fence` (248): the answer to a server fence with the Request bit ([`fence_reply_flags`]).
@@ -26,7 +33,8 @@
 //!
 //! `FramebufferUpdate` (rectangles are applied to the shadow framebuffer in the order they arrive;
 //! Tight rectangles go through the session's four persistent zlib streams, [`super::tight`]; cursor
-//! rectangles become the update's cursor shape, [`super::cursor`]), `EndOfContinuousUpdates` (150),
+//! rectangles become the update's cursor shape, [`super::cursor`]; the input extensions' pseudo-rectangles
+//! become the update's [`super::input::ServerInput`]), `EndOfContinuousUpdates` (150),
 //! `Fence` (248, a payload of at most [`MAX_FENCE_PAYLOAD`] bytes), and `SetColourMapEntries`, `Bell` and `ServerCutText`, which are skipped safely: their bodies are
 //! read (or discarded in bounded chunks) so the stream stays in step, and their length is checked
 //! before anything is allocated (§9).
@@ -55,6 +63,7 @@ use tokio::net::TcpStream;
 use crate::rdp::frames::{self, Rect};
 
 use super::VncError;
+use super::input::{Out, Outbox, ServerInput};
 use zeroize::Zeroize;
 
 /// The version a 3.8 client announces.
@@ -91,6 +100,16 @@ pub const ENCODING_XCURSOR: i32 = -240;
 pub const ENCODING_CONTINUOUS_UPDATES: i32 = -313;
 /// Pseudo-encoding −312: the client understands `Fence` messages (R7).
 pub const ENCODING_FENCE: i32 = -312;
+/// Pseudo-encoding −258: QEMU Extended Key Event; the server confirms it with an empty rectangle
+/// (R11).
+pub const ENCODING_QEMU_EXTENDED_KEY_EVENT: i32 = -258;
+/// Pseudo-encoding −257: QEMU Pointer Motion Change; the rectangle's x is 1 for absolute and 0 for
+/// relative movement (R11).
+pub const ENCODING_QEMU_POINTER_MOTION_CHANGE: i32 = -257;
+/// Pseudo-encoding −261: QEMU LED State; the rectangle carries one byte of lock states (R11).
+pub const ENCODING_QEMU_LED_STATE: i32 = -261;
+/// Pseudo-encoding −316: ExtendedMouseButtons; the server confirms it with an empty rectangle (R11).
+pub const ENCODING_EXTENDED_MOUSE_BUTTONS: i32 = -316;
 
 /// Server message 150: the server supports Continuous Updates, or has stopped sending them.
 pub const MESSAGE_END_OF_CONTINUOUS_UPDATES: u8 = 150;
@@ -282,11 +301,54 @@ fn private_v4(address: Ipv4Addr) -> bool {
 /// is buffered between messages, so a message half read is never lost.
 pub struct Wire {
     stream: TcpStream,
+    /// The tab's input that the socket did not take yet (R11's back-pressure).
+    input: Outbox,
 }
 
 impl Wire {
     pub fn new(stream: TcpStream) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            input: Outbox::default(),
+        }
+    }
+
+    /// Queues one input message and writes what waits without blocking (R11): with a socket that
+    /// takes it, the message is on the wire before this returns. A backlog past
+    /// [`super::input::MAX_QUEUED_INPUT`] ends the session.
+    pub fn send_input(&mut self, out: Out) -> Result<(), VncError> {
+        self.input.push(out).map_err(|_| VncError::Connection {
+            reason: "timeout".to_string(),
+        })?;
+        self.flush_input_now()
+    }
+
+    /// Input waits for the socket.
+    pub fn input_pending(&self) -> bool {
+        !self.input.is_empty()
+    }
+
+    /// Resolves once the socket may take more bytes.
+    pub async fn writable(&self) -> std::io::Result<()> {
+        self.stream.writable().await
+    }
+
+    /// Writes what input waits, without blocking.
+    pub fn flush_input_now(&mut self) -> Result<(), VncError> {
+        let stream = &self.stream;
+        self.input
+            .flush(|bytes| stream.try_write(bytes))
+            .map_err(io_error)
+    }
+
+    /// Waits until every queued input byte is written, so the next message cannot interleave.
+    async fn drain_input(&mut self) -> std::io::Result<()> {
+        while !self.input.is_empty() {
+            self.stream.writable().await?;
+            let stream = &self.stream;
+            self.input.flush(|bytes| stream.try_write(bytes))?;
+        }
+        Ok(())
     }
 
     /// The stream itself, for a decoder that reads a body whose length it learns as it goes (Tight).
@@ -298,14 +360,25 @@ impl Wire {
         self.stream.read_exact(buf).await.map(|_| ())
     }
 
-    /// One byte, on its own: the only read a session may abandon when the tab speaks first.
-    pub async fn read_byte(&mut self) -> std::io::Result<u8> {
+    /// One byte, on its own: the only read a session may abandon when the tab speaks first (or the
+    /// socket can take queued input). It borrows the wire shared, so a session can wait for it and
+    /// for [`Wire::writable`] at once; abandoning it loses nothing.
+    pub async fn read_byte(&self) -> std::io::Result<u8> {
         let mut byte = [0u8; 1];
-        self.stream.read_exact(&mut byte).await?;
-        Ok(byte[0])
+        loop {
+            self.stream.readable().await?;
+            match self.stream.try_read(&mut byte) {
+                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => return Ok(byte[0]),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
     }
 
+    /// Writes one whole message, after any input still queued.
     pub async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.drain_input().await?;
         self.stream.write_all(bytes).await
     }
 
@@ -533,8 +606,9 @@ pub fn set_pixel_format() -> [u8; 20] {
 
 /// The `SetEncodings` message: `Tight`, `CopyRect`, `Raw` and `DesktopSize`, in that order, then the
 /// JPEG quality and compression level pseudo-encodings of `levels` (each clamped to 0..=9), the
-/// cursor pseudo-encodings in R8's order (Cursor With Alpha, Cursor, XCursor), and R7's Continuous
-/// Updates and Fence.
+/// cursor pseudo-encodings in R8's order (Cursor With Alpha, Cursor, XCursor), R7's Continuous
+/// Updates and Fence, and R11's input extensions (QEMU Extended Key Event, QEMU Pointer Motion
+/// Change, QEMU LED State, ExtendedMouseButtons).
 pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
     let encodings = [
         ENCODING_TIGHT,
@@ -548,11 +622,15 @@ pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
         ENCODING_XCURSOR,
         ENCODING_CONTINUOUS_UPDATES,
         ENCODING_FENCE,
+        ENCODING_QEMU_EXTENDED_KEY_EVENT,
+        ENCODING_QEMU_POINTER_MOTION_CHANGE,
+        ENCODING_QEMU_LED_STATE,
+        ENCODING_EXTENDED_MOUSE_BUTTONS,
     ];
     let mut message = Vec::with_capacity(4 + encodings.len() * 4);
     message.push(2); // SetEncodings
     message.push(0); // padding
-    let count = u16::try_from(encodings.len()).expect("eleven encodings");
+    let count = u16::try_from(encodings.len()).expect("fifteen encodings");
     message.extend_from_slice(&count.to_be_bytes());
     for encoding in encodings {
         message.extend_from_slice(&encoding.to_be_bytes());
@@ -723,6 +801,9 @@ pub struct UpdateOutcome {
     /// The last cursor shape the update carried, if any (R8): earlier ones in the same update were
     /// replaced before the tab could show them.
     pub cursor: Option<super::cursor::CursorShape>,
+    /// The input extensions the update confirmed, and the pointer mode and lock states it reported
+    /// (R11).
+    pub input: ServerInput,
 }
 
 /// Reads the rectangles of a `FramebufferUpdate` and applies them to `framebuffer` in the order they
@@ -778,6 +859,14 @@ pub async fn read_update(
                 }
                 framebuffer.resize(width, height).map_err(|_| protocol("rect"))?;
                 outcome.resized = true;
+            }
+            // R11: the input extensions' pseudo-rectangles. QEMU names the whole screen in them;
+            // they are never checked against the framebuffer, and touch none of it.
+            ENCODING_QEMU_EXTENDED_KEY_EVENT => outcome.input.qemu_keys = true,
+            ENCODING_EXTENDED_MOUSE_BUTTONS => outcome.input.extended_buttons = true,
+            ENCODING_QEMU_POINTER_MOTION_CHANGE => outcome.input.pointer_absolute = Some(x != 0),
+            ENCODING_QEMU_LED_STATE => {
+                outcome.input.leds = Some(wire.read_byte().await.map_err(io_error)?);
             }
             // R8: the rectangle is the cursor's shape, its position the hot spot; it is never
             // checked against the framebuffer, and touches none of it.

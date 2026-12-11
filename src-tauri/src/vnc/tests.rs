@@ -1,7 +1,8 @@
 //! VNC (RFB) tests: DES and VNC Authentication against published vectors, the private-peer rule of
 //! `docs/vnc-prd.md` §9, the shadow framebuffer, and whole sessions against an in-process mock
 //! RFB 3.8 server (handshake, `None` and VNC Authentication, `Raw` + `CopyRect`, Tight, pipelining,
-//! `DesktopSize`, Continuous Updates and Fence, the local cursor, bounds and clean endings).
+//! `DesktopSize`, Continuous Updates and Fence, the local cursor, bounds and clean endings), and the
+//! pointer and keyboard path from the tab to the server (V4: R11, R14b).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::rdp::frames;
-use crate::rdp::input::Control;
+use crate::rdp::input::{Button, Control, InputEvent};
 use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, Next};
 
 use super::des;
@@ -1628,6 +1629,12 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
             // R7: Continuous Updates and Fence.
             -313,
             -312,
+            // R11 (V4), after every earlier entry: QEMU Extended Key Event, QEMU Pointer Motion
+            // Change, QEMU LED State, ExtendedMouseButtons.
+            -258,
+            -257,
+            -261,
+            -316,
         ]
     );
     for (quality, jpeg, compression) in [
@@ -2188,4 +2195,581 @@ async fn a_resync_sends_the_cursor_again() {
         .collect();
     let shape = (1, 1, 0, 0, vec![10, 20, 30, 255]);
     assert_eq!(cursors, vec![shape.clone(), shape]);
+}
+
+// ---------------------------------------------------------------- pointer and keyboard (R11, V4)
+
+/// A `PointerEvent` (client message 5) in the standard format, spelled out independently of the
+/// client: `[5][mask][u16 x][u16 y]`, big-endian.
+fn pointer(mask: u8, x: u16, y: u16) -> Vec<u8> {
+    let mut bytes = vec![5, mask];
+    bytes.extend_from_slice(&x.to_be_bytes());
+    bytes.extend_from_slice(&y.to_be_bytes());
+    bytes
+}
+
+/// A `KeyEvent` (client message 4): `[4][down][0][0][u32 keysym]`.
+fn key_event(down: bool, keysym: u32) -> Vec<u8> {
+    let mut bytes = vec![4, u8::from(down), 0, 0];
+    bytes.extend_from_slice(&keysym.to_be_bytes());
+    bytes
+}
+
+/// A QEMU Extended Key Event (client message 255, submessage 0):
+/// `[255][0][u16 down][u32 keysym][u32 XT keycode]`.
+fn qemu_key(down: bool, keysym: u32, keycode: u32) -> Vec<u8> {
+    let mut bytes = vec![255, 0];
+    bytes.extend_from_slice(&u16::from(down).to_be_bytes());
+    bytes.extend_from_slice(&keysym.to_be_bytes());
+    bytes.extend_from_slice(&keycode.to_be_bytes());
+    bytes
+}
+
+/// A scancode press or release as the tab sends it.
+fn key(code: u8, extended: bool, released: bool) -> InputEvent {
+    InputEvent::Key {
+        code,
+        extended,
+        extended1: false,
+        released,
+    }
+}
+
+fn press_and_release(code: u8, extended: bool) -> [InputEvent; 2] {
+    [key(code, extended, false), key(code, extended, true)]
+}
+
+fn button(button: Button, x: u16, y: u16, released: bool) -> InputEvent {
+    InputEvent::Button {
+        button,
+        x,
+        y,
+        released,
+    }
+}
+
+fn wheel(delta: i16, horizontal: bool) -> InputEvent {
+    InputEvent::Wheel {
+        x: 1,
+        y: 1,
+        delta,
+        horizontal,
+    }
+}
+
+/// One update carrying the pseudo-rectangles a server confirms its extensions with.
+fn pseudo_update(rects: &[(i32, u16, &[u8])]) -> Vec<u8> {
+    let mut update = update_header(u16::try_from(rects.len()).expect("a few rectangles"));
+    for (encoding, x, payload) in rects {
+        // QEMU names the whole screen in these rectangles; nothing of it is a picture.
+        update.extend_from_slice(&rect_header(*x, 0, 8, 4, *encoding));
+        update.extend_from_slice(payload);
+    }
+    update
+}
+
+impl Mock {
+    /// Confirms `rects` (see [`pseudo_update`]) and takes the request the update starts.
+    async fn confirm(&mut self, rects: &[(i32, u16, &[u8])]) {
+        self.send(&pseudo_update(rects)).await;
+        assert!(self.expect_request().await.0, "the update's pipelined request");
+    }
+
+    /// The next client message is a non-incremental request: the resync the test sent after its
+    /// input, so nothing of that input reached the server.
+    async fn expect_resync(&mut self) {
+        let (incremental, x, y, w, h) = self.expect_request().await;
+        assert!(!incremental, "the resync's request, not input");
+        assert_eq!((x, y, w, h), (0, 0, 8, 4));
+    }
+}
+
+/// Runs an 8 × 4 session whose mock runs `script` after the opening; the test's `controls` reach
+/// the session once the script says it is ready. Answers the session's result and its frames.
+async fn input_session<S, F>(
+    view_only: bool,
+    controls: Vec<Control>,
+    script: S,
+) -> (Result<(), VncError>, Vec<Vec<u8>>)
+where
+    S: FnOnce(Mock, tokio::sync::oneshot::Sender<()>) -> F + Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    bounded(async move {
+        let (listener, port) = listening().await;
+        let (ready, readied) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mock, _) = Mock::open(&listener, 8, 4).await;
+            script(mock, ready).await;
+        });
+        let mut request = request(port);
+        request.target.view_only = view_only;
+        let connected = session::connect(&request, None).await.expect("connected");
+        let queue = FrameQueue::new(FRAME_BUDGET);
+        let sink: Arc<dyn FrameSink> = queue.clone();
+        let (sender, receiver) = mpsc::channel(64);
+        let running = tokio::spawn(session::run(connected, sink, receiver));
+        readied.await.expect("the mock is ready");
+        for control in controls {
+            sender.send(control).await.expect("the session takes the control");
+        }
+        let result = running.await.expect("the session task");
+        server.await.expect("the server finishes");
+        (result, drain(&queue))
+    })
+    .await
+}
+
+/// R11: each move goes out as its own `PointerEvent` as soon as it arrives, even two in one batch
+/// (no coalescing without back-pressure), clamped into the framebuffer.
+#[tokio::test]
+async fn pointer_moves_go_out_at_once() {
+    let controls = vec![
+        Control::Input(vec![InputEvent::Move { x: 1, y: 2 }]),
+        Control::Input(vec![InputEvent::Move { x: 3, y: 1 }, InputEvent::Move { x: 6, y: 3 }]),
+        Control::Input(vec![InputEvent::Move { x: 900, y: 900 }]),
+    ];
+    let (result, _) = input_session(false, controls, |mut mock, ready| async move {
+        ready.send(()).expect("the test waits");
+        assert_eq!(mock.read(6).await, pointer(0, 1, 2));
+        assert_eq!(mock.read(6).await, pointer(0, 3, 1), "not coalesced");
+        assert_eq!(mock.read(6).await, pointer(0, 6, 3));
+        assert_eq!(mock.read(6).await, pointer(0, 7, 3), "clamped into 8 × 4");
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R11: buttons are bits 0 (left), 1 (middle) and 2 (right) of the mask; a press follows the move
+/// before it, a drag carries the held button, and the release keeps its end point. Back and
+/// forward are dropped while the server has not confirmed ExtendedMouseButtons.
+#[tokio::test]
+async fn buttons_follow_the_move_before_them() {
+    let controls = vec![
+        Control::Input(vec![
+            InputEvent::Move { x: 2, y: 2 },
+            button(Button::Left, 2, 2, false),
+            InputEvent::Move { x: 5, y: 3 },
+            button(Button::Left, 5, 3, true),
+            button(Button::Right, 5, 3, false),
+            button(Button::Right, 5, 3, true),
+            button(Button::Middle, 5, 3, false),
+            button(Button::Middle, 5, 3, true),
+            button(Button::X1, 5, 3, false),
+            button(Button::X1, 5, 3, true),
+            button(Button::X2, 5, 3, false),
+            button(Button::X2, 5, 3, true),
+        ]),
+        Control::Resync,
+    ];
+    let (result, _) = input_session(false, controls, |mut mock, ready| async move {
+        ready.send(()).expect("the test waits");
+        for expected in [
+            pointer(0, 2, 2),
+            pointer(1, 2, 2),
+            pointer(1, 5, 3),
+            pointer(0, 5, 3),
+            pointer(4, 5, 3),
+            pointer(0, 5, 3),
+            pointer(2, 5, 3),
+            pointer(0, 5, 3),
+        ] {
+            assert_eq!(mock.read(6).await, expected);
+        }
+        mock.expect_resync().await;
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R11: once the server confirmed ExtendedMouseButtons (−316), back and forward are buttons 8
+/// and 9: the extended `PointerEvent` sets bit 7 of the mask and adds the high bits as a fifth
+/// byte; a mask without them keeps the standard format.
+#[tokio::test]
+async fn extended_mouse_buttons_add_back_and_forward() {
+    let controls = vec![Control::Input(vec![
+        button(Button::X1, 1, 1, false),
+        button(Button::X1, 1, 1, true),
+        button(Button::X2, 1, 1, false),
+        button(Button::X2, 1, 1, true),
+    ])];
+    let (result, _) = input_session(false, controls, |mut mock, ready| async move {
+        mock.confirm(&[(-316, 0, &[])]).await;
+        ready.send(()).expect("the test waits");
+        assert_eq!(mock.read(7).await, vec![5, 0x80, 0, 1, 0, 1, 0x01], "back");
+        assert_eq!(mock.read(6).await, pointer(0, 1, 1));
+        assert_eq!(mock.read(7).await, vec![5, 0x80, 0, 1, 0, 1, 0x02], "forward");
+        assert_eq!(mock.read(6).await, pointer(0, 1, 1));
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R11: a wheel notch (120) up or down is a press and release of button 4 or 5 (mask bits 3, 4);
+/// right and left are buttons 7 and 6 (bits 6, 5). Two notches are two clicks, and smaller deltas
+/// add up to a notch before anything is sent.
+#[tokio::test]
+async fn the_wheel_is_buttons_four_to_seven() {
+    let controls = vec![Control::Input(vec![
+        wheel(120, false),
+        wheel(-240, false),
+        wheel(120, true),
+        wheel(-120, true),
+        wheel(60, false),
+        wheel(60, false),
+    ])];
+    let (result, _) = input_session(false, controls, |mut mock, ready| async move {
+        ready.send(()).expect("the test waits");
+        for mask in [8u8, 16, 16, 64, 32, 8] {
+            assert_eq!(mock.read(6).await, pointer(mask, 1, 1), "press {mask}");
+            assert_eq!(mock.read(6).await, pointer(0, 1, 1), "release {mask}");
+        }
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R11: once the server confirmed QEMU Extended Key Event (−258), keys go as the XT scancode (an
+/// E0 key with the high bit set, Pause as 0xC6) plus its keysym; the Num Lock code the tab sends
+/// after Pause's E1 prefix is part of Pause, not a key of its own.
+#[tokio::test]
+async fn qemu_extended_key_events_carry_the_xt_scancode() {
+    let mut events = Vec::new();
+    events.extend(press_and_release(0x4d, true)); // Right arrow (E0 4D)
+    events.extend(press_and_release(0x1e, false)); // A
+    for released in [false, true] {
+        events.push(InputEvent::Key {
+            code: 0x1d,
+            extended: false,
+            extended1: true,
+            released,
+        });
+        events.push(key(0x45, false, released));
+    }
+    let (result, _) = input_session(false, vec![Control::Input(events)], |mut mock, ready| async move {
+        mock.confirm(&[(-258, 0, &[])]).await;
+        ready.send(()).expect("the test waits");
+        for expected in [
+            qemu_key(true, 0xff53, 0xcd),
+            qemu_key(false, 0xff53, 0xcd),
+            qemu_key(true, 0x61, 0x1e),
+            qemu_key(false, 0x61, 0x1e),
+            qemu_key(true, 0xff13, 0xc6),
+            qemu_key(false, 0xff13, 0xc6),
+        ] {
+            assert_eq!(mock.read(12).await, expected);
+        }
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R11: with scancodes and QEMU LED State (−261), the tab's lock states keep the remote Caps Lock
+/// and Num Lock in step: each one that differs is pressed and released once, and a second report
+/// of the same states sends nothing.
+#[tokio::test]
+async fn led_state_keeps_caps_and_num_lock_in_step() {
+    let controls = vec![
+        Control::Input(vec![InputEvent::Sync { locks: 2 | 4 }]),
+        Control::Input(vec![InputEvent::Sync { locks: 2 | 4 }]),
+        Control::Resync,
+    ];
+    let (result, _) = input_session(false, controls, |mut mock, ready| async move {
+        // Scroll Lock on, Num Lock and Caps Lock off.
+        mock.confirm(&[(-258, 0, &[]), (-261, 0, &[0b001])]).await;
+        ready.send(()).expect("the test waits");
+        for expected in [
+            qemu_key(true, 0xffe5, 0x3a),
+            qemu_key(false, 0xffe5, 0x3a),
+            qemu_key(true, 0xff7f, 0x45),
+            qemu_key(false, 0xff7f, 0x45),
+        ] {
+            assert_eq!(mock.read(12).await, expected);
+        }
+        mock.expect_resync().await;
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R11's fallback without QEMU Extended Key Event: `KeyEvent` with the US-layout keysym of the
+/// scancode — letters, digits, Shift and what it changes, an E0 key (Right arrow) — and the release
+/// carries the keysym its press sent. Unicode units become their keysyms (Latin-1 as is, anything
+/// else `0x01000000 + code point`, surrogate pairs joined). Lock states send nothing.
+#[tokio::test]
+async fn keysyms_are_the_fallback() {
+    let mut events = Vec::new();
+    events.extend(press_and_release(0x1e, false)); // a
+    events.extend(press_and_release(0x02, false)); // 1
+    events.push(key(0x2a, false, false)); // Shift_L
+    events.push(key(0x1e, false, false)); // A
+    events.push(key(0x02, false, false)); // !
+    events.push(key(0x2a, false, true));
+    events.push(key(0x1e, false, true)); // released as A
+    events.push(key(0x02, false, true)); // released as !
+    events.extend(press_and_release(0x4d, true)); // Right arrow
+    for (unit, released) in [(0xe9, false), (0xe9, true), (0x20ac, false), (0x20ac, true)] {
+        events.push(InputEvent::Unicode { unit, released });
+    }
+    for (unit, released) in [(0xd83d, false), (0xde00, false), (0xd83d, true), (0xde00, true)] {
+        events.push(InputEvent::Unicode { unit, released });
+    }
+    events.push(InputEvent::Sync { locks: 4 });
+    let controls = vec![Control::Input(events), Control::Resync];
+    let (result, _) = input_session(false, controls, |mut mock, ready| async move {
+        ready.send(()).expect("the test waits");
+        for expected in [
+            key_event(true, 0x61),
+            key_event(false, 0x61),
+            key_event(true, 0x31),
+            key_event(false, 0x31),
+            key_event(true, 0xffe1),
+            key_event(true, 0x41),
+            key_event(true, 0x21),
+            key_event(false, 0xffe1),
+            key_event(false, 0x41),
+            key_event(false, 0x21),
+            key_event(true, 0xff53),
+            key_event(false, 0xff53),
+            key_event(true, 0xe9),
+            key_event(false, 0xe9),
+            key_event(true, 0x0100_20ac),
+            key_event(false, 0x0100_20ac),
+            key_event(true, 0x0101_f600),
+            key_event(false, 0x0101_f600),
+        ] {
+            assert_eq!(mock.read(8).await, expected);
+        }
+        mock.expect_resync().await;
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R11: QEMU Pointer Motion Change (−257) with x = 0 switches to relative movement: every pointer
+/// event carries its movement since the last one around 0x7FFF; x = 1 switches back.
+#[tokio::test]
+async fn pointer_motion_change_sends_relative_moves() {
+    let controls = vec![Control::Input(vec![
+        InputEvent::Move { x: 4, y: 2 },
+        InputEvent::Move { x: 6, y: 1 },
+        button(Button::Left, 6, 1, false),
+    ])];
+    let (result, _) = input_session(false, controls, |mut mock, ready| async move {
+        mock.confirm(&[(-257, 0, &[])]).await;
+        ready.send(()).expect("the test waits");
+        assert_eq!(mock.read(6).await, pointer(0, 0x7fff, 0x7fff), "nothing to move by yet");
+        assert_eq!(mock.read(6).await, pointer(0, 0x8001, 0x7ffe));
+        assert_eq!(mock.read(6).await, pointer(1, 0x7fff, 0x7fff));
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    // Relative, then absolute again: the last report wins, and positions are absolute.
+    let controls = vec![Control::Input(vec![InputEvent::Move { x: 3, y: 3 }])];
+    let (result, _) = input_session(false, controls, |mut mock, ready| async move {
+        mock.confirm(&[(-257, 0, &[]), (-257, 1, &[])]).await;
+        ready.send(()).expect("the test waits");
+        assert_eq!(mock.read(6).await, pointer(0, 3, 3));
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R13: a view-only session drops every pointer and key event in the backend, whatever the tab
+/// sends, so nothing reaches the server before the resync's request.
+#[tokio::test]
+async fn view_only_drops_every_input_event() {
+    let mut events = vec![
+        InputEvent::Move { x: 1, y: 1 },
+        button(Button::Left, 1, 1, false),
+        button(Button::Left, 1, 1, true),
+        wheel(120, false),
+        wheel(120, true),
+        InputEvent::Unicode { unit: 0x41, released: false },
+        InputEvent::Unicode { unit: 0x41, released: true },
+        InputEvent::Sync { locks: 4 },
+    ];
+    events.extend(press_and_release(0x1e, false));
+    events.extend(press_and_release(0x4d, true));
+    let controls = vec![Control::Input(events), Control::Resync];
+    let (result, _) = input_session(true, controls, |mut mock, ready| async move {
+        // Even with every input extension confirmed.
+        mock.confirm(&[(-258, 0, &[]), (-261, 0, &[0]), (-316, 0, &[])]).await;
+        ready.send(()).expect("the test waits");
+        mock.expect_resync().await;
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// V4: VNC has no client-driven resize yet (ExtendedDesktopSize is R10, V6), so a resize request is
+/// accepted and ignored: nothing is sent, no size reaches the tab, and the session keeps going.
+#[tokio::test]
+async fn a_resize_request_is_ignored() {
+    let controls = vec![
+        Control::Resize(crate::rdp::input::desktop_request(1024, 768, 100)),
+        Control::Input(vec![InputEvent::Move { x: 1, y: 1 }]),
+    ];
+    let (result, frames) = input_session(false, controls, |mut mock, ready| async move {
+        ready.send(()).expect("the test waits");
+        assert_eq!(mock.read(6).await, pointer(0, 1, 1), "the next bytes are the move");
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(frames.len(), 1, "only the initial size");
+    assert_eq!(size_of(&frames[0]), (8, 4));
+}
+
+/// A socket whose send buffer has `room` bytes left: it takes what fits, then would block.
+struct FullSocket {
+    taken: Vec<u8>,
+    room: usize,
+}
+
+impl FullSocket {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.room == 0 {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        let written = bytes.len().min(self.room);
+        self.room -= written;
+        self.taken.extend_from_slice(&bytes[..written]);
+        Ok(written)
+    }
+}
+
+/// R11's back-pressure: with a socket that takes everything, every move is written as it is
+/// queued. While a write is pending, a newer move replaces the move queued behind it, a button
+/// change queues behind that move (so it lands where the pointer was) and is never replaced, and
+/// everything goes out in order once the socket takes bytes again. The backlog is bounded.
+#[test]
+fn moves_are_coalesced_only_under_back_pressure() {
+    use super::input::{MAX_QUEUED_INPUT, Out, Outbox};
+    let movement = |x: u16| Out::Move(pointer(0, x, 0));
+    let click = |mask: u8| Out::Message(pointer(mask, 9, 0));
+
+    let mut outbox = Outbox::default();
+    let mut socket = FullSocket { taken: Vec::new(), room: usize::MAX };
+    for x in 1..=3 {
+        outbox.push(movement(x)).expect("queued");
+        outbox.flush(|bytes| socket.write(bytes)).expect("written");
+    }
+    assert_eq!(socket.taken, [pointer(0, 1, 0), pointer(0, 2, 0), pointer(0, 3, 0)].concat());
+    assert!(outbox.is_empty());
+
+    // The socket takes four bytes of the first move, then blocks.
+    let mut socket = FullSocket { taken: Vec::new(), room: 4 };
+    for out in [movement(1), movement(2), movement(3), click(1), click(0), movement(4), movement(5)] {
+        outbox.push(out).expect("queued");
+        outbox.flush(|bytes| socket.write(bytes)).expect("no error while blocked");
+    }
+    assert!(!outbox.is_empty(), "input waits for the socket");
+    assert_eq!(socket.taken, pointer(0, 1, 0)[..4].to_vec());
+    socket.room = usize::MAX;
+    outbox.flush(|bytes| socket.write(bytes)).expect("written");
+    assert!(outbox.is_empty());
+    assert_eq!(
+        socket.taken,
+        [pointer(0, 1, 0), pointer(0, 3, 0), pointer(1, 9, 0), pointer(0, 9, 0), pointer(0, 5, 0)]
+            .concat(),
+        "the started move whole, the last queued move before the clicks, then the last move"
+    );
+
+    // A server that stops reading cannot make the backlog grow without bound: behind the bytes
+    // already committed to a write, at most MAX_QUEUED_INPUT messages wait.
+    let mut socket = FullSocket { taken: Vec::new(), room: 0 };
+    outbox.push(click(1)).expect("queued");
+    outbox.flush(|bytes| socket.write(bytes)).expect("blocked");
+    for _ in 0..MAX_QUEUED_INPUT {
+        outbox.push(click(1)).expect("queued");
+    }
+    assert!(outbox.push(click(0)).is_err(), "past the bound");
+    assert!(outbox.push(movement(1)).is_err(), "a move behind a click is no exception");
+}
+
+/// R14b: each Send keys action presses its keys in order and releases them in reverse; these are
+/// the bytes it sends on the keysym path and, for Ctrl+Alt+Del, on the QEMU path. A function key
+/// number outside 1–12 is no key at all.
+#[test]
+fn send_keys_press_in_order_and_release_in_reverse() {
+    use super::input::{SendKeys, ServerInput, VncInput};
+    let encode = |keys: SendKeys, qemu: bool| -> Vec<u8> {
+        let mut input = VncInput::new();
+        if qemu {
+            input.confirm(ServerInput { qemu_keys: true, ..ServerInput::default() });
+        }
+        let mut out = Vec::new();
+        for event in keys.events() {
+            input.encode(event, (8, 4), &mut out);
+        }
+        out.iter().flat_map(|message| message.bytes().to_vec()).collect()
+    };
+    let sequence = |keysyms: &[u32]| -> Vec<u8> {
+        let presses = keysyms.iter().map(|keysym| key_event(true, *keysym));
+        let releases = keysyms.iter().rev().map(|keysym| key_event(false, *keysym));
+        presses.chain(releases).flatten().collect()
+    };
+    const CONTROL_L: u32 = 0xffe3;
+    const ALT_L: u32 = 0xffe9;
+    let mut cases = vec![
+        (SendKeys::CtrlAltDel, vec![CONTROL_L, ALT_L, 0xffff]),
+        (SendKeys::CtrlEsc, vec![CONTROL_L, 0xff1b]),
+        (SendKeys::AltF4, vec![ALT_L, 0xffc1]),
+        (SendKeys::AltTab, vec![ALT_L, 0xff09]),
+        (SendKeys::Win, vec![0xffeb]),
+    ];
+    for number in 1..=12u8 {
+        // XK_F1 is 0xffbe, and F1–F12 are consecutive.
+        cases.push((SendKeys::CtrlAltF(number), vec![CONTROL_L, ALT_L, 0xffbd + u32::from(number)]));
+    }
+    for (keys, keysyms) in cases {
+        assert_eq!(encode(keys, false), sequence(&keysyms), "{keys:?}");
+    }
+    let qemu: Vec<u8> = [
+        qemu_key(true, CONTROL_L, 0x1d),
+        qemu_key(true, ALT_L, 0x38),
+        qemu_key(true, 0xffff, 0xd3),
+        qemu_key(false, 0xffff, 0xd3),
+        qemu_key(false, ALT_L, 0x38),
+        qemu_key(false, CONTROL_L, 0x1d),
+    ]
+    .concat();
+    assert_eq!(encode(SendKeys::CtrlAltDel, true), qemu);
+    for number in [0, 13] {
+        assert!(SendKeys::CtrlAltF(number).events().is_empty(), "F{number}");
+    }
+}
+
+/// R14b through a session: the tab sends Send Ctrl+Alt+Del as an ordinary input batch, and the
+/// server gets the six key events.
+#[tokio::test]
+async fn send_ctrl_alt_del_reaches_the_server() {
+    let events = super::input::SendKeys::CtrlAltDel.events();
+    let (result, _) = input_session(false, vec![Control::Input(events)], |mut mock, ready| async move {
+        ready.send(()).expect("the test waits");
+        for expected in [
+            key_event(true, 0xffe3),
+            key_event(true, 0xffe9),
+            key_event(true, 0xffff),
+            key_event(false, 0xffff),
+            key_event(false, 0xffe9),
+            key_event(false, 0xffe3),
+        ] {
+            assert_eq!(mock.read(8).await, expected);
+        }
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
 }

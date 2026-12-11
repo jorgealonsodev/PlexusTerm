@@ -36,6 +36,13 @@
 //!   round trip, no memory beyond the one framebuffer, and no chance of a queue that grows.
 //! - `DesktopSize` resizes the shadow framebuffer, sends `KIND_SIZE` and asks for the new picture
 //!   whole. The session starts with `KIND_SIZE` too, before any rectangle.
+//! - **Input** (V4, R11, [`super::input`]): the tab's `MSG_INPUT` batches are encoded and written
+//!   at once while the server is quiet, each event the moment it is encoded; input the socket does
+//!   not take waits in the wire's outbox (moves coalesced), and the loop writes it as soon as the
+//!   socket is writable again. The input extensions an update confirms are applied before the next
+//!   event. A **view-only** session (R13) drops every event here, before anything is encoded. A
+//!   resize request is ignored: VNC resizes the remote desktop only with ExtendedDesktopSize (R10,
+//!   V6).
 //!
 //! # Security (§9, R5, R5b)
 //!
@@ -60,13 +67,14 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::rdp::frames::Rect;
-use crate::rdp::input::Control;
+use crate::rdp::input::{Control, InputEvent};
 use crate::rdp::native::Password;
 use crate::rdp::transport::{FrameSink, Ticket};
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
 use crate::vnc::VncError;
 use crate::vnc::cursor::CursorShape;
 use crate::vnc::fb::{FbError, Framebuffer};
+use crate::vnc::input::VncInput;
 use crate::vnc::rfb::{self, Message, Security, Version, Wire};
 use crate::vnc::tight::TightState;
 
@@ -178,8 +186,8 @@ pub struct VncTarget {
     /// R9: the Tight levels the session asks for ([`VncQuality::levels`]).
     #[serde(default)]
     pub quality: VncQuality,
-    /// R13: no input is sent, and the picture is the same either way. The input path is V4.
-    #[allow(dead_code, reason = "the input path arrives with V4")]
+    /// R13: no input is sent (the session drops every event the tab sends), and the picture is the
+    /// same either way.
     #[serde(default)]
     pub view_only: bool,
 }
@@ -254,6 +262,8 @@ pub struct Connected {
     security: Security,
     init: rfb::ServerInit,
     quality: VncQuality,
+    /// R13: the tab's input is dropped.
+    view_only: bool,
     storage_warning: Option<String>,
 }
 
@@ -367,6 +377,7 @@ pub async fn connect(
         security: handshake.security,
         init: handshake.init,
         quality: target.quality,
+        view_only: target.view_only,
         storage_warning,
     })
 }
@@ -466,8 +477,8 @@ fn stamp(started: Instant) -> u64 {
 
 /// Runs a connected session until the server closes it: the RFB loop of the module docs.
 ///
-/// Every frame goes to `sink`; `controls` carries what the tab asks for, and only a resync matters in
-/// this version (P6).
+/// Every frame goes to `sink`; `controls` carries what the tab asks for: input (R11, dropped when
+/// the session is view-only), a resync (P6), and resize requests, which are ignored.
 pub async fn run(
     connected: Connected,
     sink: Arc<dyn FrameSink>,
@@ -477,8 +488,10 @@ pub async fn run(
         mut wire,
         init,
         quality,
+        view_only,
         ..
     } = connected;
+    let mut input = VncInput::new();
     let mut framebuffer = Framebuffer::new(init.width, init.height).map_err(VncError::from)?;
     // P4: Tight's four zlib streams live for the whole session.
     let mut tight = TightState::new();
@@ -508,6 +521,13 @@ pub async fn run(
             tokio::select! {
                 biased;
                 control = controls.recv(), if controls_open => match control {
+                    Some(Control::Input(events)) => {
+                        if !view_only {
+                            send_input(&mut wire, &mut input, &events, &framebuffer)?;
+                        }
+                    }
+                    // V4: no client-driven resize without ExtendedDesktopSize (R10, V6).
+                    Some(Control::Resize(_)) => {}
                     Some(control) => {
                         let local = Local {
                             continuous: continuous.enabled,
@@ -519,6 +539,11 @@ pub async fn run(
                     }
                     None => controls_open = false,
                 },
+                // R11: input the socket did not take goes out as soon as it can.
+                writable = wire.writable(), if wire.input_pending() => {
+                    writable.map_err(rfb::io_error)?;
+                    wire.flush_input_now()?;
+                }
                 byte = wire.read_byte() => match byte {
                     Ok(byte) => break byte,
                     // The server ended the session: a clean end, not a failure.
@@ -546,6 +571,7 @@ pub async fn run(
                 }
                 let outcome =
                     rfb::read_update(&mut wire, rectangles, &mut framebuffer, &mut tight).await?;
+                input.confirm(outcome.input);
                 if outcome.resized {
                     sink.send(framebuffer.size_message(stamp(started)));
                     framebuffer.damage_all();
@@ -640,6 +666,25 @@ impl Continuous {
     }
 }
 
+/// Encodes the tab's `events` and writes each one as soon as it is encoded (R11); what the socket
+/// does not take waits in the wire's outbox.
+fn send_input(
+    wire: &mut Wire,
+    input: &mut VncInput,
+    events: &[InputEvent],
+    framebuffer: &Framebuffer,
+) -> Result<(), VncError> {
+    let desktop = (framebuffer.width(), framebuffer.height());
+    let mut out = Vec::new();
+    for event in events {
+        input.encode(*event, desktop, &mut out);
+        for message in out.drain(..) {
+            wire.send_input(message)?;
+        }
+    }
+    Ok(())
+}
+
 /// What [`serve_local`] needs of the session's state.
 struct Local<'a> {
     /// Continuous updates are on: the server needs no request.
@@ -655,8 +700,8 @@ struct Local<'a> {
 /// framebuffer in one message — every pixel is already here, so nothing is asked of the server — and
 /// the last cursor shape, which may have been dropped too. Without continuous updates it also asks
 /// the server for a whole picture once, in case the client's copy is behind; with them the server
-/// keeps pushing and no request goes out (R7). Input, visibility and acks belong to the slices that
-/// implement them (V4, V9) and are ignored here.
+/// keeps pushing and no request goes out (R7). Input and resize requests are handled by the loop
+/// itself; visibility and acks belong to the slices that implement them and are ignored here.
 async fn serve_local(
     control: Control,
     wire: &mut Wire,

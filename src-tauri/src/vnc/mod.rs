@@ -15,6 +15,13 @@
 //! `KIND_CURSOR` messages). Nothing here is drawn in the webview: V4 embeds the pane and decides how
 //! the cursor is shown.
 //!
+//! V4's backend half adds the input path (R11, R13, R14b, [`input`]): the tab's pointer and keyboard
+//! events, in the same binary framing RDP uses, become `PointerEvent`s (wheel as buttons 4–7,
+//! ExtendedMouseButtons, QEMU relative movement), QEMU Extended Key Events with the XT scancode or,
+//! without them, `KeyEvent`s with US-layout keysyms ([`keysym`]); QEMU LED State keeps Caps Lock
+//! and Num Lock in step. A view-only session drops all of it, and resize requests are ignored until
+//! ExtendedDesktopSize (V6).
+//!
 //! # Transport (P1)
 //!
 //! A session's frames reach its tab exactly as an RDP session's do: [`crate::rdp::transport::bind`]
@@ -40,6 +47,8 @@
 pub mod cursor;
 pub mod des;
 pub mod fb;
+pub mod input;
+pub mod keysym;
 pub mod rfb;
 pub mod session;
 pub mod tight;
