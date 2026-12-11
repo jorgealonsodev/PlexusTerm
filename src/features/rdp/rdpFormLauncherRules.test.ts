@@ -10,6 +10,7 @@ import { defaultSerialForm } from "../serial/serialSettings";
 import { parseLibrary, serializeLibrary, toTarget, type SavedRdpSession } from "../sessions/library";
 import { parseSessionForm, type SessionForm } from "../sessions/sessionForm";
 import { emptyRdpForm, parseRdpQuickConnect, type RdpForm } from "./rdpForm";
+import { emptyVncForm } from "../vnc/vncForm";
 import { checkRdpFields } from "./rdpTarget";
 
 const HOST_INVALID =
@@ -39,6 +40,7 @@ const sessionForm = (rdp: Partial<RdpForm>): SessionForm => ({
   mosh: { sshSessionId: "", serverCommand: "" },
   local: { program: "", args: "", cwd: "" },
   rdp: { ...emptyRdpForm, ...rdp },
+  vnc: emptyVncForm,
 });
 
 const formError = (rdp: Partial<RdpForm>) => {

@@ -153,5 +153,8 @@ export function backendFor(target: SessionTarget): TerminalBackend {
     case "rdp":
       // An RDP pane is a remote desktop, never a TerminalView.
       throw new Error("an RDP pane has no terminal backend");
+    case "vnc":
+      // A VNC pane is a remote desktop too, never a TerminalView.
+      throw new Error("a VNC pane has no terminal backend");
   }
 }

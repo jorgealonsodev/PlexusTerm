@@ -161,7 +161,35 @@ export interface RdpTarget {
   gatewayUser?: string;
 }
 
-export type SessionTarget = LocalTarget | SshTarget | SerialTarget | TelnetTarget | MoshTarget | SharedTarget | RdpTarget;
+/** The port a VNC session connects to when it names none (display 0, VNC R1). */
+export const VNC_DEFAULT_PORT = 5900;
+
+/**
+ * A remote desktop (VNC, R1). Never holds a password: it is typed at connect time or read by the
+ * backend from the keyring. Every field is saved with the session, so a file naming only a host
+ * gets the R1 defaults (see `vncFields`).
+ */
+export interface VncTarget {
+  type: "vnc";
+  host: string;
+  port: number;
+  username?: string;
+  /** Opens in a PlexusTerm tab, or in the system's VNC client. */
+  mode: "embedded" | "native";
+  /** Chosen encryption (R5): `auto` picks the strongest the server offers. */
+  security: "auto" | "tls" | "ssh-tunnel" | "none";
+  /** The saved SSH session the stream runs through (`security: "ssh-tunnel"`); absent otherwise. */
+  tunnelVia?: string;
+  /** The bandwidth the picture is tuned for (R9); `auto` measures the link. */
+  quality: "auto" | "lan" | "broadband" | "low";
+  viewOnly: boolean;
+  /** Keeps other viewers connected (the RFB shared flag, on by default). */
+  sharedSession: boolean;
+  clipboard: boolean;
+  scaling: "remote" | "fit" | "none";
+}
+
+export type SessionTarget = LocalTarget | SshTarget | SerialTarget | TelnetTarget | MoshTarget | SharedTarget | RdpTarget | VncTarget;
 
 /**
  * `[DOMAIN\]user@host[:port]` of an RDP target; the port only when asked for or not the default, and
@@ -172,6 +200,17 @@ export function rdpAddress(target: Pick<RdpTarget, "host" | "port" | "username" 
   if (!withPort && target.port === RDP_DEFAULT_PORT) return `${user}${target.host}`;
   const host = target.host.includes(":") ? `[${target.host}]` : target.host;
   return `${user}${host}:${target.port}`;
+}
+
+/**
+ * `host[:port]` of a VNC target; the port only when asked for or not 5900, and then an IPv6 host in
+ * brackets (`[fe80::1]:5901`). The display-number form (`host:1`) is what a person types, not how the
+ * address is written back.
+ */
+export function vncAddress(target: Pick<VncTarget, "host" | "port">, withPort = false): string {
+  if (!withPort && target.port === VNC_DEFAULT_PORT) return target.host;
+  const host = target.host.includes(":") ? `[${target.host}]` : target.host;
+  return `${host}:${target.port}`;
 }
 
 /** The SSH login of a target: its own for SSH, the one that starts the server for Mosh. */
@@ -197,5 +236,7 @@ export function targetTitle(target: SessionTarget): string {
       return t("share.view.tabTitle", { host: target.relayHost });
     case "rdp":
       return `rdp ${rdpAddress(target)}`;
+    case "vnc":
+      return `vnc ${vncAddress(target)}`;
   }
 }

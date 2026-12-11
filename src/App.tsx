@@ -1407,7 +1407,7 @@ function AppContent() {
   /** Opens an RDP tab's desktop in the system's RDP client, the saved session as it is saved now (R15). */
   const openTabNative = (key: string) => {
     const tab = state.tabs.find((candidate) => candidate.key === key);
-    if (!tab || !isRemoteDesktop(tab.target)) return;
+    if (!tab || tab.target.type !== "rdp") return;
     const saved = sessions.library.sessions.find((s) => s.id === tab.savedId);
     if (saved && isRdpSession(saved)) return void openNativeSession(saved);
     void nativeLauncher.launch(tab.target, undefined);
@@ -2573,6 +2573,12 @@ function AppContent() {
       label: t("rdp.palette.newConnection"),
       run: () => setModal({ kind: "quickConnect", protocol: "rdp" }),
     },
+    {
+      id: "newVncConnection",
+      group: "actions" as const,
+      label: t("vnc.palette.newConnection"),
+      run: () => setModal({ kind: "quickConnect", protocol: "vnc" }),
+    },
     // Only on a remote desktop tab (R3b); greyed out with the R16 message when no client is found.
     ...(activeTab && isRemoteDesktop(activeTab.target)
       ? [
@@ -3289,6 +3295,23 @@ function AppContent() {
                         );
                       }
                       const excluded = paneMeta[paneId]?.excluded ?? false;
+                      if (tab.target.type === "vnc") {
+                        // A VNC session opened here is a remote desktop, never a terminal (V1 has no
+                        // viewer yet: V2–V4 build it), so the pane says so instead of falling through.
+                        return (
+                          <div className="pane-stack">
+                            <div
+                              className="pane-stack__desktop"
+                              data-drop-pane={paneId}
+                              data-vnc-pane={tab.key}
+                            >
+                              <p className="muted" role="status">
+                                {t("vnc.view.placeholder")}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      }
                       if (isRemoteDesktop(tab.target)) {
                         // A remote desktop, never a terminal: no terminal-only feature reaches it (R5a),
                         // nor anything that looks for a terminal's classes (Ctrl+wheel zoom).

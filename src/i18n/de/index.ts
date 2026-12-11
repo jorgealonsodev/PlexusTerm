@@ -12,6 +12,7 @@ import { sftp } from "./sftp";
 import { terminal } from "./terminal";
 import { tools } from "./tools";
 import { tunnels } from "./tunnels";
+import { vnc } from "./vnc";
 
 /** The German catalogue. */
-export const de: AppCatalog = { common, app, sessions, terminal, sftp, tools, tunnels, macros, settings, ai, share, popup, rdp };
+export const de: AppCatalog = { common, app, sessions, terminal, sftp, tools, tunnels, macros, settings, ai, share, popup, rdp, vnc };

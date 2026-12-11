@@ -8,6 +8,7 @@ import { defaultSerialForm } from "../serial/serialSettings";
 import type { SavedRdpSession } from "../sessions/library";
 import { formFromSession, parseSessionForm, type SessionForm } from "../sessions/sessionForm";
 import { emptyRdpForm, parseRdpQuickConnect, type RdpForm } from "./rdpForm";
+import { emptyVncForm } from "../vnc/vncForm";
 import { checkRdpFields } from "./rdpTarget";
 
 const HOST_REQUIRED = "Host is required";
@@ -141,6 +142,7 @@ const sessionForm = (rdp: Partial<RdpForm>, overrides: Partial<SessionForm> = {}
   mosh: { sshSessionId: "", serverCommand: "" },
   local: { program: "", args: "", cwd: "" },
   rdp: { ...emptyRdpForm, ...rdp },
+  vnc: emptyVncForm,
   ...overrides,
 });
 
@@ -362,7 +364,7 @@ describe("the RDP session form (R1, R3)", () => {
   });
 
   it("still refuses to read a session of a kind it has no form for as SSH", () => {
-    const vnc = { kind: "vnc", id: "v", name: "v", folder: "", host: "h" } as unknown as Parameters<typeof formFromSession>[0];
-    expect(() => formFromSession(vnc)).toThrow("no edit form for vnc sessions");
+    const spice = { kind: "spice", id: "v", name: "v", folder: "", host: "h" } as unknown as Parameters<typeof formFromSession>[0];
+    expect(() => formFromSession(spice)).toThrow("no edit form for spice sessions");
   });
 });

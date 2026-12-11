@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { defaultSerialForm } from "../serial/serialSettings";
-import type { SavedRdpSession, SavedSession } from "./library";
+import type { SavedRdpSession, SavedSession, SavedVncSession } from "./library";
 import { emptyRdpForm } from "../rdp/rdpForm";
+import { emptyVncForm } from "../vnc/vncForm";
 import { formFromSession, parseSessionForm, type SessionForm } from "./sessionForm";
 
 const form = (overrides: Partial<SessionForm> = {}): SessionForm => ({
@@ -24,6 +25,7 @@ const form = (overrides: Partial<SessionForm> = {}): SessionForm => ({
   mosh: { sshSessionId: "", serverCommand: "" },
   local: { program: "", args: "", cwd: "" },
   rdp: emptyRdpForm,
+  vnc: emptyVncForm,
   ...overrides,
 });
 
@@ -355,5 +357,82 @@ describe("local session form (local shells S4)", () => {
     expect(f.kind).toBe("local");
     expect(f.local).toEqual({ program: "wsl.exe", args: '-d "Ubuntu 24.04" ""', cwd: "~" });
     expect(parseSessionForm(f, "l")).toMatchObject({ ok: true, session: { args: ["-d", "Ubuntu 24.04", ""] } });
+  });
+});
+
+describe("SessionEditForm VNC (S20a)", () => {
+  const desk: SavedVncSession = {
+    kind: "vnc",
+    id: "v1",
+    name: "build desk",
+    folder: "Lab",
+    host: "10.0.0.5",
+    port: 5901,
+    mode: "embedded",
+    security: "auto",
+    quality: "auto",
+    viewOnly: false,
+    sharedSession: true,
+    clipboard: true,
+    scaling: "remote",
+  };
+
+  it("reads a saved VNC session as a VNC form, never as SSH, and saves it back", () => {
+    const f = formFromSession(desk);
+    expect([f.kind, f.vnc.host, f.vnc.port]).toEqual(["vnc", "10.0.0.5", "5901"]);
+    expect(parseSessionForm(f, "v1")).toEqual({ ok: true, session: desk });
+  });
+
+  it("creates a VNC session from the address typed, with the R1 defaults", () => {
+    const parsed = parseSessionForm(
+      form({ kind: "vnc", name: "", folder: "", vnc: { ...emptyVncForm, host: "desk:1" } }),
+      "v2",
+    );
+    expect(parsed).toEqual({
+      ok: true,
+      session: {
+        kind: "vnc",
+        id: "v2",
+        name: "desk:5901",
+        folder: "",
+        host: "desk",
+        port: 5901,
+        mode: "embedded",
+        security: "auto",
+        quality: "auto",
+        viewOnly: false,
+        sharedSession: true,
+        clipboard: true,
+        scaling: "remote",
+      },
+    });
+  });
+
+  it("keeps a name made from the address empty, so it follows a changed host", () => {
+    const parsed = parseSessionForm(form({ kind: "vnc", name: "", folder: "", vnc: { ...emptyVncForm, host: "desk" } }), "v3");
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.session.name).toBe("desk");
+    expect(formFromSession(parsed.session).name).toBe("");
+  });
+
+  it("needs the saved SSH session its tunnel goes through", () => {
+    const saved: SavedSession = {
+      kind: "ssh",
+      id: "s1",
+      name: "web",
+      folder: "",
+      host: "web.example.com",
+      port: 22,
+      username: "deploy",
+      auth: { method: "agent" },
+    };
+    const library = { sessions: [saved] };
+    const tunnelled = (tunnelVia: string) =>
+      form({ kind: "vnc", folder: "", vnc: { ...emptyVncForm, host: "desk", security: "ssh-tunnel", tunnelVia } });
+    expect(parseSessionForm(tunnelled("s1"), "v4", library)).toMatchObject({ ok: true, session: { tunnelVia: "s1" } });
+    expect(parseSessionForm(tunnelled("gone"), "v4", library)).toEqual({
+      ok: false,
+      error: "The SSH session used for this tunnel no longer exists",
+    });
   });
 });

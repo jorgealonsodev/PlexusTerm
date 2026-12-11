@@ -5,12 +5,14 @@ import { defaultSerialForm, formFromSettings, parseSerialForm, type SerialForm }
 import { DEFAULT_TMUX_SESSION, parseQuickConnect, type QuickConnectForm } from "../ssh/quickConnect";
 import { joinArgs, shellNameOf, splitArgs } from "../terminal/localShell";
 import { emptyRdpForm, parseRdpForm, rdpFormFrom, type RdpForm } from "../rdp/rdpForm";
-import { rdpAddress } from "./types";
+import { emptyVncForm, parseVncForm, vncFormFrom, type VncForm } from "../vnc/vncForm";
+import { rdpAddress, vncAddress } from "./types";
 import {
   isLocalSession,
   isMoshSession,
   isRdpSession,
   isSerialSession,
+  isVncSession,
   isSshSession,
   isTelnetSession,
   MAX_JUMPS,
@@ -22,7 +24,7 @@ import {
   type SessionLibrary,
 } from "./library";
 
-export type SessionKind = "ssh" | "serial" | "telnet" | "mosh" | "local" | "rdp";
+export type SessionKind = "ssh" | "serial" | "telnet" | "mosh" | "local" | "rdp" | "vnc";
 
 /** A local terminal's shell ("" = system default), arguments as typed and starting directory. */
 export interface LocalForm {
@@ -42,6 +44,7 @@ export interface SessionForm extends QuickConnectForm {
   mosh: MoshForm;
   local: LocalForm;
   rdp: RdpForm;
+  vnc: VncForm;
   /** SSH only: ids of the saved sessions to go through, outermost first. */
   jumpIds?: string[];
 }
@@ -93,6 +96,16 @@ export function parseSessionForm(
     if (!parsed.ok) return parsed;
     const fields = parsed.fields;
     return { ok: true, session: { kind: "rdp", id, name: form.name.trim() || rdpAddress(fields), folder, ...fields } };
+  }
+  if (form.kind === "vnc") {
+    const parsed = parseVncForm(form.vnc);
+    if (!parsed.ok) return parsed;
+    const fields = parsed.fields;
+    // A tunnel goes through a saved SSH session (R5a); a deleted one is refused, never saved.
+    if (fields.tunnelVia !== undefined && library && !library.sessions.some((s) => s.id === fields.tunnelVia && isSshSession(s))) {
+      return { ok: false, error: t("vnc.form.tunnelMissing") };
+    }
+    return { ok: true, session: { kind: "vnc", id, name: form.name.trim() || vncAddress(fields), folder, ...fields } };
   }
   if (form.kind === "mosh") {
     const sshSessionId = form.mosh.sshSessionId;
@@ -186,10 +199,14 @@ function formWithName(session: LibrarySession): SessionForm {
     mosh: emptyMoshForm,
     local: emptyLocalForm,
     rdp: emptyRdpForm,
+    vnc: emptyVncForm,
   };
-  // Before SSH: an RDP session has a host too, and would otherwise be read (and saved back) as SSH.
+  // Before SSH: a remote desktop has a host too, and would otherwise be read (and saved back) as SSH.
   if (isRdpSession(session)) {
     return { ...emptySsh, ...common, kind: "rdp", serial: defaultSerialForm, rdp: rdpFormFrom(session) };
+  }
+  if (isVncSession(session)) {
+    return { ...emptySsh, ...common, kind: "vnc", serial: defaultSerialForm, vnc: vncFormFrom(session) };
   }
   if (isLocalSession(session)) {
     const local = { program: session.program ?? "", args: joinArgs(session.args ?? []), cwd: session.cwd ?? "" };

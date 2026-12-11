@@ -8,6 +8,7 @@ import { TelnetFields } from "../telnet/TelnetFields";
 import { checkSetter, fieldSetter, SshFields } from "../ssh/SshFields";
 import { JumpHostsField } from "./JumpHostsField";
 import { RdpFields } from "../rdp/RdpFields";
+import { VncFields } from "../vnc/VncFields";
 import { isSshSession, type LibrarySession, type SavedSession } from "./library";
 import { secretDelete, secretExists } from "./secrets";
 import { formFromSession, parseSessionForm, type SessionForm } from "./sessionForm";
@@ -34,6 +35,7 @@ const namePlaceholder = (kind: SessionForm["kind"]): string =>
     mosh: t("sessions.edit.moshNamePlaceholder"),
     local: t("sessions.target.local"),
     rdp: t("rdp.form.namePlaceholder"),
+    vnc: t("vnc.form.namePlaceholder"),
   })[kind];
 
 export function SessionEditDialog({
@@ -111,6 +113,7 @@ export function SessionEditDialog({
             <option value="telnet">Telnet</option>
             {offerMosh && <option value="mosh">Mosh</option>}
             <option value="rdp">RDP</option>
+            <option value="vnc">VNC</option>
             <option value="local">{t("sessions.edit.local")}</option>
           </select>
         </label>
@@ -170,6 +173,9 @@ export function SessionEditDialog({
           </>
         )}
         {form.kind === "rdp" && <RdpFields form={form.rdp} onChange={(rdp) => setForm((f) => ({ ...f, rdp }))} />}
+        {form.kind === "vnc" && (
+          <VncFields form={form.vnc} onChange={(vnc) => setForm((f) => ({ ...f, vnc }))} sessions={jumpCandidates} />
+        )}
         {form.kind === "mosh" && (
           <MoshFields
             form={form.mosh}

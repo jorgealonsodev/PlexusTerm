@@ -12,6 +12,7 @@ import {
   isRdpSession,
   isSerialSession,
   isSshSession,
+  isVncSession,
   sshCommandOf,
   isTelnetSession,
   type LibrarySession,
@@ -23,6 +24,7 @@ import { IniImportDialog, type ImportResult } from "./IniImportDialog";
 import { ContextMenu, type ContextMenuItem } from "../menu/ContextMenu";
 import { decodeIni, parseSessionsIni, planImport, type ParsedImport } from "./iniImport";
 import { parseSshConfig } from "./sshConfigImport";
+import { vncAddress } from "./types";
 import { EXPORT_FILE_NAME, exportLibrary, planLibraryImport } from "./sessionsExport";
 import type { LibraryStatus } from "./useSessionLibrary";
 import { t, useT } from "../../i18n/i18n";
@@ -71,6 +73,7 @@ function sessionsUnder(node: TreeNode): LibrarySession[] {
 function sessionTooltip(session: LibrarySession, library: SessionLibrary): string {
   // Before SSH, which every session with a host would otherwise be taken for.
   if (isRdpSession(session)) return `rdp ${rdpAddress(session, true)}`;
+  if (isVncSession(session)) return `vnc ${vncAddress(session, true)}`;
   if (isSerialSession(session)) return `${session.path} @ ${session.baud}`;
   if (isTelnetSession(session)) return `telnet ${session.host}:${session.port}`;
   if (isLocalSession(session)) {
@@ -84,7 +87,15 @@ function sessionTooltip(session: LibrarySession, library: SessionLibrary): strin
   return `${session.username}@${session.host}:${session.port}`;
 }
 
-const KIND_ICONS = { ssh: KeyRound, serial: Usb, telnet: Globe, mosh: Waypoints, local: SquareTerminal, rdp: Monitor } as const;
+const KIND_ICONS = {
+  ssh: KeyRound,
+  serial: Usb,
+  telnet: Globe,
+  mosh: Waypoints,
+  local: SquareTerminal,
+  rdp: Monitor,
+  vnc: Monitor,
+} as const;
 
 /** The session's type as an icon coloured by type (SSH, serial, Telnet, Mosh, local or remote desktop). */
 function SessionIcon({ session }: { session: LibrarySession }) {

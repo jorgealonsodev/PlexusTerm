@@ -3,6 +3,7 @@ import {
   isMoshSession,
   isRdpSession,
   isSerialSession,
+  isVncSession,
   normalizeFolder,
   parseLibrary,
   serializeLibrary,
@@ -26,6 +27,10 @@ function identity(session: LibrarySession, sshIdentity: (id: string) => string |
   // Before SSH, which every session with a host would otherwise be taken for.
   if (isRdpSession(session)) {
     return JSON.stringify(["rdp", folder, session.name, session.host, session.port, session.domain ?? "", session.username ?? ""]);
+  }
+  // A VNC desktop shares none of SSH's fields, so it is compared as one (never as SSH by host alone).
+  if (isVncSession(session)) {
+    return JSON.stringify(["vnc", folder, session.name, session.host, session.port, session.username ?? ""]);
   }
   if (isSerialSession(session)) return JSON.stringify(["serial", folder, session.name, session.path]);
   if (isLocalSession(session)) return JSON.stringify(["local", folder, session.name, session.program ?? "", session.cwd ?? ""]);

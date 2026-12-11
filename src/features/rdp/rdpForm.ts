@@ -37,7 +37,7 @@ const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1
  * Whether `text` is an IPv6 address as the native launcher reads one (Rust's `Ipv6Addr`): eight groups
  * of 1 to 4 hex digits, fewer with one `::`, the last two may be an IPv4 address; no zone (`%eth0`).
  */
-function isIpv6(text: string): boolean {
+export function isIpv6(text: string): boolean {
   const halves = text.split("::");
   if (halves.length > 2) return false;
   const groupsOf = (half: string) => (half === "" ? [] : half.split(":"));

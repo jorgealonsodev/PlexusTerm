@@ -1,8 +1,9 @@
 import { t } from "../../i18n/i18n";
 import { isProxyCommand, isTmuxSessionName } from "../ssh/quickConnect";
 import { checkRdpFields, isRdpFields, rdpFields, windowRdpScale, type RdpFields } from "../rdp/rdpTarget";
+import { checkVncFields, isVncFields, vncFields, type VncFields } from "../vnc/vncTarget";
 import { MAX_COMMAND_LENGTH } from "./passwordCommand";
-import type { LocalTarget, RdpTarget, SerialSettings, SerialTarget, SshTarget, TelnetTarget } from "./types";
+import type { LocalTarget, RdpTarget, SerialSettings, SerialTarget, SshTarget, TelnetTarget, VncTarget } from "./types";
 
 /**
  * Saved auth never contains secrets: passwords are asked at connect time, or printed at connect
@@ -97,6 +98,18 @@ export interface SavedRdpSession extends RdpFields {
   folder: string;
 }
 
+/**
+ * A saved VNC session (R1): its connection settings, never a password (a saved one is in the keyring
+ * under the session's id).
+ */
+export interface SavedVncSession extends VncFields {
+  kind: "vnc";
+  id: string;
+  name: string;
+  /** Slash-separated folder path; "" is the root. */
+  folder: string;
+}
+
 /** Any entry of the session library. */
 export type LibrarySession =
   | SavedSession
@@ -104,18 +117,20 @@ export type LibrarySession =
   | SavedTelnetSession
   | SavedMoshSession
   | SavedLocalSession
-  | SavedRdpSession;
+  | SavedRdpSession
+  | SavedVncSession;
 
 export const isSerialSession = (s: LibrarySession): s is SavedSerialSession => s.kind === "serial";
 export const isTelnetSession = (s: LibrarySession): s is SavedTelnetSession => s.kind === "telnet";
 export const isMoshSession = (s: LibrarySession): s is SavedMoshSession => s.kind === "mosh";
 export const isLocalSession = (s: LibrarySession): s is SavedLocalSession => s.kind === "local";
 export const isRdpSession = (s: LibrarySession): s is SavedRdpSession => s.kind === "rdp";
+export const isVncSession = (s: LibrarySession): s is SavedVncSession => s.kind === "vnc";
 /** Sessions without `kind` were written before other kinds existed and are SSH. */
 export const isSshSession = (s: LibrarySession): s is SavedSession => s.kind === undefined || s.kind === "ssh";
 
 /** The kinds this version knows; a session of any other kind was saved by a newer version. */
-export const KNOWN_KINDS = ["ssh", "serial", "telnet", "mosh", "local", "rdp"] as const;
+export const KNOWN_KINDS = ["ssh", "serial", "telnet", "mosh", "local", "rdp", "vnc"] as const;
 
 /**
  * A session this version cannot use, saved by a newer version (R3a): one of a kind it does not know,
@@ -193,8 +208,9 @@ function sanitizeAuth(auth: SavedAuth): SavedAuth {
 /** Keeps only the saved shape of a session (no secrets, no stray fields), with its `kind`. */
 export function sanitizeSession(s: LibrarySession): LibrarySession {
   const base = { id: s.id, name: s.name, folder: normalizeFolder(s.folder) };
-  // Before the others: an RDP session has a host too, and would otherwise be read as SSH.
+  // Before the others: a remote desktop has a host too, and would otherwise be read as SSH.
   if (isRdpSession(s)) return { kind: "rdp", ...base, ...rdpFields(s) };
+  if (isVncSession(s)) return { kind: "vnc", ...base, ...vncFields(s) };
   if (isSerialSession(s)) {
     const { path, baud, dataBits, parity, stopBits, flow } = s;
     return { kind: "serial", ...base, path, baud, dataBits, parity, stopBits, flow };
@@ -409,6 +425,7 @@ export function isOpaqueSession(v: unknown): v is OpaqueSession {
   const s = v as Record<string, unknown>;
   if (!isString(s.kind) || !isString(s.id) || !isString(s.name) || !isString(s.folder)) return false;
   if (s.kind === "rdp") return checkRdpFields(s) === "newer";
+  if (s.kind === "vnc") return checkVncFields(s) === "newer";
   return !(KNOWN_KINDS as readonly string[]).includes(s.kind);
 }
 
@@ -424,6 +441,7 @@ function isLibrarySession(v: unknown): v is LibrarySession {
   if (s.kind === "mosh") return isSavedMoshSession(s);
   if (s.kind === "local") return isSavedLocalSession(s);
   if (s.kind === "rdp") return isString(s.id) && isString(s.name) && isString(s.folder) && isRdpFields(s);
+  if (s.kind === "vnc") return isString(s.id) && isString(s.name) && isString(s.folder) && isVncFields(s);
   if (s.kind !== undefined && s.kind !== "ssh") return false;
   return (
     isString(s.id) &&
@@ -509,20 +527,31 @@ export function buildTree(lib: SessionLibrary, filter: string): TreeNode[] {
 }
 
 /** Mosh sessions need their SSH login resolved first, so they have no direct target. */
-type DirectSession = SavedSession | SavedSerialSession | SavedTelnetSession | SavedLocalSession | SavedRdpSession;
-type DirectTarget = SshTarget | SerialTarget | TelnetTarget | LocalTarget | RdpTarget;
+type DirectSession =
+  | SavedSession
+  | SavedSerialSession
+  | SavedTelnetSession
+  | SavedLocalSession
+  | SavedRdpSession
+  | SavedVncSession;
+type DirectTarget = SshTarget | SerialTarget | TelnetTarget | LocalTarget | RdpTarget | VncTarget;
 
 export function toTarget(saved: SavedSession, password?: string): SshTarget;
 export function toTarget(saved: SavedSerialSession): SerialTarget;
 export function toTarget(saved: SavedTelnetSession): TelnetTarget;
 export function toTarget(saved: SavedLocalSession): LocalTarget;
 export function toTarget(saved: SavedRdpSession): RdpTarget;
+export function toTarget(saved: SavedVncSession): VncTarget;
 export function toTarget(saved: DirectSession, password?: string): DirectTarget;
 export function toTarget(saved: DirectSession, password?: string): DirectTarget {
-  // Before the others: an RDP session has a host too, and would otherwise be read as SSH.
+  // Before the others: a remote desktop has a host too, and would otherwise be read as SSH.
   if (isRdpSession(saved)) {
     const { kind: _kind, id: _id, name: _name, folder: _folder, scale, ...fields } = sanitizeSession(saved) as SavedRdpSession;
     return { type: "rdp", ...fields, scale: scale ?? windowRdpScale() };
+  }
+  if (isVncSession(saved)) {
+    const { kind: _kind, id: _id, name: _name, folder: _folder, ...fields } = sanitizeSession(saved) as SavedVncSession;
+    return { type: "vnc", ...fields };
   }
   if (isLocalSession(saved)) {
     const { program, args, cwd } = saved;

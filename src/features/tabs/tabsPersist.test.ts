@@ -257,7 +257,7 @@ describe("tabs.json", () => {
       JSON.stringify({
         version: 1,
         active: 0,
-        tabs: [{ source: { target: { type: "vnc", host: "x" } }, layout: { kind: "pane", id: "p" }, focused: "p", panes: {} }],
+        tabs: [{ source: { target: { type: "spice", host: "x" } }, layout: { kind: "pane", id: "p" }, focused: "p", panes: {} }],
       }),
     ],
   ])("restores nothing from %s", (_name, json) => {
@@ -270,6 +270,32 @@ describe("tabs.json", () => {
       sanitizeTarget({ type: "telnet", host: "h", port: 23, password: "x", extra: { y: 1 } }),
     ).toEqual({ type: "telnet", host: "h", port: 23 });
     expect(sanitizeTarget({ type: "ssh", host: "h", port: 22, username: "u", auth: { method: "secret" } })).toBeNull();
+  });
+
+  it("keeps a VNC target's connection settings and nothing else, and restores its tab (VNC R2, R4)", () => {
+    const target: SessionTarget = {
+      type: "vnc",
+      host: "10.0.0.5",
+      port: 5901,
+      mode: "embedded",
+      security: "auto",
+      quality: "auto",
+      viewOnly: false,
+      sharedSession: true,
+      clipboard: true,
+      scaling: "remote",
+    };
+    expect(sanitizeTarget({ ...target, password: "x", extra: { y: 1 } })).toEqual(target);
+    // The defaults a target leaves out are filled in, so the restored tab connects the same way.
+    expect(sanitizeTarget({ type: "vnc", host: "desk" })).toEqual({ ...target, host: "desk", port: 5900 });
+    expect(sanitizeTarget({ ...target, host: "" })).toBeNull();
+    expect(sanitizeTarget({ ...target, port: 70000 })).toBeNull();
+    const state = tabsReducer(initialTabs, { type: "open", target });
+    const doc = snapshotTabs(inputOf(state));
+    const back = parseTabsDocument(serializeTabs(doc))!;
+    expect(back.tabs[0].source).toEqual({ target });
+    // One pane, like any remote desktop (R5).
+    expect(paneIds(back.tabs[0].layout)).toHaveLength(1);
   });
 
   it("keeps agent forwarding and the tmux session of an SSH target, and drops an invalid name", () => {

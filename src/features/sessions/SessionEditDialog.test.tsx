@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import type { LibrarySession, SavedRdpSession, SavedSession } from "./library";
+import type { LibrarySession, SavedRdpSession, SavedSession, SavedVncSession } from "./library";
 import { PlatformContext } from "../platform/usePlatform";
 import { SessionEditDialog } from "./SessionEditDialog";
 import { setLocale } from "../../i18n/i18n";
@@ -166,7 +166,7 @@ describe("SessionEditDialog Telnet and Mosh (S17.3)", () => {
   it("offers every session type", () => {
     renderKinds(web, true);
     const options = Array.from(screen.getByLabelText<HTMLSelectElement>("Session type").options).map((o) => o.text);
-    expect(options).toEqual(["SSH", "Serial", "Telnet", "Mosh", "RDP", "Local terminal"]);
+    expect(options).toEqual(["SSH", "Serial", "Telnet", "Mosh", "RDP", "VNC", "Local terminal"]);
   });
 
   it("does not offer Mosh on Windows, except to keep an existing Mosh session (S18.3)", () => {
@@ -179,10 +179,10 @@ describe("SessionEditDialog Telnet and Mosh (S17.3)", () => {
         </PlatformContext.Provider>,
       );
     renderOn(web, true);
-    expect(kinds()).toEqual(["SSH", "Serial", "Telnet", "RDP", "Local terminal"]);
+    expect(kinds()).toEqual(["SSH", "Serial", "Telnet", "RDP", "VNC", "Local terminal"]);
     cleanup();
     renderOn({ kind: "mosh", id: "m", name: "m", folder: "", sshSessionId: "s1" }, false);
-    expect(kinds()).toEqual(["SSH", "Serial", "Telnet", "Mosh", "RDP", "Local terminal"]);
+    expect(kinds()).toEqual(["SSH", "Serial", "Telnet", "Mosh", "RDP", "VNC", "Local terminal"]);
   });
 
   it("saves a Telnet session", () => {
@@ -430,5 +430,102 @@ describe("SessionEditDialog RDP (R1, R3)", () => {
     expect(onSave.mock.calls[0][0]).toEqual({ ...desktop, performance: "low" });
     expect(mockedInvoke).not.toHaveBeenCalled();
     expect(screen.queryByText(FORGET)).toBeNull();
+  });
+});
+
+describe("SessionEditDialog VNC (S20a)", () => {
+  const desk: SavedVncSession = {
+    kind: "vnc",
+    id: "v1",
+    name: "build desk",
+    folder: "Lab",
+    host: "10.0.0.5",
+    port: 5901,
+    username: "ana",
+    mode: "embedded",
+    security: "auto",
+    quality: "auto",
+    viewOnly: false,
+    sharedSession: true,
+    clipboard: true,
+    scaling: "remote",
+  };
+  const field = (label: string) => screen.getByLabelText<HTMLInputElement>(label);
+  function renderVnc(session: LibrarySession, isNew: boolean) {
+    const onSave = vi.fn();
+    render(
+      <SessionEditDialog
+        session={session}
+        isNew={isNew}
+        folders={[]}
+        jumpCandidates={[web]}
+        onSave={onSave}
+        onCancel={() => {}}
+      />,
+    );
+    return onSave;
+  }
+
+  it("creates a VNC session from the address typed, with the R1 defaults", () => {
+    const onSave = renderVnc({ ...web, id: "new", name: "" }, true);
+    fireEvent.change(screen.getByLabelText("Session type"), { target: { value: "vnc" } });
+    expect(field("Name").placeholder).toBe("host, host:1, host::5901 or [::1]:2");
+    fireEvent.change(field("Remote host"), { target: { value: "desk:1" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0]).toEqual({
+      kind: "vnc",
+      id: "new",
+      name: "desk:5901",
+      folder: "",
+      host: "desk",
+      port: 5901,
+      mode: "embedded",
+      security: "auto",
+      quality: "auto",
+      viewOnly: false,
+      sharedSession: true,
+      clipboard: true,
+      scaling: "remote",
+    });
+  });
+
+  it("shows and saves the settings of a saved VNC session, and asks the keyring nothing", async () => {
+    const onSave = renderVnc(desk, false);
+    await settle();
+    expect(screen.getByLabelText<HTMLSelectElement>("Session type").value).toBe("vnc");
+    expect([field("Name").value, field("Folder").value, field("Remote host").value, field("Port").value]).toEqual([
+      "build desk",
+      "Lab",
+      "10.0.0.5",
+      "5901",
+    ]);
+    fireEvent.change(field("Scaling"), { target: { value: "none" } });
+    fireEvent.change(field("Quality"), { target: { value: "low" } });
+    fireEvent.click(field("View only (send no keyboard or mouse input)"));
+    fireEvent.click(screen.getByText("Save"));
+    expect(onSave.mock.calls[0][0]).toEqual({ ...desk, scaling: "none", quality: "low", viewOnly: true });
+    expect(mockedInvoke).not.toHaveBeenCalled();
+  });
+
+  it("offers the saved SSH sessions for the tunnel, and needs one when it is chosen", () => {
+    const onSave = renderVnc({ ...web, id: "new", name: "" }, true);
+    fireEvent.change(screen.getByLabelText("Session type"), { target: { value: "vnc" } });
+    fireEvent.change(field("Remote host"), { target: { value: "desk" } });
+    fireEvent.change(field("Security"), { target: { value: "ssh-tunnel" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(screen.getByRole("alert").textContent).toBe("Choose the saved SSH session the tunnel goes through");
+    expect(onSave).not.toHaveBeenCalled();
+    fireEvent.change(field("SSH session for the tunnel"), { target: { value: "s1" } });
+    fireEvent.click(screen.getByText("Save"));
+    expect(onSave.mock.calls[0][0]).toMatchObject({ kind: "vnc", security: "ssh-tunnel", tunnelVia: "s1" });
+  });
+
+  it("warns that an unencrypted connection is visible on the network", () => {
+    renderVnc({ ...web, id: "new", name: "" }, true);
+    fireEvent.change(screen.getByLabelText("Session type"), { target: { value: "vnc" } });
+    expect(screen.queryByText(/anyone on the network/i)).toBeNull();
+    fireEvent.change(field("Security"), { target: { value: "none" } });
+    expect(screen.getByText(/anyone on the network/i)).toBeTruthy();
   });
 });

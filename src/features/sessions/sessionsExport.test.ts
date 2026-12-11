@@ -86,19 +86,19 @@ describe("session export", () => {
 });
 
 describe("session export: sessions of a kind this version does not know (R3a)", () => {
-  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900 };
-  const withVnc = JSON.stringify({ version: 1, folders: ["Empty", "Lab"], sessions: [...sessions, vnc] });
+  const spice = { kind: "spice", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900 };
+  const withSpice = JSON.stringify({ version: 1, folders: ["Empty", "Lab"], sessions: [...sessions, spice] });
 
   it("exports them unchanged with the rest of the library", () => {
-    const parsed = parseLibrary(withVnc);
+    const parsed = parseLibrary(withSpice);
     if (!parsed.ok) throw new Error(parsed.error);
-    expect(JSON.parse(exportLibrary(parsed.library)).sessions).toEqual([...JSON.parse(exportLibrary(library)).sessions, vnc]);
+    expect(JSON.parse(exportLibrary(parsed.library)).sessions).toEqual([...JSON.parse(exportLibrary(library)).sessions, spice]);
   });
 
   it("imports the known sessions and reports the others as skipped, by kind", () => {
-    const plan = planLibraryImport(emptyLibrary, withVnc, counter());
+    const plan = planLibraryImport(emptyLibrary, withSpice, counter());
     expect(plan.toAdd.map((s) => s.name)).toEqual(["bastion", "app", "switch", "router", "fish", "app (mosh)"]);
-    expect(plan.skipped).toEqual({ '"vnc"': 1 });
+    expect(plan.skipped).toEqual({ '"spice"': 1 });
     expect(plan.duplicates).toBe(0);
   });
 });
@@ -123,7 +123,59 @@ describe("session export: skipped unknown kinds never collide (R3a)", () => {
   });
 
   it("labels them by their kind", () => {
-    const plan = planLibraryImport(emptyLibrary, file(entry("vnc", "v")), counter());
-    expect(Object.keys(plan.skipped).map(skippedLabel)).toEqual(['"vnc" sessions']);
+    const plan = planLibraryImport(emptyLibrary, file(entry("spice", "v")), counter());
+    expect(Object.keys(plan.skipped).map(skippedLabel)).toEqual(['"spice" sessions']);
+  });
+});
+
+describe("session export: a VNC session is a kind of its own (S20a, R1)", () => {
+  const desk: LibrarySession = {
+    kind: "vnc",
+    id: "v1",
+    name: "desk",
+    folder: "Lab",
+    host: "10.0.0.5",
+    port: 5900,
+    mode: "embedded",
+    security: "auto",
+    quality: "auto",
+    viewOnly: false,
+    sharedSession: true,
+    clipboard: true,
+    scaling: "remote",
+  };
+  /** An SSH login that agrees with the VNC session in name, host and port. */
+  const twin: LibrarySession = {
+    kind: "ssh",
+    id: "s1",
+    name: "desk",
+    folder: "Lab",
+    host: "10.0.0.5",
+    port: 5900,
+    username: "me",
+    auth: { method: "agent" },
+  };
+
+  it("exports it with the whole library and imports it back as a VNC session", () => {
+    const exported: SessionLibrary = { version: 1, folders: ["Lab"], sessions: [desk] };
+    const plan = planLibraryImport(emptyLibrary, exportLibrary(exported), counter());
+    expect(plan.skipped).toEqual({});
+    expect(plan.toAdd).toEqual([{ ...desk, folder: "Imported/Lab", id: "new-1" }]);
+  });
+
+  it("never takes it for an SSH session of the same name, host and port", () => {
+    const saved: SessionLibrary = { version: 1, folders: ["Lab"], sessions: [twin] };
+    const plan = planLibraryImport(saved, exportLibrary({ version: 1, folders: ["Lab"], sessions: [desk] }), counter());
+    expect(plan.duplicates).toBe(0);
+    expect(plan.toAdd.map((s) => [s.kind, s.name])).toEqual([["vnc", "desk"]]);
+  });
+
+  it("skips it as a duplicate of itself the second time", () => {
+    const exported: SessionLibrary = { version: 1, folders: [], sessions: [desk] };
+    const first = planLibraryImport(emptyLibrary, exportLibrary(exported), counter());
+    const saved: SessionLibrary = { version: 1, folders: [], sessions: first.toAdd };
+    const again = planLibraryImport(saved, exportLibrary(exported), counter());
+    expect(again.toAdd).toEqual([]);
+    expect(again.duplicates).toBe(1);
   });
 });

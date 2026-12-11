@@ -9,6 +9,7 @@
 import { targetTitle, type JumpTarget, type SessionTarget, type SshAuth, type SshTarget } from "../sessions/types";
 import { isProxyCommand, isTmuxSessionName } from "../ssh/quickConnect";
 import { isRdpFields, isRemoteDesktop, rdpFields, type RdpFields } from "../rdp/rdpTarget";
+import { isVncFields, vncFields, type VncFields } from "../vnc/vncTarget";
 import { clampRatio, closePane, leaf, MAX_PANES, paneIds, type PaneLayout } from "../panes/paneLayout";
 import type { Tab } from "./tabs";
 import { cleanGroupName, type TabGroup } from "./tabGroups";
@@ -173,6 +174,11 @@ export function sanitizeTarget(value: unknown): SessionTarget | null {
       if (!isRdpFields(value, true)) return null;
       const fields = rdpFields(value as Partial<RdpFields>);
       return { type: "rdp", ...fields, scale: value.scale as number };
+    }
+    case "vnc": {
+      // The connection settings only, defaults filled in: a target never carries a password.
+      if (!isVncFields(value)) return null;
+      return { type: "vnc", ...vncFields(value as Partial<VncFields>) };
     }
     default:
       return null;

@@ -2,7 +2,14 @@
  * The RDP session model (R1): defaults, the fields an RDP session or tab keeps, and how they are read
  * from untrusted files (sessions.json, the sync file, tabs.json).
  */
-import { RDP_DEFAULT_PORT, RDP_MODES, RDP_PERFORMANCE, type RdpTarget, type SessionTarget } from "../sessions/types";
+import {
+  RDP_DEFAULT_PORT,
+  RDP_MODES,
+  RDP_PERFORMANCE,
+  type RdpTarget,
+  type SessionTarget,
+  type VncTarget,
+} from "../sessions/types";
 
 // Declared next to the target type, which `rdpAddress` needs without importing this module back.
 export { RDP_DEFAULT_PORT };
@@ -27,8 +34,12 @@ export const RDP_DEFAULTS = {
   allowNonNla: false,
 } as const satisfies Partial<RdpFields>;
 
-/** A remote desktop tab: it has no terminal, so terminal-only features never apply to it (R5a). */
-export const isRemoteDesktop = (target: SessionTarget): target is RdpTarget => target.type === "rdp";
+/**
+ * A remote desktop tab, RDP or VNC: it has no terminal, so terminal-only features never apply to it
+ * (R5a, VNC R2). Where the two protocols differ, their own predicates (`isVncSession`) are used.
+ */
+export const isRemoteDesktop = (target: SessionTarget): target is RdpTarget | VncTarget =>
+  target.type === "rdp" || target.type === "vnc";
 
 /** The scale step nearest to the window's device pixel ratio (100 % when unknown). */
 export function rdpScaleFor(ratio: number): number {

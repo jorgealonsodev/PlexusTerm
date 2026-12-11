@@ -91,13 +91,13 @@ describe("password from a command (S5)", () => {
   });
 
   it("a saved session keeps the command, and its form shows it again", () => {
-    const result = parseSessionForm({ ...form(), kind: "ssh", name: "db", folder: "", serial: {} as never, telnet: {} as never, mosh: {} as never, local: {} as never, rdp: {} as never }, "s1");
+    const result = parseSessionForm({ ...form(), kind: "ssh", name: "db", folder: "", serial: {} as never, telnet: {} as never, mosh: {} as never, local: {} as never, rdp: {} as never, vnc: {} as never }, "s1");
     expect(result.ok && result.session).toMatchObject({ auth: { method: "passwordCommand", command: COMMAND } });
     const back = formFromSession(saved({ method: "passwordCommand", command: COMMAND }));
     expect([back.method, back.passwordCommand]).toEqual(["passwordCommand", COMMAND]);
 
     const key = parseSessionForm(
-      { ...form({ method: "key", passphrase: "typed", passphraseCommand: "pass show k" }), kind: "ssh", name: "db", folder: "", serial: {} as never, telnet: {} as never, mosh: {} as never, local: {} as never, rdp: {} as never },
+      { ...form({ method: "key", passphrase: "typed", passphraseCommand: "pass show k" }), kind: "ssh", name: "db", folder: "", serial: {} as never, telnet: {} as never, mosh: {} as never, local: {} as never, rdp: {} as never, vnc: {} as never },
       "s1",
     );
     // The typed passphrase is a secret and is not saved; the command is.

@@ -10,6 +10,9 @@ import {
   isSshSession,
   resolveChain,
   sshCommandOf,
+  isVncSession,
+  type LibrarySession,
+  type SavedVncSession,
   type SavedLocalSession,
   type SavedMoshSession,
   type SavedSerialSession,
@@ -420,28 +423,28 @@ describe("SSH options of saved sessions", () => {
 });
 
 describe("sessions of a kind this version does not know (R3a)", () => {
-  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
+  const spice = { kind: "spice", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
   const file = (sessions: unknown[], folders: string[] = ["Lab"]) => JSON.stringify({ version: 1, folders, sessions });
 
   it("loads the library, keeps the known sessions and the unknown one as is", () => {
-    const parsed = parseLibrary(file([session(), vnc]));
+    const parsed = parseLibrary(file([session(), spice]));
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
     expect(parsed.library.sessions).toEqual([{ kind: "ssh", ...session() }]);
     expect(parsed.library.folders).toEqual(["Lab"]);
-    expect(parsed.library.opaqueSessions).toEqual([vnc]);
+    expect(parsed.library.opaqueSessions).toEqual([spice]);
   });
 
   it("writes the unknown session back unchanged, and reads it back the same", () => {
-    const parsed = parseLibrary(file([session(), vnc]));
+    const parsed = parseLibrary(file([session(), spice]));
     if (!parsed.ok) throw new Error(parsed.error);
     const json = serializeLibrary(parsed.library);
-    expect(JSON.parse(json).sessions).toEqual([{ kind: "ssh", ...session() }, vnc]);
+    expect(JSON.parse(json).sessions).toEqual([{ kind: "ssh", ...session() }, spice]);
     expect(parseLibrary(json)).toEqual(parsed);
   });
 
   it("keeps it through every edit of the library", () => {
-    const parsed = parseLibrary(file([session(), vnc]));
+    const parsed = parseLibrary(file([session(), spice]));
     if (!parsed.ok) throw new Error(parsed.error);
     let lib = parsed.library;
     lib = libraryReducer(lib, { type: "saveSession", session: session({ id: "s2", name: "db" }) });
@@ -451,75 +454,75 @@ describe("sessions of a kind this version does not know (R3a)", () => {
     lib = libraryReducer(lib, { type: "addFolder", path: "New" });
     lib = libraryReducer(lib, { type: "deleteFolder", path: "Lab" });
     expect(lib.sessions.map((s) => s.id)).toEqual(["s2", "s3"]);
-    expect(JSON.parse(serializeLibrary(lib)).sessions.at(-1)).toEqual(vnc);
+    expect(JSON.parse(serializeLibrary(lib)).sessions.at(-1)).toEqual(spice);
   });
 
   it("hides it in the sessions panel", () => {
-    const parsed = parseLibrary(file([session(), vnc], []));
+    const parsed = parseLibrary(file([session(), spice], []));
     if (!parsed.ok) throw new Error(parsed.error);
     expect(buildTree(parsed.library, "").map((n) => n.name)).toEqual(["web"]);
     expect(buildTree(parsed.library, "desk")).toEqual([]);
   });
 
   it("still refuses an entry that is not a session, and known kinds with invalid fields", () => {
-    expect(parseLibrary(file([session(), { kind: "vnc", name: "desk", folder: "" }])).ok).toBe(false);
-    expect(parseLibrary(file([session(), { kind: "vnc", id: "v", name: 3, folder: "" }])).ok).toBe(false);
+    expect(parseLibrary(file([session(), { kind: "spice", name: "desk", folder: "" }])).ok).toBe(false);
+    expect(parseLibrary(file([session(), { kind: "spice", id: "v", name: 3, folder: "" }])).ok).toBe(false);
     expect(parseLibrary(file([session(), { kind: 7, id: "v", name: "x", folder: "" }])).ok).toBe(false);
-    expect(parseLibrary(file([vnc, { kind: "telnet", id: "t", name: "sw", folder: "", host: "h", port: "23" }])).ok).toBe(false);
-    expect(parseLibrary(file([vnc, { ...session(), auth: { method: "magic" } }])).ok).toBe(false);
-    expect(parseLibrary(file([vnc, "not a session"])).ok).toBe(false);
+    expect(parseLibrary(file([spice, { kind: "telnet", id: "t", name: "sw", folder: "", host: "h", port: "23" }])).ok).toBe(false);
+    expect(parseLibrary(file([spice, { ...session(), auth: { method: "magic" } }])).ok).toBe(false);
+    expect(parseLibrary(file([spice, "not a session"])).ok).toBe(false);
   });
 });
 
 describe("sessions of a kind this version does not know: edits and round trips (R3a)", () => {
-  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab/Sub", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
+  const spice = { kind: "spice", id: "v1", name: "desk", folder: "Lab/Sub", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
   const load = (sessions: unknown[], folders: string[]) => {
     const parsed = parseLibrary(JSON.stringify({ version: 1, folders, sessions }));
     if (!parsed.ok) throw new Error(parsed.error);
     return parsed.library;
   };
-  const opaqueOf = (lib: SessionLibrary) => JSON.parse(serializeLibrary(lib)).sessions.filter((s: { kind: string }) => s.kind === "vnc");
+  const opaqueOf = (lib: SessionLibrary) => JSON.parse(serializeLibrary(lib)).sessions.filter((s: { kind: string }) => s.kind === "spice");
 
   it("writes the same text again after save, load and save, even when the unknown entry came first", () => {
-    const first = serializeLibrary(load([vnc, session()], ["Lab", "Lab/Sub"]));
+    const first = serializeLibrary(load([spice, session()], ["Lab", "Lab/Sub"]));
     const parsed = parseLibrary(first);
     expect(parsed.ok && serializeLibrary(parsed.library)).toBe(first);
   });
 
   it("never shares the loaded entry with a later load", () => {
-    const text = JSON.stringify({ version: 1, folders: [], sessions: [vnc] });
+    const text = JSON.stringify({ version: 1, folders: [], sessions: [spice] });
     const one = parseLibrary(text);
     if (!one.ok) throw new Error(one.error);
     (one.library.opaqueSessions![0].extra as { nested: unknown[] }).nested.push("changed");
     one.library.opaqueSessions![0].name = "changed";
     const two = parseLibrary(text);
-    expect(two.ok && two.library.opaqueSessions).toEqual([vnc]);
+    expect(two.ok && two.library.opaqueSessions).toEqual([spice]);
   });
 
   it("keeps it unchanged when a known session is moved to another folder", () => {
-    let lib = load([session({ folder: "Lab/Sub" }), vnc], ["Lab", "Lab/Sub", "Other"]);
+    let lib = load([session({ folder: "Lab/Sub" }), spice], ["Lab", "Lab/Sub", "Other"]);
     lib = libraryReducer(lib, { type: "saveSession", session: { ...lib.sessions[0], folder: "Other" } });
     expect(lib.sessions[0].folder).toBe("Other");
-    expect(opaqueOf(lib)).toEqual([vnc]);
+    expect(opaqueOf(lib)).toEqual([spice]);
   });
 
   it("keeps it unchanged through an import (saveSessions)", () => {
-    let lib = load([vnc], ["Lab", "Lab/Sub"]);
+    let lib = load([spice], ["Lab", "Lab/Sub"]);
     lib = libraryReducer(lib, { type: "saveSessions", sessions: [session({ id: "i1", folder: "Imported/Lab/Sub" })] });
     expect(lib.sessions.map((s) => s.folder)).toEqual(["Imported/Lab/Sub"]);
-    expect(opaqueOf(lib)).toEqual([vnc]);
+    expect(opaqueOf(lib)).toEqual([spice]);
   });
 
   it("deleting a folder deletes its known sessions and keeps the hidden ones with their folders", () => {
-    let lib = load([session({ folder: "Lab/Sub" }), session({ id: "s2", folder: "Lab/Other" }), session({ id: "s3", folder: "Keep" }), vnc], ["Lab", "Lab/Sub", "Lab/Other", "Keep"]);
+    let lib = load([session({ folder: "Lab/Sub" }), session({ id: "s2", folder: "Lab/Other" }), session({ id: "s3", folder: "Keep" }), spice], ["Lab", "Lab/Sub", "Lab/Other", "Keep"]);
     lib = libraryReducer(lib, { type: "deleteFolder", path: "Lab" });
     expect(lib.sessions.map((s) => s.id)).toEqual(["s3"]);
-    expect(opaqueOf(lib)).toEqual([vnc]);
+    expect(opaqueOf(lib)).toEqual([spice]);
     expect(lib.folders).toEqual(["Lab", "Lab/Sub", "Keep"]);
   });
 
   it("deleting a folder without hidden sessions works as before", () => {
-    let lib = load([session({ folder: "Lab/Sub" }), { ...vnc, folder: "Elsewhere" }], ["Lab", "Lab/Sub", "Elsewhere"]);
+    let lib = load([session({ folder: "Lab/Sub" }), { ...spice, folder: "Elsewhere" }], ["Lab", "Lab/Sub", "Elsewhere"]);
     lib = libraryReducer(lib, { type: "deleteFolder", path: "Lab" });
     expect(lib.sessions).toEqual([]);
     expect(lib.folders).toEqual(["Elsewhere"]);
@@ -557,5 +560,78 @@ describe("sessions of a kind this version does not know: edits and round trips (
       const file = JSON.stringify({ version: 1, folders: [], sessions: [session(), entry] });
       expect(parseLibrary(file), JSON.stringify(entry)).toEqual({ ok: false, error: "sessions file has invalid sessions" });
     }
+  });
+});
+
+describe("saved VNC sessions (S20a)", () => {
+  const vnc = (overrides: Partial<SavedVncSession> = {}): SavedVncSession => ({
+    kind: "vnc",
+    id: "v1",
+    name: "desk",
+    folder: "Lab",
+    host: "10.0.0.5",
+    port: 5900,
+    mode: "embedded",
+    security: "auto",
+    quality: "auto",
+    viewOnly: false,
+    sharedSession: true,
+    clipboard: true,
+    scaling: "remote",
+    ...overrides,
+  });
+  const file = (...sessions: unknown[]) => JSON.stringify({ version: 1, folders: ["Lab"], sessions });
+
+  it("saves, loads and connects a VNC session, filling in the fields it leaves out", () => {
+    const saved = libraryReducer(emptyLibrary, { type: "saveSession", session: vnc() });
+    expect(saved.sessions).toEqual([vnc()]);
+    const parsed = parseLibrary(serializeLibrary(saved));
+    expect(parsed).toEqual({ ok: true, library: saved });
+    if (!parsed.ok) return;
+    expect(isVncSession(parsed.library.sessions[0])).toBe(true);
+    const { kind: _kind, id: _id, name: _name, folder: _folder, ...fields } = vnc();
+    expect(toTarget(parsed.library.sessions[0] as SavedVncSession)).toEqual({ type: "vnc", ...fields });
+  });
+
+  it("connects it with the R1 defaults when the file names only a host", () => {
+    const parsed = parseLibrary(file({ kind: "vnc", id: "v1", name: "desk", folder: "", host: "desk.lan" }));
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.library.sessions[0]).toMatchObject({ port: 5900, mode: "embedded", security: "auto", scaling: "remote" });
+    expect(toTarget(parsed.library.sessions[0] as SavedVncSession)).toMatchObject({ type: "vnc", host: "desk.lan", port: 5900 });
+  });
+
+  it("shows it in the sessions panel, found by its host", () => {
+    const parsed = parseLibrary(file(vnc({ name: "build desk" })));
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(buildTree(parsed.library, "").map((n) => n.name)).toEqual(["Lab"]);
+    expect(buildTree(parsed.library, "10.0.0.5").map((n) => n.name)).toEqual(["Lab"]);
+    expect(buildTree(parsed.library, "nothing")).toEqual([]);
+  });
+
+  it("keeps a VNC setting a newer version added as a hidden entry, never as damage (R3a)", () => {
+    const newer = { ...vnc(), security: "vencrypt" };
+    const parsed = parseLibrary(file(newer));
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(parsed.library.sessions).toEqual([]);
+    expect(parsed.library.opaqueSessions).toEqual([newer]);
+    expect(JSON.parse(serializeLibrary(parsed.library)).sessions).toEqual([newer]);
+  });
+
+  it("refuses a malformed VNC session", () => {
+    for (const entry of [
+      { kind: "vnc", id: "v1", name: "desk", folder: "" },
+      { kind: "vnc", id: "v1", name: "desk", folder: "", host: "" },
+      { kind: "vnc", id: "v1", name: "desk", folder: "", host: "h", port: 70000 },
+      { kind: "vnc", id: "v1", name: "desk", folder: "", host: "h", viewOnly: "yes" },
+    ]) {
+      expect(parseLibrary(file(entry)), JSON.stringify(entry)).toEqual({
+        ok: false,
+        error: "sessions file has invalid sessions",
+      });
+    }
+  });
+
+  it("tells a saved VNC session from the other kinds", () => {
+    for (const other of [session(), serial()] as LibrarySession[]) expect(isVncSession(other), other.kind).toBe(false);
   });
 });

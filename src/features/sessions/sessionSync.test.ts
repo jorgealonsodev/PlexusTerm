@@ -233,15 +233,15 @@ describe("session sync", () => {
 });
 
 describe("sessions of a kind this version does not know (R3a)", () => {
-  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
+  const spice = { kind: "spice", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900, extra: { nested: [1, "two"] } };
   /** The shared file of a newer computer: an SSH session and a VNC one. */
-  const newerDoc = (vncAt = 500, vncSession: object | null = vnc) =>
+  const newerDoc = (spiceAt = 500, spiceSession: object | null = spice) =>
     JSON.stringify({
       format: "plexusterm-sessions",
       version: 1,
       sessions: {
         n1: { at: 500, session: ssh("n1", "newer") },
-        v1: vncSession ? { at: vncAt, session: vncSession } : { at: vncAt },
+        v1: spiceSession ? { at: spiceAt, session: spiceSession } : { at: spiceAt },
       },
       folders: { Lab: { at: 500 } },
     });
@@ -257,10 +257,10 @@ describe("sessions of a kind this version does not know (R3a)", () => {
     const old = new Computer(lib([ssh("o1", "older")]));
     old.sync(file, 1000);
     expect(names(old.library)).toEqual(["older", "newer"]);
-    expect(old.library.opaqueSessions).toEqual([vnc]);
+    expect(old.library.opaqueSessions).toEqual([spice]);
     expect(old.library.folders).toEqual(["Lab"]);
     const shared = JSON.parse(file.text!);
-    expect(shared.sessions.v1).toEqual({ at: 500, session: vnc });
+    expect(shared.sessions.v1).toEqual({ at: 500, session: spice });
     expect(shared.sessions.o1.session).toMatchObject({ name: "older" });
     expect(shared.sessions.n1).toEqual({ at: 500, session: ssh("n1", "newer") });
   });
@@ -273,16 +273,16 @@ describe("sessions of a kind this version does not know (R3a)", () => {
     old.edit({ type: "saveSession", session: ssh("o2", "another") }, 2000);
     old.library = reload(old.library);
     old.sync(file, 3000);
-    expect(old.library.opaqueSessions).toEqual([vnc]);
-    expect(JSON.parse(file.text!).sessions.v1).toEqual({ at: 500, session: vnc });
-    expect(JSON.parse(serializeLibrary(old.library)).sessions).toContainEqual(vnc);
+    expect(old.library.opaqueSessions).toEqual([spice]);
+    expect(JSON.parse(file.text!).sessions.v1).toEqual({ at: 500, session: spice });
+    expect(JSON.parse(serializeLibrary(old.library)).sessions).toContainEqual(spice);
   });
 
   it("takes the newer computer's later edit and deletion of it", () => {
     const file = { text: newerDoc() as string | null };
     const old = new Computer(lib([ssh("o1", "older")]));
     old.sync(file, 1000);
-    const edited = { ...vnc, name: "desk 2" };
+    const edited = { ...spice, name: "desk 2" };
     const shared = JSON.parse(file.text!);
     shared.sessions.v1 = { at: 4000, session: edited };
     file.text = JSON.stringify(shared);
@@ -299,13 +299,13 @@ describe("sessions of a kind this version does not know (R3a)", () => {
 
   it("still refuses a shared file whose known sessions are invalid or whose unknown entry has no id", () => {
     expect(parseSyncDoc(newerDoc(500, { kind: "telnet", id: "v1", name: "sw", folder: "", host: "h", port: "x" }))).toBeNull();
-    expect(parseSyncDoc(newerDoc(500, { kind: "vnc", name: "desk", folder: "" }))).toBeNull();
-    expect(parseSyncDoc(newerDoc(500, { ...vnc, id: "other" }))).toBeNull();
+    expect(parseSyncDoc(newerDoc(500, { kind: "spice", name: "desk", folder: "" }))).toBeNull();
+    expect(parseSyncDoc(newerDoc(500, { ...spice, id: "other" }))).toBeNull();
   });
 });
 
 describe("sessions of a kind this version does not know: sync regressions (R3a)", () => {
-  const vnc = { kind: "vnc", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900 };
+  const spice = { kind: "spice", id: "v1", name: "desk", folder: "Lab", host: "10.0.0.5", port: 5900 };
   const doc = (sessions: Record<string, unknown>, folders: Record<string, unknown> = { Lab: { at: 500 } }) =>
     JSON.stringify({ format: "plexusterm-sessions", version: 1, sessions, folders });
   const reload = (library: SessionLibrary): SessionLibrary => {
@@ -316,7 +316,7 @@ describe("sessions of a kind this version does not know: sync regressions (R3a)"
   const shared = (file: { text: string | null }) => JSON.parse(file.text!);
 
   it("leaves the shared file's text unchanged by repeated syncs with saves and loads between", () => {
-    const file = { text: doc({ n1: { at: 500, session: ssh("n1", "newer", "Lab") }, v1: { at: 500, session: vnc } }) as string | null };
+    const file = { text: doc({ n1: { at: 500, session: ssh("n1", "newer", "Lab") }, v1: { at: 500, session: spice } }) as string | null };
     const old = new Computer(lib([ssh("o1", "older")]));
     old.sync(file, 1000);
     const settled = file.text;
@@ -325,14 +325,14 @@ describe("sessions of a kind this version does not know: sync regressions (R3a)"
       old.sync(file, at);
       expect(file.text).toBe(settled);
     }
-    expect(old.library.opaqueSessions).toEqual([vnc]);
+    expect(old.library.opaqueSessions).toEqual([spice]);
   });
 
   it("keeps both a newer computer's edit of it and this computer's own edit made meanwhile", () => {
-    const file = { text: doc({ v1: { at: 500, session: vnc } }) as string | null };
+    const file = { text: doc({ v1: { at: 500, session: spice } }) as string | null };
     const old = new Computer(lib([ssh("o1", "older")]));
     old.sync(file, 1000);
-    const edited = { ...vnc, name: "desk 2" };
+    const edited = { ...spice, name: "desk 2" };
     const next = shared(file);
     next.sessions.v1 = { at: 4000, session: edited };
     file.text = JSON.stringify(next);
@@ -345,7 +345,7 @@ describe("sessions of a kind this version does not know: sync regressions (R3a)"
   });
 
   it("drops it when the newer computer deletes it, and it stays deleted", () => {
-    const file = { text: doc({ v1: { at: 500, session: vnc } }) as string | null };
+    const file = { text: doc({ v1: { at: 500, session: spice } }) as string | null };
     const old = new Computer(lib([ssh("o1", "older")]));
     old.sync(file, 1000);
     const next = shared(file);
@@ -361,17 +361,17 @@ describe("sessions of a kind this version does not know: sync regressions (R3a)"
   });
 
   it("on a first sync, keeps only the shared id of a hidden session this computer has under another id", () => {
-    const local = reload({ ...emptyLibrary, folders: ["Lab"], opaqueSessions: [{ ...vnc, id: "local-v" }] });
-    const remote = parseSyncDoc(doc({ v1: { at: 500, session: vnc } }))!;
+    const local = reload({ ...emptyLibrary, folders: ["Lab"], opaqueSessions: [{ ...spice, id: "local-v" }] });
+    const remote = parseSyncDoc(doc({ v1: { at: 500, session: spice } }))!;
     const noted = noteLocal(local, emptySyncState, 0);
     const merged = mergeSync(local, noted, remote, 1000);
-    expect(merged.library.opaqueSessions).toEqual([vnc]);
+    expect(merged.library.opaqueSessions).toEqual([spice]);
     expect(Object.keys(merged.state.sessions)).toEqual(["v1"]);
   });
 
   it("a folder deleted on the older computer: known sessions in it go everywhere, hidden ones and their folder stay", () => {
     const file = {
-      text: doc({ n1: { at: 500, session: ssh("n1", "newer", "Lab") }, v1: { at: 500, session: vnc } }) as string | null,
+      text: doc({ n1: { at: 500, session: ssh("n1", "newer", "Lab") }, v1: { at: 500, session: spice } }) as string | null,
     };
     const old = new Computer();
     const newer = new Computer();
@@ -386,15 +386,15 @@ describe("sessions of a kind this version does not know: sync regressions (R3a)"
       expect(names(c.library)).toEqual([]);
       expect(c.library.folders).toEqual(["Lab"]);
     }
-    expect(old.library.opaqueSessions).toEqual([vnc]);
-    expect(newer.library.opaqueSessions).toEqual([vnc]);
+    expect(old.library.opaqueSessions).toEqual([spice]);
+    expect(newer.library.opaqueSessions).toEqual([spice]);
     expect(shared(file).sessions.n1).toEqual({ at: 2000 });
-    expect(shared(file).sessions.v1).toEqual({ at: 500, session: vnc });
+    expect(shared(file).sessions.v1).toEqual({ at: 500, session: spice });
     expect(shared(file).folders.Lab).toEqual({ at: 500 });
   });
 
   it("shows the folder of a hidden session even when only it is in that folder", () => {
-    const file = { text: doc({ v1: { at: 500, session: { ...vnc, folder: "A/B" } } }, {}) as string | null };
+    const file = { text: doc({ v1: { at: 500, session: { ...spice, folder: "A/B" } } }, {}) as string | null };
     const old = new Computer();
     old.sync(file, 1000);
     expect(old.library.folders).toEqual(["A", "A/B"]);
@@ -411,13 +411,42 @@ describe("sessions of a kind this version does not know: sync regressions (R3a)"
       { kind: "local", id: "x", name: "l", folder: "", cwd: 1 },
       { kind: 7, id: "x", name: "n", folder: "" },
       { kind: null, id: "x", name: "n", folder: "" },
-      { kind: "vnc", name: "n", folder: "" },
-      { kind: "vnc", id: "x", name: 1, folder: "" },
+      { kind: "spice", name: "n", folder: "" },
+      { kind: "spice", id: "x", name: 1, folder: "" },
       "x",
       7,
     ];
     for (const entry of corpus) {
       expect(parseSyncDoc(doc({ x: { at: 1, session: entry } })), JSON.stringify(entry)).toBeNull();
     }
+  });
+});
+
+describe("session sync of a VNC session (S20a)", () => {
+  const vnc: LibrarySession = {
+    kind: "vnc",
+    id: "v1",
+    name: "desk",
+    folder: "Lab",
+    host: "10.0.0.5",
+    port: 5901,
+    mode: "embedded",
+    security: "auto",
+    quality: "auto",
+    viewOnly: false,
+    sharedSession: true,
+    clipboard: true,
+    scaling: "remote",
+  };
+
+  it("brings a saved VNC session to the other computer as one it can use", () => {
+    const file = { text: null as string | null };
+    const a = new Computer(lib([ssh("1", "web"), vnc]));
+    const b = new Computer();
+    a.sync(file, 1000);
+    b.sync(file, 2000);
+    expect(b.library.sessions.map((s) => s.name).sort()).toEqual(["desk", "web"]);
+    expect(b.library.sessions.find((s) => s.id === "v1")).toEqual(vnc);
+    expect(b.library.opaqueSessions ?? []).toEqual([]);
   });
 });
