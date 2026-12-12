@@ -5,7 +5,7 @@ export const vnc = {
     desktop: "Área de trabalho remota VNC",
     keyboard: "Teclado da área de trabalho VNC",
     preview: "Prévia",
-    previewDetail: "O visualizador VNC integrado é uma prévia: criptografia, área de transferência compartilhada, controles de qualidade e escala e o indicador de status chegam em versões posteriores.",
+    previewDetail: "O visualizador VNC integrado é uma prévia: criptografia, a área de transferência compartilhada e o cliente nativo chegam em versões posteriores.",
     viewOnly: "Somente visualização: esta sessão não envia teclado nem mouse.",
     closed: "A sessão VNC terminou.",
     disconnected: "Desconectado. A área de trabalho remota continua em execução.",
@@ -34,8 +34,39 @@ export const vnc = {
     notConnected: "{keys} não foi enviado: a área de trabalho remota não está conectada.",
     viewOnly: "{keys} não foi enviado: esta sessão é somente de visualização.",
   },
-  tab: {
-    signOutUnavailable: "Uma sessão VNC não pode sair da conta no computador remoto. Use Desconectar e, se precisar, saia na própria área de trabalho remota.",
+  /** R9, R14: o menu Qualidade de uma sessão ativa, no menu da aba e na paleta. */
+  menu: {
+    qualityName: "Qualidade: {quality}",
+    qualityAuto: "Automática",
+    qualityLossless: "Sem perdas",
+    qualityHigh: "Alta",
+    qualityMedium: "Média",
+    qualityLow: "Baixa",
+    /** R10: o menu Escala nomeia os três modos como o formulário da sessão. */
+    scalingName: "Escala: {scaling}",
+  },
+  /** R14: o painel de estado de uma aba VNC. */
+  hud: {
+    encoding: "Codificação",
+    encodings: {
+      raw: "Raw",
+      copyRect: "CopyRect",
+      tight: "Tight",
+      tightJpeg: "Tight + JPEG",
+      zrle: "ZRLE",
+      hextile: "Hextile",
+    },
+    quality: "Qualidade",
+    level: "Nível",
+    throughput: "Taxa de transferência",
+    compositor: "Composição",
+    compositorMain: "Thread principal (canvas 2D)",
+    serverBound: "Limitado pelo servidor",
+  },
+  /** R14: o único aviso que um servidor lento mostra enquanto o painel está oculto. */
+  notice: {
+    serverBound: "O servidor está lento para enviar atualizações. Dicas para acelerá-lo",
+    dismiss: "Dispensar",
   },
   form: {
     host: "Host remoto",

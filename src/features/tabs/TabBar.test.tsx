@@ -986,3 +986,148 @@ describe("the status HUD in a remote desktop's menu (R13)", () => {
     expect(screen.queryByRole("menuitem", { name: "Status display" })).toBeNull();
   });
 });
+
+describe("a VNC tab's menu (R9, R10, R14)", () => {
+  const vncTarget = {
+    type: "vnc" as const,
+    host: "10.0.0.5",
+    port: 5901,
+    mode: "embedded" as const,
+    security: "auto" as const,
+    quality: "auto" as const,
+    viewOnly: false,
+    sharedSession: true,
+    clipboard: true,
+    scaling: "remote" as const,
+  };
+  const vncTab = { ...tab("t1", "vnc 10.0.0.5:5901"), target: vncTarget };
+  const connected = new Map([["t1", { state: "connected" as const }]]);
+
+  it("hides Sign out, and offers Disconnect, Send Ctrl+Alt+Del and the status display", () => {
+    const onRdpSignOut = vi.fn();
+    const onRdpDisconnect = vi.fn();
+    const onRdpCtrlAltDel = vi.fn();
+    const onRdpToggleHud = vi.fn();
+    render(
+      <TabBar
+        tabs={[vncTab]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        rdpStatus={connected}
+        rdpHud={new Set<string>()}
+        onRdpSignOut={onRdpSignOut}
+        onRdpDisconnect={onRdpDisconnect}
+        onRdpCtrlAltDel={onRdpCtrlAltDel}
+        onRdpToggleHud={onRdpToggleHud}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    expect(screen.queryByRole("menuitem", { name: "Sign out" })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Disconnect" }));
+    expect(onRdpDisconnect).toHaveBeenCalledWith("t1");
+    fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Send Ctrl+Alt+Del" }));
+    expect(onRdpCtrlAltDel).toHaveBeenCalledWith("t1");
+    fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Status display" }));
+    expect(onRdpToggleHud).toHaveBeenCalledWith("t1");
+    expect(onRdpSignOut).not.toHaveBeenCalled();
+  });
+
+  it("offers the quality levels and the scaling modes mid-session, marking the ones in force", () => {
+    const onVncQuality = vi.fn();
+    const onVncScaling = vi.fn();
+    render(
+      <TabBar
+        tabs={[vncTab]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        rdpStatus={connected}
+        vncView={new Map([["t1", { quality: "medium" as const, scaling: "fit" as const }]])}
+        onVncQuality={onVncQuality}
+        onVncScaling={onVncScaling}
+      />,
+    );
+    const menu = () => fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    menu();
+    const labels = screen.getAllByRole("menuitem").map((item) => item.textContent);
+    for (const label of [
+      "Quality: Automatic",
+      "Quality: Lossless",
+      "Quality: High",
+      "✓ Quality: Medium",
+      "Quality: Low",
+      "✓ Scaling: Scale to the pane",
+    ]) {
+      expect(labels).toContain(label);
+    }
+    // The level and the mode in force are marked; the saved ones are not.
+    expect(screen.getByRole("menuitem", { name: "✓ Quality: Medium" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "✓ Scaling: Scale to the pane" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Quality: Lossless" }));
+    expect(onVncQuality).toHaveBeenCalledWith("t1", "lossless");
+    menu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Scaling: 1:1 pixels" }));
+    expect(onVncScaling).toHaveBeenCalledWith("t1", "none");
+  });
+
+  it("offers neither Quality nor Scaling while the session is not connected", () => {
+    render(
+      <TabBar
+        tabs={[vncTab]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        rdpStatus={new Map([["t1", { state: "closed" as const }]])}
+        vncView={new Map()}
+        onVncQuality={() => {}}
+        onVncScaling={() => {}}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    expect(screen.queryByRole("menuitem", { name: /Quality:/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Scaling:/ })).toBeNull();
+  });
+
+  it("gives an RDP tab no VNC menu entries, and keeps its Sign out", () => {
+    const rdp = {
+      ...tab("t2", "rdp CORP\\admin@desk.example"),
+      target: {
+        type: "rdp" as const,
+        host: "desk.example",
+        port: 3389,
+        adminSession: false,
+        resolution: "fit" as const,
+        scale: 100,
+        mode: "embedded" as const,
+        performance: "auto" as const,
+        clipboard: true,
+        audio: false,
+        allowNonNla: false,
+      },
+    };
+    render(
+      <TabBar
+        tabs={[rdp]}
+        activeKey="t2"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        rdpStatus={new Map([["t2", { state: "connected" as const }]])}
+        vncView={new Map([["t2", { quality: "low" as const, scaling: "fit" as const }]])}
+        onVncQuality={() => {}}
+        onVncScaling={() => {}}
+        onRdpSignOut={() => {}}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByTitle("rdp CORP\\admin@desk.example"), { clientX: 5, clientY: 5 });
+    expect(screen.getByRole("menuitem", { name: "Sign out" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: /Quality:/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Scaling:/ })).toBeNull();
+  });
+});

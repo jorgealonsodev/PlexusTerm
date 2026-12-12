@@ -5,7 +5,7 @@ export const vnc = {
     desktop: "Bureau à distance VNC",
     keyboard: "Clavier du bureau VNC",
     preview: "Aperçu",
-    previewDetail: "La visionneuse VNC intégrée est un aperçu : le chiffrement, le presse-papiers partagé, les réglages de qualité et de mise à l'échelle et l'affichage d'état arrivent dans des versions ultérieures.",
+    previewDetail: "La visionneuse VNC intégrée est un aperçu : le chiffrement, le presse-papiers partagé et le client natif arrivent dans des versions ultérieures.",
     viewOnly: "Lecture seule : cette session n'envoie ni clavier ni souris.",
     closed: "La session VNC est terminée.",
     disconnected: "Déconnecté. Le bureau distant continue de fonctionner.",
@@ -34,8 +34,39 @@ export const vnc = {
     notConnected: "{keys} n'a pas été envoyé : le bureau distant n'est pas connecté.",
     viewOnly: "{keys} n'a pas été envoyé : cette session est en lecture seule.",
   },
-  tab: {
-    signOutUnavailable: "Une session VNC ne peut pas fermer la session de l'ordinateur distant. Utilisez Déconnecter, puis fermez la session sur le bureau distant lui-même si nécessaire.",
+  /** R9, R14 : le menu Qualité d'une session active, depuis le menu de l'onglet et la palette. */
+  menu: {
+    qualityName: "Qualité : {quality}",
+    qualityAuto: "Automatique",
+    qualityLossless: "Sans perte",
+    qualityHigh: "Élevée",
+    qualityMedium: "Moyenne",
+    qualityLow: "Basse",
+    /** R10 : le menu Mise à l'échelle nomme ses trois modes comme le formulaire de la session. */
+    scalingName: "Mise à l'échelle : {scaling}",
+  },
+  /** R14 : l'affichage d'état d'un onglet VNC. */
+  hud: {
+    encoding: "Encodage",
+    encodings: {
+      raw: "Raw",
+      copyRect: "CopyRect",
+      tight: "Tight",
+      tightJpeg: "Tight + JPEG",
+      zrle: "ZRLE",
+      hextile: "Hextile",
+    },
+    quality: "Qualité",
+    level: "Niveau",
+    throughput: "Débit",
+    compositor: "Rendu",
+    compositorMain: "Thread principal (canvas 2D)",
+    serverBound: "Limité par le serveur",
+  },
+  /** R14 : le seul avis qu'un serveur lent affiche quand l'affichage d'état est masqué. */
+  notice: {
+    serverBound: "Le serveur tarde à envoyer les mises à jour. Astuces pour l'accélérer",
+    dismiss: "Ignorer",
   },
   form: {
     host: "Hôte distant",

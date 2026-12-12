@@ -147,6 +147,14 @@ import { sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
 import { VncView } from "./features/vnc/VncView";
 import { vncSessionId } from "./features/vnc/vncSession";
 import {
+  qualityLabel,
+  scalingLabel,
+  VNC_QUALITY_CHOICES,
+  VNC_SCALING_CHOICES,
+  vncQualityFromSaved,
+  type VncMenuState,
+} from "./features/vnc/vncStats";
+import {
   disconnectVnc,
   SEND_KEYS,
   SEND_KEYS_ACTIONS,
@@ -594,8 +602,28 @@ function AppContent() {
   const [rdpStatus, setRdpStatus] = useState<ReadonlyMap<string, RdpTabStatus>>(() => new Map());
   const reportRdpStatus = (key: string, status: RdpTabStatus) =>
     setRdpStatus((current) => new Map(current).set(key, status));
-  /** R13: the RDP tabs whose status HUD is on, toggled from the tab menu and the palette. */
+  /** R13, VNC R14: the remote desktop tabs whose status HUD is on, toggled from the tab menu and the palette. */
   const [rdpHud, setRdpHud] = useState<ReadonlySet<string>>(() => new Set());
+  /**
+   * VNC (R9, R10): the level and the scaling each VNC tab shows now, from its tab menu or the
+   * palette. A tab missing here shows the ones its session saved.
+   */
+  const [vncView, setVncView] = useState<ReadonlyMap<string, VncMenuState>>(() => new Map());
+  /**
+   * What a VNC tab's menu says is in force: the choice made during this window, or what the tab's
+   * session saved.
+   */
+  const vncMenuState = (key: string): VncMenuState | null => {
+    const tab = state.tabs.find((candidate) => candidate.key === key);
+    if (!tab || tab.target.type !== "vnc") return null;
+    return vncView.get(key) ?? { quality: vncQualityFromSaved(tab.target.quality), scaling: tab.target.scaling };
+  };
+  /** Applies a VNC tab's quality or scaling at once; its pane sends the change to the live session. */
+  const updateVncView = (key: string, change: Partial<VncMenuState>) => {
+    const current = vncMenuState(key);
+    if (!current) return;
+    setVncView((choices) => new Map(choices).set(key, { ...current, ...change }));
+  };
   /**
    * Whether each RDP tab's remote clipboard holds files (R10c): the tab menu and the palette offer
    * **Save copied files…** only while one does, so nothing is ever downloaded automatically.
@@ -1438,12 +1466,8 @@ function AppContent() {
     }
     void disconnectRdp(rdpSessionId(key)).catch(() => {});
   };
-  /** The tab menu's Sign out: RDP only (R14a); VNC has no sign-out, so the tab says what to do instead. */
+  /** The tab menu's Sign out: RDP only (R14a). A VNC tab never offers it, because VNC has none. */
   const signOutTab = (key: string) => {
-    if (isVncTab(key)) {
-      setNotice(t("vnc.tab.signOutUnavailable"));
-      return;
-    }
     void signOutRdp(rdpSessionId(key)).catch(() => {});
   };
   /** Opens an RDP tab's desktop in the system's RDP client, the saved session as it is saved now (R15). */
@@ -2644,7 +2668,7 @@ function AppContent() {
           },
         ]
       : []),
-    // R13: the status HUD of a remote desktop, on or off.
+    // R13, VNC R14: the status HUD of a remote desktop, on or off.
     ...(activeTab && isRemoteDesktop(activeTab.target)
       ? [
           {
@@ -2653,6 +2677,23 @@ function AppContent() {
             label: t("rdp.palette.toggleHud"),
             run: () => toggleRdpHud(activeTab.key),
           },
+        ]
+      : []),
+    // R9, R10: a connected VNC session's quality and scaling, applied at once with no reconnect.
+    ...(activeTab && activeTab.target.type === "vnc" && rdpStatus.get(activeTab.key)?.state === "connected"
+      ? [
+          ...VNC_QUALITY_CHOICES.map((quality) => ({
+            id: `vncQuality:${quality}`,
+            group: "actions" as const,
+            label: qualityLabel(t, quality, vncMenuState(activeTab.key)?.quality ?? null),
+            run: () => updateVncView(activeTab.key, { quality }),
+          })),
+          ...VNC_SCALING_CHOICES.map((scaling) => ({
+            id: `vncScaling:${scaling}`,
+            group: "actions" as const,
+            label: scalingLabel(t, scaling, vncMenuState(activeTab.key)?.scaling ?? null),
+            run: () => updateVncView(activeTab.key, { scaling }),
+          })),
         ]
       : []),
     // A connected remote desktop's Ctrl+Alt+Del, which the local OS keeps (R3b, R9). There is no
@@ -3205,6 +3246,9 @@ function AppContent() {
             rdpFiles={rdpFiles}
             rdpHud={rdpHud}
             onRdpToggleHud={toggleRdpHud}
+            vncView={vncView}
+            onVncQuality={(key, quality) => updateVncView(key, { quality })}
+            onVncScaling={(key, scaling) => updateVncView(key, { scaling })}
             onRdpSaveFiles={(key) => void saveRdpCopiedFiles(key)}
             onRdpSignOut={signOutTab}
             onRdpDisconnect={disconnectTab}
@@ -3361,6 +3405,9 @@ function AppContent() {
                                 active={active}
                                 tabKey={tab.key}
                                 sessionId={tab.savedId}
+                                quality={vncMenuState(tab.key)?.quality}
+                                scaling={vncMenuState(tab.key)?.scaling}
+                                hud={rdpHud.has(tab.key)}
                                 onStateChange={(status) => reportRdpStatus(tab.key, status)}
                               />
                             </div>

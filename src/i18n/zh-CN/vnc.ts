@@ -5,7 +5,7 @@ export const vnc = {
     desktop: "VNC 远程桌面",
     keyboard: "VNC 桌面键盘",
     preview: "预览",
-    previewDetail: "内嵌 VNC 查看器是预览版：加密、共享剪贴板、画质和缩放控制以及状态显示将在后续版本中提供。",
+    previewDetail: "内嵌 VNC 查看器是预览版：加密、共享剪贴板和原生客户端将在后续版本中提供。",
     viewOnly: "仅查看：此会话不发送键盘或鼠标输入。",
     closed: "VNC 会话已结束。",
     disconnected: "已断开连接。远程桌面仍在运行。",
@@ -34,8 +34,39 @@ export const vnc = {
     notConnected: "未发送 {keys}：远程桌面未连接。",
     viewOnly: "未发送 {keys}：此会话为仅查看。",
   },
-  tab: {
-    signOutUnavailable: "VNC 会话无法注销远程计算机。请使用“断开连接”，如有需要，请在远程桌面上自行注销。",
+  /** R9、R14：活动会话的“质量”菜单，来自标签页菜单和命令面板。 */
+  menu: {
+    qualityName: "质量：{quality}",
+    qualityAuto: "自动",
+    qualityLossless: "无损",
+    qualityHigh: "高",
+    qualityMedium: "中",
+    qualityLow: "低",
+    /** R10：缩放菜单与会话表单使用同样的名称。 */
+    scalingName: "缩放：{scaling}",
+  },
+  /** R14：VNC 标签页的状态显示。 */
+  hud: {
+    encoding: "编码",
+    encodings: {
+      raw: "Raw",
+      copyRect: "CopyRect",
+      tight: "Tight",
+      tightJpeg: "Tight + JPEG",
+      zrle: "ZRLE",
+      hextile: "Hextile",
+    },
+    quality: "质量",
+    level: "级别",
+    throughput: "吞吐量",
+    compositor: "合成器",
+    compositorMain: "主线程（2D 画布）",
+    serverBound: "受服务器限制",
+  },
+  /** R14：状态显示关闭时，服务器较慢只会提示一次。 */
+  notice: {
+    serverBound: "服务器发送更新较慢。加快速度的建议",
+    dismiss: "关闭",
   },
   form: {
     host: "远程主机",

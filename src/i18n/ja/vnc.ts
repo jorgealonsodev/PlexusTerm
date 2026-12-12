@@ -5,7 +5,7 @@ export const vnc = {
     desktop: "VNC リモートデスクトップ",
     keyboard: "VNC デスクトップのキーボード",
     preview: "プレビュー",
-    previewDetail: "埋め込み VNC ビューアーはプレビュー版です。暗号化、共有クリップボード、画質とスケーリングの設定、ステータス表示は今後のバージョンで追加されます。",
+    previewDetail: "埋め込み VNC ビューアーはプレビュー版です。暗号化、共有クリップボード、ネイティブクライアントは今後のバージョンで追加されます。",
     viewOnly: "表示のみ: このセッションはキーボードやマウスの入力を送信しません。",
     closed: "VNC セッションが終了しました。",
     disconnected: "切断しました。リモートデスクトップは動作し続けています。",
@@ -34,8 +34,39 @@ export const vnc = {
     notConnected: "{keys} は送信されませんでした: リモートデスクトップに接続されていません。",
     viewOnly: "{keys} は送信されませんでした: このセッションは表示のみです。",
   },
-  tab: {
-    signOutUnavailable: "VNC セッションではリモートコンピューターからサインアウトできません。「切断」を使い、必要ならリモートデスクトップ上でサインアウトしてください。",
+  /** R9, R14: 実行中のセッションの画質メニュー（タブメニューとコマンドパレット）。 */
+  menu: {
+    qualityName: "画質: {quality}",
+    qualityAuto: "自動",
+    qualityLossless: "ロスレス",
+    qualityHigh: "高",
+    qualityMedium: "中",
+    qualityLow: "低",
+    /** R10: 拡大縮小メニューはセッションのフォームと同じ名前を使う。 */
+    scalingName: "拡大縮小: {scaling}",
+  },
+  /** R14: VNC タブの状態表示。 */
+  hud: {
+    encoding: "エンコーディング",
+    encodings: {
+      raw: "Raw",
+      copyRect: "CopyRect",
+      tight: "Tight",
+      tightJpeg: "Tight + JPEG",
+      zrle: "ZRLE",
+      hextile: "Hextile",
+    },
+    quality: "画質",
+    level: "レベル",
+    throughput: "スループット",
+    compositor: "描画",
+    compositorMain: "メインスレッド (2D キャンバス)",
+    serverBound: "サーバー側が上限",
+  },
+  /** R14: 状態表示が閉じているときに遅いサーバーが一度だけ出す通知。 */
+  notice: {
+    serverBound: "サーバーが更新の送信に時間がかかっています。高速化のヒント",
+    dismiss: "閉じる",
   },
   form: {
     host: "リモートホスト",

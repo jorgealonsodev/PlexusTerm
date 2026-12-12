@@ -8,8 +8,7 @@ export const vnc = {
     keyboard: "VNC desktop keyboard",
     /** V3–V9: the embedded VNC viewer ships as a preview. */
     preview: "Preview",
-    previewDetail:
-      "The embedded VNC viewer is a preview: encryption, the shared clipboard, quality and scaling controls and the status display arrive in later versions.",
+    previewDetail: "The embedded VNC viewer is a preview: encryption, the shared clipboard and the native client arrive in later versions.",
     /** R13: a view-only session sends no input. */
     viewOnly: "View only: this session sends no keyboard or mouse input.",
     closed: "The VNC session ended.",
@@ -44,10 +43,43 @@ export const vnc = {
     notConnected: "{keys} was not sent: the remote desktop is not connected.",
     viewOnly: "{keys} was not sent: this session is view only.",
   },
-  /** A VNC tab's menu, whose entries are shared with RDP's. */
-  tab: {
-    signOutUnavailable:
-      "A VNC session cannot sign out of the remote computer. Use Disconnect, and sign out on the remote desktop itself if you need to.",
+  /**
+   * R9, R14: the Quality menu of a live session, from the tab menu and the palette. The levels are
+   * the backend's own (`lossless`, `high`, `medium`, `low`), named as a level's number is.
+   */
+  menu: {
+    qualityName: "Quality: {quality}",
+    qualityAuto: "Automatic",
+    qualityLossless: "Lossless",
+    qualityHigh: "High",
+    qualityMedium: "Medium",
+    qualityLow: "Low",
+    /** R10: the Scaling menu names its three modes as the session's form does. */
+    scalingName: "Scaling: {scaling}",
+  },
+  /** R14: the status HUD of a VNC pane. Texts it shares with RDP's HUD come from `rdp.hud`. */
+  hud: {
+    encoding: "Encoding",
+    encodings: {
+      raw: "Raw",
+      copyRect: "CopyRect",
+      tight: "Tight",
+      tightJpeg: "Tight + JPEG",
+      zrle: "ZRLE",
+      hextile: "Hextile",
+    },
+    quality: "Quality",
+    level: "Level",
+    throughput: "Throughput",
+    compositor: "Compositor",
+    compositorMain: "Main thread (2D canvas)",
+    /** R14: a fast link with slow updates: the server, not the network, holds them back. */
+    serverBound: "Server-bound",
+  },
+  /** R14: the one notice a slow server raises while the HUD is hidden. */
+  notice: {
+    serverBound: "The server is slow to send updates. Tips to make it faster",
+    dismiss: "Dismiss",
   },
   form: {
     host: "Remote host",

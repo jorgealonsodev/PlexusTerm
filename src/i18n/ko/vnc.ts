@@ -5,7 +5,7 @@ export const vnc = {
     desktop: "VNC 원격 데스크톱",
     keyboard: "VNC 데스크톱 키보드",
     preview: "미리 보기",
-    previewDetail: "내장 VNC 뷰어는 미리 보기입니다. 암호화, 공유 클립보드, 화질 및 크기 조정 설정, 상태 표시는 이후 버전에서 제공됩니다.",
+    previewDetail: "내장 VNC 뷰어는 미리 보기입니다. 암호화, 공유 클립보드, 네이티브 클라이언트는 이후 버전에서 제공됩니다.",
     viewOnly: "보기 전용: 이 세션은 키보드나 마우스 입력을 보내지 않습니다.",
     closed: "VNC 세션이 종료되었습니다.",
     disconnected: "연결이 끊겼습니다. 원격 데스크톱은 계속 실행 중입니다.",
@@ -34,8 +34,39 @@ export const vnc = {
     notConnected: "{keys}을(를) 보내지 못했습니다: 원격 데스크톱이 연결되어 있지 않습니다.",
     viewOnly: "{keys}을(를) 보내지 못했습니다: 이 세션은 보기 전용입니다.",
   },
-  tab: {
-    signOutUnavailable: "VNC 세션은 원격 컴퓨터에서 로그아웃할 수 없습니다. '연결 끊기'를 사용하고, 필요하면 원격 데스크톱에서 직접 로그아웃하세요.",
+  /** R9, R14: 실행 중인 세션의 품질 메뉴(탭 메뉴와 명령 팔레트). */
+  menu: {
+    qualityName: "품질: {quality}",
+    qualityAuto: "자동",
+    qualityLossless: "무손실",
+    qualityHigh: "높음",
+    qualityMedium: "보통",
+    qualityLow: "낮음",
+    /** R10: 크기 조정 메뉴는 세션 양식과 같은 이름을 쓴다. */
+    scalingName: "크기 조정: {scaling}",
+  },
+  /** R14: VNC 탭의 상태 표시. */
+  hud: {
+    encoding: "인코딩",
+    encodings: {
+      raw: "Raw",
+      copyRect: "CopyRect",
+      tight: "Tight",
+      tightJpeg: "Tight + JPEG",
+      zrle: "ZRLE",
+      hextile: "Hextile",
+    },
+    quality: "품질",
+    level: "수준",
+    throughput: "처리량",
+    compositor: "합성",
+    compositorMain: "메인 스레드(2D 캔버스)",
+    serverBound: "서버 제한",
+  },
+  /** R14: 상태 표시가 닫혀 있을 때 느린 서버가 한 번만 보여 주는 알림. */
+  notice: {
+    serverBound: "서버가 업데이트를 보내는 속도가 느립니다. 빠르게 만드는 방법",
+    dismiss: "닫기",
   },
   form: {
     host: "원격 호스트",

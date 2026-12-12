@@ -11,6 +11,8 @@ import { DRAG_THRESHOLD } from "../drop/pathDrag";
 import { tabTitle, type Tab } from "./tabs";
 import { isRemoteDesktop } from "../rdp/rdpTarget";
 import type { RdpTabStatus } from "../rdp/rdpSession";
+import { qualityLabel, scalingLabel, VNC_QUALITY_CHOICES, VNC_SCALING_CHOICES, vncQualityFromSaved, type VncMenuState, type VncQualityChoice } from "../vnc/vncStats";
+import type { VncScaling } from "../vnc/vncTarget";
 import { groupRuns, sameGroup, type TabGroup } from "./tabGroups";
 
 /** A terminal of a DEV tab that hides some, as the column lists it; `shown`: the one on screen. */
@@ -93,12 +95,21 @@ interface TabBarProps {
   /** Sends Ctrl+Alt+Del to a connected RDP tab (R9): the local OS keeps the real chord. */
   onRdpCtrlAltDel?: (key: string) => void;
   /**
-   * Whether each RDP tab shows its status HUD (R13). The menu offers the toggle for every remote
-   * desktop, connected or not: it says which state it is in.
+   * Whether each remote desktop shows its status HUD (R13, VNC R14). The menu offers the toggle for
+   * every remote desktop, connected or not: it says which state it is in.
    */
   rdpHud?: ReadonlySet<string>;
-  /** Shows or hides an RDP tab's status HUD (R13). */
+  /** Shows or hides a remote desktop's status HUD (R13, VNC R14). */
   onRdpToggleHud?: (key: string) => void;
+  /**
+   * VNC (R9, R10): the level and the scaling each VNC tab shows now, by tab key. A tab missing here
+   * starts at the ones its session saved.
+   */
+  vncView?: ReadonlyMap<string, VncMenuState>;
+  /** Applies the level a VNC tab's menu picks to its live session (R9). */
+  onVncQuality?: (key: string, quality: VncQualityChoice) => void;
+  /** R10: how a VNC tab shows its desktop: resize the remote one, scale it, or 1:1 pixels. */
+  onVncScaling?: (key: string, scaling: VncScaling) => void;
   /** Copies a tab's host address (SSH, Telnet and Mosh tabs). */
   onCopyHost?: (host: string) => void;
   /** Gives a tab a colour (null: none); without it the menu has no colour item. */
@@ -453,9 +464,15 @@ export function TabBar(props: TabBarProps) {
     // A remote desktop is not a terminal: it is never shared, nor moved yet (R5a).
     const desktop = isRemoteDesktop(tab.target);
     const notForDesktops = desktop ? { disabled: true, title: t("rdp.terminalOnly") } : {};
+    // The VNC session this tab shows, and what its menu names (R9, R10). Sign out is RDP's alone:
+    // a VNC session has none, so its tabs never offer it (L78a).
+    const vncTarget = tab.target.type === "vnc" ? tab.target : null;
+    const vncState = vncTarget
+      ? (props.vncView?.get(key) ?? { quality: vncQualityFromSaved(vncTarget.quality), scaling: vncTarget.scaling })
+      : null;
     // Sign out and Disconnect act on a live connection only (R14a).
-    const notConnected =
-      props.rdpStatus?.get(key)?.state === "connected" ? {} : { disabled: true, title: t("rdp.tab.notConnected") };
+    const connected = props.rdpStatus?.get(key)?.state === "connected";
+    const notConnected = connected ? {} : { disabled: true, title: t("rdp.tab.notConnected") };
     // By purpose, the most used first, parted by lines: the tab itself, how it is grouped, where it
     // leads, and closing.
     const groups: (ContextMenuItem | false | "" | null | undefined)[][] = [
@@ -481,8 +498,9 @@ export function TabBar(props: TabBarProps) {
             label: t("app.tabs.showInExplorer"),
             onSelect: () => props.onShowInExplorer!(key),
           },
+        // R15: the native launcher speaks RDP in this version; VNC's arrives in V10.
         props.onOpenNative &&
-          desktop && {
+          tab.target.type === "rdp" && {
             label: t("rdp.native.open"),
             onSelect: () => props.onOpenNative!(key),
             ...(props.nativeClientMissing ? { disabled: true, title: t("rdp.native.error.noClient") } : {}),
@@ -494,8 +512,22 @@ export function TabBar(props: TabBarProps) {
             onSelect: () => props.onRdpSaveFiles!(key),
             ...notConnected,
           },
+        // R9: the levels a live VNC session can be switched to, the one in force marked.
+        ...(props.onVncQuality && vncState && connected
+          ? VNC_QUALITY_CHOICES.map((quality) => ({
+              label: qualityLabel(t, quality, vncState.quality),
+              onSelect: () => props.onVncQuality!(key, quality),
+            }))
+          : []),
+        // R10: how the desktop is shown, mid-session and with no reconnect.
+        ...(props.onVncScaling && vncState && connected
+          ? VNC_SCALING_CHOICES.map((scaling) => ({
+              label: scalingLabel(t, scaling, vncState.scaling),
+              onSelect: () => props.onVncScaling!(key, scaling),
+            }))
+          : []),
         props.onRdpSignOut &&
-          desktop && { label: t("rdp.tab.signOut"), onSelect: () => props.onRdpSignOut!(key), ...notConnected },
+          tab.target.type === "rdp" && { label: t("rdp.tab.signOut"), onSelect: () => props.onRdpSignOut!(key), ...notConnected },
         props.onRdpDisconnect &&
           desktop && { label: t("rdp.tab.disconnect"), onSelect: () => props.onRdpDisconnect!(key), ...notConnected },
         props.onRdpCtrlAltDel &&

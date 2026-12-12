@@ -5,7 +5,7 @@ export const vnc = {
     desktop: "Escritorio remoto VNC",
     keyboard: "Teclado del escritorio VNC",
     preview: "Vista previa",
-    previewDetail: "El visor VNC integrado es una vista previa: el cifrado, el portapapeles compartido, los controles de calidad y escalado y el indicador de estado llegan en versiones posteriores.",
+    previewDetail: "El visor VNC integrado es una vista previa: el cifrado, el portapapeles compartido y el cliente nativo llegan en versiones posteriores.",
     viewOnly: "Solo lectura: esta sesión no envía teclado ni ratón.",
     closed: "La sesión VNC terminó.",
     disconnected: "Desconectado. El escritorio remoto sigue en marcha.",
@@ -34,8 +34,39 @@ export const vnc = {
     notConnected: "No se envió {keys}: el escritorio remoto no está conectado.",
     viewOnly: "No se envió {keys}: esta sesión es de solo lectura.",
   },
-  tab: {
-    signOutUnavailable: "Una sesión VNC no puede cerrar la sesión del equipo remoto. Usa Desconectar y, si lo necesitas, cierra la sesión en el propio escritorio remoto.",
+  /** R9, R14: el menú Calidad de una sesión activa, desde el menú de la pestaña y la paleta. */
+  menu: {
+    qualityName: "Calidad: {quality}",
+    qualityAuto: "Automática",
+    qualityLossless: "Sin pérdidas",
+    qualityHigh: "Alta",
+    qualityMedium: "Media",
+    qualityLow: "Baja",
+    /** R10: el menú Escalado nombra sus tres modos como el formulario de la sesión. */
+    scalingName: "Escalado: {scaling}",
+  },
+  /** R14: el panel de estado de una pestaña VNC. */
+  hud: {
+    encoding: "Codificación",
+    encodings: {
+      raw: "Raw",
+      copyRect: "CopyRect",
+      tight: "Tight",
+      tightJpeg: "Tight + JPEG",
+      zrle: "ZRLE",
+      hextile: "Hextile",
+    },
+    quality: "Calidad",
+    level: "Nivel",
+    throughput: "Rendimiento",
+    compositor: "Composición",
+    compositorMain: "Hilo principal (canvas 2D)",
+    serverBound: "Limitado por el servidor",
+  },
+  /** R14: el único aviso que un servidor lento muestra mientras el panel está oculto. */
+  notice: {
+    serverBound: "El servidor tarda en enviar las actualizaciones. Consejos para acelerarlo",
+    dismiss: "Descartar",
   },
   form: {
     host: "Equipo remoto",

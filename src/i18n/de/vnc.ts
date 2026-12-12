@@ -5,7 +5,7 @@ export const vnc = {
     desktop: "VNC-Remotedesktop",
     keyboard: "Tastatur des VNC-Desktops",
     preview: "Vorschau",
-    previewDetail: "Der eingebettete VNC-Betrachter ist eine Vorschau: Verschlüsselung, gemeinsame Zwischenablage, Qualitäts- und Skalierungseinstellungen sowie die Statusanzeige kommen in späteren Versionen.",
+    previewDetail: "Der eingebettete VNC-Betrachter ist eine Vorschau: Verschlüsselung, gemeinsame Zwischenablage und der native Client kommen in späteren Versionen.",
     viewOnly: "Nur ansehen: Diese Sitzung sendet keine Tastatur- oder Mauseingaben.",
     closed: "Die VNC-Sitzung wurde beendet.",
     disconnected: "Getrennt. Der Remotedesktop läuft weiter.",
@@ -34,8 +34,39 @@ export const vnc = {
     notConnected: "{keys} wurde nicht gesendet: Der Remotedesktop ist nicht verbunden.",
     viewOnly: "{keys} wurde nicht gesendet: Diese Sitzung ist nur zum Ansehen.",
   },
-  tab: {
-    signOutUnavailable: "Eine VNC-Sitzung kann sich nicht vom Remotecomputer abmelden. Verwende „Trennen“ und melde dich bei Bedarf auf dem Remotedesktop selbst ab.",
+  /** R9, R14: das Qualitätsmenü einer laufenden Sitzung, aus dem Tab-Menü und der Befehlspalette. */
+  menu: {
+    qualityName: "Qualität: {quality}",
+    qualityAuto: "Automatisch",
+    qualityLossless: "Verlustfrei",
+    qualityHigh: "Hoch",
+    qualityMedium: "Mittel",
+    qualityLow: "Niedrig",
+    /** R10: das Skalierungsmenü benennt seine drei Modi wie das Formular der Sitzung. */
+    scalingName: "Skalierung: {scaling}",
+  },
+  /** R14: die Statusanzeige einer VNC-Registerkarte. */
+  hud: {
+    encoding: "Kodierung",
+    encodings: {
+      raw: "Raw",
+      copyRect: "CopyRect",
+      tight: "Tight",
+      tightJpeg: "Tight + JPEG",
+      zrle: "ZRLE",
+      hextile: "Hextile",
+    },
+    quality: "Qualität",
+    level: "Stufe",
+    throughput: "Durchsatz",
+    compositor: "Darstellung",
+    compositorMain: "Hauptthread (2D-Canvas)",
+    serverBound: "Serverbegrenzt",
+  },
+  /** R14: der eine Hinweis, den ein langsamer Server bei geschlossener Statusanzeige zeigt. */
+  notice: {
+    serverBound: "Der Server sendet die Aktualisierungen langsam. Tipps, um ihn zu beschleunigen",
+    dismiss: "Ausblenden",
   },
   form: {
     host: "Entfernter Rechner",

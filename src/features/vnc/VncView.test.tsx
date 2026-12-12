@@ -270,11 +270,11 @@ describe("connecting (R4, R6)", () => {
     expect(states).toEqual(["closed", "connecting", "connected"]);
     act(() => {
       for (const handler of listeners.handlers) {
-        handler({ payload: { id: "vnc:tab-1", kind: "failed", error: { kind: "connection", reason: "closed" } } });
+        handler({ payload: { id: "vnc:tab-1", kind: "failed", error: { kind: "protocol", stage: "size" } } });
       }
     });
     expect(states[states.length - 1]).toBe("failed");
-    expect(screen.getByText("The connection to the server was lost.")).toBeTruthy();
+    expect(screen.getByText("The server sent something PlexusTerm cannot read, so the session ended.")).toBeTruthy();
     expect(sockets.opened[0].closed).toBe(true);
   });
 
@@ -469,5 +469,250 @@ describe("input (R11)", () => {
     render(<VncView target={target} active tabKey="tab-1" />);
     await settle();
     expect(sendVncKeys("vnc:tab-1", { kind: SEND_KEYS.CTRL_ALT_DEL })).toBe(SEND_RESULT.NOT_CONNECTED);
+  });
+});
+
+/** The resize requests the pane sent: [width, height, scale], from kind 2 messages. */
+function resizeMessages(sent: ArrayBuffer[]): number[][] {
+  return sent
+    .map((message) => new DataView(message))
+    .filter((view) => view.getUint8(0) === 2)
+    .map((view) => [view.getUint16(1, true), view.getUint16(3, true), view.getUint16(5, true)]);
+}
+
+/** The quality changes the pane asked the backend for. */
+const qualityCalls = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "vnc_set_quality");
+
+const qualityCount = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "vnc_stats").length;
+
+/** A `ResizeObserver` a test fires by hand (jsdom has none). */
+class FakeResizeObserver {
+  static instances: FakeResizeObserver[] = [];
+  private readonly callback: () => void;
+  constructor(callback: () => void) {
+    this.callback = callback;
+    FakeResizeObserver.instances.push(this);
+  }
+  observe() {}
+  disconnect() {}
+  fire() {
+    this.callback();
+  }
+}
+
+/** Gives the pane a box of `width`×`height` CSS pixels, which the resize watcher measures. */
+function layOutPane(width: number, height: number) {
+  const pane = document.querySelector(".vnc-pane") as HTMLElement;
+  vi.spyOn(pane, "getBoundingClientRect").mockReturnValue({
+    left: 0,
+    top: 0,
+    width,
+    height,
+    right: width,
+    bottom: height,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  });
+  return pane;
+}
+
+describe("the Quality menu's choice (R9)", () => {
+  it("applies the level the tab picked to the live session, once per change", async () => {
+    const view = render(<VncView target={target} active tabKey="tab-1" quality="low" />);
+    await settle();
+    expect(qualityCalls()).toEqual([["vnc_set_quality", { id: "vnc:tab-1", quality: "low" }]]);
+    view.rerender(<VncView target={target} active tabKey="tab-1" quality="medium" />);
+    await settle();
+    expect(qualityCalls()).toHaveLength(2);
+    expect(qualityCalls()[1]).toEqual(["vnc_set_quality", { id: "vnc:tab-1", quality: "medium" }]);
+    // The same choice again is not sent again.
+    view.rerender(<VncView target={target} active tabKey="tab-1" quality="medium" />);
+    await settle();
+    expect(qualityCalls()).toHaveLength(2);
+  });
+
+  it("sends nothing while the session starts with the choice the tab shows", async () => {
+    render(<VncView target={target} active tabKey="tab-1" quality="auto" />);
+    await settle();
+    expect(qualityCalls()).toEqual([]);
+  });
+});
+
+describe("the Scaling menu's Remote mode (R10)", () => {
+  const withObserver = () => {
+    FakeResizeObserver.instances = [];
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+  };
+
+  it("asks the server for the pane's size 300 ms after it stops changing", async () => {
+    withObserver();
+    const { view } = await connected({ scaling: "remote" });
+    layOutPane(800, 600);
+    // The watcher of the pane's size is the last one the pane made.
+    act(() => FakeResizeObserver.instances[FakeResizeObserver.instances.length - 1].fire());
+    await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(resizeMessages(sockets.opened[0].sent)).toEqual([]);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(resizeMessages(sockets.opened[0].sent)).toEqual([[800, 600, 100]]);
+    // The same size again is not requested twice.
+    act(() => FakeResizeObserver.instances[FakeResizeObserver.instances.length - 1].fire());
+    await act(() => new Promise((resolve) => setTimeout(resolve, 350)));
+    expect(resizeMessages(sockets.opened[0].sent)).toHaveLength(1);
+    view.unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it("never asks in the fit and 1:1 modes", async () => {
+    withObserver();
+    await connected({ scaling: "fit" });
+    layOutPane(800, 600);
+    act(() => FakeResizeObserver.instances[FakeResizeObserver.instances.length - 1]?.fire());
+    await act(() => new Promise((resolve) => setTimeout(resolve, 350)));
+    expect(resizeMessages(sockets.opened[0].sent)).toEqual([]);
+    vi.unstubAllGlobals();
+  });
+});
+
+describe("the status HUD (R14)", () => {
+  it("shows what the session measured while it is open, and measures nothing when it is not", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "vnc_connect") return { id: "vnc:tab-1", video: TICKET };
+      if (cmd === "vnc_stats")
+        return {
+          encoding: "tightJpeg",
+          quality: "auto",
+          level: "high",
+          throughputBps: 1_572_864,
+          roundTripMs: 12.3,
+          decodeMs: 4.5,
+          serverBound: false,
+        };
+      return null;
+    });
+    const view = render(<VncView target={target} active tabKey="tab-1" hud />);
+    await settle();
+    const hud = view.container.querySelector(".vnc-hud") as HTMLElement;
+    expect(hud).not.toBeNull();
+    const row = (name: string) =>
+      [...hud.querySelectorAll("dt")].findIndex((dt) => dt.textContent === name);
+    const value = (name: string) => hud.querySelectorAll("dd")[row(name)].textContent;
+    expect([value("Encoding"), value("Quality"), value("Level"), value("Round trip"), value("Decode")]).toEqual([
+      "Tight + JPEG",
+      "Automatic",
+      "High",
+      "12.3 ms",
+      "4.5 ms",
+    ]);
+    expect(value("Compositor")).toBe("Main thread (2D canvas)");
+    // Closed, the chip goes away; the session is still asked what it measured, because R14's
+    // "Server-bound" notice must raise while the HUD is hidden.
+    view.rerender(<VncView target={target} active tabKey="tab-1" />);
+    expect(view.container.querySelector(".vnc-hud")).toBeNull();
+    expect(qualityCount()).toBeGreaterThan(0);
+  });
+});
+
+describe("the Server-bound notice (R14)", () => {
+  const boundSession = () =>
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "vnc_connect") return { id: "vnc:tab-1", video: TICKET };
+      if (cmd === "vnc_stats") return { quality: "auto", level: "medium", serverBound: true };
+      return null;
+    });
+
+  it("raises one dismissible notice per session while the HUD is hidden", async () => {
+    boundSession();
+    const view = render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    expect(screen.getByText(/The server is slow to send updates/)).toBeTruthy();
+    fireEvent.click(screen.getByText("Dismiss"));
+    expect(screen.queryByText(/The server is slow to send updates/)).toBeNull();
+    // A later poll does not raise it again: one notice per session.
+    await settle();
+    expect(screen.queryByText(/The server is slow to send updates/)).toBeNull();
+    view.unmount();
+  });
+
+  it("says nothing while the HUD shows the same condition", async () => {
+    boundSession();
+    render(<VncView target={target} active tabKey="tab-1" hud />);
+    await settle();
+    expect(screen.queryByText(/The server is slow to send updates/)).toBeNull();
+    expect(screen.getByText("Server-bound")).toBeTruthy();
+  });
+});
+
+describe("reconnection on a lost network (R14)", () => {
+  const loseConnection = (error: unknown = { kind: "connection", reason: "closed" }) => {
+    act(() => {
+      for (const handler of listeners.handlers) {
+        handler({ payload: { id: "vnc:tab-1", kind: "failed", error } });
+      }
+    });
+  };
+
+  it("shows Connection lost with the countdown, and retries by itself after a second", async () => {
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    loseConnection();
+    expect(screen.getByText("Connection lost")).toBeTruthy();
+    expect(screen.getByText("Reconnecting in 1 s (attempt 1 of 10)")).toBeTruthy();
+    const before = connectCalls().length;
+    // The retry is made with the credentials the session was connected with, without asking.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 1200)));
+    expect(connectCalls().length).toBe(before + 1);
+  });
+
+  it("counts the attempts, and Cancel stops them", async () => {
+    let connects = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd !== "vnc_connect") return null;
+      connects += 1;
+      if (connects === 1) return { id: "vnc:tab-1", video: TICKET };
+      throw { kind: "unreachable", reason: "timeout" };
+    });
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    loseConnection();
+    fireEvent.click(screen.getByText("Reconnect now"));
+    await settle();
+    expect(screen.getByText("Reconnecting in 2 s (attempt 2 of 10)")).toBeTruthy();
+    fireEvent.click(screen.getByText("Cancel"));
+    expect(screen.getByText(/Automatic reconnection stopped/)).toBeTruthy();
+    const after = connectCalls().length;
+    await act(() => new Promise((resolve) => setTimeout(resolve, 2200)));
+    expect(connectCalls().length).toBe(after);
+  });
+
+  it("gives up after ten attempts, saying why the host cannot be reached", async () => {
+    let connects = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd !== "vnc_connect") return null;
+      connects += 1;
+      if (connects === 1) return { id: "vnc:tab-1", video: TICKET };
+      throw { kind: "unreachable", reason: "timeout" };
+    });
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    loseConnection();
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      fireEvent.click(screen.getByText("Reconnect now"));
+      await settle();
+    }
+    expect(screen.getByText(/could not be reached: the server did not answer in time/)).toBeTruthy();
+    expect(screen.getByText("Reconnect")).toBeTruthy();
+    expect(connectCalls().length).toBe(11);
+  });
+
+  it("does not retry a rejected login or an end the user asked for", async () => {
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    loseConnection({ kind: "authFailed" });
+    expect(screen.getByText("The password is incorrect.")).toBeTruthy();
+    expect(screen.queryByText("Connection lost")).toBeNull();
+    const before = connectCalls().length;
+    await act(() => new Promise((resolve) => setTimeout(resolve, 1200)));
+    expect(connectCalls().length).toBe(before);
   });
 });

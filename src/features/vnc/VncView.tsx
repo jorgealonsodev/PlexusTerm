@@ -10,7 +10,7 @@ import { listenHere } from "../windows/currentWindow";
 import { openVideo, type VideoLink } from "../rdp/frameTransport";
 import { visibilityMessage } from "../rdp/sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "../rdp/inputQueue";
-import { KEY_ACTION, lockStates, toDesktop, WheelAccumulator } from "../rdp/keyboardCapture";
+import { fitSize, KEY_ACTION, lockStates, toDesktop, WheelAccumulator } from "../rdp/keyboardCapture";
 import { scancodeOf, strokesOf, type Scancode } from "../rdp/scancodes";
 import { DIAG_PROTOCOL, diagConnectFailure, diagError, diagSessionFailure, diagWarn, errorFacts } from "../rdp/remoteDiag";
 import { FRAME_KIND, MAX_SURFACE_SIDE, parseFrame } from "../rdp/surfaceUploader";
@@ -48,6 +48,19 @@ import {
   sendKeysEvents,
   vncKeyAction,
 } from "./vncKeys";
+import { isVncNetworkLoss, vncReconnectDelayMs, VNC_RECONNECT_MAX_ATTEMPTS } from "./vncReconnect";
+import { resizeMessage, VNC_RESIZE_DEBOUNCE_MS, vncResizesRemotely } from "./vncScaling";
+import {
+  sameVncStats,
+  setVncQuality,
+  VNC_HUD_POLL_MS,
+  vncQualityFromSaved,
+  vncSessionStats,
+  type VncQualityChoice,
+  type VncSessionStats,
+} from "./vncStats";
+import { VncStatusHud, type VncHudValues } from "./VncStatusHud";
+import type { VncScaling } from "./vncTarget";
 
 /** Where a tab's embedded VNC session is. */
 type Phase =
@@ -64,7 +77,21 @@ type Phase =
   /** The tab menu's Disconnect (R14). */
   | { kind: "disconnected" }
   /** The video socket closed while connected: the backend ended the session. */
-  | { kind: "videoClosed" };
+  | { kind: "videoClosed" }
+  /**
+   * R14: the network went away under a connected session. `attempt` counts the attempts already
+   * made in this outage, and `trying` says one is being made.
+   */
+  | { kind: "lost"; error: VncError; attempt: number; trying: boolean }
+  /** R14's Cancel: the automatic attempts stopped. */
+  | { kind: "lostCancelled" };
+
+/** How one connect attempt ended (R14 needs to tell a lost network from everything else). */
+type ConnectOutcome =
+  | { kind: "connected" }
+  | { kind: "failed"; error: VncError }
+  /** The attempt is no longer the tab's (it was replaced, or the pane is gone). */
+  | { kind: "stale" };
 
 /** How long the "Keyboard captured" badge shows before it becomes a lock icon (as RDP's R9). */
 const CAPTURE_BADGE_MS = 3000;
@@ -101,6 +128,15 @@ interface VncViewProps {
   tabKey: string;
   /** The saved session, whose password the backend may use and save (R18). */
   sessionId?: string;
+  /**
+   * R9: the level the tab menu or the palette picked for this session, applied at once. Absent, the
+   * session starts at the level it saved.
+   */
+  quality?: VncQualityChoice;
+  /** R10: how the pane shows the desktop (`remote` resizes the server's, `fit` scales it, `none` is 1:1). */
+  scaling?: VncScaling;
+  /** R14: whether the status HUD is open; the pane measures only while it is. */
+  hud?: boolean;
   /** The connection's state changed: the tab's icon and menu follow it (R14a). */
   onStateChange?: (status: RdpTabStatus) => void;
 }
@@ -130,13 +166,24 @@ interface VncViewProps {
  *   `registerVncPane`, and Disconnect closes the connection (R14).
  * - The pane reports whether it is on screen (P6) and closes its session when the tab goes away.
  *
+ * V6 adds what the link and the pane ask of it (R9, R10, R14): the level the tab menu picks is sent
+ * to the live session at once (`vnc_set_quality`), the pane's own size is requested from a server
+ * that can resize its desktop 300 ms after it changes (`remote` scaling), the status HUD shows what
+ * `vnc_stats` measured while it is open, a slow server raises one dismissible notice while it is
+ * not, and a connection the network took away is retried by itself with R12's schedule and the
+ * credentials it was connected with.
+ *
  * The viewer carries V3's "Preview" label until V10 removes it.
  */
-export function VncView({ target, active, tabKey, sessionId, onStateChange }: VncViewProps) {
+export function VncView({ target, active, tabKey, sessionId, quality, scaling, hud = false, onStateChange }: VncViewProps) {
   const t = useT();
   const id = vncSessionId(tabKey);
   /** What a log line names this session by: `host:port`, never a user name or a password (S21). */
   const logAddress = vncAddress({ host: target.host, port: target.port }, true);
+  /** R9: the level the menu picked, or the one the session saved. */
+  const wantedQuality = quality ?? vncQualityFromSaved(target.quality);
+  /** R10: how the desktop is shown: the menu's choice, or the session's own setting. */
+  const wantedScaling = scaling ?? target.scaling;
   /** The drops this attempt already reported, so a broken frame cannot fill the log (S21). */
   const logged = useRef(new Set<string>());
   const viewOnly = target.viewOnly === true;
@@ -148,6 +195,13 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
   const mounted = useRef(true);
   /** The attempt whose result may still set the phase: Escape and every new attempt bump it. */
   const generation = useRef(0);
+  /** What the current connection was made with, so a reconnection asks for nothing (R14). */
+  const credentials = useRef<{ password?: string; storage?: PasswordStorage; useSaved?: boolean }>({});
+  /**
+   * R14: the automatic attempts of the current outage. It only goes back to zero once the session
+   * delivers the desktop again, so a reconnection that never got there keeps counting.
+   */
+  const reconnectAttempts = useRef(0);
   const pane = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const cursorLayer = useRef<HTMLCanvasElement>(null);
@@ -157,6 +211,19 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
   /** The desktop's size, from the last `KIND_SIZE`; rectangles before one are dropped. */
   const surface = useRef<{ width: number; height: number } | null>(null);
   const [desktop, setDesktop] = useState<{ width: number; height: number } | null>(null);
+  /** The size the last remote resize asked for, so the same one is not asked twice (R10). */
+  const lastFit = useRef<{ width: number; height: number; scale: number } | null>(null);
+  /** R9: the level the live session is at, so it is only asked when the choice differs. */
+  const appliedQuality = useRef<VncQualityChoice | null>(null);
+  /** R14: what the session measured for the HUD, polled while it is connected. */
+  const [stats, setStats] = useState<VncSessionStats | null>(null);
+  /** R14: the frames this pane presented, and the rate it measured while the HUD is open. */
+  const presents = useRef(0);
+  const [measuredFps, setMeasuredFps] = useState<number | null>(null);
+  /** R14: the one "Server-bound" notice of this session, raised while the HUD is hidden. */
+  const [boundNotice, setBoundNotice] = useState(false);
+  const boundNoticed = useRef(false);
+  const boundDismissed = useRef(false);
   /** The shape the layer shows, when the cursor is too large for CSS (R8). */
   const layerShape = useRef<CursorShape | null>(null);
   const capturedNow = useRef(false);
@@ -173,6 +240,8 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
   activeNow.current = active;
   const viewOnlyNow = useRef(viewOnly);
   viewOnlyNow.current = viewOnly;
+  const phaseNow = useRef(phase);
+  phaseNow.current = phase;
 
   /** Takes the keyboard: the badge shows, and keys go to the remote. */
   const capture = () => {
@@ -324,6 +393,118 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase.kind, active]);
 
+  // R9: the level the tab menu picked is applied to the live session at once, and only when it
+  // differs from the one the session is at (the level it saved, or the last one sent).
+  useEffect(() => {
+    if (phase.kind !== "connected") {
+      appliedQuality.current = null;
+      return;
+    }
+    if (appliedQuality.current === wantedQuality) return;
+    appliedQuality.current = wantedQuality;
+    setVncQuality(id, wantedQuality).catch((error: unknown) => {
+      // Nothing was applied: the next render (or the menu again) asks once more.
+      appliedQuality.current = null;
+      diagWarn(DIAG_PROTOCOL.VNC, `the quality could not be changed (${errorFacts(DIAG_PROTOCOL.VNC, error)})`);
+    });
+  }, [phase.kind, wantedQuality, id]);
+
+  // R10: `remote` asks the server for the pane's size in device pixels, 300 ms after the pane stops
+  // changing — as the RDP pane does. The request goes on the session's socket as a `Control::Resize`
+  // (vnc/input.rs), which becomes `SetDesktopSize` when the server announced it; a server that
+  // cannot resize keeps its desktop, and the picture is scaled to the pane instead.
+  const resizesRemotely = vncResizesRemotely(wantedScaling);
+  useEffect(() => {
+    if (phase.kind !== "connected" || !resizesRemotely) return;
+    const element = pane.current;
+    if (!element) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const box = element.getBoundingClientRect();
+        if (box.width < 1 || box.height < 1) return;
+        const fit = fitSize(box.width, box.height, globalThis.devicePixelRatio || 1);
+        const last = lastFit.current;
+        if (last && last.width === fit.width && last.height === fit.height && last.scale === fit.scale) return;
+        lastFit.current = fit;
+        video.current?.send(resizeMessage(fit.width, fit.height, fit.scale));
+      }, VNC_RESIZE_DEBOUNCE_MS);
+    };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
+    observer?.observe(element);
+    return () => {
+      clearTimeout(timer);
+      observer?.disconnect();
+    };
+  }, [phase.kind, resizesRemotely]);
+
+  // R14: what the session measured, polled while it is connected. It is polled while the HUD is
+  // closed too: R14's "Server-bound" notice must raise then. What only the pane can measure (the
+  // frames it presented) is sampled only while the HUD is open, below.
+  useEffect(() => {
+    if (phase.kind !== "connected") {
+      setStats(null);
+      return;
+    }
+    let stopped = false;
+    const poll = () => {
+      vncSessionStats(id)
+        .then((next) => {
+          if (stopped || !mounted.current) return;
+          setStats((current) => (sameVncStats(current, next) ? current : next));
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = setInterval(poll, VNC_HUD_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [phase.kind, id]);
+
+  // R14: the frames this pane presented per second, sampled only while the HUD is open: a closed
+  // HUD measures nothing.
+  useEffect(() => {
+    if (!hud || phase.kind !== "connected") {
+      setMeasuredFps(null);
+      return;
+    }
+    const now = () => globalThis.performance?.now?.() ?? Date.now();
+    let stopped = false;
+    let sampled = presents.current;
+    let since = now();
+    const sample = () => {
+      const at = now();
+      const presented = presents.current - sampled;
+      sampled = presents.current;
+      const elapsed = at - since;
+      since = at;
+      if (stopped || !mounted.current || elapsed <= 0) return;
+      setMeasuredFps(Math.round(((presented * 1000) / elapsed) * 10) / 10);
+    };
+    const timer = setInterval(sample, VNC_HUD_POLL_MS);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [hud, phase.kind]);
+
+  // R14: while the HUD is hidden, a server that is the bottleneck raises one dismissible notice per
+  // session; the HUD itself says so with its badge instead.
+  useEffect(() => {
+    if (!stats?.serverBound || hud || boundNoticed.current || boundDismissed.current) return;
+    boundNoticed.current = true;
+    setBoundNotice(true);
+  }, [stats?.serverBound, hud]);
+
+  /** R14: the notice is dismissed for the rest of the session. */
+  const dismissBoundNotice = () => {
+    boundDismissed.current = true;
+    setBoundNotice(false);
+  };
+
   /** R8: shows the server's cursor shape at the local pointer. */
   const showCursor = (shape: CursorShape | null) => {
     const element = canvas.current;
@@ -386,6 +567,8 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
         logOnce(`size:${width}x${height}`, `the server announced a size that cannot be drawn (${width}x${height})`);
         return;
       }
+      // The desktop was reached: a later outage starts its ten attempts again (R14).
+      reconnectAttempts.current = 0;
       // Setting the size clears the canvas: the session sends the whole picture next.
       element.width = width;
       element.height = height;
@@ -420,6 +603,8 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
       }
       context.putImageData(image, rect.x, rect.y);
     }
+    // R14: what the HUD shows as presented frames per second.
+    presents.current += 1;
   };
 
   /** The video socket of the attempt `mine` closed while connected: the backend ends the session. */
@@ -433,18 +618,41 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     setPhase({ kind: "videoClosed" });
   };
 
-  /** Opens the session; every failure is turned into a phase. The password is never kept. */
-  const connect = async (options: { password?: string; storage?: PasswordStorage; useSaved?: boolean }) => {
-    if (!mounted.current) return;
+  /**
+   * Opens the session; every failure is turned into a phase, and answered as the outcome (R14 needs
+   * to tell a lost network from everything else). `automatic` is R14's own attempt: the pane keeps
+   * saying the connection was lost, and nothing counts the attempt but the caller. The password is
+   * never kept beyond the connection it was typed for.
+   */
+  const connect = async (options: {
+    password?: string;
+    storage?: PasswordStorage;
+    useSaved?: boolean;
+    automatic?: boolean;
+  }): Promise<ConnectOutcome> => {
+    if (!mounted.current) return { kind: "stale" };
+    const automatic = options.automatic === true;
     generation.current += 1;
     const mine = generation.current;
     logged.current.clear();
     closeVideo();
     resetCursor();
-    surface.current = null;
-    setDesktop(null);
-    setPhase({ kind: "connecting" });
-    setWaited(0);
+    // Kept for exactly this: an automatic reconnection cannot ask for anything (R14).
+    credentials.current = {
+      ...(options.useSaved ? { useSaved: true } : {}),
+      ...(options.password ? { password: options.password } : {}),
+      ...(options.storage ? { storage: options.storage } : {}),
+    };
+    if (!automatic) {
+      surface.current = null;
+      setDesktop(null);
+      setPhase({ kind: "connecting" });
+      setWaited(0);
+      // R14's notice is per session: a new one may raise it again.
+      boundNoticed.current = false;
+      boundDismissed.current = false;
+      setBoundNotice(false);
+    }
     try {
       const connected = await connectVnc({
         id,
@@ -453,7 +661,7 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
         ...(options.password ? { password: options.password } : {}),
         ...(options.storage ? { storage: options.storage } : {}),
       });
-      if (!mounted.current || mine !== generation.current) return;
+      if (!mounted.current || mine !== generation.current) return { kind: "stale" };
       const link = connected.video
         ? openVideo(connected.video, { onFrame: (message) => paint(mine, message), onClose: () => videoClosed(mine) })
         : null;
@@ -461,25 +669,30 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
         diagError(DIAG_PROTOCOL.VNC, `session ${id} ended: no video socket`);
         void closeVnc(id).catch(() => false);
         setPhase({ kind: "error", error: { kind: VNC_ERROR.VIDEO } });
-        return;
+        return { kind: "failed", error: { kind: VNC_ERROR.VIDEO } };
       }
       video.current = link;
       // R13: a view-only session gets no input queue at all, so nothing can be sent.
       queue.current = viewOnly ? null : new InputQueue((message) => link.send(message));
       intersecting.current = true;
+      // The session starts at the level it saved: the menu's choice is only sent when it differs.
+      appliedQuality.current = vncQualityFromSaved(target.quality);
+      // A new session has the server's own size: the pane asks for its own again (R10).
+      lastFit.current = null;
       setPhase({ kind: "connected", ...(connected.storageWarning ? { warning: connected.storageWarning } : {}) });
+      return { kind: "connected" };
     } catch (err) {
-      if (!mounted.current || mine !== generation.current) return;
+      if (!mounted.current || mine !== generation.current) return { kind: "stale" };
       const error = vncErrorOf(err);
       if (!error) {
         diagError(DIAG_PROTOCOL.VNC, `session ${id} to ${logAddress} ended without a typed error`);
         setPhase({ kind: "error", error: { kind: "unknown" } });
-        return;
+        return { kind: "failed", error: { kind: "unknown" } };
       }
       // A cancelled attempt is the user's own doing, not a failure worth a log line (S21).
       if (isVncError(err, VNC_ERROR.CANCELLED)) {
         setPhase({ kind: "cancelled" });
-        return;
+        return { kind: "stale" };
       }
       // A prompt the user answers (a password to type) is part of connecting, not a failure. R6's
       // server sentence is shown in the tab: the log keeps the code only.
@@ -490,21 +703,23 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
       }
       if (error.kind === VNC_ERROR.PASSWORD_REQUIRED) {
         setPhase({ kind: "password" });
-        return;
+        return { kind: "failed", error };
       }
       if (error.kind === VNC_ERROR.AUTH_FAILED) {
         // R6: the prompt reopens with the server's reason; nothing was stored. Three stop the tab.
         attempts.current += 1;
         setPhase(attempts.current >= VNC_MAX_PASSWORD_ATTEMPTS ? { kind: "failed" } : { kind: "password", rejected: error });
-        return;
+        return { kind: "failed", error };
       }
       setPhase({ kind: "error", error });
+      return { kind: "failed", error };
     }
   };
 
   /** The first attempt of a sequence: the saved password when there is one, else none (R6). */
   const begin = async () => {
     attempts.current = 0;
+    reconnectAttempts.current = 0;
     const saved = sessionId
       ? await secretExists(sessionId).catch((error: unknown) => {
           diagWarn(DIAG_PROTOCOL.VNC, `the saved password could not be read (${errorFacts(DIAG_PROTOCOL.VNC, error)})`);
@@ -514,6 +729,70 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     if (!mounted.current) return;
     setHadSecret(saved);
     void connect({ useSaved: saved });
+  };
+
+  /**
+   * R14: one automatic attempt, with the credentials the session was connected with (a typed
+   * password is kept in memory for exactly this: an automatic reconnection cannot ask for one).
+   */
+  const reconnectOnce = async (attemptsMade: number) => {
+    const lost = phaseNow.current;
+    if (!mounted.current || lost.kind !== "lost") return;
+    setPhase({ kind: "lost", error: lost.error, attempt: attemptsMade, trying: true });
+    const outcome = await connect({ ...credentials.current, automatic: true });
+    if (!mounted.current || outcome.kind === "stale" || outcome.kind === "connected") return;
+    if (outcome.kind === "failed" && isVncNetworkLoss(outcome.error)) {
+      const made = attemptsMade + 1;
+      reconnectAttempts.current = made;
+      if (made >= VNC_RECONNECT_MAX_ATTEMPTS) {
+        // Out of attempts: the pane says why the host cannot be reached, with Reconnect.
+        diagError(
+          DIAG_PROTOCOL.VNC,
+          `reconnection to ${logAddress} gave up after ${VNC_RECONNECT_MAX_ATTEMPTS} attempts (${errorFacts(DIAG_PROTOCOL.VNC, outcome.error)})`,
+        );
+        setPhase({ kind: "error", error: outcome.error });
+        return;
+      }
+      diagWarn(
+        DIAG_PROTOCOL.VNC,
+        `reconnection attempt ${made} to ${logAddress} failed (${errorFacts(DIAG_PROTOCOL.VNC, outcome.error)})`,
+      );
+      setPhase({ kind: "lost", error: outcome.error, attempt: made, trying: false });
+    }
+    // Everything else set its own phase (a prompt, a refusal, an error): the retries stop.
+  };
+  /** What the pane's own interval and the countdown timer call, always the latest render's. */
+  const reconnectNowRef = useRef(reconnectOnce);
+  reconnectNowRef.current = reconnectOnce;
+
+  /**
+   * R14: the wait before the next automatic attempt. A lost session arms one timer; a connected
+   * one, a prompt, an error or Cancel clears it.
+   */
+  const lostKey = phase.kind === "lost" ? `lost:${phase.attempt}:${phase.trying ? "trying" : "waiting"}` : phase.kind;
+  useEffect(() => {
+    if (phase.kind !== "lost" || phase.trying) return;
+    const made = phase.attempt;
+    const timer = setTimeout(() => void reconnectNowRef.current(made), vncReconnectDelayMs(made));
+    return () => clearTimeout(timer);
+    // A new attempt or a new state re-arms the timer; the values are read from the phase above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lostKey]);
+
+  /** R14's "Reconnect now": the next attempt at once, without waiting for the countdown. */
+  const reconnectNow = () => {
+    const lost = phaseNow.current;
+    if (lost.kind !== "lost" || lost.trying) return;
+    void reconnectOnce(lost.attempt);
+  };
+
+  /** R14's "Cancel": the retries stop; the remote desktop is probably still running. */
+  const cancelReconnect = () => {
+    // Whatever is still connecting belongs to the cancelled attempt: its result is ignored.
+    generation.current += 1;
+    closeVideo();
+    void closeVnc(id).catch(() => false);
+    setPhase({ kind: "lostCancelled" });
   };
 
   // Restored tabs connect lazily: only when the tab is first shown (R4).
@@ -533,6 +812,15 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
       if (!end || end.id !== id || !mounted.current) return;
       if (end.kind === VNC_SESSION_END.FAILED && end.error) diagSessionFailure(DIAG_PROTOCOL.VNC, id, end.error);
       else if (end.kind === VNC_SESSION_END.VIDEO_CLOSED) diagWarn(DIAG_PROTOCOL.VNC, `session ${id} ended: its video socket closed`);
+      // R14: a connection the network took away is retried by itself, with the credentials it was
+      // connected with. The socket is gone with it, and the last desktop stays on screen.
+      if (end.kind === VNC_SESSION_END.FAILED && isVncNetworkLoss(end.error)) {
+        closeVideo();
+        diagWarn(DIAG_PROTOCOL.VNC, `session ${id} lost its connection; reconnecting`);
+        setPhase({ kind: "lost", error: end.error!, attempt: reconnectAttempts.current, trying: false });
+        return;
+      }
+      credentials.current = {};
       // The socket closing says less than the session's own end, which replaces it.
       if (end.kind === VNC_SESSION_END.VIDEO_CLOSED && !video.current) return;
       closeVideo();
@@ -550,12 +838,13 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  // The tab's icon and menu follow the connection (R14a).
-  const tabState = tabStateOf(phase.kind);
+  // The tab's icon and menu follow the connection (R14a); a reconnection says which attempt it is.
+  const plainState = tabStateOf(phase.kind);
+  const tabStateKey = phase.kind === "lost" ? `reconnecting:${phase.attempt + 1}` : plainState;
   useEffect(() => {
-    onStateChange?.({ state: tabState });
+    onStateChange?.(phase.kind === "lost" ? { state: "reconnecting", attempt: phase.attempt + 1 } : { state: plainState });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabState]);
+  }, [tabStateKey]);
 
   // "Waiting for the host… N s (Esc cancels)" after 3 s.
   useEffect(() => {
@@ -686,11 +975,28 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
 
   const address = vncAddress(target);
   const endpoint = sessionId ? { id: sessionId, username: target.username ?? "", host: target.host, port: target.port } : null;
+  // R14: as RDP's pane does, a lost connection says so over the pane, with the last picture out of
+  // the way rather than fighting it for the pane's height.
   const showDesktop = phase.kind === "connected" && desktop !== null;
-  const oneToOne = target.scaling === "none";
+  const oneToOne = wantedScaling === "none";
   const dpr = globalThis.devicePixelRatio || 1;
   const ended =
-    phase.kind === "closed" || phase.kind === "cancelled" || phase.kind === "disconnected" || phase.kind === "videoClosed";
+    phase.kind === "closed" ||
+    phase.kind === "cancelled" ||
+    phase.kind === "disconnected" ||
+    phase.kind === "videoClosed" ||
+    phase.kind === "lostCancelled";
+  /** R14: what the status HUD shows, from the session's poll and the pane's own counter. */
+  const hudValues: VncHudValues = {
+    encoding: stats?.encoding ?? null,
+    quality: stats?.quality ?? wantedQuality,
+    level: stats?.level ?? "medium",
+    fps: measuredFps,
+    throughputBps: stats?.throughputBps ?? null,
+    roundTripMs: stats?.roundTripMs ?? null,
+    decodeMs: stats?.decodeMs ?? null,
+    serverBound: stats?.serverBound ?? false,
+  };
 
   return (
     <div
@@ -740,6 +1046,17 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
       <span className="vnc-pane__preview" title={t("vnc.view.previewDetail")}>
         {t("vnc.view.preview")}
       </span>
+      {/* R14: the status HUD, below V3's preview label until V10 removes it. */}
+      {hud && phase.kind === "connected" && <VncStatusHud values={hudValues} />}
+      {/* R14: one dismissible notice per session, while the HUD is hidden (its own badge says the same). */}
+      {boundNotice && !hud && (
+        <p className="rdp-files vnc-pane__notice" role="status">
+          {t("vnc.notice.serverBound")}
+          <button type="button" className="btn rdp-files__dismiss" onClick={dismissBoundNotice}>
+            {t("vnc.notice.dismiss")}
+          </button>
+        </p>
+      )}
       {captured &&
         (badge ? (
           <p className="rdp-pane__badge">{t("rdp.view.captured")}</p>
@@ -801,6 +1118,31 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
           </div>
         </>
       )}
+      {phase.kind === "lost" && (
+        <div className="rdp-pane__lost" role="status">
+          <p className="rdp-pane__lost-title">
+            <CircleAlert size={14} aria-hidden="true" /> {t("rdp.view.lost")}
+          </p>
+          <p className="muted rdp-pane__lost-when">
+            <Loader2 size={14} className="rdp-pane__spinner" aria-hidden="true" />{" "}
+            {phase.trying
+              ? t("rdp.view.lostTrying", { attempt: phase.attempt + 1, max: VNC_RECONNECT_MAX_ATTEMPTS })
+              : t("rdp.view.lostWaiting", {
+                  seconds: Math.max(1, Math.ceil(vncReconnectDelayMs(phase.attempt) / 1000)),
+                  attempt: phase.attempt + 1,
+                  max: VNC_RECONNECT_MAX_ATTEMPTS,
+                })}
+          </p>
+          <div className="rdp-pane__actions">
+            <button type="button" className="btn" disabled={phase.trying} onClick={reconnectNow}>
+              {t("rdp.view.lostNow")}
+            </button>
+            <button type="button" className="btn" onClick={cancelReconnect}>
+              {t("rdp.view.lostCancel")}
+            </button>
+          </div>
+        </div>
+      )}
       {ended && (
         <>
           <p className="muted rdp-pane__state">
@@ -810,7 +1152,9 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
                 ? t("vnc.view.disconnected")
                 : phase.kind === "videoClosed"
                   ? t("vnc.view.videoClosed")
-                  : t("vnc.error.cancelled")}
+                  : phase.kind === "lostCancelled"
+                    ? t("rdp.view.lostCancelled")
+                    : t("vnc.error.cancelled")}
           </p>
           <div className="rdp-pane__actions">
             <button type="button" className="btn" onClick={() => void begin()}>

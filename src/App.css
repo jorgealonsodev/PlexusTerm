@@ -1371,6 +1371,24 @@ textarea::placeholder {
   pointer-events: none;
 }
 
+/* V6 (R14): the status HUD reuses R13's chip, below V3's preview label (V10 removes the label and
+   this offset). Its "Server-bound" badge sits under the values. */
+.vnc-hud {
+  top: 34px;
+}
+
+.vnc-hud__server-bound {
+  margin: 2px 0 0;
+  color: var(--warning);
+  font-weight: 600;
+}
+
+/* V6 (R14): the one notice a slow server raises while the HUD is hidden, above the view-only mark. */
+.vnc-pane__notice {
+  bottom: 40px;
+  margin: 0;
+}
+
 /* The field that holds the keyboard while the pane has it (R9): focused, never seen. */
 .rdp-pane__keys {
   position: absolute;
