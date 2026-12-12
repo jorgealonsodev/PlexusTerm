@@ -38,6 +38,7 @@ export const vnc = {
     cancelled: "A conexão foi cancelada.",
     video: "Não foi possível abrir a conexão que transporta a imagem da área de trabalho remota.",
     generic: "A conexão VNC falhou.",
+    screenshot: "Não foi possível salvar a captura de tela.",
   },
   /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
   trust: {
@@ -106,6 +107,15 @@ export const vnc = {
     qualityLow: "Baixa",
     /** R10: o menu Escala nomeia os três modos como o formulário da sessão. */
     scalingName: "Escala: {scaling}",
+    clipboard: "Área de transferência compartilhada",
+    clipboardUnavailable: "O servidor desativou o compartilhamento da área de transferência.",
+    clipboardViewOnly: "O compartilhamento da área de transferência fica pausado no modo somente visualização.",
+    viewOnly: "Somente visualização",
+    sharedSession: "Sessão compartilhada (aplica ao reconectar)",
+    sharedSessionNote: "Altere nas configurações da sessão; entra em vigor na próxima conexão.",
+    refresh: "Atualizar tela",
+    saveScreenshot: "Salvar captura de tela em arquivo…",
+    copyScreenshot: "Copiar captura de tela para a área de transferência",
   },
   /** R14: o painel de estado de uma aba VNC. */
   hud: {
@@ -128,7 +138,14 @@ export const vnc = {
   /** R14: o único aviso que um servidor lento mostra enquanto o painel está oculto. */
   notice: {
     serverBound: "O servidor está lento para enviar atualizações. Dicas para acelerá-lo",
+    latin1Replaced:
+      "Este servidor VNC suporta apenas texto Latin-1 na área de transferência; caracteres não suportados foram substituídos por '?'.",
     dismiss: "Dispensar",
+  },
+  screenshot: {
+    saved: "Captura de tela salva.",
+    copied: "Captura de tela copiada para a área de transferência.",
+    failed: "Não foi possível salvar a captura de tela.",
   },
   form: {
     host: "Host remoto",

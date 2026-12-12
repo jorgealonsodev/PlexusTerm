@@ -1389,6 +1389,11 @@ textarea::placeholder {
   margin: 0;
 }
 
+/* R12: Latin-1 clipboard replacement notice sits above the server-bound notice if both show. */
+.vnc-pane__latin1-notice {
+  bottom: 84px;
+}
+
 /* The field that holds the keyboard while the pane has it (R9): focused, never seen. */
 .rdp-pane__keys {
   position: absolute;

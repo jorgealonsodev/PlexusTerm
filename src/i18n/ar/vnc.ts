@@ -38,6 +38,7 @@ export const vnc = {
     cancelled: "أُلغي الاتصال.",
     video: "تعذّر فتح الاتصال الذي ينقل صورة سطح المكتب البعيد.",
     generic: "فشل اتصال VNC.",
+    screenshot: "تعذّر حفظ لقطة الشاشة.",
   },
   /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
   trust: {
@@ -106,6 +107,15 @@ export const vnc = {
     qualityLow: "منخفضة",
     /** R10: قائمة التحجيم تسمّي أنماطها الثلاثة كما يسمّيها نموذج الجلسة. */
     scalingName: "التحجيم: {scaling}",
+    clipboard: "الحافظة المشتركة",
+    clipboardUnavailable: "عطّل الخادم مشاركة الحافظة.",
+    clipboardViewOnly: "مشاركة الحافظة متوقفة مؤقتًا في وضع العرض فقط.",
+    viewOnly: "للعرض فقط",
+    sharedSession: "جلسة مشتركة (يُطبّق عند إعادة الاتصال)",
+    sharedSessionNote: "غيّر هذا في إعدادات الجلسة؛ يسري مفعوله في الاتصال القادم.",
+    refresh: "تحديث الشاشة",
+    saveScreenshot: "حفظ لقطة الشاشة في ملف…",
+    copyScreenshot: "نسخ لقطة الشاشة إلى الحافظة",
   },
   /** R14: عرض الحالة في تبويب VNC. */
   hud: {
@@ -128,7 +138,14 @@ export const vnc = {
   /** R14: التنبيه الوحيد الذي يعرضه خادم بطيء بينما عرض الحالة مخفي. */
   notice: {
     serverBound: "الخادم بطيء في إرسال التحديثات. نصائح لتسريعه",
+    latin1Replaced:
+      "يدعم خادم VNC هذا نص Latin-1 فقط في الحافظة؛ استُبدلت الأحرف غير المدعومة بـ '?'.",
     dismiss: "تجاهل",
+  },
+  screenshot: {
+    saved: "تم حفظ لقطة الشاشة.",
+    copied: "تم نسخ لقطة الشاشة إلى الحافظة.",
+    failed: "تعذّر حفظ لقطة الشاشة.",
   },
   form: {
     host: "المضيف البعيد",

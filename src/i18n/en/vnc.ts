@@ -48,6 +48,7 @@ export const vnc = {
     connection: "The connection to the server was lost.",
     alreadyOpen: "This remote desktop is already open.",
     cancelled: "The connection was cancelled.",
+    screenshot: "The screenshot could not be saved.",
     video: "The connection that carries the remote desktop's picture could not be opened.",
     generic: "The VNC connection failed.",
   },
@@ -124,6 +125,16 @@ export const vnc = {
     qualityLow: "Low",
     /** R10: the Scaling menu names its three modes as the session's form does. */
     scalingName: "Scaling: {scaling}",
+    /** R12, R13, R14b: V9 live session menu actions. */
+    clipboard: "Shared clipboard",
+    clipboardUnavailable: "The server has disabled clipboard sharing.",
+    clipboardViewOnly: "Clipboard sharing is paused while in view-only mode.",
+    viewOnly: "View only",
+    sharedSession: "Shared session (applies on reconnect)",
+    sharedSessionNote: "Change this in the session settings; it takes effect on the next connection.",
+    refresh: "Refresh screen",
+    saveScreenshot: "Save screenshot to file…",
+    copyScreenshot: "Copy screenshot to clipboard",
   },
   /** R14: the status HUD of a VNC pane. Texts it shares with RDP's HUD come from `rdp.hud`. */
   hud: {
@@ -144,10 +155,18 @@ export const vnc = {
     /** R14: a fast link with slow updates: the server, not the network, holds them back. */
     serverBound: "Server-bound",
   },
-  /** R14: the one notice a slow server raises while the HUD is hidden. */
+  /** R14, R12: dismissible session notices in the VNC pane. */
   notice: {
     serverBound: "The server is slow to send updates. Tips to make it faster",
+    latin1Replaced:
+      "This VNC server only supports Latin-1 text in the clipboard; unsupported characters were replaced with '?'.",
     dismiss: "Dismiss",
+  },
+  /** R14b: screenshot status notices. */
+  screenshot: {
+    saved: "Screenshot saved.",
+    copied: "Screenshot copied to clipboard.",
+    failed: "The screenshot could not be saved.",
   },
   form: {
     host: "Remote host",

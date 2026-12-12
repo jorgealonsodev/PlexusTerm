@@ -38,6 +38,7 @@ export const vnc = {
     cancelled: "连接已取消。",
     video: "无法打开传输远程桌面画面的连接。",
     generic: "VNC 连接失败。",
+    screenshot: "无法保存屏幕截图。",
   },
   /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
   trust: {
@@ -106,6 +107,15 @@ export const vnc = {
     qualityLow: "低",
     /** R10：缩放菜单与会话表单使用同样的名称。 */
     scalingName: "缩放：{scaling}",
+    clipboard: "共享剪贴板",
+    clipboardUnavailable: "服务器已禁用剪贴板共享。",
+    clipboardViewOnly: "仅查看模式下剪贴板共享已暂停。",
+    viewOnly: "仅查看",
+    sharedSession: "共享会话（重新连接时生效）",
+    sharedSessionNote: "请在会话设置中更改；将在下次连接时生效。",
+    refresh: "刷新屏幕",
+    saveScreenshot: "将屏幕截图保存到文件…",
+    copyScreenshot: "将屏幕截图复制到剪贴板",
   },
   /** R14：VNC 标签页的状态显示。 */
   hud: {
@@ -128,7 +138,13 @@ export const vnc = {
   /** R14：状态显示关闭时，服务器较慢只会提示一次。 */
   notice: {
     serverBound: "服务器发送更新较慢。加快速度的建议",
+    latin1Replaced: "此 VNC 服务器在剪贴板中仅支持 Latin-1 文本；不支持的字符已替换为 '?'。",
     dismiss: "关闭",
+  },
+  screenshot: {
+    saved: "屏幕截图已保存。",
+    copied: "屏幕截图已复制到剪贴板。",
+    failed: "无法保存屏幕截图。",
   },
   form: {
     host: "远程主机",

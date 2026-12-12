@@ -10,9 +10,14 @@ import type { VncTarget } from "../sessions/types";
 import {
   closeVnc,
   connectVnc,
+  copyVncScreenshot,
   forgetVncHost,
   isVncError,
   listKnownVncHosts,
+  refreshVnc,
+  saveVncScreenshot,
+  setVncClipboard,
+  setVncViewOnly,
   trustVncHost,
   VNC_ERROR,
   VNC_SESSION_END,
@@ -89,6 +94,36 @@ describe("vnc_connect and vnc_close", () => {
   });
 });
 
+describe("V9 live session commands (R12, R13, R14b)", () => {
+  it("toggles clipboard sharing on a live session", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(setVncClipboard("vnc:t1", false)).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith("vnc_set_clipboard", { id: "vnc:t1", enabled: false });
+  });
+
+  it("toggles view-only mode on a live session", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(setVncViewOnly("vnc:t1", true)).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith("vnc_set_view_only", { id: "vnc:t1", viewOnly: true });
+  });
+
+  it("requests a full screen refresh", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(refreshVnc("vnc:t1")).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith("vnc_refresh", { id: "vnc:t1" });
+  });
+
+  it("saves or copies a screenshot of the live framebuffer", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(saveVncScreenshot("vnc:t1", "/tmp/shot.png")).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith("vnc_screenshot_to_file", { id: "vnc:t1", path: "/tmp/shot.png" });
+
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(copyVncScreenshot("vnc:t1")).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith("vnc_screenshot_to_clipboard", { id: "vnc:t1" });
+  });
+});
+
 describe("pinned hosts (R5, R6a, R6b)", () => {
   it("trusts a host with the fingerprint and subject the prompt showed", async () => {
     vi.mocked(invoke).mockResolvedValueOnce(true);
@@ -119,12 +154,17 @@ describe("the vnc-session event", () => {
     expect(VNC_SESSION_EVENT).toBe("vnc-session");
   });
 
-  it("reads closed, videoClosed and failed ends, the error kept", () => {
+  it("reads closed, videoClosed, failed and desktopName events", () => {
     expect(vncSessionEndOf({ id: "vnc:a", kind: "closed" })).toEqual({ id: "vnc:a", kind: VNC_SESSION_END.CLOSED });
     expect(vncSessionEndOf({ id: "vnc:a", kind: "videoClosed" })?.kind).toBe(VNC_SESSION_END.VIDEO_CLOSED);
     expect(
       vncSessionEndOf({ id: "vnc:a", kind: "failed", error: { kind: "connection", reason: "closed" } }),
     ).toEqual({ id: "vnc:a", kind: VNC_SESSION_END.FAILED, error: { kind: "connection", reason: "closed" } });
+    expect(vncSessionEndOf({ id: "vnc:a", kind: "desktopName", name: "Ubuntu Desktop" })).toEqual({
+      id: "vnc:a",
+      kind: VNC_SESSION_END.DESKTOP_NAME,
+      name: "Ubuntu Desktop",
+    });
   });
 
   it("refuses payloads that are not an end", () => {
@@ -160,6 +200,7 @@ describe("errors", () => {
         "knownHosts",
         "passwordRequired",
         "protocol",
+        "screenshot",
         "sshAuthFailed",
         "sshHostKey",
         "sshHostKeyChanged",

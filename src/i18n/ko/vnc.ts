@@ -38,6 +38,7 @@ export const vnc = {
     cancelled: "연결이 취소되었습니다.",
     video: "원격 데스크톱 화면을 전달하는 연결을 열 수 없습니다.",
     generic: "VNC 연결에 실패했습니다.",
+    screenshot: "스크린샷을 저장할 수 없습니다.",
   },
   /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
   trust: {
@@ -106,6 +107,15 @@ export const vnc = {
     qualityLow: "낮음",
     /** R10: 크기 조정 메뉴는 세션 양식과 같은 이름을 쓴다. */
     scalingName: "크기 조정: {scaling}",
+    clipboard: "공유 클립보드",
+    clipboardUnavailable: "서버에서 클립보드 공유를 비활성화했습니다.",
+    clipboardViewOnly: "보기 전용 모드에서는 클립보드 공유가 일시 중지됩니다.",
+    viewOnly: "보기 전용",
+    sharedSession: "공유 세션(다시 연결 시 적용)",
+    sharedSessionNote: "세션 설정에서 변경하세요. 다음 연결부터 적용됩니다.",
+    refresh: "화면 새로 고침",
+    saveScreenshot: "스크린샷을 파일로 저장…",
+    copyScreenshot: "스크린샷을 클립보드에 복사",
   },
   /** R14: VNC 탭의 상태 표시. */
   hud: {
@@ -128,7 +138,14 @@ export const vnc = {
   /** R14: 상태 표시가 닫혀 있을 때 느린 서버가 한 번만 보여 주는 알림. */
   notice: {
     serverBound: "서버가 업데이트를 보내는 속도가 느립니다. 빠르게 만드는 방법",
+    latin1Replaced:
+      "이 VNC 서버는 클립보드에서 Latin-1 텍스트만 지원하므로 지원되지 않는 문자는 '?'로 대체되었습니다.",
     dismiss: "닫기",
+  },
+  screenshot: {
+    saved: "스크린샷이 저장되었습니다.",
+    copied: "스크린샷이 클립보드에 복사되었습니다.",
+    failed: "스크린샷을 저장할 수 없습니다.",
   },
   form: {
     host: "원격 호스트",

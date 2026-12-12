@@ -114,6 +114,12 @@ export const VNC_SCALING_CHOICES: readonly VncScaling[] = VNC_SCALINGS;
 export interface VncMenuState {
   quality: VncQualityChoice;
   scaling: VncScaling;
+  /** R13: live view-only mode (toggled without reconnecting). */
+  viewOnly?: boolean;
+  /** R12: live shared clipboard toggle (toggled without reconnecting). */
+  clipboard?: boolean;
+  /** R12: whether the server reports clipboard exchange as available (`-318`). */
+  clipboardAvailable?: boolean;
 }
 
 /** R9: applies another quality to the live session of `id`; false when it is not live. */
@@ -142,6 +148,14 @@ export interface VncSessionStats {
   requestToUpdateMs: number | null;
   /** R14: a fast round trip with slow updates, held long enough to say the server is the bottleneck. */
   serverBound: boolean;
+  /** R12: whether clipboard sharing is enabled on this session. */
+  clipboardEnabled: boolean;
+  /** R12: whether the server negotiated Extended Clipboard (UTF-8). */
+  clipboardExtended: boolean;
+  /** R12: whether the server reports clipboard exchange as available (`-318`). */
+  clipboardAvailable: boolean;
+  /** R12: whether classic Latin-1 encoding replaced any character outside Latin-1 with `'?'`. */
+  clipboardLatin1Replaced: boolean;
 }
 
 /** A finite, non-negative number, or null. */
@@ -166,6 +180,10 @@ export function sessionStatsOf(value: unknown): VncSessionStats | null {
     decodeMs: measurement(answer.decodeMs),
     requestToUpdateMs: measurement(answer.requestToUpdateMs),
     serverBound: answer.serverBound === true,
+    clipboardEnabled: answer.clipboardEnabled === true,
+    clipboardExtended: answer.clipboardExtended === true,
+    clipboardAvailable: answer.clipboardAvailable !== false,
+    clipboardLatin1Replaced: answer.clipboardLatin1Replaced === true,
   };
 }
 
@@ -181,7 +199,11 @@ export function sameVncStats(a: VncSessionStats | null, b: VncSessionStats | nul
     a.roundTripMs === b.roundTripMs &&
     a.decodeMs === b.decodeMs &&
     a.requestToUpdateMs === b.requestToUpdateMs &&
-    a.serverBound === b.serverBound
+    a.serverBound === b.serverBound &&
+    a.clipboardEnabled === b.clipboardEnabled &&
+    a.clipboardExtended === b.clipboardExtended &&
+    a.clipboardAvailable === b.clipboardAvailable &&
+    a.clipboardLatin1Replaced === b.clipboardLatin1Replaced
   );
 }
 

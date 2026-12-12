@@ -38,6 +38,7 @@ export const vnc = {
     cancelled: "Se canceló la conexión.",
     video: "No se pudo abrir la conexión que transporta la imagen del escritorio remoto.",
     generic: "La conexión VNC falló.",
+    screenshot: "No se pudo guardar la captura de pantalla.",
   },
   /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
   trust: {
@@ -106,6 +107,15 @@ export const vnc = {
     qualityLow: "Baja",
     /** R10: el menú Escalado nombra sus tres modos como el formulario de la sesión. */
     scalingName: "Escalado: {scaling}",
+    clipboard: "Portapapeles compartido",
+    clipboardUnavailable: "El servidor ha desactivado el intercambio del portapapeles.",
+    clipboardViewOnly: "El intercambio del portapapeles está en pausa en modo de solo lectura.",
+    viewOnly: "Solo ver",
+    sharedSession: "Sesión compartida (se aplica al reconectar)",
+    sharedSessionNote: "Cámbialo en los ajustes de la sesión; surte efecto en la próxima conexión.",
+    refresh: "Actualizar pantalla",
+    saveScreenshot: "Guardar captura en archivo…",
+    copyScreenshot: "Copiar captura al portapapeles",
   },
   /** R14: el panel de estado de una pestaña VNC. */
   hud: {
@@ -128,7 +138,14 @@ export const vnc = {
   /** R14: el único aviso que un servidor lento muestra mientras el panel está oculto. */
   notice: {
     serverBound: "El servidor tarda en enviar las actualizaciones. Consejos para acelerarlo",
+    latin1Replaced:
+      "Este servidor VNC solo admite texto Latin-1 en el portapapeles; los caracteres no compatibles se reemplazaron por '?'.",
     dismiss: "Descartar",
+  },
+  screenshot: {
+    saved: "Captura de pantalla guardada.",
+    copied: "Captura de pantalla copiada al portapapeles.",
+    failed: "No se pudo guardar la captura de pantalla.",
   },
   form: {
     host: "Equipo remoto",

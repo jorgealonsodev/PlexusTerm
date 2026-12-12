@@ -38,6 +38,7 @@ export const vnc = {
     cancelled: "接続はキャンセルされました。",
     video: "リモートデスクトップの画面を運ぶ接続を開けませんでした。",
     generic: "VNC 接続に失敗しました。",
+    screenshot: "スクリーンショットを保存できませんでした。",
   },
   /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
   trust: {
@@ -106,6 +107,15 @@ export const vnc = {
     qualityLow: "低",
     /** R10: 拡大縮小メニューはセッションのフォームと同じ名前を使う。 */
     scalingName: "拡大縮小: {scaling}",
+    clipboard: "クリップボードを共有",
+    clipboardUnavailable: "サーバー側でクリップボード共有が無効になっています。",
+    clipboardViewOnly: "表示のみモードではクリップボード共有が一時停止されます。",
+    viewOnly: "表示のみ",
+    sharedSession: "共有セッション (再接続時に適用)",
+    sharedSessionNote: "セッション設定で変更してください。次回の接続時に反映されます。",
+    refresh: "画面を更新",
+    saveScreenshot: "スクリーンショットをファイルに保存…",
+    copyScreenshot: "スクリーンショットをクリップボードにコピー",
   },
   /** R14: VNC タブの状態表示。 */
   hud: {
@@ -128,7 +138,14 @@ export const vnc = {
   /** R14: 状態表示が閉じているときに遅いサーバーが一度だけ出す通知。 */
   notice: {
     serverBound: "サーバーが更新の送信に時間がかかっています。高速化のヒント",
+    latin1Replaced:
+      "この VNC サーバーはクリップボードで Latin-1 テキストのみをサポートしているため、未対応の文字は '?' に置き換えられました。",
     dismiss: "閉じる",
+  },
+  screenshot: {
+    saved: "スクリーンショットを保存しました。",
+    copied: "スクリーンショットをクリップボードにコピーしました。",
+    failed: "スクリーンショットを保存できませんでした。",
   },
   form: {
     host: "リモートホスト",

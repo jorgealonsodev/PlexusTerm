@@ -75,6 +75,10 @@ describe("what the session measured (R14)", () => {
         decodeMs: 4.5,
         requestToUpdateMs: 210.4,
         serverBound: true,
+        clipboardEnabled: true,
+        clipboardExtended: true,
+        clipboardAvailable: false,
+        clipboardLatin1Replaced: true,
       }),
     ).toEqual({
       encoding: "tightJpeg",
@@ -85,6 +89,10 @@ describe("what the session measured (R14)", () => {
       decodeMs: 4.5,
       requestToUpdateMs: 210.4,
       serverBound: true,
+      clipboardEnabled: true,
+      clipboardExtended: true,
+      clipboardAvailable: false,
+      clipboardLatin1Replaced: true,
     });
   });
 
@@ -98,6 +106,10 @@ describe("what the session measured (R14)", () => {
       decodeMs: null,
       requestToUpdateMs: null,
       serverBound: false,
+      clipboardEnabled: false,
+      clipboardExtended: false,
+      clipboardAvailable: true,
+      clipboardLatin1Replaced: false,
     });
     expect(sessionStatsOf(null)).toBeNull();
     expect(sessionStatsOf("nope")).toBeNull();
@@ -107,9 +119,11 @@ describe("what the session measured (R14)", () => {
   });
 
   it("tells two polls apart by their values, not by the object", () => {
-    const one = sessionStatsOf({ quality: "auto", level: "high", serverBound: false });
-    expect(sameVncStats(one, sessionStatsOf({ quality: "auto", level: "high", serverBound: false }))).toBe(true);
-    expect(sameVncStats(one, sessionStatsOf({ quality: "auto", level: "low", serverBound: false }))).toBe(false);
+    const one = sessionStatsOf({ quality: "auto", level: "high", serverBound: false, clipboardAvailable: true });
+    expect(sameVncStats(one, sessionStatsOf({ quality: "auto", level: "high", serverBound: false, clipboardAvailable: true }))).toBe(true);
+    expect(sameVncStats(one, sessionStatsOf({ quality: "auto", level: "low", serverBound: false, clipboardAvailable: true }))).toBe(false);
+    expect(sameVncStats(one, sessionStatsOf({ quality: "auto", level: "high", serverBound: false, clipboardAvailable: false }))).toBe(false);
+    expect(sameVncStats(one, sessionStatsOf({ quality: "auto", level: "high", serverBound: false, clipboardLatin1Replaced: true }))).toBe(false);
     expect(sameVncStats(one, null)).toBe(false);
     expect(sameVncStats(null, null)).toBe(true);
   });

@@ -146,9 +146,10 @@ import { isRemoteDesktop } from "./features/rdp/rdpTarget";
 import { disconnectRdp, rdpSessionId, signOutRdp, type RdpTabStatus } from "./features/rdp/rdpSession";
 import { filesErrorText, RDP_DROP_EVENT, saveCopiedFiles as saveRdpFiles } from "./features/rdp/rdpFiles";
 import { sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
+import { DIAG_PROTOCOL, diagError, diagWarn, errorFacts } from "./features/rdp/remoteDiag";
 import { VncView } from "./features/vnc/VncView";
 import { vncFields } from "./features/vnc/vncTarget";
-import { vncSessionId } from "./features/vnc/vncSession";
+import { copyVncScreenshot, refreshVnc, saveVncScreenshot, vncSessionId } from "./features/vnc/vncSession";
 import {
   qualityLabel,
   scalingLabel,
@@ -228,7 +229,7 @@ import {
   History,
   X,
 } from "lucide-react";
-import { open as pickFile } from "@tauri-apps/plugin-dialog";
+import { open as pickFile, save as saveFile } from "@tauri-apps/plugin-dialog";
 import { CastPlayer } from "./features/recording/CastPlayer";
 import { themeById } from "./features/terminal/themes";
 import { useDevMode, type LocateProject } from "./features/devmode/useDevMode";
@@ -619,13 +620,90 @@ function AppContent() {
   const vncMenuState = (key: string): VncMenuState | null => {
     const tab = state.tabs.find((candidate) => candidate.key === key);
     if (!tab || tab.target.type !== "vnc") return null;
-    return vncView.get(key) ?? { quality: vncQualityFromSaved(tab.target.quality), scaling: tab.target.scaling };
+    return (
+      vncView.get(key) ?? {
+        quality: vncQualityFromSaved(tab.target.quality),
+        scaling: tab.target.scaling,
+        viewOnly: tab.target.viewOnly === true,
+        clipboard: tab.target.clipboard !== false,
+        clipboardAvailable: true,
+      }
+    );
   };
-  /** Applies a VNC tab's quality or scaling at once; its pane sends the change to the live session. */
+  /** Applies a VNC tab's live menu state at once; its pane sends the change to the live session. */
   const updateVncView = (key: string, change: Partial<VncMenuState>) => {
+    setVncView((choices) => {
+      const tab = state.tabs.find((candidate) => candidate.key === key);
+      if (!tab || tab.target.type !== "vnc") return choices;
+      const current = choices.get(key) ?? {
+        quality: vncQualityFromSaved(tab.target.quality),
+        scaling: tab.target.scaling,
+        viewOnly: tab.target.viewOnly === true,
+        clipboard: tab.target.clipboard !== false,
+        clipboardAvailable: true,
+      };
+      return new Map(choices).set(key, { ...current, ...change });
+    });
+  };
+  /** R12: toggles shared clipboard on a live VNC tab (respecting availability and view-only). */
+  const toggleVncClipboard = (key: string) => {
     const current = vncMenuState(key);
     if (!current) return;
-    setVncView((choices) => new Map(choices).set(key, { ...current, ...change }));
+    if (current.clipboardAvailable === false) {
+      setNotice(t("vnc.menu.clipboardUnavailable"));
+      return;
+    }
+    if (current.viewOnly) {
+      setNotice(t("vnc.menu.clipboardViewOnly"));
+      return;
+    }
+    updateVncView(key, { clipboard: !(current.clipboard ?? true) });
+  };
+  /** R13: toggles view-only mode on a live VNC tab without reconnecting. */
+  const toggleVncViewOnly = (key: string) => {
+    const current = vncMenuState(key);
+    if (!current) return;
+    updateVncView(key, { viewOnly: !(current.viewOnly ?? false) });
+  };
+  /** R14b: asks a live VNC session for a full non-incremental screen refresh. */
+  const refreshVncTab = async (key: string) => {
+    const tab = state.tabs.find((candidate) => candidate.key === key);
+    if (!tab || tab.target.type !== "vnc") return;
+    try {
+      await refreshVnc(vncSessionId(key));
+    } catch (err) {
+      diagWarn(DIAG_PROTOCOL.VNC, `screen refresh failed (${errorFacts(DIAG_PROTOCOL.VNC, err)})`);
+    }
+  };
+  /** R14b: saves a PNG screenshot of a live VNC session to a user-chosen file. */
+  const saveVncTabScreenshot = async (key: string) => {
+    const tab = state.tabs.find((candidate) => candidate.key === key);
+    if (!tab || tab.target.type !== "vnc") return;
+    const path = await saveFile({
+      title: t("vnc.menu.saveScreenshot"),
+      defaultPath: "screenshot.png",
+      filters: [{ name: "PNG", extensions: ["png"] }],
+    });
+    if (typeof path !== "string") return;
+    try {
+      const saved = await saveVncScreenshot(vncSessionId(key), path);
+      setNotice(t(saved ? "vnc.screenshot.saved" : "vnc.screenshot.failed"));
+    } catch (err) {
+      diagError(DIAG_PROTOCOL.VNC, `screenshot save failed (${errorFacts(DIAG_PROTOCOL.VNC, err)})`);
+      setNotice(t("vnc.screenshot.failed"));
+    }
+  };
+  /** R14b: copies a screenshot of a live VNC session to the OS clipboard. */
+  const copyVncTabScreenshot = async (key: string) => {
+    const tab = state.tabs.find((candidate) => candidate.key === key);
+    if (!tab || tab.target.type !== "vnc") return;
+    try {
+      const copied = await copyVncScreenshot(vncSessionId(key));
+      setNotice(t(copied ? "vnc.screenshot.copied" : "vnc.screenshot.failed"));
+    } catch (err) {
+      diagError(DIAG_PROTOCOL.VNC, `screenshot copy failed (${errorFacts(DIAG_PROTOCOL.VNC, err)})`);
+      setNotice(t("vnc.screenshot.failed"));
+    }
   };
   /**
    * Whether each RDP tab's remote clipboard holds files (R10c): the tab menu and the palette offer
@@ -2723,6 +2801,42 @@ function AppContent() {
             label: scalingLabel(t, scaling, vncMenuState(activeTab.key)?.scaling ?? null),
             run: () => updateVncView(activeTab.key, { scaling }),
           })),
+          {
+            id: "vncToggleClipboard",
+            group: "actions" as const,
+            label: `${
+              (vncMenuState(activeTab.key)?.clipboard ?? true) &&
+              vncMenuState(activeTab.key)?.clipboardAvailable !== false &&
+              !(vncMenuState(activeTab.key)?.viewOnly ?? false)
+                ? "✓ "
+                : ""
+            }${t("vnc.menu.clipboard")}`,
+            run: () => toggleVncClipboard(activeTab.key),
+          },
+          {
+            id: "vncToggleViewOnly",
+            group: "actions" as const,
+            label: `${vncMenuState(activeTab.key)?.viewOnly ? "✓ " : ""}${t("vnc.menu.viewOnly")}`,
+            run: () => toggleVncViewOnly(activeTab.key),
+          },
+          {
+            id: "vncRefresh",
+            group: "actions" as const,
+            label: t("vnc.menu.refresh"),
+            run: () => void refreshVncTab(activeTab.key),
+          },
+          {
+            id: "vncSaveScreenshot",
+            group: "actions" as const,
+            label: t("vnc.menu.saveScreenshot"),
+            run: () => void saveVncTabScreenshot(activeTab.key),
+          },
+          {
+            id: "vncCopyScreenshot",
+            group: "actions" as const,
+            label: t("vnc.menu.copyScreenshot"),
+            run: () => void copyVncTabScreenshot(activeTab.key),
+          },
         ]
       : []),
     // A connected remote desktop's Ctrl+Alt+Del, which the local OS keeps (R3b, R9). There is no
@@ -3278,6 +3392,11 @@ function AppContent() {
             vncView={vncView}
             onVncQuality={(key, quality) => updateVncView(key, { quality })}
             onVncScaling={(key, scaling) => updateVncView(key, { scaling })}
+            onVncToggleClipboard={toggleVncClipboard}
+            onVncToggleViewOnly={toggleVncViewOnly}
+            onVncRefresh={(key) => void refreshVncTab(key)}
+            onVncSaveScreenshot={(key) => void saveVncTabScreenshot(key)}
+            onVncCopyScreenshot={(key) => void copyVncTabScreenshot(key)}
             onRdpSaveFiles={(key) => void saveRdpCopiedFiles(key)}
             onRdpSignOut={signOutTab}
             onRdpDisconnect={disconnectTab}
@@ -3437,8 +3556,14 @@ function AppContent() {
                                 sessions={sessions.library.sessions}
                                 quality={vncMenuState(tab.key)?.quality}
                                 scaling={vncMenuState(tab.key)?.scaling}
+                                viewOnly={vncMenuState(tab.key)?.viewOnly}
+                                clipboard={vncMenuState(tab.key)?.clipboard}
                                 hud={rdpHud.has(tab.key)}
                                 onStateChange={(status) => reportRdpStatus(tab.key, status)}
+                                onDesktopName={(name) => dispatch({ type: "rename", key: tab.key, title: name })}
+                                onClipboardAvailability={(clipboardAvailable) =>
+                                  updateVncView(tab.key, { clipboardAvailable })
+                                }
                                 onEditSession={() => editVncSession(tab.key)}
                                 onSecurityChange={(change) => setVncSecurity(tab.key, change)}
                               />

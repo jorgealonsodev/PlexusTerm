@@ -130,4 +130,50 @@ describe("the VNC tab's palette entries (R9, R10, R14)", () => {
     await settle();
     expect(await options("Quality:")).toEqual([]);
   });
+
+  it("offers V9 palette actions (clipboard, view-only, refresh, screenshots) and updates tab title from desktopName", async () => {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    vi.mocked(save).mockResolvedValueOnce("/tmp/vnc-shot.png");
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "secret_exists") return true;
+      if (cmd === "vnc_connect") return { id: "vnc:pane-1", desktopName: "Lab VM", video: { port: 4000, token: "ab".repeat(32) } };
+      if (cmd === "vnc_stats") {
+        return {
+          quality: "auto",
+          level: "medium",
+          serverBound: false,
+          clipboardEnabled: true,
+          clipboardExtended: true,
+          clipboardAvailable: true,
+          clipboardLatin1Replaced: false,
+        };
+      }
+      if (cmd === "vnc_set_clipboard" || cmd === "vnc_set_view_only" || cmd === "vnc_refresh") return true;
+      if (cmd === "vnc_screenshot_to_file" || cmd === "vnc_screenshot_to_clipboard") return true;
+      if (cmd === "settings_load") return JSON.stringify({ ...DEFAULT_SETTINGS, restoreTabs: true });
+      if (cmd === "sessions_load") return JSON.stringify({ version: 1, folders: [], sessions: [desktop] });
+      if (cmd === "tabs_state_load") return JSON.stringify({ version: 1, active: 0, tabs: [vncTab] });
+      return cmd.endsWith("_list") ? [] : null;
+    });
+    render(<App />);
+    await settle();
+
+    // DesktopName updates the tab title.
+    expect(screen.getByRole("tab", { name: /Lab VM/ })).toBeTruthy();
+
+    await choose("Shared clipboard");
+    expect(invoke).toHaveBeenCalledWith("vnc_set_clipboard", { id: "vnc:tab-1", enabled: false });
+
+    await choose("View only");
+    expect(invoke).toHaveBeenCalledWith("vnc_set_view_only", { id: "vnc:tab-1", viewOnly: true });
+
+    await choose("Refresh screen");
+    expect(invoke).toHaveBeenCalledWith("vnc_refresh", { id: "vnc:tab-1" });
+
+    await choose("Save screenshot to file");
+    expect(invoke).toHaveBeenCalledWith("vnc_screenshot_to_file", { id: "vnc:tab-1", path: "/tmp/vnc-shot.png" });
+
+    await choose("Copy screenshot to clipboard");
+    expect(invoke).toHaveBeenCalledWith("vnc_screenshot_to_clipboard", { id: "vnc:tab-1" });
+  });
 });

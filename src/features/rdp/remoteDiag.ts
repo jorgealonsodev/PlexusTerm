@@ -50,7 +50,15 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f]+/g;
  * The error kinds whose `reason` is a code of PlexusTerm's own. VNC's `authFailed` is left out on
  * purpose: its `reason` is the server's own text (R6), untrusted and never logged.
  */
-const OWN_REASON_KINDS: ReadonlySet<string> = new Set(["unreachable", "connection", "invalidField", "knownHosts", "tls"]);
+const OWN_REASON_KINDS: ReadonlySet<string> = new Set([
+  "unreachable",
+  "connection",
+  "invalidField",
+  "knownHosts",
+  "tls",
+  "sshTunnel",
+  "screenshot",
+]);
 
 /** A value a log line may carry: control characters become spaces, and it stays bounded. */
 export const diagText = (value: string, max = MAX_FACT) => value.replace(CONTROL_CHARS, " ").slice(0, max);

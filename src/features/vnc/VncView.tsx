@@ -10,7 +10,7 @@ import { secretExists } from "../sessions/secrets";
 import { HostKeyPrompt } from "../ssh/HostKeyPrompt";
 import { listenHere } from "../windows/currentWindow";
 import { openVideo, type VideoLink } from "../rdp/frameTransport";
-import { visibilityMessage } from "../rdp/sessionControl";
+import { focusMessage, visibilityMessage } from "../rdp/sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "../rdp/inputQueue";
 import { fitSize, KEY_ACTION, lockStates, toDesktop, WheelAccumulator } from "../rdp/keyboardCapture";
 import { scancodeOf, strokesOf, type Scancode } from "../rdp/scancodes";
@@ -22,6 +22,8 @@ import {
   connectVnc,
   forgetVncHost,
   isVncError,
+  setVncClipboard,
+  setVncViewOnly,
   trustVncHost,
   VNC_ERROR,
   VNC_MAX_PASSWORD_ATTEMPTS,
@@ -208,10 +210,18 @@ interface VncViewProps {
   quality?: VncQualityChoice;
   /** R10: how the pane shows the desktop (`remote` resizes the server's, `fit` scales it, `none` is 1:1). */
   scaling?: VncScaling;
+  /** R13: live view-only mode toggled from the tab menu or palette without reconnecting. */
+  viewOnly?: boolean;
+  /** R12: live clipboard sharing toggle from the tab menu or palette without reconnecting. */
+  clipboard?: boolean;
   /** R14: whether the status HUD is open; the pane measures only while it is. */
   hud?: boolean;
   /** The connection's state changed: the tab's icon and menu follow it (R14a). */
   onStateChange?: (status: RdpTabStatus) => void;
+  /** R13: the server announced a non-empty desktop name (initial or live `DesktopName` update). */
+  onDesktopName?: (name: string) => void;
+  /** R12: the server reported whether clipboard exchange is available (`-318`). */
+  onClipboardAvailability?: (available: boolean) => void;
 }
 
 /**
@@ -270,8 +280,12 @@ export function VncView({
   sessions,
   quality,
   scaling,
+  viewOnly: viewOnlyProp,
+  clipboard: clipboardProp,
   hud = false,
   onStateChange,
+  onDesktopName,
+  onClipboardAvailability,
   onEditSession,
   onSecurityChange,
 }: VncViewProps) {
@@ -285,7 +299,12 @@ export function VncView({
   const wantedScaling = scaling ?? target.scaling;
   /** The drops this attempt already reported, so a broken frame cannot fill the log (S21). */
   const logged = useRef(new Set<string>());
-  const viewOnly = target.viewOnly === true;
+  const viewOnly = viewOnlyProp ?? (target.viewOnly === true);
+  const wantedClipboard = clipboardProp ?? (target.clipboard !== false);
+  const onDesktopNameRef = useRef(onDesktopName);
+  onDesktopNameRef.current = onDesktopName;
+  const onClipboardAvailabilityRef = useRef(onClipboardAvailability);
+  onClipboardAvailabilityRef.current = onClipboardAvailability;
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [waited, setWaited] = useState(0);
   const [hadSecret, setHadSecret] = useState(false);
@@ -372,6 +391,12 @@ export function VncView({
   const lastFit = useRef<{ width: number; height: number; scale: number } | null>(null);
   /** R9: the level the live session is at, so it is only asked when the choice differs. */
   const appliedQuality = useRef<VncQualityChoice | null>(null);
+  /** R13: the view-only state the live session is at, so it is only sent when toggled. */
+  const appliedViewOnly = useRef<boolean | null>(null);
+  /** R12: the clipboard state the live session is at, so it is only sent when toggled. */
+  const appliedClipboard = useRef<boolean | null>(null);
+  /** R12: the last clipboard availability reported upward. */
+  const reportedClipboardAvailable = useRef<boolean | null>(null);
   /** R14: what the session measured for the HUD, polled while it is connected. */
   const [stats, setStats] = useState<VncSessionStats | null>(null);
   /** R14: the frames this pane presented, and the rate it measured while the HUD is open. */
@@ -381,9 +406,15 @@ export function VncView({
   const [boundNotice, setBoundNotice] = useState(false);
   const boundNoticed = useRef(false);
   const boundDismissed = useRef(false);
+  /** R12: the one Latin-1 replacement notice of this session. */
+  const [latin1Notice, setLatin1Notice] = useState(false);
+  const latin1Noticed = useRef(false);
+  const latin1Dismissed = useRef(false);
   /** The shape the layer shows, when the cursor is too large for CSS (R8). */
   const layerShape = useRef<CursorShape | null>(null);
   const capturedNow = useRef(false);
+  /** R12/§9: last focus state reported on the video socket (`[5, 1]` / `[5, 0]`). */
+  const focusNow = useRef<boolean | null>(null);
   const [captured, setCaptured] = useState(false);
   const [badge, setBadge] = useState(false);
   /** Keys pressed on the remote and not released yet, by `KeyboardEvent.code`. */
@@ -400,6 +431,18 @@ export function VncView({
   const phaseNow = useRef(phase);
   phaseNow.current = phase;
 
+  /**
+   * R12 / §9: tells the session whether the pane holds keyboard focus and is visible, which gates
+   * clipboard sharing. A hidden page, inactive tab, or unfocused pane never shares the clipboard.
+   */
+  const reportFocus = () => {
+    const pageHidden = typeof document !== "undefined" && document.hidden === true;
+    const focused = capturedNow.current && activeNow.current && intersecting.current && !pageHidden;
+    if (focusNow.current === focused) return;
+    focusNow.current = focused;
+    video.current?.send(focusMessage(focused));
+  };
+
   /** Takes the keyboard: the badge shows, and keys go to the remote. */
   const capture = () => {
     if (capturedNow.current || !queue.current) return;
@@ -407,6 +450,7 @@ export function VncView({
     locksSent.current = false;
     setCaptured(true);
     setBadge(true);
+    reportFocus();
   };
 
   /** Gives the keyboard back: every key still held is released on the remote, so none sticks. */
@@ -421,6 +465,7 @@ export function VncView({
       setCaptured(false);
       setBadge(false);
     }
+    reportFocus();
     if (blur && keys.current && document.activeElement === keys.current) keys.current.blur();
   };
 
@@ -434,6 +479,7 @@ export function VncView({
   /** Closes the session's video socket and its input queue (a new attempt, the end, the tab). */
   const closeVideo = () => {
     release();
+    focusNow.current = null;
     queue.current?.dispose();
     queue.current = null;
     video.current?.close();
@@ -500,6 +546,9 @@ export function VncView({
   const savedSecurityKey = saved && isVncSession(saved) ? `${saved.security}:${saved.tunnelVia ?? ""}` : "";
   useEffect(() => {
     securityChoice.current = null;
+    // L90: editing `tunnelVia` to another SSH session must not reuse the previous host's trust or login.
+    tunnelTrust.current.clear();
+    tunnelLogins.current.clear();
   }, [savedSecurityKey]);
 
   /** The desktop pixel under the pointer, or null outside the picture (or before a size). */
@@ -529,11 +578,12 @@ export function VncView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  /** P6: tells the session whether the pane is on screen, and whether the page is hidden. */
+  /** P6 & §9: tells the session whether the pane is on screen, whether the page is hidden, and focus. */
   const reportVisibility = () => {
     const visible = activeNow.current && intersecting.current;
     const pageHidden = typeof document !== "undefined" && document.hidden === true;
     video.current?.send(visibilityMessage(visible, pageHidden));
+    reportFocus();
   };
 
   useEffect(() => {
@@ -655,6 +705,62 @@ export function VncView({
       clearInterval(timer);
     };
   }, [hud, phase.kind]);
+
+  // R13: live view-only toggle without reconnecting. Stops/starts the input queue and notifies the backend.
+  useEffect(() => {
+    if (phase.kind !== "connected") {
+      appliedViewOnly.current = null;
+      return;
+    }
+    if (viewOnly) {
+      release();
+      queue.current?.dispose();
+      queue.current = null;
+    } else if (!queue.current && video.current) {
+      const link = video.current;
+      queue.current = new InputQueue((message) => link.send(message));
+    }
+    if (appliedViewOnly.current === viewOnly) return;
+    appliedViewOnly.current = viewOnly;
+    setVncViewOnly(id, viewOnly).catch((error: unknown) => {
+      appliedViewOnly.current = null;
+      diagWarn(DIAG_PROTOCOL.VNC, `view-only mode could not be changed (${errorFacts(DIAG_PROTOCOL.VNC, error)})`);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase.kind, viewOnly, id]);
+
+  // R12: live clipboard toggle without reconnecting.
+  useEffect(() => {
+    if (phase.kind !== "connected") {
+      appliedClipboard.current = null;
+      return;
+    }
+    if (appliedClipboard.current === wantedClipboard) return;
+    appliedClipboard.current = wantedClipboard;
+    setVncClipboard(id, wantedClipboard).catch((error: unknown) => {
+      appliedClipboard.current = null;
+      diagWarn(DIAG_PROTOCOL.VNC, `clipboard sharing could not be changed (${errorFacts(DIAG_PROTOCOL.VNC, error)})`);
+    });
+  }, [phase.kind, wantedClipboard, id]);
+
+  // R12: report server clipboard availability upward so the tab menu and palette can disable the toggle.
+  useEffect(() => {
+    if (phase.kind !== "connected") {
+      reportedClipboardAvailable.current = null;
+      return;
+    }
+    const available = stats?.clipboardAvailable ?? true;
+    if (reportedClipboardAvailable.current === available) return;
+    reportedClipboardAvailable.current = available;
+    onClipboardAvailabilityRef.current?.(available);
+  }, [phase.kind, stats?.clipboardAvailable]);
+
+  // R12: one-time dismissible Latin-1 replacement notice per session.
+  useEffect(() => {
+    if (!stats?.clipboardLatin1Replaced || latin1Noticed.current || latin1Dismissed.current) return;
+    latin1Noticed.current = true;
+    setLatin1Notice(true);
+  }, [stats?.clipboardLatin1Replaced]);
 
   // R14: while the HUD is hidden, a server that is the bottleneck raises one dismissible notice per
   // session; the HUD itself says so with its badge instead.
@@ -817,6 +923,10 @@ export function VncView({
       boundNoticed.current = false;
       boundDismissed.current = false;
       setBoundNotice(false);
+      // R12's Latin-1 notice is per session too.
+      latin1Noticed.current = false;
+      latin1Dismissed.current = false;
+      setLatin1Notice(false);
     }
     try {
       const built = await buildRequest(options);
@@ -845,13 +955,19 @@ export function VncView({
         return { kind: "failed", error: { kind: VNC_ERROR.VIDEO } };
       }
       video.current = link;
+      focusNow.current = null;
       // R13: a view-only session gets no input queue at all, so nothing can be sent.
-      queue.current = viewOnly ? null : new InputQueue((message) => link.send(message));
+      queue.current = viewOnlyNow.current ? null : new InputQueue((message) => link.send(message));
       intersecting.current = true;
-      // The session starts at the level it saved: the menu's choice is only sent when it differs.
+      // The session starts at the settings it saved: menu changes are only sent when they differ.
       appliedQuality.current = vncQualityFromSaved(target.quality);
+      appliedViewOnly.current = target.viewOnly === true;
+      appliedClipboard.current = target.clipboard !== false;
       // A new session has the server's own size: the pane asks for its own again (R10).
       lastFit.current = null;
+      // R13: update the tab title with the server's initial desktop name when non-empty.
+      const initialName = connected.desktopName?.trim();
+      if (initialName) onDesktopNameRef.current?.(initialName);
       setPhase({ kind: "connected", ...(connected.storageWarning ? { warning: connected.storageWarning } : {}) });
       return { kind: "connected" };
     } catch (err) {
@@ -1143,6 +1259,12 @@ export function VncView({
     listenHere(VNC_SESSION_EVENT, ({ payload }) => {
       const end = vncSessionEndOf(payload);
       if (!end || end.id !== id || !mounted.current) return;
+      // R13: live DesktopName update — keep the session running and report the title upward.
+      if (end.kind === VNC_SESSION_END.DESKTOP_NAME) {
+        const nextName = end.name?.trim();
+        if (nextName) onDesktopNameRef.current?.(nextName);
+        return;
+      }
       if (end.kind === VNC_SESSION_END.FAILED && end.error) diagSessionFailure(DIAG_PROTOCOL.VNC, id, end.error);
       else if (end.kind === VNC_SESSION_END.VIDEO_CLOSED) diagWarn(DIAG_PROTOCOL.VNC, `session ${id} ended: its video socket closed`);
       // R14: a connection the network took away is retried by itself, with the credentials it was
@@ -1397,6 +1519,22 @@ export function VncView({
         <p className="rdp-files vnc-pane__notice" role="status">
           {t("vnc.notice.serverBound")}
           <button type="button" className="btn rdp-files__dismiss" onClick={dismissBoundNotice}>
+            {t("vnc.notice.dismiss")}
+          </button>
+        </p>
+      )}
+      {/* R12: one-time dismissible notice when classic Latin-1 replaces unsupported clipboard characters. */}
+      {latin1Notice && (
+        <p className="rdp-files vnc-pane__notice vnc-pane__latin1-notice" role="status">
+          {t("vnc.notice.latin1Replaced")}
+          <button
+            type="button"
+            className="btn rdp-files__dismiss"
+            onClick={() => {
+              latin1Dismissed.current = true;
+              setLatin1Notice(false);
+            }}
+          >
             {t("vnc.notice.dismiss")}
           </button>
         </p>

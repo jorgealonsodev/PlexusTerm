@@ -38,6 +38,7 @@ export const vnc = {
     cancelled: "La connexion a été annulée.",
     video: "La connexion qui transporte l'image du bureau distant n'a pas pu être ouverte.",
     generic: "La connexion VNC a échoué.",
+    screenshot: "La capture d'écran n'a pas pu être enregistrée.",
   },
   /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
   trust: {
@@ -106,6 +107,15 @@ export const vnc = {
     qualityLow: "Basse",
     /** R10 : le menu Mise à l'échelle nomme ses trois modes comme le formulaire de la session. */
     scalingName: "Mise à l'échelle : {scaling}",
+    clipboard: "Presse-papiers partagé",
+    clipboardUnavailable: "Le serveur a désactivé le partage du presse-papiers.",
+    clipboardViewOnly: "Le partage du presse-papiers est en pause en mode affichage seul.",
+    viewOnly: "Affichage seul",
+    sharedSession: "Session partagée (s'applique à la reconnexion)",
+    sharedSessionNote: "Modifiez ce réglage dans les paramètres de la session ; il prend effet à la prochaine connexion.",
+    refresh: "Actualiser l'écran",
+    saveScreenshot: "Enregistrer la capture dans un fichier…",
+    copyScreenshot: "Copier la capture dans le presse-papiers",
   },
   /** R14 : l'affichage d'état d'un onglet VNC. */
   hud: {
@@ -128,7 +138,14 @@ export const vnc = {
   /** R14 : le seul avis qu'un serveur lent affiche quand l'affichage d'état est masqué. */
   notice: {
     serverBound: "Le serveur tarde à envoyer les mises à jour. Astuces pour l'accélérer",
+    latin1Replaced:
+      "Ce serveur VNC ne prend en charge que le texte Latin-1 dans le presse-papiers ; les caractères non pris en charge ont été remplacés par '?'.",
     dismiss: "Ignorer",
+  },
+  screenshot: {
+    saved: "Capture d'écran enregistrée.",
+    copied: "Capture d'écran copiée dans le presse-papiers.",
+    failed: "La capture d'écran n'a pas pu être enregistrée.",
   },
   form: {
     host: "Hôte distant",

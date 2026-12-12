@@ -38,6 +38,7 @@ export const vnc = {
     cancelled: "Die Verbindung wurde abgebrochen.",
     video: "Die Verbindung, die das Bild des Remotedesktops überträgt, konnte nicht geöffnet werden.",
     generic: "Die VNC-Verbindung ist fehlgeschlagen.",
+    screenshot: "Der Screenshot konnte nicht gespeichert werden.",
   },
   /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
   trust: {
@@ -106,6 +107,15 @@ export const vnc = {
     qualityLow: "Niedrig",
     /** R10: das Skalierungsmenü benennt seine drei Modi wie das Formular der Sitzung. */
     scalingName: "Skalierung: {scaling}",
+    clipboard: "Gemeinsame Zwischenablage",
+    clipboardUnavailable: "Der Server hat die gemeinsame Zwischenablage deaktiviert.",
+    clipboardViewOnly: "Die gemeinsame Zwischenablage ist im Nur-Ansehen-Modus pausiert.",
+    viewOnly: "Nur ansehen",
+    sharedSession: "Geteilte Sitzung (gilt beim erneuten Verbinden)",
+    sharedSessionNote: "In den Sitzungseinstellungen ändern; gilt ab der nächsten Verbindung.",
+    refresh: "Bildschirm aktualisieren",
+    saveScreenshot: "Screenshot in Datei speichern…",
+    copyScreenshot: "Screenshot in Zwischenablage kopieren",
   },
   /** R14: die Statusanzeige einer VNC-Registerkarte. */
   hud: {
@@ -128,7 +138,14 @@ export const vnc = {
   /** R14: der eine Hinweis, den ein langsamer Server bei geschlossener Statusanzeige zeigt. */
   notice: {
     serverBound: "Der Server sendet die Aktualisierungen langsam. Tipps, um ihn zu beschleunigen",
+    latin1Replaced:
+      "Dieser VNC-Server unterstützt nur Latin-1-Text in der Zwischenablage; nicht unterstützte Zeichen wurden durch '?' ersetzt.",
     dismiss: "Ausblenden",
+  },
+  screenshot: {
+    saved: "Screenshot gespeichert.",
+    copied: "Screenshot in die Zwischenablage kopiert.",
+    failed: "Der Screenshot konnte nicht gespeichert werden.",
   },
   form: {
     host: "Entfernter Rechner",

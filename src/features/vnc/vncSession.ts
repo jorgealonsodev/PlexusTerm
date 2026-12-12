@@ -62,6 +62,8 @@ export const VNC_ERROR = {
   CONNECTION: "connection",
   ALREADY_OPEN: "alreadyOpen",
   CANCELLED: "cancelled",
+  /** R14b: saving or copying a screenshot failed; `reason` is `encode`, `write` or `clipboard`. */
+  SCREENSHOT: "screenshot",
   /** Not a backend error: the video ticket was missing or its socket could not be opened. */
   VIDEO: "video",
 } as const;
@@ -135,9 +137,11 @@ export interface KnownVncHost {
   firstSeen: number;
 }
 
-/** What `vnc_connect` answers: the id `vnc_close` takes, a keyring warning, and the video ticket. */
+/** What `vnc_connect` answers: the id `vnc_close` takes, the desktop name, a keyring warning, and the video ticket. */
 export interface VncConnected {
   id: string;
+  /** R13: the server's initial desktop name from `ServerInit`. */
+  desktopName?: string;
   storageWarning?: string;
   video?: VideoTicket;
 }
@@ -156,18 +160,22 @@ export interface VncConnectRequest {
   tunnel?: VncTunnel;
 }
 
-/** How a live session ended by itself (`VncEvent` in session.rs). */
+/** Lifecycle and metadata events a live session emits (`VncEvent` in session.rs). */
 export const VNC_SESSION_END = {
   CLOSED: "closed",
   FAILED: "failed",
   /** The tab's video socket closed while the session was alive. */
   VIDEO_CLOSED: "videoClosed",
+  /** R13: the server updated the desktop name via `DesktopName` (`-307`). */
+  DESKTOP_NAME: "desktopName",
 } as const;
 
 export interface VncSessionEnd {
   kind: string;
   id: string;
   error?: VncError;
+  /** `desktopName`: the server's updated desktop name (R13). */
+  name?: string;
 }
 
 /** The backend error in `err`, or null when it is not one. */
@@ -186,9 +194,14 @@ export const vncSessionId = (tabKey: string) => `vnc:${tabKey}`;
 /** The event payload in `payload`, or null when it is not one. */
 export function vncSessionEndOf(payload: unknown): VncSessionEnd | null {
   if (typeof payload !== "object" || payload === null) return null;
-  const { kind, id, error } = payload as Record<string, unknown>;
+  const { kind, id, error, name } = payload as Record<string, unknown>;
   if (typeof kind !== "string" || typeof id !== "string") return null;
-  return { kind, id, ...(error !== undefined ? { error: error as VncError } : {}) };
+  return {
+    kind,
+    id,
+    ...(error !== undefined ? { error: error as VncError } : {}),
+    ...(typeof name === "string" ? { name } : {}),
+  };
 }
 
 /** Opens the session; rejects with a {@link VncError} (or a newer kind) when it cannot. */
@@ -207,6 +220,31 @@ export function connectVnc(request: VncConnectRequest): Promise<VncConnected> {
 /** Closes (or cancels) the session of `id`; true when there was one. The remote desktop keeps running. */
 export function closeVnc(id: string): Promise<boolean> {
   return invoke<boolean>("vnc_close", { id });
+}
+
+/** R12: toggles clipboard sharing on the live session of `id` without reconnecting. */
+export function setVncClipboard(id: string, enabled: boolean): Promise<boolean> {
+  return invoke<boolean>("vnc_set_clipboard", { id, enabled });
+}
+
+/** R13: toggles view-only mode on the live session of `id` without reconnecting. */
+export function setVncViewOnly(id: string, viewOnly: boolean): Promise<boolean> {
+  return invoke<boolean>("vnc_set_view_only", { id, viewOnly });
+}
+
+/** R14b: asks the live session of `id` for a full non-incremental framebuffer refresh. */
+export function refreshVnc(id: string): Promise<boolean> {
+  return invoke<boolean>("vnc_refresh", { id });
+}
+
+/** R14b: writes a PNG screenshot of the live shadow framebuffer to `path`. */
+export function saveVncScreenshot(id: string, path: string): Promise<boolean> {
+  return invoke<boolean>("vnc_screenshot_to_file", { id, path });
+}
+
+/** R14b: copies the live shadow framebuffer as an image to the OS clipboard. */
+export function copyVncScreenshot(id: string): Promise<boolean> {
+  return invoke<boolean>("vnc_screenshot_to_clipboard", { id });
 }
 
 /**
@@ -291,6 +329,8 @@ export function vncErrorText(err: unknown): string {
       return t("vnc.error.alreadyOpen");
     case VNC_ERROR.CANCELLED:
       return t("vnc.error.cancelled");
+    case VNC_ERROR.SCREENSHOT:
+      return t("vnc.error.screenshot");
     case VNC_ERROR.VIDEO:
       return t("vnc.error.video");
     default:

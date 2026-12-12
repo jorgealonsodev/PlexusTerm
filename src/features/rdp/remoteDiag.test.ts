@@ -59,6 +59,15 @@ describe("the remote desktop's diagnostic entries", () => {
     expect(errorFacts(DIAG_PROTOCOL.RDP, { kind: "tls", reason: "handshake" })).toBe("kind=tls reason=handshake");
   });
 
+  it("keeps PlexusTerm's own reason codes for sshTunnel and screenshot (L90, R14b)", () => {
+    expect(errorFacts(DIAG_PROTOCOL.VNC, { kind: "sshTunnel", reason: "channel", hop: 1 })).toBe(
+      "kind=sshTunnel reason=channel",
+    );
+    expect(errorFacts(DIAG_PROTOCOL.VNC, { kind: "screenshot", reason: "write" })).toBe(
+      "kind=screenshot reason=write",
+    );
+  });
+
   it("sanitizes what it writes: one line, no control characters, bounded", () => {
     expect(diagText("a\nb\u0000c")).toBe("a b c");
     expect(diagText("x".repeat(500)).length).toBe(80);

@@ -1130,4 +1130,92 @@ describe("a VNC tab's menu (R9, R10, R14)", () => {
     expect(screen.queryByRole("menuitem", { name: /Quality:/ })).toBeNull();
     expect(screen.queryByRole("menuitem", { name: /Scaling:/ })).toBeNull();
   });
+
+  it("offers V9 clipboard, view-only, shared session, refresh and screenshot items on a VNC tab", () => {
+    const onVncToggleClipboard = vi.fn();
+    const onVncToggleViewOnly = vi.fn();
+    const onVncRefresh = vi.fn();
+    const onVncSaveScreenshot = vi.fn();
+    const onVncCopyScreenshot = vi.fn();
+    const { rerender } = render(
+      <TabBar
+        tabs={[vncTab]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        rdpStatus={new Map([["t1", { state: "connected" as const }]])}
+        vncView={
+          new Map([
+            [
+              "t1",
+              {
+                quality: "auto" as const,
+                scaling: "fit" as const,
+                viewOnly: false,
+                clipboard: true,
+                clipboardAvailable: true,
+              },
+            ],
+          ])
+        }
+        onVncToggleClipboard={onVncToggleClipboard}
+        onVncToggleViewOnly={onVncToggleViewOnly}
+        onVncRefresh={onVncRefresh}
+        onVncSaveScreenshot={onVncSaveScreenshot}
+        onVncCopyScreenshot={onVncCopyScreenshot}
+      />,
+    );
+    const open = () => fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    open();
+    const sharedItem = screen.getByRole("menuitem", { name: "✓ Shared session (applies on reconnect)" });
+    expect((sharedItem as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "✓ Shared clipboard" }));
+    expect(onVncToggleClipboard).toHaveBeenCalledWith("t1");
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "View only" }));
+    expect(onVncToggleViewOnly).toHaveBeenCalledWith("t1");
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Refresh screen" }));
+    expect(onVncRefresh).toHaveBeenCalledWith("t1");
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Save screenshot to file…" }));
+    expect(onVncSaveScreenshot).toHaveBeenCalledWith("t1");
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy screenshot to clipboard" }));
+    expect(onVncCopyScreenshot).toHaveBeenCalledWith("t1");
+
+    // When clipboardAvailable is false, Shared clipboard is disabled with explanatory tooltip.
+    rerender(
+      <TabBar
+        tabs={[vncTab]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        rdpStatus={new Map([["t1", { state: "connected" as const }]])}
+        vncView={
+          new Map([
+            [
+              "t1",
+              {
+                quality: "auto" as const,
+                scaling: "fit" as const,
+                viewOnly: false,
+                clipboard: true,
+                clipboardAvailable: false,
+              },
+            ],
+          ])
+        }
+        onVncToggleClipboard={onVncToggleClipboard}
+        onVncToggleViewOnly={onVncToggleViewOnly}
+      />,
+    );
+    open();
+    const unavailableClip = screen.getByRole("menuitem", { name: "Shared clipboard" }) as HTMLButtonElement;
+    expect(unavailableClip.disabled).toBe(true);
+    expect(unavailableClip.title).toContain("disabled clipboard");
+  });
 });

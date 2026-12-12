@@ -110,6 +110,16 @@ interface TabBarProps {
   onVncQuality?: (key: string, quality: VncQualityChoice) => void;
   /** R10: how a VNC tab shows its desktop: resize the remote one, scale it, or 1:1 pixels. */
   onVncScaling?: (key: string, scaling: VncScaling) => void;
+  /** R12: toggles shared clipboard on a live VNC session without reconnecting. */
+  onVncToggleClipboard?: (key: string) => void;
+  /** R13: toggles view-only mode on a live VNC session without reconnecting. */
+  onVncToggleViewOnly?: (key: string) => void;
+  /** R14b: requests a full non-incremental screen refresh on a live VNC session. */
+  onVncRefresh?: (key: string) => void;
+  /** R14b: saves a PNG screenshot of a live VNC session to a file. */
+  onVncSaveScreenshot?: (key: string) => void;
+  /** R14b: copies a screenshot of a live VNC session to the OS clipboard. */
+  onVncCopyScreenshot?: (key: string) => void;
   /** Copies a tab's host address (SSH, Telnet and Mosh tabs). */
   onCopyHost?: (host: string) => void;
   /** Gives a tab a colour (null: none); without it the menu has no colour item. */
@@ -468,8 +478,18 @@ export function TabBar(props: TabBarProps) {
     // a VNC session has none, so its tabs never offer it (L78a).
     const vncTarget = tab.target.type === "vnc" ? tab.target : null;
     const vncState = vncTarget
-      ? (props.vncView?.get(key) ?? { quality: vncQualityFromSaved(vncTarget.quality), scaling: vncTarget.scaling })
+      ? (props.vncView?.get(key) ?? {
+          quality: vncQualityFromSaved(vncTarget.quality),
+          scaling: vncTarget.scaling,
+          viewOnly: vncTarget.viewOnly === true,
+          clipboard: vncTarget.clipboard !== false,
+          clipboardAvailable: true,
+        })
       : null;
+    const vncViewOnly = vncTarget ? (vncState?.viewOnly ?? (vncTarget.viewOnly === true)) : false;
+    const vncClipboard = vncTarget ? (vncState?.clipboard ?? (vncTarget.clipboard !== false)) : false;
+    const vncClipboardAvailable = vncState?.clipboardAvailable !== false;
+    const vncSharedSession = vncTarget ? vncTarget.sharedSession !== false : false;
     // Sign out and Disconnect act on a live connection only (R14a).
     const connected = props.rdpStatus?.get(key)?.state === "connected";
     const notConnected = connected ? {} : { disabled: true, title: t("rdp.tab.notConnected") };
@@ -526,6 +546,51 @@ export function TabBar(props: TabBarProps) {
               onSelect: () => props.onVncScaling!(key, scaling),
             }))
           : []),
+        // R12: live shared clipboard toggle (greyed out when server disabled it or in view-only mode).
+        props.onVncToggleClipboard &&
+          vncTarget &&
+          connected && {
+            label: `${vncClipboard && vncClipboardAvailable && !vncViewOnly ? "✓ " : ""}${t("vnc.menu.clipboard")}`,
+            onSelect: () => props.onVncToggleClipboard!(key),
+            ...(!vncClipboardAvailable
+              ? { disabled: true, title: t("vnc.menu.clipboardUnavailable") }
+              : vncViewOnly
+                ? { disabled: true, title: t("vnc.menu.clipboardViewOnly") }
+                : {}),
+          },
+        // R13: live view-only toggle without reconnecting.
+        props.onVncToggleViewOnly &&
+          vncTarget &&
+          connected && {
+            label: `${vncViewOnly ? "✓ " : ""}${t("vnc.menu.viewOnly")}`,
+            onSelect: () => props.onVncToggleViewOnly!(key),
+          },
+        // R13: shared session state (informational, applies on reconnect).
+        vncTarget && {
+          label: `${vncSharedSession ? "✓ " : ""}${t("vnc.menu.sharedSession")}`,
+          disabled: true,
+          title: t("vnc.menu.sharedSessionNote"),
+          onSelect: () => {},
+        },
+        // R14b: refresh screen and screenshots.
+        props.onVncRefresh &&
+          vncTarget &&
+          connected && {
+            label: t("vnc.menu.refresh"),
+            onSelect: () => props.onVncRefresh!(key),
+          },
+        props.onVncSaveScreenshot &&
+          vncTarget &&
+          connected && {
+            label: t("vnc.menu.saveScreenshot"),
+            onSelect: () => props.onVncSaveScreenshot!(key),
+          },
+        props.onVncCopyScreenshot &&
+          vncTarget &&
+          connected && {
+            label: t("vnc.menu.copyScreenshot"),
+            onSelect: () => props.onVncCopyScreenshot!(key),
+          },
         props.onRdpSignOut &&
           tab.target.type === "rdp" && { label: t("rdp.tab.signOut"), onSelect: () => props.onRdpSignOut!(key), ...notConnected },
         props.onRdpDisconnect &&
