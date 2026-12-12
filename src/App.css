@@ -890,6 +890,11 @@ textarea::placeholder {
   gap: 8px;
 }
 
+/* Side-by-side fields keep their inputs on one line even when one label wraps to two lines. */
+.form-row > .field {
+  justify-content: flex-end;
+}
+
 .field {
   display: flex;
   flex-direction: column;
