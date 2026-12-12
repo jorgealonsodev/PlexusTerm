@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { emptyLibrary, libraryReducer, parseLibrary, serializeLibrary, type SavedRdpSession, type SavedSession } from "./library";
 import { decodeIni, parseSessionsIni, planImport, skippedLabel } from "./iniImport";
 import { isRdpFields } from "../rdp/rdpTarget";
+import { isVncFields } from "../vnc/vncTarget";
+import type { SavedVncSession } from "./library";
 
 /** What an imported RDP session holds besides its address: the R1 defaults, logins with NLA only. */
 const RDP_IMPORT_DEFAULTS = {
@@ -88,7 +90,8 @@ describe("parseSessionsIni", () => {
       "type 1": 1,
       unrecognized: 1,
       invalid: 1,
-      VNC: 1,
+      // MobaXterm's VNC entries are type 128 (V10): type 2 is not one of them.
+      "type 2": 1,
       Serial: 1,
       WSL: 1,
       FTP: 1,
@@ -339,6 +342,110 @@ describe("planImport: RDP sessions", () => {
 
   it("de-duplicates repeated RDP lines and adds sessions that load back unchanged", () => {
     const text = "[Bookmarks]\nSubRep=\nw=#91#4%w.lan%%u%\n[Bookmarks_1]\nSubRep=\nw=#91#4%w.lan%3389%u%\n";
+    const plan = planImport(emptyLibrary, parseSessionsIni(text), () => "x");
+    expect(plan.duplicates).toBe(1);
+    expect(plan.toAdd).toHaveLength(1);
+    const lib = plan.toAdd.reduce((l, session) => libraryReducer(l, { type: "saveSession", session }), emptyLibrary);
+    const loaded = parseLibrary(serializeLibrary(lib));
+    expect(loaded.ok && loaded.library.sessions).toEqual(plan.toAdd);
+  });
+});
+
+/** What an imported VNC session holds besides its address: the R1 defaults (V10, R3). */
+const VNC_IMPORT_DEFAULTS = {
+  mode: "embedded",
+  security: "auto",
+  quality: "auto",
+  viewOnly: false,
+  sharedSession: true,
+  clipboard: true,
+  scaling: "remote",
+} as const;
+
+const vnc = (fields: { name: string; folder: string; host: string; port: number }) => ({
+  kind: "vnc",
+  ...VNC_IMPORT_DEFAULTS,
+  ...fields,
+});
+
+/** MobaXterm VNC entries (`#128#`): host, then port; the fields after them are never read. */
+const VNC_INI = [
+  "[Bookmarks]",
+  "SubRep=",
+  "lab vm=#128#5%10.0.0.5%5901%0%-1%%%%%0%0%%-1%%%-1%%",
+  "no port=#128#5%desk.lan%%",
+  "display=#128#5%desk.lan:2%%",
+  "v6=#128#5%[fe80::1]:1%%",
+  "bad host=#128#5%bad host%5900%",
+  "bad port=#128#5%desk.lan%70000%",
+  "nohost=#128#5%  %5900%",
+  "[Bookmarks_1]",
+  "SubRep=Lab",
+  "pi=#128#5%pi.lan%5900%",
+  "[Passwords]",
+  "vnc@10.0.0.5=SECRET_VNC_HASH",
+].join("\r\n");
+
+describe("parseSessionsIni: VNC sessions (V10, R3)", () => {
+  const parsed = parseSessionsIni(VNC_INI);
+
+  it("imports host and port (5900 when blank, display N as 5900 + N), with the R1 defaults for the rest", () => {
+    expect(parsed.sessions).toEqual([
+      vnc({ name: "lab vm", folder: "Imported", host: "10.0.0.5", port: 5901 }),
+      vnc({ name: "no port", folder: "Imported", host: "desk.lan", port: 5900 }),
+      vnc({ name: "display", folder: "Imported", host: "desk.lan", port: 5902 }),
+      vnc({ name: "v6", folder: "Imported", host: "fe80::1", port: 5901 }),
+      vnc({ name: "pi", folder: "Imported/Lab", host: "pi.lan", port: 5900 }),
+    ]);
+  });
+
+  it("skips VNC entries the session form would refuse, counted apart from entries without a host", () => {
+    expect(parsed.skipped).toEqual({ invalid: 1, vncInvalid: 2 });
+  });
+
+  it("imports only sessions a saved VNC session accepts, and never their passwords", () => {
+    for (const session of parsed.sessions.filter((s) => s.kind === "vnc")) {
+      expect(isVncFields(session as unknown as Record<string, unknown>)).toBe(true);
+    }
+    expect(JSON.stringify(parsed)).not.toContain("SECRET_VNC_HASH");
+  });
+
+  it("labels the skipped VNC entries in the preview", () => {
+    expect(skippedLabel("vncInvalid")).toBe("VNC sessions with an invalid address or port");
+  });
+});
+
+describe("planImport: VNC sessions (V10, R3)", () => {
+  const saved: SavedVncSession = {
+    kind: "vnc",
+    id: "old",
+    name: "lab vm",
+    folder: "Imported",
+    host: "10.0.0.5",
+    port: 5901,
+    ...VNC_IMPORT_DEFAULTS,
+    viewOnly: true,
+  };
+  const library = libraryReducer(emptyLibrary, { type: "saveSession", session: saved });
+
+  it("adds new VNC sessions and skips saved duplicates", () => {
+    let n = 0;
+    const text = [
+      "[Bookmarks]",
+      "lab vm=#128#5%10.0.0.5%5901%",
+      "lab vm 2=#128#5%10.0.0.5%5902%",
+      "lab vm=#91#4%10.0.0.5%5901%",
+    ].join("\n");
+    const plan = planImport(library, parseSessionsIni(text), () => `id${++n}`);
+    expect(plan.duplicates).toBe(1);
+    expect(plan.toAdd).toEqual([
+      { ...vnc({ name: "lab vm 2", folder: "Imported", host: "10.0.0.5", port: 5902 }), id: "id1" },
+      expect.objectContaining({ kind: "rdp", id: "id2", name: "lab vm", host: "10.0.0.5", port: 5901 }),
+    ]);
+  });
+
+  it("de-duplicates repeated VNC lines and adds sessions that load back unchanged", () => {
+    const text = "[Bookmarks]\nSubRep=\nw=#128#5%w.lan%%\n[Bookmarks_1]\nSubRep=\nw=#128#5%w.lan%5900%\n";
     const plan = planImport(emptyLibrary, parseSessionsIni(text), () => "x");
     expect(plan.duplicates).toBe(1);
     expect(plan.toAdd).toHaveLength(1);

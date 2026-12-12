@@ -4,8 +4,6 @@ export const vnc = {
     label: "VNC 데스크톱 {address}",
     desktop: "VNC 원격 데스크톱",
     keyboard: "VNC 데스크톱 키보드",
-    preview: "미리 보기",
-    previewDetail: "내장 VNC 뷰어는 미리 보기입니다. 암호화, 공유 클립보드, 네이티브 클라이언트는 이후 버전에서 제공됩니다.",
     viewOnly: "보기 전용: 이 세션은 키보드나 마우스 입력을 보내지 않습니다.",
     closed: "VNC 세션이 종료되었습니다.",
     disconnected: "연결이 끊겼습니다. 원격 데스크톱은 계속 실행 중입니다.",
@@ -188,6 +186,39 @@ export const vnc = {
     title: "VNC 세션",
     address: "주소",
     addressPlaceholder: "host, host:1, host::5901 또는 [::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "{client}에서 열었습니다.",
+    clientPrompts: "{client}에서 열었습니다. 비밀번호는 클라이언트가 직접 묻습니다.",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "PlexusTerm의 인증서 고정은 이 클라이언트에 적용되지 않습니다.",
+    openedEmbedded: "{name}을(를) PlexusTerm 탭에서 열었습니다. {reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "{client}이(가) 바로 종료되었습니다 (종료 코드 {code}).",
+      closedSignal: "{client}이(가) 바로 종료되었습니다 (시그널 {signal}).",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "호스트",
+      port: "포트",
+      username: "사용자 이름",
+      tunnelVia: "터널용 SSH 세션",
+    },
+    error: {
+      noClient: "VNC 클라이언트를 찾을 수 없습니다. TigerVNC(vncviewer)를 설치하거나 설정 → 연결에서 클라이언트를 지정하세요.",
+      clientPath: "설정 → 연결에서 지정한 VNC 클라이언트를 사용할 수 없습니다. 경로를 확인하세요.",
+      invalidField: "이 세션의 {field}을(를) VNC 클라이언트에 전달할 수 없습니다. 세션을 편집해 수정하세요.",
+      invalidSetting: "이 세션의 설정 중 하나를 VNC 클라이언트에 전달할 수 없습니다. 세션을 편집해 수정하세요.",
+      passwordControl: "저장된 비밀번호에 제어 문자가 있어 VNC 클라이언트에 전달할 수 없습니다.",
+      launch: "VNC 클라이언트를 시작할 수 없습니다.",
+      generic: "세션을 VNC 클라이언트에서 열 수 없습니다.",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "주소나 포트가 올바르지 않은 VNC 세션",
   },
   palette: {
     newConnection: "새 VNC 연결",

@@ -22,6 +22,7 @@ const LOCAL_PATCH: Readonly<Record<string, unknown>> = {
   syncFolder: "/local/sync",
   settingsSyncFolder: "/local/settings-sync",
   rdpClientPath: "/usr/bin/xfreerdp3",
+  vncClientPath: "/usr/bin/vncviewer",
   textEditor: "gedit",
   localShell: "bash",
   localShellArgs: "-l",

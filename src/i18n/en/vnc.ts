@@ -6,9 +6,6 @@ export const vnc = {
     desktop: "VNC remote desktop",
     /** The hidden field that holds the keyboard while the pane has it (R11). */
     keyboard: "VNC desktop keyboard",
-    /** V3–V9: the embedded VNC viewer ships as a preview. */
-    preview: "Preview",
-    previewDetail: "The embedded VNC viewer is a preview: encryption, the shared clipboard and the native client arrive in later versions.",
     /** R13: a view-only session sends no input. */
     viewOnly: "View only: this session sends no keyboard or mouse input.",
     closed: "The VNC session ended.",
@@ -212,6 +209,39 @@ export const vnc = {
     title: "VNC session",
     address: "Address",
     addressPlaceholder: "host, host:1, host::5901 or [::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "Opened in {client}.",
+    clientPrompts: "Opened in {client}. It asks for the password itself.",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "PlexusTerm's certificate pinning does not apply to it.",
+    openedEmbedded: "{name} opened in a PlexusTerm tab. {reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "{client} closed right away (exit {code}).",
+      closedSignal: "{client} closed right away (signal {signal}).",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "host",
+      port: "port",
+      username: "user name",
+      tunnelVia: "SSH session for the tunnel",
+    },
+    error: {
+      noClient: "No VNC client found. Install TigerVNC (vncviewer) or set a client in Settings → Connections.",
+      clientPath: "The VNC client set in Settings → Connections cannot be used. Check its path.",
+      invalidField: "The {field} of this session cannot be given to the VNC client: edit the session to correct it.",
+      invalidSetting: "A setting of this session cannot be given to the VNC client: edit the session to correct it.",
+      passwordControl: "The saved password contains a control character, so it cannot be given to the VNC client.",
+      launch: "The VNC client could not be started.",
+      generic: "The session could not be opened in the VNC client.",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "VNC sessions with an invalid address or port",
   },
   palette: {
     newConnection: "New VNC connection",

@@ -17,6 +17,7 @@ import {
   isTelnetSession,
   type LibrarySession,
   type SavedRdpSession,
+  type SavedVncSession,
   type SessionLibrary,
   type TreeNode,
 } from "./library";
@@ -52,6 +53,10 @@ interface SessionsPanelProps {
   onOpenNative?: (session: SavedRdpSession) => void;
   /** No RDP client was found (R16): "Open in native client" is greyed out, saying why. */
   nativeClientMissing?: boolean;
+  /** Opens a VNC session in the system's VNC viewer (V10, R15); without it the menu has no such item. */
+  onOpenVncNative?: (session: SavedVncSession) => void;
+  /** No VNC viewer was found (R15): a VNC session's "Open in native client" is greyed out, saying why. */
+  vncNativeClientMissing?: boolean;
 }
 
 /** The folder (`data-session-folder`, "" for the root) under a point while a session is dragged. */
@@ -146,6 +151,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
         ? [{ label: t("sessions.menu.copySshCommand"), onSelect: () => void writeText(sshCommandOf(session)).catch(() => {}) }]
         : [];
       const onOpenNative = props.onOpenNative;
+      const onOpenVncNative = props.onOpenVncNative;
       const native: ContextMenuItem[] =
         onOpenNative && isRdpSession(session)
           ? [
@@ -155,7 +161,15 @@ export function SessionsPanel(props: SessionsPanelProps) {
                 ...(props.nativeClientMissing ? { disabled: true, title: t("rdp.native.error.noClient") } : {}),
               },
             ]
-          : [];
+          : onOpenVncNative && isVncSession(session)
+            ? [
+                {
+                  label: t("rdp.native.open"),
+                  onSelect: () => onOpenVncNative(session),
+                  ...(props.vncNativeClientMissing ? { disabled: true, title: t("vnc.native.error.noClient") } : {}),
+                },
+              ]
+            : [];
       if (!editable) return [connect, ...native, ...copy];
       return [
         connect,

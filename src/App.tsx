@@ -77,6 +77,7 @@ import {
   type LibrarySession,
   type SavedRdpSession,
   type SavedSession,
+  type SavedVncSession,
 } from "./features/sessions/library";
 import { removedSshSessions, secretToForgetOnEdit } from "./features/sessions/passwordFlow";
 import { forgetSecrets } from "./features/sessions/secrets";
@@ -150,6 +151,8 @@ import { DIAG_PROTOCOL, diagError, diagWarn, errorFacts } from "./features/rdp/r
 import { VncView } from "./features/vnc/VncView";
 import { vncFields } from "./features/vnc/vncTarget";
 import { copyVncScreenshot, refreshVnc, saveVncScreenshot, vncSessionId } from "./features/vnc/vncSession";
+import { useVncNativeClient, useVncNativeLauncher } from "./features/vnc/useVncNativeLauncher";
+import { VNC_NATIVE_EXITED_EVENT, vncNativeExitText } from "./features/vnc/vncNative";
 import {
   qualityLabel,
   scalingLabel,
@@ -602,6 +605,11 @@ function AppContent() {
   const [notice, setNotice] = useState<string | null>(null);
   /** Opens RDP sessions in the system's RDP client (R15–R17), with the client set in Settings → Connections. */
   const nativeLauncher = useNativeLauncher(terminalSettings.settings.rdpClientPath, setNotice);
+  /**
+   * V10 (R15): opens VNC sessions in the system's VNC viewer, with the client set in Settings →
+   * Connections; a tunnelled session's SSH questions are asked with the embedded pane's prompts.
+   */
+  const vncNativeLauncher = useVncNativeLauncher(terminalSettings.settings.vncClientPath, sessions.library.sessions, setNotice);
   /** Each RDP tab's connection, as its pane reports it: the tab's icon and menu follow it (R14a). */
   const [rdpStatus, setRdpStatus] = useState<ReadonlyMap<string, RdpTabStatus>>(() => new Map());
   const reportRdpStatus = (key: string, status: RdpTabStatus) =>
@@ -722,6 +730,12 @@ function AppContent() {
     terminalSettings.settings.rdpClientPath,
     terminalSettings.loaded &&
       (sessions.library.sessions.some(isRdpSession) || state.tabs.some((tab) => isRemoteDesktop(tab.target))),
+  );
+  /** The VNC viewer found (R15), asked only while a VNC session is saved or open; null greys out its "Open in native client". */
+  const vncNativeClient = useVncNativeClient(
+    terminalSettings.settings.vncClientPath,
+    terminalSettings.loaded &&
+      (sessions.library.sessions.some(isVncSession) || state.tabs.some((tab) => tab.target.type === "vnc")),
   );
   const shares = useShares((shareNotice: ShareNotice) => {
     const text = noticeText(shareNotice);
@@ -1426,6 +1440,21 @@ function AppContent() {
       unlisten?.();
     };
   }, []);
+  // V10 (R15): a VNC viewer that fails at once is reported the same way, by its exit code or signal.
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    listenHere(VNC_NATIVE_EXITED_EVENT, ({ payload }) => {
+      const exit = nativeExitOf(payload);
+      if (exit) setNativeExit({ text: vncNativeExitText(exit) });
+    })
+      .then((stop) => (disposed ? stop() : (unlisten = stop)))
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
   /** The session the early-exit notice offers to edit, as it is saved now (it may be gone since). */
   const nativeExitSession = nativeExit?.sessionId
     ? sessions.library.sessions.find((session) => session.id === nativeExit.sessionId)
@@ -1493,6 +1522,25 @@ function AppContent() {
             onNoClient: () => {
               open(toTarget(session), session.id);
               setNotice(t("rdp.native.openedEmbedded", { name: session.name, reason: t("rdp.native.error.noClient") }));
+            },
+          }
+        : {}),
+    });
+  /**
+   * V10 (R15): opens a saved VNC session in the system's VNC viewer, as it is saved now: no tab. A
+   * tunnel whose SSH session is gone opens the session's editor; `orEmbedded` (a native-mode session)
+   * opens it in a tab instead when no viewer is found.
+   */
+  const openVncNativeSession = (session: SavedVncSession, orEmbedded = false) =>
+    vncNativeLauncher.launch(toTarget(session), session.id, {
+      onTunnelMissing: () => {
+        if (sessions.status.state === "ready") setModal({ kind: "editSession", session, isNew: false });
+      },
+      ...(orEmbedded
+        ? {
+            onNoClient: () => {
+              open(toTarget(session), session.id);
+              setNotice(t("vnc.native.openedEmbedded", { name: session.name, reason: t("vnc.native.error.noClient") }));
             },
           }
         : {}),
@@ -1577,11 +1625,19 @@ function AppContent() {
     sessions.dispatch({ type: "saveSession", session: { ...saved, ...change } });
   };
 
-  /** Opens an RDP tab's desktop in the system's RDP client, the saved session as it is saved now (R15). */
+  /**
+   * Opens a remote desktop tab's desktop in the system's client, the saved session as it is saved now
+   * (R15): RDP's client for an RDP tab, the VNC viewer for a VNC tab (V10).
+   */
   const openTabNative = (key: string) => {
     const tab = state.tabs.find((candidate) => candidate.key === key);
-    if (!tab || tab.target.type !== "rdp") return;
+    if (!tab) return;
     const saved = sessions.library.sessions.find((s) => s.id === tab.savedId);
+    if (tab.target.type === "vnc") {
+      if (saved && isVncSession(saved)) return void openVncNativeSession(saved);
+      return void vncNativeLauncher.launch(tab.target, undefined);
+    }
+    if (tab.target.type !== "rdp") return;
     if (saved && isRdpSession(saved)) return void openNativeSession(saved);
     void nativeLauncher.launch(tab.target, undefined);
   };
@@ -1590,6 +1646,8 @@ function AppContent() {
   const openSaved = async (session: LibrarySession) => {
     // A native-mode RDP session opens in the system's client, with no tab (R15).
     if (isRdpSession(session) && session.mode === "native") return openNativeSession(session, true);
+    // A native-mode VNC session opens in the system's VNC viewer, with no tab (V10, R15).
+    if (isVncSession(session) && session.mode === "native") return openVncNativeSession(session, true);
     // Opened at once when there is no login to look up.
     if (!isSshSession(session) && !isMoshSession(session)) return open(toTarget(session), session.id);
     const target = await savedTarget(session);
@@ -2759,7 +2817,14 @@ function AppContent() {
             id: "openInNativeClient",
             group: "actions" as const,
             label: t("rdp.native.open"),
-            ...(nativeClient === null ? { detail: t("rdp.native.error.noClient"), disabled: true } : {}),
+            // A VNC tab opens in the VNC viewer (V10), whose absence greys it out instead.
+            ...(activeTab.target.type === "vnc"
+              ? vncNativeClient === null
+                ? { detail: t("vnc.native.error.noClient"), disabled: true }
+                : {}
+              : nativeClient === null
+                ? { detail: t("rdp.native.error.noClient"), disabled: true }
+                : {}),
             run: () => openTabNative(activeTab.key),
           },
         ]
@@ -3124,6 +3189,8 @@ function AppContent() {
       )}
       {/* The password of a native RDP launch whose client cannot ask for it (R17). */}
       {nativeLauncher.prompt}
+      {/* V10: a native VNC launch's tunnel asking for its SSH host key or password (R5a). */}
+      {vncNativeLauncher.prompt}
       {(update || notice || nativeExit) && (
         <div className="toast-stack">
           {notice && <NoticeToast text={notice} onClose={() => setNotice(null)} />}
@@ -3301,6 +3368,8 @@ function AppContent() {
                 onEdit={(session) => setModal({ kind: "editSession", session, isNew: false })}
                 onOpenNative={(session) => void openNativeSession(session)}
                 nativeClientMissing={nativeClient === null}
+                onOpenVncNative={(session) => void openVncNativeSession(session)}
+                vncNativeClientMissing={vncNativeClient === null}
                 onDelete={(session) =>
                   void confirmDelete(t("app.confirm.deleteSession", { name: session.name }), { type: "deleteSession", id: session.id })
                 }
@@ -3385,6 +3454,7 @@ function AppContent() {
             }
             onOpenNative={openTabNative}
             nativeClientMissing={nativeClient === null}
+            vncNativeClientMissing={vncNativeClient === null}
             rdpStatus={rdpStatus}
             rdpFiles={rdpFiles}
             rdpHud={rdpHud}

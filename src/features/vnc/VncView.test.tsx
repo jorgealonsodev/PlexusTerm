@@ -4,7 +4,7 @@
  * password the server needs (R6), explains the clear-text refusal (§9, R5b), paints `KIND_SIZE` and
  * `KIND_RECTS` on a 2D canvas, shows the server's cursor (R8), sends pointer and keyboard input
  * through the shared input queue (R11) -- Unicode for characters the US table cannot type -- and
- * nothing in a view-only session (R13), carries V3's "Preview" label, sends the Send keys sequences
+ * nothing in a view-only session (R13), no longer carries a "Preview" label (V10), sends the Send keys sequences
  * (R14b), and closes its session when the tab goes away.
  */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -204,10 +204,11 @@ describe("connecting (R4, R6)", () => {
     expect(connectCalls()).toEqual([["vnc_connect", { request: { id: "vnc:tab-1", target, sessionId: "saved-1" } }]]);
   });
 
-  it("carries the Preview label (V3)", async () => {
+  it("no longer carries the Preview label (V10)", async () => {
     render(<VncView target={target} active tabKey="tab-1" />);
     await settle();
-    expect(screen.getByText("Preview")).toBeTruthy();
+    expect(screen.queryByText("Preview")).toBeNull();
+    expect(document.querySelector(".vnc-pane__preview")).toBeNull();
   });
 
   it("asks for the password the server needs, and connects with the typed one", async () => {

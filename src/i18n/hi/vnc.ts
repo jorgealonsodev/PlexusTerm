@@ -4,8 +4,6 @@ export const vnc = {
     label: "VNC डेस्कटॉप {address}",
     desktop: "VNC रिमोट डेस्कटॉप",
     keyboard: "VNC डेस्कटॉप कीबोर्ड",
-    preview: "पूर्वावलोकन",
-    previewDetail: "अंतर्निहित VNC व्यूअर एक पूर्वावलोकन है: एन्क्रिप्शन, साझा क्लिपबोर्ड और नेटिव क्लाइंट बाद के संस्करणों में आएँगे।",
     viewOnly: "केवल देखें: यह सत्र कोई कीबोर्ड या माउस इनपुट नहीं भेजता।",
     closed: "VNC सत्र समाप्त हो गया।",
     disconnected: "डिस्कनेक्ट हो गया। रिमोट डेस्कटॉप चलता रहता है।",
@@ -188,6 +186,39 @@ export const vnc = {
     title: "VNC सत्र",
     address: "पता",
     addressPlaceholder: "host, host:1, host::5901 या [::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "{client} में खोला गया।",
+    clientPrompts: "{client} में खोला गया। यह पासवर्ड खुद पूछता है।",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "PlexusTerm की सर्टिफ़िकेट पिनिंग इस पर लागू नहीं होती।",
+    openedEmbedded: "{name} PlexusTerm टैब में खोला गया। {reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "{client} तुरंत बंद हो गया (एग्ज़िट कोड {code})।",
+      closedSignal: "{client} तुरंत बंद हो गया (सिग्नल {signal})।",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "होस्ट",
+      port: "पोर्ट",
+      username: "उपयोगकर्ता नाम",
+      tunnelVia: "टनल का SSH सत्र",
+    },
+    error: {
+      noClient: "कोई VNC क्लाइंट नहीं मिला। TigerVNC (vncviewer) इंस्टॉल करें या सेटिंग्स → कनेक्शन में क्लाइंट चुनें।",
+      clientPath: "सेटिंग्स → कनेक्शन में चुना गया VNC क्लाइंट इस्तेमाल नहीं किया जा सकता। उसका पथ जाँचें।",
+      invalidField: "इस सत्र का {field} VNC क्लाइंट को नहीं दिया जा सकता: इसे ठीक करने के लिए सत्र संपादित करें।",
+      invalidSetting: "इस सत्र की एक सेटिंग VNC क्लाइंट को नहीं दी जा सकती: इसे ठीक करने के लिए सत्र संपादित करें।",
+      passwordControl: "सहेजे गए पासवर्ड में एक कंट्रोल कैरेक्टर है, इसलिए इसे VNC क्लाइंट को नहीं दिया जा सकता।",
+      launch: "VNC क्लाइंट शुरू नहीं किया जा सका।",
+      generic: "सत्र VNC क्लाइंट में नहीं खोला जा सका।",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "अमान्य पते या पोर्ट वाले VNC सत्र",
   },
   palette: {
     newConnection: "नया VNC कनेक्शन",

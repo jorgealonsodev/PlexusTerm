@@ -4,8 +4,6 @@ export const vnc = {
     label: "VNC-Desktop {address}",
     desktop: "VNC-Remotedesktop",
     keyboard: "Tastatur des VNC-Desktops",
-    preview: "Vorschau",
-    previewDetail: "Der eingebettete VNC-Betrachter ist eine Vorschau: Verschlüsselung, gemeinsame Zwischenablage und der native Client kommen in späteren Versionen.",
     viewOnly: "Nur ansehen: Diese Sitzung sendet keine Tastatur- oder Mauseingaben.",
     closed: "Die VNC-Sitzung wurde beendet.",
     disconnected: "Getrennt. Der Remotedesktop läuft weiter.",
@@ -188,6 +186,39 @@ export const vnc = {
     title: "VNC-Sitzung",
     address: "Adresse",
     addressPlaceholder: "host, host:1, host::5901 oder [::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "In {client} geöffnet.",
+    clientPrompts: "In {client} geöffnet. Er fragt selbst nach dem Passwort.",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "Das Zertifikat-Pinning von PlexusTerm gilt dafür nicht.",
+    openedEmbedded: "{name} wurde in einem PlexusTerm-Tab geöffnet. {reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "{client} wurde sofort beendet (Exit-Code {code}).",
+      closedSignal: "{client} wurde sofort beendet (Signal {signal}).",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "Host",
+      port: "Port",
+      username: "Benutzername",
+      tunnelVia: "SSH-Sitzung für den Tunnel",
+    },
+    error: {
+      noClient: "Kein VNC-Client gefunden. Installiere TigerVNC (vncviewer) oder lege unter Einstellungen → Verbindungen einen Client fest.",
+      clientPath: "Der unter Einstellungen → Verbindungen festgelegte VNC-Client kann nicht verwendet werden. Prüfe seinen Pfad.",
+      invalidField: "Das Feld {field} dieser Sitzung kann nicht an den VNC-Client übergeben werden: Bearbeite die Sitzung, um es zu korrigieren.",
+      invalidSetting: "Eine Einstellung dieser Sitzung kann nicht an den VNC-Client übergeben werden: Bearbeite die Sitzung, um sie zu korrigieren.",
+      passwordControl: "Das gespeicherte Passwort enthält ein Steuerzeichen und kann daher nicht an den VNC-Client übergeben werden.",
+      launch: "Der VNC-Client konnte nicht gestartet werden.",
+      generic: "Die Sitzung konnte nicht im VNC-Client geöffnet werden.",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "VNC-Sitzungen mit ungültiger Adresse oder ungültigem Port",
   },
   palette: {
     newConnection: "Neue VNC-Verbindung",

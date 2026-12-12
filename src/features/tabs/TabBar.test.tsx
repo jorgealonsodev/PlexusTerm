@@ -1003,6 +1003,42 @@ describe("a VNC tab's menu (R9, R10, R14)", () => {
   const vncTab = { ...tab("t1", "vnc 10.0.0.5:5901"), target: vncTarget };
   const connected = new Map([["t1", { state: "connected" as const }]]);
 
+  it("offers Open in native client (V10), greyed out with the VNC message when no VNC client is found", () => {
+    const onOpenNative = vi.fn();
+    const { rerender } = render(
+      <TabBar
+        tabs={[vncTab]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        onOpenNative={onOpenNative}
+        nativeClientMissing
+      />,
+    );
+    fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    // The RDP client is not the VNC one: a missing RDP client does not grey it out.
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open in native client" }));
+    expect(onOpenNative).toHaveBeenCalledWith("t1");
+    rerender(
+      <TabBar
+        tabs={[vncTab]}
+        activeKey="t1"
+        onActivate={() => {}}
+        onNew={() => {}}
+        onClose={() => {}}
+        onOpenNative={onOpenNative}
+        vncNativeClientMissing
+      />,
+    );
+    fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    const item = screen.getByRole("menuitem", { name: "Open in native client" });
+    expect(item.getAttribute("title")).toBe(
+      "No VNC client found. Install TigerVNC (vncviewer) or set a client in Settings → Connections.",
+    );
+    expect((item as HTMLButtonElement).disabled).toBe(true);
+  });
+
   it("hides Sign out, and offers Disconnect, Send Ctrl+Alt+Del and the status display", () => {
     const onRdpSignOut = vi.fn();
     const onRdpDisconnect = vi.fn();

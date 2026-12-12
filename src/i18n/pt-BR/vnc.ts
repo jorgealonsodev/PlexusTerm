@@ -4,8 +4,6 @@ export const vnc = {
     label: "Área de trabalho VNC {address}",
     desktop: "Área de trabalho remota VNC",
     keyboard: "Teclado da área de trabalho VNC",
-    preview: "Prévia",
-    previewDetail: "O visualizador VNC integrado é uma prévia: criptografia, a área de transferência compartilhada e o cliente nativo chegam em versões posteriores.",
     viewOnly: "Somente visualização: esta sessão não envia teclado nem mouse.",
     closed: "A sessão VNC terminou.",
     disconnected: "Desconectado. A área de trabalho remota continua em execução.",
@@ -188,6 +186,39 @@ export const vnc = {
     title: "Sessão VNC",
     address: "Endereço",
     addressPlaceholder: "host, host:1, host::5901 ou [::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "Aberto no {client}.",
+    clientPrompts: "Aberto no {client}. Ele pede a senha por conta própria.",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "A fixação de certificados do PlexusTerm não se aplica a ele.",
+    openedEmbedded: "{name} foi aberto em uma aba do PlexusTerm. {reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "{client} fechou logo em seguida (saída {code}).",
+      closedSignal: "{client} fechou logo em seguida (sinal {signal}).",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "host",
+      port: "porta",
+      username: "nome de usuário",
+      tunnelVia: "sessão SSH do túnel",
+    },
+    error: {
+      noClient: "Nenhum cliente VNC encontrado. Instale o TigerVNC (vncviewer) ou defina um cliente em Configurações → Conexões.",
+      clientPath: "O cliente VNC definido em Configurações → Conexões não pode ser usado. Verifique o caminho.",
+      invalidField: "O campo {field} desta sessão não pode ser passado ao cliente VNC: edite a sessão para corrigi-lo.",
+      invalidSetting: "Uma configuração desta sessão não pode ser passada ao cliente VNC: edite a sessão para corrigi-la.",
+      passwordControl: "A senha salva contém um caractere de controle, por isso não pode ser passada ao cliente VNC.",
+      launch: "Não foi possível iniciar o cliente VNC.",
+      generic: "Não foi possível abrir a sessão no cliente VNC.",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "Sessões VNC com endereço ou porta inválidos",
   },
   palette: {
     newConnection: "Nova conexão VNC",

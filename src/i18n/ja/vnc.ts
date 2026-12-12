@@ -4,8 +4,6 @@ export const vnc = {
     label: "VNC デスクトップ {address}",
     desktop: "VNC リモートデスクトップ",
     keyboard: "VNC デスクトップのキーボード",
-    preview: "プレビュー",
-    previewDetail: "埋め込み VNC ビューアーはプレビュー版です。暗号化、共有クリップボード、ネイティブクライアントは今後のバージョンで追加されます。",
     viewOnly: "表示のみ: このセッションはキーボードやマウスの入力を送信しません。",
     closed: "VNC セッションが終了しました。",
     disconnected: "切断しました。リモートデスクトップは動作し続けています。",
@@ -188,6 +186,39 @@ export const vnc = {
     title: "VNC セッション",
     address: "アドレス",
     addressPlaceholder: "host、host:1、host::5901、[::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "{client} で開きました。",
+    clientPrompts: "{client} で開きました。パスワードはクライアントが自分で尋ねます。",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "PlexusTerm の証明書のピン留めはこのクライアントには適用されません。",
+    openedEmbedded: "{name} を PlexusTerm のタブで開きました。{reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "{client} がすぐに終了しました (終了コード {code})。",
+      closedSignal: "{client} がすぐに終了しました (シグナル {signal})。",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "ホスト",
+      port: "ポート",
+      username: "ユーザー名",
+      tunnelVia: "トンネル用の SSH セッション",
+    },
+    error: {
+      noClient: "VNC クライアントが見つかりません。TigerVNC (vncviewer) をインストールするか、設定 → 接続 でクライアントを設定してください。",
+      clientPath: "設定 → 接続 で設定された VNC クライアントは使用できません。パスを確認してください。",
+      invalidField: "このセッションの{field}は VNC クライアントに渡せません。セッションを編集して修正してください。",
+      invalidSetting: "このセッションの設定の一部は VNC クライアントに渡せません。セッションを編集して修正してください。",
+      passwordControl: "保存されたパスワードに制御文字が含まれているため、VNC クライアントに渡せません。",
+      launch: "VNC クライアントを起動できませんでした。",
+      generic: "セッションを VNC クライアントで開けませんでした。",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "アドレスまたはポートが無効な VNC セッション",
   },
   palette: {
     newConnection: "新しい VNC 接続",

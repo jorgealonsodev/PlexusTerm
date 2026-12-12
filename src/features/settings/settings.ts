@@ -84,6 +84,11 @@ export interface TerminalSettings {
    */
   rdpClientPath: string;
   /**
+   * The VNC viewer "Open in native client" starts for a VNC session, by its absolute path (Settings →
+   * Connections, V10, R15); "" uses the first one found. Belongs to this computer: never synced.
+   */
+  vncClientPath: string;
+  /**
    * Program that "Open with default text editor" uses: a program path, or a command line
    * with arguments; empty uses the system's default text editor.
    */
@@ -351,6 +356,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   syncFolder: "",
   settingsSyncFolder: "",
   rdpClientPath: "",
+  vncClientPath: "",
   textEditor: "",
   fileDetails: false,
   fileListRefreshSeconds: 3,
@@ -673,6 +679,8 @@ export function parseSettings(json: string | null): TerminalSettings {
     settingsSyncFolder:
       typeof value.settingsSyncFolder === "string" ? value.settingsSyncFolder.trim() : d.settingsSyncFolder,
     rdpClientPath: cleanRdpClientPath(value.rdpClientPath),
+    // The VNC viewer's path follows the RDP client's rule (V10): a path, not a command line.
+    vncClientPath: cleanRdpClientPath(value.vncClientPath),
     textEditor: cleanTextEditor(value.textEditor),
     fileDetails: bool(value.fileDetails, d.fileDetails),
     fileListRefreshSeconds: FILE_LIST_REFRESH_SECONDS.includes(value.fileListRefreshSeconds as number)

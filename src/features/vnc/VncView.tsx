@@ -270,7 +270,7 @@ interface VncViewProps {
  * (after a confirmation) and **Cancel** (`VncRefusalPrompt.tsx`). The tunnel's own failures are
  * logged by code only, never with a password or a fingerprint.
  *
- * The viewer carries V3's "Preview" label until V10 removes it.
+ * V10 removed V3's "Preview" label: the viewer is no longer a preview.
  */
 export function VncView({
   target,
@@ -1509,10 +1509,7 @@ export function VncView({
           onInput={onInput}
         />
       )}
-      <span className="vnc-pane__preview" title={t("vnc.view.previewDetail")}>
-        {t("vnc.view.preview")}
-      </span>
-      {/* R14: the status HUD, below V3's preview label until V10 removes it. */}
+      {/* R14: the status HUD, in the pane's top-left corner. */}
       {hud && phase.kind === "connected" && <VncStatusHud values={hudValues} />}
       {/* R14: one dismissible notice per session, while the HUD is hidden (its own badge says the same). */}
       {boundNotice && !hud && (

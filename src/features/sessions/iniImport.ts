@@ -3,23 +3,30 @@ import {
   isRdpSession,
   isSshSession,
   isTelnetSession,
+  isVncSession,
   normalizeFolder,
   type LibrarySession,
   type SavedAuth,
   type SavedRdpSession,
   type SavedSession,
   type SavedTelnetSession,
+  type SavedVncSession,
   type SessionLibrary,
 } from "./library";
 import { emptyRdpForm, parseRdpForm } from "../rdp/rdpForm";
 import type { RdpFields } from "../rdp/rdpTarget";
+import { emptyVncForm, parseVncForm } from "../vnc/vncForm";
+import type { VncFields } from "../vnc/vncTarget";
 
 /** An RDP session read from a sessions .ini file: the fields a saved RDP session keeps. */
 export type ImportedRdpSession = { kind: "rdp"; name: string; folder: string } & RdpFields;
 
+/** A VNC session read from a sessions .ini file (V10, R3): the fields a saved VNC session keeps. */
+export type ImportedVncSession = { kind: "vnc"; name: string; folder: string } & VncFields;
+
 /**
- * An SSH, Telnet or RDP session read from an import file (sessions .ini or ssh config); secrets are
- * never read.
+ * An SSH, Telnet, RDP or VNC session read from an import file (sessions .ini or ssh config); secrets
+ * are never read.
  */
 export type ImportedSession =
   | {
@@ -38,13 +45,14 @@ export type ImportedSession =
       proxyCommand?: string;
     }
   | { kind: "telnet"; name: string; folder: string; host: string; port: number }
-  | ImportedRdpSession;
+  | ImportedRdpSession
+  | ImportedVncSession;
 
 export interface ParsedImport {
   sessions: ImportedSession[];
   /**
-   * Skipped lines per session type ("VNC", "type 7") or reason ("invalid", "unrecognized", "rdpInvalid"
-   * for an RDP entry the session form would refuse).
+   * Skipped lines per session type ("Serial", "type 7") or reason ("invalid", "unrecognized", and
+   * "rdpInvalid"/"vncInvalid" for an RDP/VNC entry the session form would refuse).
    */
   skipped: Record<string, number>;
 }
@@ -61,9 +69,15 @@ const SSH_TYPE = 109;
 const TELNET_TYPE = 98;
 /** RDP entries: `#91#4%host%port%[DOMAIN\]user%…`. */
 const RDP_TYPE = 91;
+/**
+ * VNC entries (V10, R3): `#128#5%host%port%…`. The settings after the port are not read: their
+ * positions are not confirmed, so the R1 defaults apply (view only off, automatic security), and a
+ * MobaXterm password is never read from any field.
+ */
+const VNC_TYPE = 128;
+const IMPORTED_TYPES: ReadonlySet<number> = new Set([SSH_TYPE, TELNET_TYPE, RDP_TYPE, VNC_TYPE]);
 
 const TYPE_LABELS: Record<number, string> = {
-  2: "VNC",
   131: "Serial",
   105: "WSL",
   4: "FTP",
@@ -101,6 +115,16 @@ function rdpEntry(fields: string[]): RdpFields | null {
   const user = (fields[2] ?? "").trim();
   const parsed = parseRdpForm({ ...emptyRdpForm, host: user ? `${user}@${host}` : host, port: (fields[1] ?? "").trim() });
   return parsed.ok ? { ...parsed.fields, allowNonNla: false } : null;
+}
+
+/**
+ * A VNC entry: the host (which may itself be `host:N`, a display, or a bracketed IPv6 address) and
+ * the port (blank: the address's, else 5900). It goes through the session form's rules, so it is
+ * imported as the form would save it, or not at all (null).
+ */
+function vncEntry(fields: string[]): VncFields | null {
+  const parsed = parseVncForm({ ...emptyVncForm, host: (fields[0] ?? "").trim(), port: (fields[1] ?? "").trim() });
+  return parsed.ok ? parsed.fields : null;
 }
 
 interface Section {
@@ -145,7 +169,7 @@ export function parseSessionsIni(text: string): ParsedImport {
         continue;
       }
       const type = Number(match[1]);
-      if (type !== SSH_TYPE && type !== TELNET_TYPE && type !== RDP_TYPE) {
+      if (!IMPORTED_TYPES.has(type)) {
         skip(TYPE_LABELS[type] ?? `type ${type}`);
         continue;
       }
@@ -156,7 +180,11 @@ export function parseSessionsIni(text: string): ParsedImport {
         skip("invalid");
         continue;
       }
-      if (type === RDP_TYPE) {
+      if (type === VNC_TYPE) {
+        const vnc = vncEntry(fields);
+        if (vnc) sessions.push({ kind: "vnc", name, folder, ...vnc });
+        else skip("vncInvalid");
+      } else if (type === RDP_TYPE) {
         const rdp = rdpEntry(fields);
         if (rdp) sessions.push({ kind: "rdp", name, folder, ...rdp });
         else skip("rdpInvalid");
@@ -171,13 +199,19 @@ export function parseSessionsIni(text: string): ParsedImport {
   return { sessions, skipped };
 }
 
-type Comparable = SavedSession | SavedTelnetSession | SavedRdpSession | ImportedSession;
+type Saved = SavedSession | SavedTelnetSession | SavedRdpSession | SavedVncSession;
+type Comparable = Saved | ImportedSession;
 
-/** RDP sessions are told apart by domain and user too, as an export import does (sessionsExport.ts). */
+/**
+ * RDP sessions are told apart by domain and user too, as an export import does (sessionsExport.ts);
+ * VNC sessions by their user.
+ */
 const identity = (s: Comparable) =>
   s.kind === "rdp"
     ? JSON.stringify(["rdp", normalizeFolder(s.folder), s.name, s.host, s.port, s.domain ?? "", s.username ?? ""])
-    : JSON.stringify([
+    : s.kind === "vnc"
+      ? JSON.stringify(["vnc", normalizeFolder(s.folder), s.name, s.host, s.port, s.username ?? ""])
+      : JSON.stringify([
         s.kind ?? "ssh",
         normalizeFolder(s.folder),
         s.name,
@@ -194,12 +228,11 @@ const nameKey = (folder: string, name: string) => JSON.stringify([normalizeFolde
  */
 export function planImport(library: SessionLibrary, parsed: ParsedImport, newId: () => string): ImportPlan {
   const comparable = library.sessions.filter(
-    (s): s is SavedSession | SavedTelnetSession | SavedRdpSession =>
-      isSshSession(s) || isTelnetSession(s) || isRdpSession(s),
+    (s): s is Saved => isSshSession(s) || isTelnetSession(s) || isRdpSession(s) || isVncSession(s),
   );
   const seen = new Map(comparable.map((s) => [identity(s), s.id]));
   const idByName = new Map<string, string>();
-  const toAdd: (SavedSession | SavedTelnetSession | SavedRdpSession)[] = [];
+  const toAdd: Saved[] = [];
   const jumpsOf = new Map<SavedSession, string[]>();
   let duplicates = 0;
   for (const session of parsed.sessions) {
@@ -213,7 +246,7 @@ export function planImport(library: SessionLibrary, parsed: ParsedImport, newId:
     const id = newId();
     seen.set(key, id);
     idByName.set(nameKey(session.folder, session.name), id);
-    if (session.kind === "telnet" || session.kind === "rdp") {
+    if (session.kind === "telnet" || session.kind === "rdp" || session.kind === "vnc") {
       toAdd.push({ ...session, id });
       continue;
     }
@@ -233,6 +266,7 @@ export function planImport(library: SessionLibrary, parsed: ParsedImport, newId:
 export function skippedLabel(key: string): string {
   if (key === "invalid") return t("sessions.import.skippedInvalid");
   if (key === "rdpInvalid") return t("rdp.import.skippedInvalid");
+  if (key === "vncInvalid") return t("vnc.import.skippedInvalid");
   if (key === "unrecognized") return t("sessions.import.skippedUnrecognized");
   if (key === "Serial") return t("sessions.import.skippedSerial");
   if (key === "include") return t("sessions.import.skippedInclude");

@@ -4,8 +4,6 @@ export const vnc = {
     label: "سطح مكتب VNC ‏{address}",
     desktop: "سطح المكتب البعيد VNC",
     keyboard: "لوحة مفاتيح سطح مكتب VNC",
-    preview: "معاينة",
-    previewDetail: "عارض VNC المدمج نسخة معاينة: يأتي التشفير والحافظة المشتركة والعميل الأصلي في إصدارات لاحقة.",
     viewOnly: "عرض فقط: لا ترسل هذه الجلسة أي إدخال من لوحة المفاتيح أو الفأرة.",
     closed: "انتهت جلسة VNC.",
     disconnected: "تم قطع الاتصال. يظل سطح المكتب البعيد قيد التشغيل.",
@@ -188,6 +186,39 @@ export const vnc = {
     title: "جلسة VNC",
     address: "العنوان",
     addressPlaceholder: "host أو host:1 أو host::5901 أو [::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "فُتحت في {client}.",
+    clientPrompts: "فُتحت في {client}. يطلب كلمة المرور بنفسه.",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "لا ينطبق تثبيت الشهادات في PlexusTerm عليه.",
+    openedEmbedded: "فُتحت {name} في علامة تبويب PlexusTerm. {reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "أُغلق {client} فورًا (رمز الخروج {code}).",
+      closedSignal: "أُغلق {client} فورًا (الإشارة {signal}).",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "المضيف",
+      port: "المنفذ",
+      username: "اسم المستخدم",
+      tunnelVia: "جلسة SSH للنفق",
+    },
+    error: {
+      noClient: "لم يُعثر على عميل VNC. ثبّت TigerVNC (vncviewer) أو حدّد عميلًا في الإعدادات ← الاتصالات.",
+      clientPath: "لا يمكن استخدام عميل VNC المحدد في الإعدادات ← الاتصالات. تحقق من مساره.",
+      invalidField: "لا يمكن تمرير {field} لهذه الجلسة إلى عميل VNC: عدّل الجلسة لتصحيحه.",
+      invalidSetting: "لا يمكن تمرير أحد إعدادات هذه الجلسة إلى عميل VNC: عدّل الجلسة لتصحيحه.",
+      passwordControl: "تحتوي كلمة المرور المحفوظة على حرف تحكم، لذا لا يمكن تمريرها إلى عميل VNC.",
+      launch: "تعذّر تشغيل عميل VNC.",
+      generic: "تعذّر فتح الجلسة في عميل VNC.",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "جلسات VNC ذات عنوان أو منفذ غير صالح",
   },
   palette: {
     newConnection: "اتصال VNC جديد",

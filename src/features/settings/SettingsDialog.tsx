@@ -105,6 +105,7 @@ import { HighlightRulesEditor } from "./HighlightRulesEditor";
 import { KnownRdpHosts } from "./KnownRdpHosts";
 import { OpenH264Card } from "./OpenH264Card";
 import { RdpClientField } from "./RdpClientField";
+import { VncClientField } from "./VncClientField";
 import { PopupCommandsEditor } from "../popup/PopupCommandsEditor";
 import { cleanPopupCommands } from "../popup/popupCommands";
 import type { Macro } from "../macros/macros";
@@ -656,6 +657,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
   const [syncFolder, setSyncFolder] = useState(settings.syncFolder);
   const [settingsSyncFolder, setSettingsSyncFolder] = useState(settings.settingsSyncFolder);
   const [rdpClientPath, setRdpClientPath] = useState(settings.rdpClientPath);
+  const [vncClientPath, setVncClientPath] = useState(settings.vncClientPath);
   const [gpuAcceleration, setGpuAcceleration] = useState(settings.gpuAcceleration);
   const [devCommands, setDevCommands] = useState(() => devCommandsText(settings.devCommands));
   const [recentFolderLimit, setRecentFolderLimit] = useState(String(settings.recentFolderLimit));
@@ -908,6 +910,7 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
       settingsSyncFolder: settingsSyncFolder.trim(),
       // A path the field refuses (too long) keeps the saved one; the field says why.
       rdpClientPath: cleanRdpClientPath(rdpClientPath, settings.rdpClientPath),
+      vncClientPath: cleanRdpClientPath(vncClientPath, settings.vncClientPath),
       theme,
       fontFamily: cleanFontFamily(fontFamily),
       remoteMonitor,
@@ -1887,6 +1890,8 @@ export function SettingsDialog({ settings, onSave, onCancel, initialSection, onL
             </div>
             <h3 className="settings__group">{t("settings.groups.rdpClient")}</h3>
             <RdpClientField value={rdpClientPath} onChange={setRdpClientPath} active={section === "ssh"} />
+            <h3 className="settings__group">{t("settings.groups.vncClient")}</h3>
+            <VncClientField value={vncClientPath} onChange={setVncClientPath} active={section === "ssh"} />
             <h3 className="settings__group">{t("rdp.knownHosts.title")}</h3>
             <KnownRdpHosts active={section === "ssh"} />
             <h3 className="settings__group">{t("rdp.openH264.title")}</h3>

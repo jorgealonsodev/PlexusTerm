@@ -4,8 +4,6 @@ export const vnc = {
     label: "VNC 桌面 {address}",
     desktop: "VNC 远程桌面",
     keyboard: "VNC 桌面键盘",
-    preview: "预览",
-    previewDetail: "内嵌 VNC 查看器是预览版：加密、共享剪贴板和原生客户端将在后续版本中提供。",
     viewOnly: "仅查看：此会话不发送键盘或鼠标输入。",
     closed: "VNC 会话已结束。",
     disconnected: "已断开连接。远程桌面仍在运行。",
@@ -187,6 +185,39 @@ export const vnc = {
     title: "VNC 会话",
     address: "地址",
     addressPlaceholder: "host、host:1、host::5901 或 [::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "已在 {client} 中打开。",
+    clientPrompts: "已在 {client} 中打开。它会自行询问密码。",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "PlexusTerm 的证书固定不适用于它。",
+    openedEmbedded: "{name} 已在 PlexusTerm 标签页中打开。{reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "{client} 启动后立即关闭（退出码 {code}）。",
+      closedSignal: "{client} 启动后立即关闭（信号 {signal}）。",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "主机",
+      port: "端口",
+      username: "用户名",
+      tunnelVia: "隧道使用的 SSH 会话",
+    },
+    error: {
+      noClient: "未找到 VNC 客户端。请安装 TigerVNC (vncviewer)，或在 设置 → 连接 中指定客户端。",
+      clientPath: "无法使用 设置 → 连接 中指定的 VNC 客户端。请检查其路径。",
+      invalidField: "此会话的{field}无法传给 VNC 客户端：请编辑会话进行更正。",
+      invalidSetting: "此会话的某项设置无法传给 VNC 客户端：请编辑会话进行更正。",
+      passwordControl: "保存的密码包含控制字符，因此无法传给 VNC 客户端。",
+      launch: "无法启动 VNC 客户端。",
+      generic: "无法在 VNC 客户端中打开该会话。",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "地址或端口无效的 VNC 会话",
   },
   palette: {
     newConnection: "新建 VNC 连接",

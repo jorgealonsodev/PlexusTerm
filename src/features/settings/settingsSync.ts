@@ -17,6 +17,8 @@ export const LOCAL_SETTINGS: ReadonlySet<string> = new Set<keyof TerminalSetting
   "settingsSyncFolder",
   // The RDP client's path is this computer's (R16).
   "rdpClientPath",
+  // So is the VNC viewer's (V10, R15).
+  "vncClientPath",
   "textEditor",
   "localShell",
   "localShellArgs",

@@ -72,10 +72,15 @@ interface TabBarProps {
   onCloseAll?: () => void;
   /** Shows the folder of a tab's terminal in the sidebar's Explorer (local and SSH tabs). */
   onShowInExplorer?: (key: string) => void;
-  /** Opens a remote desktop tab's desktop in the system's RDP client (R15); only RDP tabs offer it. */
+  /**
+   * Opens a remote desktop tab's desktop in the system's client (R15): RDP's client for an RDP tab,
+   * the VNC viewer for a VNC tab (V10).
+   */
   onOpenNative?: (key: string) => void;
-  /** No RDP client was found (R16): "Open in native client" is greyed out, saying why. */
+  /** No RDP client was found (R16): an RDP tab's "Open in native client" is greyed out, saying why. */
   nativeClientMissing?: boolean;
+  /** No VNC viewer was found (V10, R15): a VNC tab's "Open in native client" is greyed out, saying why. */
+  vncNativeClientMissing?: boolean;
   /**
    * The connection of each RDP tab, by tab key (R14a): its icon shows it, and Sign out and
    * Disconnect are offered only while connected. A tab missing here is not connected.
@@ -518,12 +523,19 @@ export function TabBar(props: TabBarProps) {
             label: t("app.tabs.showInExplorer"),
             onSelect: () => props.onShowInExplorer!(key),
           },
-        // R15: the native launcher speaks RDP in this version; VNC's arrives in V10.
+        // R15: an RDP tab opens in the RDP client, a VNC tab in the VNC viewer (V10); each is
+        // greyed out by its own client's absence.
         props.onOpenNative &&
           tab.target.type === "rdp" && {
             label: t("rdp.native.open"),
             onSelect: () => props.onOpenNative!(key),
             ...(props.nativeClientMissing ? { disabled: true, title: t("rdp.native.error.noClient") } : {}),
+          },
+        props.onOpenNative &&
+          vncTarget && {
+            label: t("rdp.native.open"),
+            onSelect: () => props.onOpenNative!(key),
+            ...(props.vncNativeClientMissing ? { disabled: true, title: t("vnc.native.error.noClient") } : {}),
           },
         props.onRdpSaveFiles &&
           desktop &&

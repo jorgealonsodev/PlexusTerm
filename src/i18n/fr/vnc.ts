@@ -4,8 +4,6 @@ export const vnc = {
     label: "Bureau VNC {address}",
     desktop: "Bureau à distance VNC",
     keyboard: "Clavier du bureau VNC",
-    preview: "Aperçu",
-    previewDetail: "La visionneuse VNC intégrée est un aperçu : le chiffrement, le presse-papiers partagé et le client natif arrivent dans des versions ultérieures.",
     viewOnly: "Lecture seule : cette session n'envoie ni clavier ni souris.",
     closed: "La session VNC est terminée.",
     disconnected: "Déconnecté. Le bureau distant continue de fonctionner.",
@@ -188,6 +186,39 @@ export const vnc = {
     title: "Session VNC",
     address: "Adresse",
     addressPlaceholder: "host, host:1, host::5901 ou [::1]:2",
+  },
+  /** V10 (R15, R16): opening a VNC session in the system's VNC viewer. */
+  native: {
+    opened: "Ouvert dans {client}.",
+    clientPrompts: "Ouvert dans {client}. Il demande le mot de passe lui-même.",
+    /** R15: the embedded viewer's certificate pin does not reach a native viewer. */
+    pinNote: "L'épinglage des certificats de PlexusTerm ne s'applique pas à lui.",
+    openedEmbedded: "{name} s'est ouvert dans un onglet PlexusTerm. {reason}",
+    /** The viewer failed at once and its window closed (`vnc-native-exited`). */
+    exit: {
+      closedCode: "{client} s'est fermé aussitôt (code de sortie {code}).",
+      closedSignal: "{client} s'est fermé aussitôt (signal {signal}).",
+    },
+    /** The session field named by an `invalidField` error. */
+    fields: {
+      host: "hôte",
+      port: "port",
+      username: "nom d'utilisateur",
+      tunnelVia: "session SSH du tunnel",
+    },
+    error: {
+      noClient: "Aucun client VNC trouvé. Installez TigerVNC (vncviewer) ou choisissez un client dans Paramètres → Connexions.",
+      clientPath: "Le client VNC défini dans Paramètres → Connexions ne peut pas être utilisé. Vérifiez son chemin.",
+      invalidField: "Le champ {field} de cette session ne peut pas être transmis au client VNC : modifiez la session pour le corriger.",
+      invalidSetting: "Un paramètre de cette session ne peut pas être transmis au client VNC : modifiez la session pour le corriger.",
+      passwordControl: "Le mot de passe enregistré contient un caractère de contrôle ; il ne peut donc pas être transmis au client VNC.",
+      launch: "Le client VNC n'a pas pu être démarré.",
+      generic: "La session n'a pas pu être ouverte dans le client VNC.",
+    },
+  },
+  /** The sessions .ini import (shown in its preview, V10). */
+  import: {
+    skippedInvalid: "Sessions VNC avec une adresse ou un port non valide",
   },
   palette: {
     newConnection: "Nouvelle connexion VNC",
