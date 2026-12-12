@@ -755,6 +755,10 @@ impl FileShare {
 
     /// Serves one `FileContents` request of the remote (R10a): `SIZE` or a `RANGE` inside a file of
     /// the current offer. Anything else is a failure response, so the remote is never left waiting.
+    /// A `RANGE` answers at most [`CHUNK`] bytes and at most what the file still holds here: the
+    /// remote's `cbRequested` is a maximum (MS-RDPECLIP 2.2.5.3), so a request that reaches past
+    /// the end is answered with the short tail rather than a failure — a failure there is what
+    /// aborted a Windows Explorer paste of a file the remote asked for in whole chunks.
     pub fn serve(&self, request: &FileContentsRequest) -> OwnedFileContentsResponse {
         let mut state = self.lock();
         if self.offer_cancelled.load(Ordering::Relaxed) {
@@ -784,17 +788,29 @@ impl FileShare {
         if !request.flags.contains(FileContentsFlags::RANGE) {
             return FileContentsResponse::new_error(request.stream_id).into_owned();
         }
-        let len = request.requested_size.min(CHUNK);
-        if len == 0 || request.position > size {
+        let remaining = size.saturating_sub(request.position);
+        if request.requested_size == 0 || request.position > size {
+            refuse(&mut state, request, remaining);
             return FileContentsResponse::new_error(request.stream_id).into_owned();
         }
-        let remaining = size.saturating_sub(request.position);
-        if u64::from(len) > remaining {
-            return FileContentsResponse::new_error(request.stream_id).into_owned();
+        // Never more than one chunk, and never more than the file still holds: `cbRequested` is a
+        // maximum, so a whole chunk asked for near the end is answered with the tail.
+        let len = request
+            .requested_size
+            .min(CHUNK)
+            .min(u32::try_from(remaining).unwrap_or(u32::MAX));
+        if len == 0 {
+            // Nothing left, and nothing to read: an empty answer is the end of the file, not a
+            // failure (a failure response is what aborts the remote's copy).
+            return FileContentsResponse::new_data_response(request.stream_id, Vec::new())
+                .into_owned();
         }
         let data = match read_range(&file.path, request.position, len) {
             Ok(data) if !data.is_empty() => data,
-            _ => return FileContentsResponse::new_error(request.stream_id).into_owned(),
+            _ => {
+                refuse(&mut state, request, remaining);
+                return FileContentsResponse::new_error(request.stream_id).into_owned();
+            }
         };
         let served = data.len() as u64;
         if let Some(total) = state.served.get_mut(index) {
@@ -862,6 +878,17 @@ fn fail(state: &mut Files, failure: FileFailure) {
     crate::diaglog::warn(&format!(
         "rdp: file transfer stopped ({})",
         failure.kind()
+    ));
+}
+
+/// Records a `FileContents` request this side refused, so the offer's toast ends where the remote
+/// stopped instead of running until the user cancels it. The log line carries the lengths and the
+/// stream id only, never a path, a name or a byte (§9).
+fn refuse(state: &mut Files, request: &FileContentsRequest, remaining: u64) {
+    fail(state, FileFailure::Refused);
+    crate::diaglog::warn(&format!(
+        "rdp: file contents refused (stream {}, position {}, requested {}, remaining {})",
+        request.stream_id, request.position, request.requested_size, remaining
     ));
 }
 

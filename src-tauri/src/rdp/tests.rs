@@ -11670,20 +11670,13 @@ mod files_transfer {
         assert_eq!(size.data_as_size().expect("a size"), 5);
         let range = share.serve(&request(2, 0, FileContentsFlags::RANGE, 1, 3));
         assert_eq!(range.data(), b"ell");
-        // An index this side never offered, and a range past the file's end, are refused.
+        // An index this side never offered is refused.
         assert!(share.serve(&request(3, 4, FileContentsFlags::RANGE, 0, 3)).is_error());
-        assert!(
-            share
-                .serve(&request(4, 0, FileContentsFlags::RANGE, 5, 8))
-                .is_error(),
-            "a range that starts at the end is not data"
-        );
-        assert!(
-            share
-                .serve(&request(5, 0, FileContentsFlags::RANGE, 0, 9))
-                .is_error(),
-            "a range longer than the file is refused"
-        );
+        // A range that starts at the end has nothing left to read: it is a tail of no bytes, and
+        // a failure here aborts the remote's copy, so it is answered as such.
+        let at_end = share.serve(&request(4, 0, FileContentsFlags::RANGE, 5, 8));
+        assert!(!at_end.is_error(), "nothing left is not a failure");
+        assert!(at_end.data().is_empty(), "no bytes left to serve");
         // Progress: the bytes served so far, and that the file did not finish.
         let view = share.view();
         let transfer = view.transfer.expect("the offer is a transfer");
@@ -11692,10 +11685,90 @@ mod files_transfer {
         assert_eq!(transfer.bytes, 5);
         assert_eq!(transfer.bytes_done, 3);
         assert_eq!(transfer.files_done, 0);
-        // The rest of it finishes the file.
-        share.serve(&request(6, 0, FileContentsFlags::RANGE, 3, 2));
+        assert_eq!(transfer.failed, None, "nothing was refused");
+        // A range longer than the file is not a failure: `cbRequested` is a maximum, so what is
+        // left of the file is the answer, and it finishes it.
+        let tail = share.serve(&request(5, 0, FileContentsFlags::RANGE, 3, 9));
+        assert!(!tail.is_error(), "the short tail is served, not refused");
+        assert_eq!(tail.data(), b"lo", "only the bytes the file still holds");
         let view = share.view();
-        assert_eq!(view.transfer.expect("the offer").files_done, 1);
+        let transfer = view.transfer.expect("the offer");
+        assert_eq!(transfer.bytes_done, 5);
+        assert_eq!(transfer.files_done, 1);
+    }
+
+    /// R10a: the Windows Explorer paste that used to abort. A 356342-byte file, a first chunk of
+    /// 262144 bytes, then a second `cbRequested` of 262144 with only 94198 bytes left: the tail is
+    /// served, and the transfer finishes instead of ending in a failure response.
+    #[test]
+    fn a_tail_shorter_than_the_request_is_served_not_refused() {
+        let dir = tempfile::tempdir().expect("a scratch folder");
+        let photo = dir.path().join("photo.png");
+        let size = 356_342u64;
+        fs::write(&photo, vec![9u8; size as usize]).expect("a file");
+        let share = FileShare::new();
+        let files = files::collect_local(&[photo.to_str().expect("a path").to_string()])
+            .expect("it lists");
+        share.offer(files);
+        let first = share.serve(&request(1, 0, FileContentsFlags::RANGE, 0, 262_144));
+        assert_eq!(first.data().len(), 262_144, "the first chunk");
+        // The remote asks for another whole chunk although 94198 bytes are left.
+        let second = share.serve(&request(2, 0, FileContentsFlags::RANGE, 262_144, 262_144));
+        assert!(!second.is_error(), "the short tail is not a failure");
+        assert_eq!(second.data().len(), 94_198, "only what the file still holds");
+        assert!(
+            second.data().iter().all(|byte| *byte == 9),
+            "the tail's own bytes"
+        );
+        // And the file is complete, so the toast's progress says so.
+        let view = share.view();
+        let transfer = view.transfer.expect("the offer");
+        assert_eq!(transfer.bytes, size);
+        assert_eq!(transfer.bytes_done, size);
+        assert_eq!(transfer.files_done, 1);
+        assert_eq!(transfer.failed, None);
+    }
+
+    /// R10a: a request that is still refused (no bytes asked for, or a position the file does not
+    /// have) is reported as a failed offer, so the toast ends instead of waiting for a Cancel.
+    #[test]
+    fn a_refused_request_marks_the_offer_failed() {
+        let nothing_asked = {
+            let dir = folder();
+            let notes = dir.path().join("notes.txt");
+            let share = FileShare::new();
+            let files = files::collect_local(&[notes.to_str().expect("a path").to_string()])
+                .expect("it lists");
+            share.offer(files);
+            assert!(
+                share
+                    .serve(&request(1, 0, FileContentsFlags::RANGE, 0, 0))
+                    .is_error(),
+                "a request of no bytes is refused"
+            );
+            share.view()
+        };
+        let transfer = nothing_asked.transfer.expect("the offer");
+        assert_eq!(transfer.failed, Some("refused"), "the toast can say why");
+        assert_eq!(transfer.bytes_done, 0, "nothing was served");
+
+        let dir = folder();
+        let notes = dir.path().join("notes.txt");
+        let share = FileShare::new();
+        let files = files::collect_local(&[notes.to_str().expect("a path").to_string()])
+            .expect("it lists");
+        share.offer(files);
+        assert!(
+            share
+                .serve(&request(2, 0, FileContentsFlags::RANGE, 6, 2))
+                .is_error(),
+            "a position past the end is refused"
+        );
+        let view = share.view();
+        let transfer = view.transfer.expect("the offer");
+        assert_eq!(transfer.failed, Some("refused"));
+        assert_eq!(transfer.bytes_done, 0);
+        assert_eq!(transfer.files_done, 0);
     }
 
     /// R10a: cancelling answers every further request with a failure (the toast's Cancel).
