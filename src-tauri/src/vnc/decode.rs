@@ -37,6 +37,7 @@ use crate::rdp::frames::Rect;
 
 use super::VncError;
 use super::fb::Framebuffer;
+use super::h264::Contexts;
 use super::tight::{self, TightState};
 use super::zrle::ZrleState;
 
@@ -51,6 +52,8 @@ pub struct Decoders {
     pub zrle: ZrleState,
     /// The pool JPEG rectangles are decoded on (P2).
     pub pool: DecodePool,
+    /// R9a: the Open H.264 contexts the tab decodes ([`super::h264`]); never decoded here.
+    pub h264: Contexts,
 }
 
 impl Decoders {
@@ -59,6 +62,7 @@ impl Decoders {
             tight: TightState::new(),
             zrle: ZrleState::new(),
             pool: DecodePool::new(),
+            h264: Contexts::new(false),
         }
     }
 }

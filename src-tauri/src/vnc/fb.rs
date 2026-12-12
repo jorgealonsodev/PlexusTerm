@@ -194,16 +194,50 @@ impl Framebuffer {
         }
         let rects = frames::coalesce(&self.damage);
         self.damage.clear();
-        let pixels: usize = rects.iter().map(|rect| rect.area() as usize * PIXEL_BYTES).sum();
-        let mut message = frames::RectsMessage::new(
-            ts_ns,
-            (self.width, self.height),
-            pixels,
-            rects.len(),
-        );
+        let pixels: usize = rects
+            .iter()
+            .map(|rect| rect.area() as usize * PIXEL_BYTES)
+            .sum();
+        let mut message =
+            frames::RectsMessage::new(ts_ns, (self.width, self.height), pixels, rects.len());
         for rect in rects {
             message.push_from_image(rect, &self.pixels, self.stride(), PixelOrder::Bgrx);
         }
+        message.finish()
+    }
+
+    /// R9a: `area` of the picture (inside `context`, both in framebuffer coordinates) as one
+    /// [`frames::KIND_SURFACE_RECTS`] message for the H.264 context's surface `surface`, in the
+    /// surface's own coordinates ([`super::h264`]'s mirror). `None` when the area is not inside both.
+    pub fn surface_message(
+        &self,
+        ts_ns: u64,
+        surface: u16,
+        context: Rect,
+        area: Rect,
+    ) -> Option<Vec<u8>> {
+        if !context.contains(&area) || self.check(area).is_err() {
+            return None;
+        }
+        let local = Rect {
+            x: area.x.checked_sub(context.x)?,
+            y: area.y.checked_sub(context.y)?,
+            ..area
+        };
+        let mut message = frames::RectsMessage::for_surface(
+            ts_ns,
+            surface,
+            (context.width, context.height),
+            area.area() as usize * PIXEL_BYTES,
+            1,
+        );
+        message.push_region(
+            local,
+            &self.pixels,
+            self.stride(),
+            (area.x, area.y),
+            PixelOrder::Bgrx,
+        );
         message.finish()
     }
 

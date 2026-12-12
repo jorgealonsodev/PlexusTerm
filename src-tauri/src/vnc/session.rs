@@ -37,6 +37,11 @@
 //!   drops frames and asks for a resync ([`crate::rdp::transport::FrameQueue`]); the session then
 //!   sends the whole shadow framebuffer in one message, because it already holds every pixel — no
 //!   round trip, no memory beyond the one framebuffer, and no chance of a queue that grows.
+//! - **Open H.264** (R9a, [`super::h264`]), when the tab decodes H.264: each update's H.264 contexts
+//!   reach the tab as Path A operations and chunks after its `KIND_RECTS`; a resync also asks the
+//!   server for a non-incremental update while contexts are live (an Open H.264 server answers with
+//!   key frames), and the transport's stall (`Control::Stalled`) ends the session with the `h264`
+//!   protocol stage, so the tab connects again without the flag.
 //! - `DesktopSize` resizes the shadow framebuffer, sends `KIND_SIZE` and asks for the new picture
 //!   whole. The session starts with `KIND_SIZE` too, before any rectangle.
 //! - **Input** (V4, R11, [`super::input`]): the tab's `MSG_INPUT` batches are encoded and written
@@ -88,6 +93,7 @@ use crate::vnc::cursor::CursorShape;
 use crate::vnc::decode::Decoders;
 use crate::vnc::fb;
 use crate::vnc::fb::{FbError, Framebuffer};
+use crate::vnc::h264;
 use crate::vnc::input::VncInput;
 use crate::vnc::known_hosts;
 use crate::vnc::quality;
@@ -284,6 +290,9 @@ pub struct VncConnectRequest {
     /// required when the target's `security` is `ssh-tunnel` and unused otherwise.
     #[serde(default)]
     pub tunnel: Option<VncTunnel>,
+    /// R9a: the tab can decode H.264 (WebCodecs), so Open H.264 may be offered. Absent: false.
+    #[serde(default)]
+    pub h264: bool,
 }
 
 /// A connection that finished its handshake: the socket, and what the server announced.
@@ -309,6 +318,8 @@ pub struct Connected {
     view_only: bool,
     /// R12: whether clipboard sharing starts enabled.
     clipboard: bool,
+    /// R9a: the tab decodes H.264, so Open H.264 is offered ([`super::h264`]).
+    h264: bool,
     storage_warning: Option<String>,
 }
 
@@ -511,6 +522,7 @@ async fn connect_inner(
         timings: Timings::default(),
         view_only: target.view_only,
         clipboard: target.clipboard,
+        h264: request.h264,
         storage_warning,
     })
 }
@@ -860,6 +872,7 @@ async fn run_inner(
         mode,
         view_only,
         clipboard: clipboard_enabled,
+        h264,
         timings,
         ..
     } = connected;
@@ -878,7 +891,11 @@ async fn run_inner(
         framebuffer: Framebuffer::new(init.width, init.height).map_err(VncError::from)?,
         // P4/P2: the decoders of the whole session (Tight's four zlib streams, ZRLE's one, and the
         // pool JPEG rectangles are decoded on).
-        decoders: Decoders::new(),
+        decoders: Decoders {
+            // R9a: Open H.264 is offered, and accepted, only when the tab decodes it.
+            h264: h264::Contexts::new(h264),
+            ..Decoders::new()
+        },
         input: VncInput::new(),
         sink: &sink,
         stats: stats.clone(),
@@ -902,8 +919,12 @@ async fn run_inner(
         clipboard,
         clipboard_backend: hooks.clipboard,
         on_desktop_name: hooks.on_desktop_name,
+        h264_started: false,
         last_clipboard_poll: Instant::now(),
     };
+    if h264 {
+        crate::diaglog::info("vnc: Open H.264 offered (the tab decodes H.264)");
+    }
     // P1: the tab is told the surface's size before any rectangle reaches it.
     let size = session.framebuffer.size_message(stamp(session.started));
     session.sink.send(size);
@@ -1017,6 +1038,8 @@ struct Loop<'a> {
     clipboard_backend: Option<Arc<dyn ClipboardBackend>>,
     /// R13: callback invoked when a `DesktopName` (`-307`) rectangle updates the title.
     on_desktop_name: Option<Box<dyn Fn(String) + Send>>,
+    /// R9a: the first H.264 data was logged.
+    h264_started: bool,
     /// R12: when the local clipboard was last polled while focused.
     last_clipboard_poll: Instant,
 }
@@ -1032,7 +1055,10 @@ impl Loop<'_> {
     async fn send_encodings(&mut self) -> Result<(), VncError> {
         let encodings = self.mode.encodings(&self.controller);
         self.wire
-            .write(&rfb::set_encodings(&encodings))
+            .write(&rfb::set_encodings_with(
+                &encodings,
+                self.decoders.h264.enabled(),
+            ))
             .await
             .map_err(rfb::io_error)?;
         self.stats
@@ -1066,7 +1092,7 @@ impl Loop<'_> {
         }
         let before = self.wire.bytes_read();
         let at = Instant::now();
-        let outcome = rfb::read_update(
+        let mut outcome = rfb::read_update(
             &mut self.wire,
             rectangles,
             &mut self.framebuffer,
@@ -1128,6 +1154,8 @@ impl Loop<'_> {
         if let Some(message) = self.framebuffer.damage_message(stamp(self.started)) {
             self.sink.send(message);
         }
+        // R9a: the H.264 contexts' operations, after the update's size and rectangles.
+        self.send_h264(std::mem::take(&mut outcome.h264))?;
         // R9: the desktop changed, so a lossless refresh is not due yet.
         self.timers.changed();
         self.continuous.updated = true;
@@ -1136,6 +1164,27 @@ impl Loop<'_> {
             .await?;
         self.observe_bound();
         self.advance_quality().await
+    }
+
+    /// R9a: one update's H.264 operations reach the tab as Path A messages ([`h264::messages`]). A
+    /// transport that gave up keeping the surfaces' operations (Path A's kept bound) ends the session
+    /// with the `h264` error, so the tab connects again without H.264.
+    fn send_h264(&mut self, ops: Vec<h264::Op>) -> Result<(), VncError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if !self.h264_started && ops.iter().any(|op| matches!(op, h264::Op::Chunk { .. })) {
+            self.h264_started = true;
+            crate::diaglog::info("vnc: the server sends Open H.264");
+        }
+        for message in h264::messages(ops, &self.framebuffer, stamp(self.started)) {
+            self.sink.send(message);
+        }
+        if self.sink.gave_up() {
+            crate::diaglog::warn("vnc: H.264 surface operations past the transport's bound");
+            return Err(h264::failure());
+        }
+        Ok(())
     }
 
     /// R10/R7: the desktop changed size: the tab is told, the whole new picture is sent, and the
@@ -1358,7 +1407,13 @@ impl Loop<'_> {
                     self.poll_local_clipboard().await?;
                 }
             }
-            // Acks and the Path A stall belong to RDP's session.
+            // R9a: an H.264 context never got its IDR, even after the second request: the tab can
+            // never resume it, so the session ends and the tab connects again without H.264.
+            Control::Stalled if self.decoders.h264.enabled() => {
+                crate::diaglog::warn("vnc: an H.264 context never got a key frame after a drop");
+                return Err(h264::failure());
+            }
+            // Acks belong to RDP's session; without H.264 there is no stall.
             Control::Ack { .. } | Control::Stalled => {}
         }
         Ok(())
@@ -1431,11 +1486,16 @@ impl Loop<'_> {
         if let Some(shape) = self.cursor.as_ref() {
             self.sink.send(shape.message(stamp(self.started)));
         }
-        if self.continuous.enabled {
+        // R9a: H.264 contexts need key frames, which only the server can send: a non-incremental
+        // request makes an Open H.264 server send them, even while it pushes continuous updates.
+        let h264 = self.decoders.h264.has_contexts();
+        if self.continuous.enabled && !h264 {
             return Ok(());
         }
         self.request(false).await?;
-        self.outstanding = 1;
+        if !self.continuous.enabled {
+            self.outstanding = 1;
+        }
         Ok(())
     }
 

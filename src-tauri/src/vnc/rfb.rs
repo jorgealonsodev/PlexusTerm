@@ -8,7 +8,8 @@
 //!   true colour with maxima 255 and shifts 16/8/0. Every pixel is then four bytes on the wire in
 //!   **BGRA** order, which is exactly what [`crate::rdp::frames`] carries, so no conversion happens
 //!   anywhere (P1).
-//! - `SetEncodings`, in order of preference: `Tight` (7, [`super::tight`]), `ZRLE` (16,
+//! - `SetEncodings`, in order of preference: Open H.264 (50, [`super::h264`], R9a) only when the tab
+//!   said it decodes H.264 (`vnc_connect`'s `h264`), then `Tight` (7, [`super::tight`]), `ZRLE` (16,
 //!   [`super::zrle`]), `Hextile` (5, [`super::hextile`]), `CopyRect` (1), `Raw` (0), the
 //!   `DesktopSize` pseudo-encoding (−223) and `ExtendedDesktopSize` (−308, R10), then the Tight
 //!   hints of the session's quality ([`Encodings`], [`super::quality`]): the JPEG quality level
@@ -820,7 +821,17 @@ pub fn set_pixel_format() -> [u8; 20] {
 /// XCursor), R7's Continuous Updates and Fence, and R11's input extensions (QEMU Extended Key Event,
 /// QEMU Pointer Motion Change, QEMU LED State, ExtendedMouseButtons).
 pub fn set_encodings(encodings: &Encodings) -> Vec<u8> {
-    let mut list = vec![
+    set_encodings_with(encodings, false)
+}
+
+/// [`set_encodings`], led by Open H.264 (50, R9a) when `h264`: the tab said it decodes H.264
+/// (`vnc_connect`'s `h264`). Without it the list is exactly [`set_encodings`]'s.
+pub fn set_encodings_with(encodings: &Encodings, h264: bool) -> Vec<u8> {
+    let mut list = Vec::with_capacity(24);
+    if h264 {
+        list.push(super::h264::ENCODING_OPEN_H264);
+    }
+    list.extend_from_slice(&[
         ENCODING_TIGHT,
         ENCODING_ZRLE,
         ENCODING_HEXTILE,
@@ -829,7 +840,7 @@ pub fn set_encodings(encodings: &Encodings) -> Vec<u8> {
         ENCODING_DESKTOP_SIZE,
         ENCODING_EXTENDED_DESKTOP_SIZE,
         ENCODING_DESKTOP_NAME,
-    ];
+    ]);
     // R9: leaving the JPEG pseudo-encodings out is what turns JPEG off, so a lossless request lists
     // none of them.
     if let Some(jpeg) = encodings.jpeg {
@@ -1168,11 +1179,21 @@ pub struct UpdateOutcome {
     pub desktop_name: Option<String>,
     /// R12: server-reported clipboard availability (`-318`), if any.
     pub clipboard_available: Option<bool>,
+    /// R9a: what the tab's H.264 surfaces must do, in the server's order ([`super::h264::Op`]).
+    pub h264: Vec<super::h264::Op>,
 }
 
 impl UpdateOutcome {
     /// Records the rectangle that painted last, and whether it may have lost something (R9, R14).
-    fn painted(&mut self, rect: Rect, encoding: &'static str, lossy: bool) {
+    /// The part of an H.264 context it painted over is mirrored onto that context's surface (R9a).
+    fn painted(
+        &mut self,
+        rect: Rect,
+        encoding: &'static str,
+        lossy: bool,
+        h264: &super::h264::Contexts,
+    ) {
+        h264.painted(rect, &mut self.h264);
         self.encoding = Some(encoding);
         if lossy {
             self.lossy.push(rect);
@@ -1215,7 +1236,7 @@ pub async fn read_update(
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
                 read_pixels(wire, framebuffer, rect).await?;
                 framebuffer.damage(rect);
-                outcome.painted(rect, "raw", false);
+                outcome.painted(rect, "raw", false, &decoders.h264);
             }
             ENCODING_COPY_RECT => {
                 decoders.pool.apply_pending(framebuffer).await?;
@@ -1231,7 +1252,7 @@ pub async fn read_update(
                     .map_err(|_| protocol("rect"))?;
                 framebuffer.damage(rect);
                 // R9: a copy of pixels that may be lossy is lossy too.
-                outcome.painted(rect, "copyRect", true);
+                outcome.painted(rect, "copyRect", true, &decoders.h264);
             }
             ENCODING_TIGHT => {
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
@@ -1247,9 +1268,9 @@ pub async fn read_update(
                 framebuffer.damage(rect);
                 // R9: only a JPEG rectangle lost anything, and only it is refreshed losslessly.
                 if jpeg {
-                    outcome.painted(rect, "tightJpeg", true);
+                    outcome.painted(rect, "tightJpeg", true, &decoders.h264);
                 } else {
-                    outcome.painted(rect, "tight", false);
+                    outcome.painted(rect, "tight", false, &decoders.h264);
                 }
             }
             ENCODING_ZRLE => {
@@ -1258,7 +1279,7 @@ pub async fn read_update(
                 let mut reader = wire.reader();
                 super::zrle::read_rect(&mut reader, &mut decoders.zrle, framebuffer, rect).await?;
                 framebuffer.damage(rect);
-                outcome.painted(rect, "zrle", false);
+                outcome.painted(rect, "zrle", false, &decoders.h264);
             }
             ENCODING_HEXTILE => {
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
@@ -1266,7 +1287,26 @@ pub async fn read_update(
                 let mut reader = wire.reader();
                 super::hextile::read_rect(&mut reader, framebuffer, rect).await?;
                 framebuffer.damage(rect);
-                outcome.painted(rect, "hextile", false);
+                outcome.painted(rect, "hextile", false, &decoders.h264);
+            }
+            // R9a: only when the tab asked for it; a server that sends it anyway is refused below as
+            // an encoding that was not requested. Nothing of the framebuffer is touched, so no JPEG
+            // needs to be applied first; the data goes to the tab undecoded ([`super::h264`]).
+            super::h264::ENCODING_OPEN_H264 if decoders.h264.enabled() => {
+                let bounds = (framebuffer.width(), framebuffer.height());
+                let mut reader = wire.reader();
+                super::h264::read_rect(
+                    &mut reader,
+                    &mut decoders.h264,
+                    rect,
+                    bounds,
+                    &mut outcome.h264,
+                )
+                .await?;
+                // R9: H.264 replaces what was there; a lossless refresh would only bring H.264 back,
+                // so it is not tracked as lossy (R14: the HUD names it).
+                outcome.encoding = Some("h264");
+                outcome.lossless.push(rect);
             }
             ENCODING_DESKTOP_SIZE => {
                 // The rectangle names the whole new framebuffer, anchored at its origin. A JPEG the
@@ -1279,6 +1319,8 @@ pub async fn read_update(
                     .resize(width, height)
                     .map_err(|_| protocol("rect"))?;
                 outcome.resized = true;
+                // R9a: the contexts belong to the picture being replaced.
+                decoders.h264.clear(&mut outcome.h264);
             }
             // R10: the server's screen layout. The rectangle's position carries why it changed and
             // whether the server accepted it (rfbproto's reason and status).
@@ -1294,6 +1336,7 @@ pub async fn read_update(
                         .resize(width, height)
                         .map_err(|_| protocol("rect"))?;
                     outcome.resized = true;
+                    decoders.h264.clear(&mut outcome.h264);
                 }
                 outcome.layout = Some(layout);
             }

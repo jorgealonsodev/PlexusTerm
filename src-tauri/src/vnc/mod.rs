@@ -70,6 +70,16 @@
 //! (R5b judges the SSH leg, not the VNC host). The tunnel's SSH connection is closed when the session
 //! ends — including a `vnc_close` that aborts it — so no SSH task or socket is left behind.
 //!
+//! V11 (R9a, backend) offers Open H.264 (encoding 50, [`h264`]) — first, before Tight — only when the
+//! tab says it decodes H.264 (`vnc_connect`'s `h264`), and refuses it from a server otherwise. Its
+//! rectangles are never decoded here: each context (a rectangle's position and size) is one Path A
+//! surface on the tab's transport, created and placed when it first appears, and its data is one
+//! `KIND_AVC420` chunk on it, so the tab decodes it with RDP's WebCodecs path. The other encodings
+//! keep painting the shadow framebuffer; where one paints over an H.264 region, that part is also
+//! painted on the context's surface, so the last writer wins. Drops follow the transport's Path A
+//! rules, and a context that never gets its key frame back ends the session with the `h264` protocol
+//! stage, on which the tab connects again without the flag.
+//!
 //! # Transport (P1)
 //!
 //! A session's frames reach its tab exactly as an RDP session's do: [`crate::rdp::transport::bind`]
@@ -85,7 +95,8 @@
 //!   carries a password or a challenge. With `target.security: "ssh-tunnel"` (R5a) the request also
 //!   carries `tunnel`, the saved SSH session `tunnelVia` names — its target, jump hosts, proxy command,
 //!   `trustedFingerprint` and password `storage`, exactly as `tunnel_start` receives them — and the
-//!   session runs inside that SSH connection ([`tunnel`]).
+//!   session runs inside that SSH connection ([`tunnel`]). `h264: true` (R9a; absent is false) says the
+//!   tab decodes H.264 with WebCodecs, so Open H.264 is offered ([`h264`]).
 //! - `vnc_close(id)`: closes or cancels it; dropping the socket is the disconnect.
 //! - `vnc_set_quality(id, quality)` → `bool`: applies another quality to the live session at once
 //!   (R9): `auto`, `lossless`, `high`, `medium` or `low`. False when it is not live; an unknown
@@ -114,6 +125,7 @@ pub mod cursor;
 pub mod decode;
 pub mod des;
 pub mod fb;
+pub mod h264;
 pub mod hextile;
 pub mod input;
 pub mod keysym;
