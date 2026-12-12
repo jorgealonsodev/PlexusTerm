@@ -65,7 +65,6 @@
 //! a VNC Authentication challenge is zeroed after it is answered ([`super::des`]).
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,9 +90,10 @@ use crate::vnc::fb;
 use crate::vnc::input::VncInput;
 use crate::vnc::known_hosts;
 use crate::vnc::quality;
-use crate::vnc::rfb::{self, Message, Security, Version, Wire};
+use crate::vnc::rfb::{self, Message, Security, Transport, Version, Wake, Wire};
 use crate::vnc::security;
 use crate::vnc::stats::{ServerBound, Stats};
+use crate::vnc::tunnel::{self, VncTunnel};
 use crate::vnc::vencrypt;
 
 /// The event a tab's window gets about its session: `vnc-session`, mirroring RDP's event.
@@ -135,7 +135,9 @@ pub enum VncSecurity {
     Tls,
     /// VeNCrypt only: no clear text and no other encryption (R5's step 1).
     Vencrypt,
-    /// Through a saved SSH session's `direct-tcpip` channel: V8.
+    /// Through a saved SSH session's `direct-tcpip` channel (R5a, [`super::tunnel`]): the RFB stream
+    /// runs inside the SSH connection, so the VNC host is reached by the SSH server and clear text
+    /// inside the tunnel is encrypted by SSH (R5b judges the SSH leg, not the VNC host).
     SshTunnel,
     /// Clear text on purpose: what R5's "Connect without encryption" sets.
     None,
@@ -269,14 +271,21 @@ pub struct VncConnectRequest {
     /// What to do with the password after a successful login (R18).
     #[serde(default)]
     pub storage: Option<PasswordStorage>,
+    /// R5a: the saved SSH session the tunnel runs through, `tunnelVia` resolved by the tab. It is
+    /// required when the target's `security` is `ssh-tunnel` and unused otherwise.
+    #[serde(default)]
+    pub tunnel: Option<VncTunnel>,
 }
 
 /// A connection that finished its handshake: the socket, and what the server announced.
 pub struct Connected {
     wire: Wire,
-    /// A second handle on the same socket, for R11's input back-pressure: what the loop waits on when
-    /// the tab's input is queued, without borrowing the wire the reader owns.
-    wake: TcpStream,
+    /// What R11's input back-pressure waits on: a second handle on the socket, or nothing for a
+    /// tunnel (R5a), where the session's tick retries what the channel did not take.
+    wake: Wake,
+    /// R5a: the SSH connection the stream runs in, kept alive for as long as the session. Dropping it
+    /// disconnects the SSH session and its jump hosts; `None` for a direct connection.
+    tunnel: Option<tunnel::Tunnel>,
     /// What the handshake settled on; only the tests read them (the tab is told none of it).
     #[cfg(test)]
     version: Version,
@@ -365,19 +374,22 @@ pub enum VncEvent {
     Failed { id: String, error: VncError },
 }
 
-/// Opens the session of `request`: dial, the security phase (R5), then the saved-password update.
-/// Every failure is a typed [`VncError`]; no error carries a password or a challenge.
+/// Opens the session of `request`: dial (or, for R5a's tunnel, open the SSH channel), the security
+/// phase (R5), then the saved-password update. Every failure is a typed [`VncError`]; no error carries
+/// a password or a challenge.
 ///
 /// `secrets` is the keyring the session may read a saved password from and write a typed one to; a
 /// test passes `None`. `known_hosts_path` is `vnc_known_hosts.json` (R5): the pin a VeNCrypt X.509
-/// connection is checked against before it sends a credential.
+/// connection is checked against before it sends a credential. `ssh_known_hosts` is the user's SSH
+/// `known_hosts`, which R5a's tunnel checks the SSH host key against before any RFB byte.
 pub async fn connect(
     request: &VncConnectRequest,
     secrets: Option<&SharedSecrets>,
     known_hosts_path: &Path,
+    ssh_known_hosts: &Path,
 ) -> Result<Connected, VncError> {
     let address = request.target.address();
-    let result = connect_inner(request, secrets, known_hosts_path).await;
+    let result = connect_inner(request, secrets, known_hosts_path, ssh_known_hosts).await;
     if let Err(err) = &result {
         crate::diaglog::error(&format!(
             "vnc: connection to {address} failed ({})",
@@ -392,14 +404,10 @@ async fn connect_inner(
     request: &VncConnectRequest,
     secrets: Option<&SharedSecrets>,
     known_hosts_path: &Path,
+    ssh_known_hosts: &Path,
 ) -> Result<Connected, VncError> {
     let target = &request.target;
     target.validate()?;
-    if target.security == VncSecurity::SshTunnel {
-        return Err(VncError::Unavailable {
-            feature: "sshTunnel".to_string(),
-        });
-    }
     let address = target.address();
     let password = session_password(request, secrets).await?;
     // R5: the pin is read before the handshake can reach a certificate. An unreadable store is an
@@ -408,15 +416,43 @@ async fn connect_inner(
         reason: "unreadable".to_string(),
     })?;
     let pin = pins.get(&address);
-    let (stream, wake) = dial(&target.host, target.port).await?;
-    // R5b: the peer the socket actually reached decides, never the host name.
-    let peer = stream.peer_addr().map_err(rfb::io_error)?;
-    // R11: pointer moves are sent as soon as they arrive (V4); TCP_NODELAY is set here, once.
-    let _ = stream.set_nodelay(true);
     let password = password.as_deref().map(String::as_str);
+    let (wire, wake, cleartext, tunnel) = match target.security {
+        // R5a: no socket of our own is opened to the VNC host. The RFB stream is a `direct-tcpip`
+        // channel of the saved SSH session, whose host key is checked before the channel — and so
+        // before the first RFB byte — is opened.
+        VncSecurity::SshTunnel => {
+            let ssh = request
+                .tunnel
+                .as_ref()
+                .ok_or_else(|| VncError::InvalidField {
+                    field: "tunnelVia".to_string(),
+                    reason: "missing".to_string(),
+                })?;
+            let (stream, tunnel) =
+                tunnel::open(ssh, secrets, ssh_known_hosts, (&target.host, target.port)).await?;
+            // R5b: there is no socket of ours to judge, so no peer rule applies here: the SSH leg was
+            // judged instead, and `security::choose` allows clear text inside a tunnel by itself.
+            (
+                Wire::from_transport(Transport::Plain(stream)),
+                Wake::Channel,
+                false,
+                Some(tunnel),
+            )
+        }
+        _ => {
+            let (stream, wake) = dial(&target.host, target.port).await?;
+            // R5b: the peer the socket actually reached decides, never the host name.
+            let peer = stream.peer_addr().map_err(rfb::io_error)?;
+            // R11: pointer moves are sent as soon as they arrive (V4); TCP_NODELAY is set here, once.
+            let _ = stream.set_nodelay(true);
+            let cleartext = rfb::cleartext_allowed(peer.ip(), target.security == VncSecurity::None);
+            (Wire::new(stream), Wake::Socket(wake), cleartext, None)
+        }
+    };
     let handshake = timeout(
         HANDSHAKE_TIMEOUT,
-        handshake(Wire::new(stream), target, peer.ip(), pin, password),
+        handshake(wire, target, cleartext, pin, password),
     )
     .await
     .map_err(|_| VncError::Unreachable {
@@ -445,6 +481,7 @@ async fn connect_inner(
     Ok(Connected {
         wire,
         wake,
+        tunnel,
         #[cfg(test)]
         version: _version,
         #[cfg(test)]
@@ -460,10 +497,14 @@ async fn connect_inner(
 /// The security phase of R5: the version, what the server offers, [`security::choose`], and then
 /// either [`vencrypt::negotiate`] (which puts TLS under the stream and checks the pin before any
 /// credential) or one of the clear-text types; then `ClientInit` and `ServerInit`.
+///
+/// `cleartext` is whether the stream may carry clear text by the address it reached (R5b); a tunnel
+/// passes `false` and `security::choose` allows clear text there by itself, because the SSH leg was
+/// judged instead of the VNC host.
 async fn handshake(
     mut wire: Wire,
     target: &VncTarget,
-    peer: IpAddr,
+    cleartext: bool,
     pin: Option<&KnownHost>,
     password: Option<&str>,
 ) -> Result<(Wire, Version, Security, rfb::ServerInit), VncError> {
@@ -472,7 +513,7 @@ async fn handshake(
     let context = security::Context {
         setting: target.security,
         pinned: pin.is_some(),
-        cleartext_allowed: rfb::cleartext_allowed(peer, target.security == VncSecurity::None),
+        cleartext_allowed: cleartext,
         has_password: password.is_some(),
         // VeNCrypt's version exchange needs the list only a 3.7 or 3.8 server sends.
         vencrypt: version != Version::V3_3,
@@ -629,6 +670,24 @@ pub fn log_code(err: &VncError) -> String {
         VncError::Tls { reason } => format!("tls reason={reason}"),
         VncError::Unavailable { feature } => format!("unavailable feature={feature}"),
         VncError::Unreachable { reason } => format!("unreachable reason={reason}"),
+        // R5a: the hop is the position, never a host, and the fingerprint is public data (the trust
+        // prompt shows it); nothing here carries a password, a passphrase or a key.
+        VncError::SshHostKey { hop, .. } => match hop {
+            Some(hop) => format!("sshHostKey hop={hop}"),
+            None => "sshHostKey".to_string(),
+        },
+        VncError::SshHostKeyChanged { hop, .. } => match hop {
+            Some(hop) => format!("sshHostKeyChanged hop={hop}"),
+            None => "sshHostKeyChanged".to_string(),
+        },
+        VncError::SshAuthFailed { hop } => match hop {
+            Some(hop) => format!("sshAuthFailed hop={hop}"),
+            None => "sshAuthFailed".to_string(),
+        },
+        VncError::SshTunnel { reason, hop } => match hop {
+            Some(hop) => format!("sshTunnel hop={hop} reason={reason}"),
+            None => format!("sshTunnel reason={reason}"),
+        },
         VncError::Protocol { stage } => format!("protocol stage={stage}"),
         VncError::Connection { reason } => format!("connection reason={reason}"),
         VncError::AlreadyOpen => "alreadyOpen".to_string(),
@@ -712,15 +771,21 @@ async fn run_inner(
     let Connected {
         wire,
         wake,
+        tunnel,
         init,
         mode,
         view_only,
         timings,
         ..
     } = connected;
+    // R5a: the tunnel lives exactly as long as the session — its guard disconnects the SSH connection
+    // (and its jump hosts) when this future ends, whether the server closed the session, it failed, or
+    // the tab closed it and the task was aborted. Declared before the loop so the stream (and so the
+    // channel) is dropped first.
+    let _tunnel = tunnel;
     let mut session = Loop {
-        // R11: the second handle on the socket, so waiting for queued input to become writable never
-        // borrows the wire the reader is using.
+        // R11: what queued input waits for, so waiting for the stream never borrows the wire the
+        // reader owns.
         wake,
         wire,
         framebuffer: Framebuffer::new(init.width, init.height).map_err(VncError::from)?,
@@ -783,8 +848,8 @@ async fn run_inner(
                     Some(mode) => session.change(mode).await?,
                     None => changes_open = false,
                 },
-                // R11: input the socket did not take goes out as soon as it can.
-                writable = session.wake.writable(), if pending_input => {
+                // R11: input the stream did not take goes out as soon as it can.
+                writable = session.wake.ready(), if pending_input => {
                     writable.map_err(rfb::io_error)?;
                     session.wire.flush_input_now()?;
                 }
@@ -817,9 +882,9 @@ async fn run_inner(
 /// What the loop carries from one message to the next.
 struct Loop<'a> {
     wire: Wire,
-    /// A handle on the socket under the wire (a TLS session included), for R11's input back-pressure:
-    /// waiting on it must not borrow the wire the reader owns.
-    wake: TcpStream,
+    /// R11: what queued input waits for without borrowing `wire`: a second handle on the socket, or
+    /// [`Wake::Channel`] for a tunnel (R5a), where the tick below retries instead.
+    wake: Wake,
     framebuffer: Framebuffer,
     decoders: Decoders,
     input: VncInput,
@@ -1060,6 +1125,12 @@ impl Loop<'_> {
 
     /// R9/R14: the deadlines of a quiet session.
     async fn timer(&mut self) -> Result<(), VncError> {
+        // R11/R5a: input an SSH channel did not take is retried here. A channel cannot say when it may
+        // take more bytes without borrowing the reader's stream ([`Wake::Channel`]), so the session's
+        // own tick does it; with a socket the branch above wakes at once instead.
+        if self.wire.input_pending() {
+            self.wire.flush_input_now()?;
+        }
         let now = Instant::now();
         // R9: a fence probe, once the server confirmed Fence, measures the round trip.
         if self.continuous.fence {

@@ -10,8 +10,9 @@
 //!    rather than silently downgraded. Its unencrypted variants (6, 130) count as no encryption.
 //! 3. **Anonymous TLS**: rustls has no anonymous (EC)DH key exchange (vnc-prd §13 Q4), so the
 //!    anonymous VeNCrypt sub-types (257, 258, 259) and the plain ones (256) are refused.
-//! 4. **No encryption** (1 `None`, 2 `VNC Authentication`): only to a peer that is private (R5b) or
-//!    when the session says `none`, and never after a pin (see below).
+//! 4. **No encryption** (1 `None`, 2 `VNC Authentication`): only to a peer that is private (R5b), or
+//!    when the session says `none`, or inside R5a's SSH tunnel — where the SSH leg is judged, not
+//!    the VNC host — and never after a pin (see below).
 //!
 //! # What never happens
 //!
@@ -22,6 +23,9 @@
 //!   ([`VncError::EncryptionRequired`]) instead of connecting in the clear.
 //! - **No clear text to a public peer on `auto`** ([`VncError::InsecurePeer`]): R5b judges the peer
 //!   the socket actually reached, never the host name.
+//! - **No clear text through a tunnel refused**: R5b judges the SSH leg, which the SSH session
+//!   authenticated with its own host-key policy, so the VNC stream inside it needs no encryption of
+//!   its own — and VeNCrypt is still taken first when the server offers it (R5's order).
 //! - **No unencrypted VeNCrypt `Plain`** (256) and no anonymous TLS, chosen by any setting.
 //!
 //! The decision is a pure function of what the server offered and what the session knows, so every
@@ -59,7 +63,8 @@ pub struct Context {
     /// The host has a pin in `vnc_known_hosts.json`: it was encrypted once (R5's downgrade rule).
     pub pinned: bool,
     /// Clear text may be used at all: the peer is in one of R5b's private ranges (judged on the
-    /// socket's own peer address, after DNS) or the session says `none`.
+    /// socket's own peer address, after DNS) or the session says `none`. A session whose stream is an
+    /// SSH tunnel does not need it: [`VncSecurity::SshTunnel`] allows clear text by itself (R5b).
     pub cleartext_allowed: bool,
     /// The session has a password to give (typed or saved).
     pub has_password: bool,
@@ -76,11 +81,6 @@ pub struct Context {
 /// host that offers none, and [`VncError::PasswordRequired`] what asks the tab for a password.
 pub fn choose(offered: &[u8], context: Context) -> Result<Choice, VncError> {
     let has = |kind: u8| offered.contains(&kind);
-    if context.setting == VncSecurity::SshTunnel {
-        return Err(VncError::Unavailable {
-            feature: "sshTunnel".to_string(),
-        });
-    }
     // R5's last step is the session's own choice: clear text, on purpose. A pin refuses it: the user
     // forgets the pin first (R5's downgrade rule).
     if context.setting == VncSecurity::None {
@@ -110,9 +110,13 @@ pub fn choose(offered: &[u8], context: Context) -> Result<Choice, VncError> {
     if context.pinned {
         return Err(VncError::Downgrade);
     }
+    // R5b: through an SSH tunnel the SSH leg is judged, not the VNC host: the tunnel is already
+    // encrypted and its host key was checked, so the RFB stream inside it needs no encryption of its
+    // own and the VNC host's address is never consulted (there is no socket of our own to judge).
+    let cleartext_allowed = context.cleartext_allowed || context.setting == VncSecurity::SshTunnel;
     match context.setting {
-        VncSecurity::Auto => {
-            if context.cleartext_allowed {
+        VncSecurity::Auto | VncSecurity::SshTunnel => {
+            if cleartext_allowed {
                 cleartext(offered, context)
             } else if offered
                 .iter()

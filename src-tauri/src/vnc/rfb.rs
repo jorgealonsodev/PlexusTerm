@@ -351,43 +351,32 @@ fn private_v4(address: Ipv4Addr) -> bool {
     address.is_loopback() || address.is_private() || address.is_link_local()
 }
 
-/// What the RFB stream runs over (R5): the TCP connection, or the TLS session a VeNCrypt X.509
-/// sub-type negotiated on top of it. Nothing above [`Wire`] knows which one it is; the TLS
-/// handshake and the pin check happen inside [`super::vencrypt`], before any credential.
+/// A stream an RFB session can run over: the TCP connection of a direct session, or the
+/// `direct-tcpip` channel of an SSH tunnel (R5a). Neither the session nor TLS knows which one it is:
+/// a VeNCrypt handshake runs inside the tunnel exactly as it does on TCP.
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// What the RFB stream runs over (R5, R5a): a stream — the TCP connection, or the SSH channel the
+/// tunnel opened — or the TLS session a VeNCrypt X.509 sub-type negotiated on top of it. Nothing
+/// above [`Wire`] knows which one it is; the TLS handshake and the pin check happen inside
+/// [`super::vencrypt`], before any credential.
 pub enum Transport {
-    /// A plain TCP connection: `None`, VNC Authentication, or a VeNCrypt sub-type that is not
-    /// wrapped in TLS.
-    Plain(TcpStream),
-    /// TCP inside the TLS session a VeNCrypt X.509 sub-type established (260, 261, 262).
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    /// A plain stream: `None`, VNC Authentication, or a VeNCrypt sub-type that is not wrapped in TLS.
+    Plain(Box<dyn Stream>),
+    /// A stream inside the TLS session a VeNCrypt X.509 sub-type established (260, 261, 262).
+    Tls(Box<tokio_rustls::client::TlsStream<Box<dyn Stream>>>),
 }
 
 impl Transport {
-    /// Writes what the socket takes without waiting (R11): with TLS the plaintext is encrypted and
-    /// handed to the socket here, and only a TLS buffer that is full leaves it queued.
+    /// Writes what the stream takes without waiting (R11): with TLS the plaintext is encrypted and
+    /// handed on here, and only a TLS or SSH buffer that is full leaves it queued.
     fn try_write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(stream) => stream.try_write(bytes),
-            Self::Tls(tls) => {
-                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                match AsyncWrite::poll_write(
-                    std::pin::Pin::new(tls.as_mut()),
-                    &mut context,
-                    bytes,
-                ) {
-                    std::task::Poll::Ready(result) => result,
-                    std::task::Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
-                }
-            }
-        }
-    }
-
-    /// Resolves once the socket may take more bytes: what TLS still holds is flushed first, which is
-    /// how a queued write gets to the socket.
-    async fn writable(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Plain(stream) => stream.writable().await,
-            Self::Tls(tls) => tls.flush().await,
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match AsyncWrite::poll_write(std::pin::Pin::new(self), &mut context, bytes) {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
         }
     }
 }
@@ -399,7 +388,7 @@ impl AsyncRead for Transport {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => AsyncRead::poll_read(std::pin::Pin::new(stream), cx, buf),
+            Self::Plain(stream) => AsyncRead::poll_read(std::pin::Pin::new(&mut **stream), cx, buf),
             Self::Tls(tls) => AsyncRead::poll_read(std::pin::Pin::new(tls.as_mut()), cx, buf),
         }
     }
@@ -412,7 +401,9 @@ impl AsyncWrite for Transport {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         match self.get_mut() {
-            Self::Plain(stream) => AsyncWrite::poll_write(std::pin::Pin::new(stream), cx, buf),
+            Self::Plain(stream) => {
+                AsyncWrite::poll_write(std::pin::Pin::new(&mut **stream), cx, buf)
+            }
             Self::Tls(tls) => AsyncWrite::poll_write(std::pin::Pin::new(tls.as_mut()), cx, buf),
         }
     }
@@ -422,7 +413,7 @@ impl AsyncWrite for Transport {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => AsyncWrite::poll_flush(std::pin::Pin::new(stream), cx),
+            Self::Plain(stream) => AsyncWrite::poll_flush(std::pin::Pin::new(&mut **stream), cx),
             Self::Tls(tls) => AsyncWrite::poll_flush(std::pin::Pin::new(tls.as_mut()), cx),
         }
     }
@@ -432,8 +423,32 @@ impl AsyncWrite for Transport {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => AsyncWrite::poll_shutdown(std::pin::Pin::new(stream), cx),
+            Self::Plain(stream) => {
+                AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut **stream), cx)
+            }
             Self::Tls(tls) => AsyncWrite::poll_shutdown(std::pin::Pin::new(tls.as_mut()), cx),
+        }
+    }
+}
+
+/// What the session's queued input waits on when the stream does not take it (R11).
+///
+/// A TCP socket (under TLS, the socket below it) can say when it may take more bytes. An SSH channel
+/// cannot say so without borrowing the stream the RFB reader owns, so [`Wake::Channel`] never
+/// resolves and the session's tick retries the queued input instead ([`super::session`]).
+pub enum Wake {
+    /// A second handle on the socket under the stream.
+    Socket(TcpStream),
+    /// The stream is an SSH channel (R5a): the session's tick retries what it did not take.
+    Channel,
+}
+
+impl Wake {
+    /// Resolves once the stream may take more bytes; [`Wake::Channel`] never does (see above).
+    pub async fn ready(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Socket(stream) => stream.writable().await,
+            Self::Channel => std::future::pending().await,
         }
     }
 }
@@ -451,7 +466,7 @@ pub struct Wire {
 
 impl Wire {
     pub fn new(stream: TcpStream) -> Self {
-        Self::from_transport(Transport::Plain(stream))
+        Self::from_transport(Transport::Plain(Box::new(stream)))
     }
 
     /// A wire that speaks through `transport`, which is a TLS session once VeNCrypt has one.
@@ -496,14 +511,27 @@ impl Wire {
             .map_err(io_error)
     }
 
-    /// Waits until every queued input byte is written, so the next message cannot interleave.
+    /// Waits until every queued input byte is written, so the next message cannot interleave: a
+    /// stream that is not ready (a full TLS buffer, an SSH channel whose window is closed) leaves its
+    /// waker here, and the next write resumes from where this one stopped.
     async fn drain_input(&mut self) -> std::io::Result<()> {
-        while !self.input.is_empty() {
-            self.stream.writable().await?;
-            let Self { stream, input, .. } = self;
-            input.flush(|bytes| stream.try_write(bytes))?;
-        }
-        Ok(())
+        let Self { stream, input, .. } = self;
+        std::future::poll_fn(|cx| {
+            let written = input.flush(|bytes| {
+                match AsyncWrite::poll_write(std::pin::Pin::new(&mut *stream), cx, bytes) {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+                }
+            });
+            match written {
+                Err(err) => std::task::Poll::Ready(Err(err)),
+                // Everything is written; or the write that would block left its waker with the
+                // stream, which is what resolves this future.
+                Ok(()) if input.is_empty() => std::task::Poll::Ready(Ok(())),
+                Ok(()) => std::task::Poll::Pending,
+            }
+        })
+        .await
     }
 
     /// The stream itself, wrapped so every byte a decoder reads is counted: a decoder reads a body

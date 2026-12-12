@@ -31,6 +31,9 @@ use super::VncError;
 /// How long a test may take before it counts as hung (a session that waits forever fails here).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// R5a's SSH tunnel tests: a mock SSH server whose `direct-tcpip` channel carries RFB.
+mod tunnel;
+
 // ---------------------------------------------------------------- DES and VNC Authentication
 
 /// The FIPS 46-3 / DES known-answer vectors, all produced independently of this crate.
@@ -547,6 +550,7 @@ fn request(port: u16) -> VncConnectRequest {
         session_id: None,
         password: None,
         storage: None,
+        tunnel: None,
     }
 }
 
@@ -557,11 +561,19 @@ fn pin_store() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+/// A fresh SSH `known_hosts` for R5a's tunnel: a test never reads or writes the user's own.
+fn ssh_known_hosts() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let path = dir.path().join("known_hosts");
+    (dir, path)
+}
+
 /// Connects `request` against a store with no pins at all: what a test that does not care about R5's
 /// pinning gets.
 async fn connect(request: &VncConnectRequest) -> Result<session::Connected, VncError> {
     let (_dir, pins) = pin_store();
-    session::connect(request, None, &pins).await
+    let (_ssh_dir, ssh) = ssh_known_hosts();
+    session::connect(request, None, &pins, &ssh).await
 }
 
 /// Binds a mock server on loopback and answers with its port and the listening socket.
@@ -4874,6 +4886,50 @@ fn auto_uses_cleartext_only_on_a_private_peer() {
     assert_eq!(security::choose(&[2], explicit), Ok(security::Choice::VncAuth));
 }
 
+/// R5/R5b: through R5a's SSH tunnel the SSH leg is judged, not the VNC host, so clear text RFB is
+/// allowed inside it without any socket of ours having reached the VNC host. R5's order still holds:
+/// VeNCrypt is taken first, RSA-AES is refused by name, a missing password is still asked for, and a
+/// pinned host still refuses a downgrade.
+#[test]
+fn a_tunnel_permits_cleartext_to_a_host_that_is_not_private() {
+    let mut tunnel = context(VncSecurity::SshTunnel);
+    // There is no peer to judge: the session opened no socket of its own.
+    tunnel.cleartext_allowed = false;
+    assert_eq!(
+        security::choose(&[1, 2], tunnel),
+        Ok(security::Choice::VncAuth)
+    );
+    assert_eq!(
+        security::choose(&[1], tunnel),
+        Ok(security::Choice::None)
+    );
+    // R6: a server that wants a password and none is there still asks the tab for one.
+    let mut without_password = tunnel;
+    without_password.has_password = false;
+    assert_eq!(
+        security::choose(&[1, 2], without_password),
+        Err(VncError::PasswordRequired)
+    );
+    // R5: encryption is still preferred inside the tunnel, and RSA-AES is still named, not downgraded.
+    assert_eq!(
+        security::choose(&[1, 2, 19], tunnel),
+        Ok(security::Choice::VenCrypt)
+    );
+    assert_eq!(
+        security::choose(&[129, 2], tunnel),
+        Err(VncError::UnsupportedSecurity {
+            requested: "RSA-AES 256".to_string()
+        })
+    );
+    // R5's downgrade rule applies inside the tunnel too.
+    let mut pinned = tunnel;
+    pinned.pinned = true;
+    assert_eq!(
+        security::choose(&[1, 2], pinned),
+        Err(VncError::Downgrade)
+    );
+}
+
 /// R5's downgrade rule: a host that has a pin and now offers no encryption at all is refused, in
 /// every setting — never silently connected in clear text.
 #[test]
@@ -4883,6 +4939,7 @@ fn a_pinned_host_that_offers_no_encryption_is_a_downgrade() {
         VncSecurity::Tls,
         VncSecurity::Vencrypt,
         VncSecurity::None,
+        VncSecurity::SshTunnel,
     ] {
         let mut pinned = context(setting);
         pinned.pinned = true;
@@ -5275,7 +5332,8 @@ async fn connect_with(
     request: &VncConnectRequest,
     store: &Path,
 ) -> Result<session::Connected, VncError> {
-    session::connect(request, None, store).await
+    let (_ssh_dir, ssh) = ssh_known_hosts();
+    session::connect(request, None, store, &ssh).await
 }
 
 /// Pins `address` to `fingerprint` in `store`, as `vnc_trust_host` does after R6a's prompt.

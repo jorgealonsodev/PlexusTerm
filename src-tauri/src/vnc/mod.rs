@@ -58,6 +58,18 @@
 //! but still checks the handshake signature ([`vencrypt`]'s `AnyCertificate`), and no anonymous-TLS
 //! sub-type is ever chosen: rustls has no anonymous key exchange (vnc-prd §13 Q4).
 //!
+//! V8 (R5a) puts the whole stream inside an SSH session (`security: "ssh-tunnel"`, [`tunnel`]).
+//! [`session::connect`] opens no socket of its own for it: [`tunnel::open`] connects the saved SSH
+//! target — its jump hosts, proxy command, `known_hosts` policy and credentials, exactly as an SSH tab
+//! or a tunnel does — and opens a `direct-tcpip` channel to the VNC host, which the SSH server resolves
+//! on its side. So no TCP connection reaches the VNC host from this machine, and the SSH host key is
+//! checked before the channel, and so before the first RFB byte, is opened. The channel is a
+//! [`rfb::Stream`] like the socket it replaces: the handshake, the decoders and the input path are the
+//! same, a VeNCrypt X.509 server still gets TLS inside the tunnel, and clear text (`None`, VNC
+//! Authentication) is allowed inside it because SSH already encrypts the leg that leaves this machine
+//! (R5b judges the SSH leg, not the VNC host). The tunnel's SSH connection is closed when the session
+//! ends — including a `vnc_close` that aborts it — so no SSH task or socket is left behind.
+//!
 //! # Transport (P1)
 //!
 //! A session's frames reach its tab exactly as an RDP session's do: [`crate::rdp::transport::bind`]
@@ -70,7 +82,10 @@
 //!
 //! - `vnc_connect(request)` → `{ id, storageWarning?, video: { port, token } }`: opens the session.
 //!   The tab then opens `ws://127.0.0.1:<port>/<token>`. A failure is a typed [`VncError`]; no error
-//!   carries a password or a challenge.
+//!   carries a password or a challenge. With `target.security: "ssh-tunnel"` (R5a) the request also
+//!   carries `tunnel`, the saved SSH session `tunnelVia` names — its target, jump hosts, proxy command,
+//!   `trustedFingerprint` and password `storage`, exactly as `tunnel_start` receives them — and the
+//!   session runs inside that SSH connection ([`tunnel`]).
 //! - `vnc_close(id)`: closes or cancels it; dropping the socket is the disconnect.
 //! - `vnc_set_quality(id, quality)` → `bool`: applies another quality to the live session at once
 //!   (R9): `auto`, `lossless`, `high`, `medium` or `low`. False when it is not live; an unknown
@@ -108,6 +123,7 @@ pub mod security;
 pub mod session;
 pub mod stats;
 pub mod tight;
+pub mod tunnel;
 pub mod vencrypt;
 pub mod zrle;
 
@@ -191,8 +207,45 @@ pub enum VncError {
     #[error("This connection needs encryption, which this server does not offer.")]
     EncryptionRequired,
     /// A session setting this version does not implement yet; `feature` is a fixed code.
+    #[allow(
+        dead_code,
+        reason = "the tab still translates this code and a later slice may name another feature; the SSH tunnel it named is V8 (R5a)"
+    )]
     #[error("This connection needs {feature}, which PlexusTerm does not offer yet.")]
     Unavailable { feature: String },
+    /// R5a: the SSH host key of the tunnel's session is not known yet. `fingerprint` is what the tab's
+    /// trust prompt shows and what it hands back as the tunnel's `trustedFingerprint`; `hop` is the
+    /// 1-based jump host the key belongs to, when it is not the target itself.
+    #[error("The authenticity of the SSH host {host} cannot be established ({fingerprint}).")]
+    SshHostKey {
+        host: String,
+        fingerprint: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hop: Option<usize>,
+    },
+    /// R5a: the SSH host key of the tunnel's session changed, so the tunnel is refused.
+    #[error("The SSH host key of {host} has changed ({fingerprint}).")]
+    SshHostKeyChanged {
+        host: String,
+        fingerprint: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hop: Option<usize>,
+    },
+    /// R5a: the SSH session the tunnel runs in refused the login.
+    #[error("The SSH session used for this tunnel refused the login.")]
+    SshAuthFailed {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hop: Option<usize>,
+    },
+    /// R5a: the SSH tunnel could not be opened. `reason` is a fixed code, never the SSH backend's own
+    /// text: `secretMissing`, `passwordCommand`, `timeout`, `jumps`, `proxy`, `unreachable`, `channel`
+    /// (the server refused or could not reach the VNC host) or `failed`; `hop` is the jump host, if any.
+    #[error("The SSH tunnel could not be opened ({reason}).")]
+    SshTunnel {
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hop: Option<usize>,
+    },
     /// The host could not be reached; `reason` is `refused`, `timeout`, `dns`, `unreachable` or
     /// `failed`.
     #[error("The server could not be reached ({reason}).")]
@@ -316,7 +369,15 @@ pub async fn vnc_connect(
     let Attempt { generation, cancel } = manager.begin(&id)?;
     let log_id = session::log_id(&id);
     crate::diaglog::info(&format!("vnc: session {log_id} connecting ({address})"));
-    let mut connecting = Box::pin(session::connect(&request, Some(&*secrets), &pins));
+    // R5a: the SSH host key of a tunnel is checked against the user's own `known_hosts`, as an SSH
+    // tab's is.
+    let ssh_known_hosts = crate::platform::known_hosts_path();
+    let mut connecting = Box::pin(session::connect(
+        &request,
+        Some(&*secrets),
+        &pins,
+        &ssh_known_hosts,
+    ));
     let connected = tokio::select! {
         result = &mut connecting => result,
         _ = cancel => Err(VncError::Cancelled),

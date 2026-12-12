@@ -33,7 +33,6 @@
 use std::sync::Arc;
 
 use tokio::io::AsyncWriteExt as _;
-use tokio::net::TcpStream;
 use tokio_rustls::rustls;
 use zeroize::Zeroize;
 
@@ -291,10 +290,12 @@ fn protocol() -> VncError {
 }
 
 /// The TLS handshake, with the verifier of R5 (the pin is the gate, the signature is still checked).
-async fn upgrade(
-    stream: TcpStream,
-    host: &str,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, VncError> {
+/// The stream under it is the TCP connection or, through R5a's tunnel, the SSH channel: a VeNCrypt
+/// X.509 server keeps its TLS inside the tunnel.
+async fn upgrade<S>(stream: S, host: &str) -> Result<tokio_rustls::client::TlsStream<S>, VncError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let builder = rustls::ClientConfig::builder();
     let algorithms = builder.crypto_provider().signature_verification_algorithms;
     let mut config = builder
