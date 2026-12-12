@@ -434,7 +434,8 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   devResumeAgents: true,
   aiUsageInFooter: true,
   aiUsageWhere: "dev",
-  aiUsageProviders: [...AI_USAGE_SOURCES],
+  // None until the user ticks them: a first open shows no usage, only the "off" icon to choose.
+  aiUsageProviders: [],
   dropDownShortcut: "",
   dropDownHeight: 50,
   popupCommands: [],
@@ -605,12 +606,11 @@ export const cleanUsageSources = (sources: readonly unknown[]): AiUsageSource[] 
 
 /**
  * The usages to show as saved; without a list, the one chosen when the bar showed one
- * (`aiUsageProvider`). Its "off" was the default too, so it tells no choice: every usage shows.
+ * (`aiUsageProvider`), and none when it tells no choice: its "off" was the default too.
  */
 function usageSourcesOf(value: Record<string, unknown>): AiUsageSource[] {
   if (Array.isArray(value.aiUsageProviders)) return cleanUsageSources(value.aiUsageProviders);
-  const old = cleanUsageSources([value.aiUsageProvider]);
-  return old.length > 0 ? old : [...AI_USAGE_SOURCES];
+  return cleanUsageSources([value.aiUsageProvider]);
 }
 export type ViewerPosition = (typeof VIEWER_POSITIONS)[number];
 

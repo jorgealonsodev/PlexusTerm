@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { UsageFooter } from "./UsageFooter";
 import { providersFor, resetUsageCache, type Usage } from "./aiUsage";
+import { DEFAULT_SETTINGS } from "../settings/settings";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const mockedInvoke = vi.mocked(invoke);
@@ -41,6 +42,18 @@ describe("providersFor", () => {
 });
 
 describe("UsageFooter", () => {
+  it("shows no plan at all with the settings of a first open, and keeps its off icon", () => {
+    const providers = providersFor(DEFAULT_SETTINGS.aiUsageProviders, "claude");
+    render(
+      <UsageFooter providers={providers} sources={DEFAULT_SETTINGS.aiUsageProviders} active onChange={vi.fn()} />,
+    );
+    expect(providers).toEqual([]);
+    expect(document.querySelectorAll("[class*='cli-icon--']")).toHaveLength(0);
+    const button = screen.getByRole("button", { name: "AI usage is off. Click to show it again" });
+    expect(button.className).toContain("usage-footer--off");
+    expect(mockedInvoke).not.toHaveBeenCalled();
+  });
+
   it("shows the 5-hour and weekly windows, read once for every bar showing the provider", async () => {
     mockedInvoke.mockImplementation(async (command: string) => (command === "usage_codex" ? CODEX : null));
     render(

@@ -130,7 +130,7 @@ describe("parseSettings", () => {
       devResumeAgents: true,
       aiUsageInFooter: true,
       aiUsageWhere: "dev",
-      aiUsageProviders: ["auto", "claude", "codex", "agy", "opencodeGo"] as AiUsageSource[],
+      aiUsageProviders: [] as AiUsageSource[],
       shareRelayUrl: "",
       shareViewerOrigin: "",
       shareViewNeedsApproval: true,
@@ -231,13 +231,14 @@ describe("parseSettings", () => {
     expect(of("everywhere")).toBe("dev");
   });
 
-  it("reads which plan usages the bar shows: every one by default, in a fixed order, unknown ones dropped", () => {
+  it("reads which plan usages the bar shows: none until they are chosen, in a fixed order, unknown ones dropped", () => {
     const of = (value: object) => parseSettings(JSON.stringify(value)).aiUsageProviders;
-    expect(of({})).toEqual(["auto", "claude", "codex", "agy", "opencodeGo"]);
+    // A file that never carried the list tells no choice: no usage, as on a first open.
+    expect(of({})).toEqual([]);
     expect(of({ aiUsageProviders: ["opencodeGo", "claude", "claude", "opencode", 3] })).toEqual(["claude", "opencodeGo"]);
     // All unticked: no usage, and the bar keeps its "off" icon.
     expect(of({ aiUsageProviders: [] })).toEqual([]);
-    expect(of({ aiUsageProviders: "claude" })).toEqual(["auto", "claude", "codex", "agy", "opencodeGo"]);
+    expect(of({ aiUsageProviders: "claude" })).toEqual([]);
   });
 
   it("shows the old and new lines of the viewer's changes unless turned off", () => {
@@ -250,9 +251,9 @@ describe("parseSettings", () => {
     const of = (aiUsageProvider: unknown) => parseSettings(JSON.stringify({ aiUsageProvider })).aiUsageProviders;
     expect(of("codex")).toEqual(["codex"]);
     expect(of("auto")).toEqual(["auto"]);
-    // "off" was also the old default, so it cannot tell a choice: every usage shows, as for a new user.
-    expect(of("off")).toEqual(["auto", "claude", "codex", "agy", "opencodeGo"]);
-    expect(of("opencode")).toEqual(["auto", "claude", "codex", "agy", "opencodeGo"]);
+    // "off" was also the old default, so it cannot tell a choice: no usage shows, as for a new user.
+    expect(of("off")).toEqual([]);
+    expect(of("opencode")).toEqual([]);
     expect(parseSettings(JSON.stringify({ aiUsageProvider: "codex", aiUsageProviders: ["agy"] })).aiUsageProviders).toEqual(["agy"]);
   });
 
@@ -361,7 +362,7 @@ describe("parseSettings", () => {
       devResumeAgents: true,
       aiUsageInFooter: true,
       aiUsageWhere: "dev",
-      aiUsageProviders: ["auto", "claude", "codex", "agy", "opencodeGo"] as AiUsageSource[],
+      aiUsageProviders: [] as AiUsageSource[],
       shareRelayUrl: "",
       shareViewerOrigin: "",
       shareViewNeedsApproval: true,

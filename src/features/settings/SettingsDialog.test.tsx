@@ -523,22 +523,23 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("status").textContent).toMatch(/not a PlexusTerm sessions file/);
   });
 
-  it("ticks the plan usages the bar shows, all by default, and greys them out with the usage off", () => {
+  it("ticks the plan usages the bar shows, none until chosen, and greys them out with the usage off", () => {
     const { onSave } = setup();
     fireEvent.click(screen.getByRole("tab", { name: "DEV mode" }));
     const usages = within(screen.getByRole("group", { name: "Usage shown" }));
     const boxes = usages.getAllByRole("checkbox") as HTMLInputElement[];
     expect(boxes.map((box) => [box.labels?.[0]?.textContent, box.checked])).toEqual([
-      ["The CLI running in the terminal", true],
-      ["Claude Code", true],
-      ["Codex", true],
-      ["Antigravity", true],
-      ["OpenCode Go", true],
+      ["The CLI running in the terminal", false],
+      ["Claude Code", false],
+      ["Codex", false],
+      ["Antigravity", false],
+      ["OpenCode Go", false],
     ]);
+    // Only the ones ticked are saved, in the list's own order.
+    fireEvent.click(usages.getByLabelText("OpenCode Go"));
     fireEvent.click(usages.getByLabelText("Codex"));
-    fireEvent.click(usages.getByLabelText("Antigravity"));
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ aiUsageProviders: ["auto", "claude", "opencodeGo"] }));
+    expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ aiUsageProviders: ["codex", "opencodeGo"] }));
     fireEvent.click(screen.getByLabelText("Show AI plan usage in the bar under each terminal"));
     expect(boxes.every((box) => box.matches(":disabled"))).toBe(true);
   });
