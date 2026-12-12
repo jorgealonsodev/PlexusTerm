@@ -141,6 +141,9 @@ export const vnc = {
     /** V11 (R9a): H.264 failed in this tab, which reconnected without it (once). */
     h264Fallback: "此标签页中的 H.264 解码失败，已在不使用 H.264 的情况下重新连接。",
     latin1Replaced: "此 VNC 服务器在剪贴板中仅支持 Latin-1 文本；不支持的字符已替换为 '?'。",
+    /** 拖放到面板上的文件：VNC 无法传输文件（`docs/vnc-prd.md:46`）。 */
+    fileDrop:
+      "VNC 无法传输文件。要移动文件，请使用基于 SSH 的 SFTP 或 SCP；传输文本和图像请使用共享剪贴板。",
     dismiss: "关闭",
   },
   screenshot: {

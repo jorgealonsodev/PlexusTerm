@@ -161,6 +161,9 @@ export const vnc = {
     h264Fallback: "H.264 decoding failed in this tab, so it reconnected without H.264.",
     latin1Replaced:
       "This VNC server only supports Latin-1 text in the clipboard; unsupported characters were replaced with '?'.",
+    /** A file dropped on the pane: VNC has no file transfer (`docs/vnc-prd.md:46`). */
+    fileDrop:
+      "VNC cannot transfer files. Use SFTP or SCP over SSH to move files, or the shared clipboard for text and images.",
     dismiss: "Dismiss",
   },
   /** R14b: screenshot status notices. */

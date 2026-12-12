@@ -142,6 +142,9 @@ export const vnc = {
     h264Fallback: "Le décodage H.264 a échoué dans cet onglet ; la connexion a été rétablie sans H.264.",
     latin1Replaced:
       "Ce serveur VNC ne prend en charge que le texte Latin-1 dans le presse-papiers ; les caractères non pris en charge ont été remplacés par '?'.",
+    /** Un fichier déposé sur le panneau : VNC ne transfère pas de fichiers (`docs/vnc-prd.md:46`). */
+    fileDrop:
+      "VNC ne peut pas transférer de fichiers. Utilisez SFTP ou SCP via SSH pour déplacer des fichiers, ou le presse-papiers partagé pour le texte et les images.",
     dismiss: "Ignorer",
   },
   screenshot: {

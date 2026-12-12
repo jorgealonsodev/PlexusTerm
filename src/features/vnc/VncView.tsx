@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { CompositionEvent, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { CircleAlert, CircleCheck, Eye, Loader2, Monitor } from "lucide-react";
 import { useT } from "../../i18n/i18n";
 import { vncAddress, type PasswordStorage, type VncTarget } from "../sessions/types";
@@ -469,6 +470,8 @@ export function VncView({
   const boundDismissed = useRef(false);
   /** R12: the one Latin-1 replacement notice of this session. */
   const [latin1Notice, setLatin1Notice] = useState(false);
+  /** A file was dropped on the desktop: VNC cannot transfer files (`docs/vnc-prd.md:46`). */
+  const [dropNotice, setDropNotice] = useState(false);
   const latin1Noticed = useRef(false);
   const latin1Dismissed = useRef(false);
   /** The shape the layer shows, when the cursor is too large for CSS (R8). */
@@ -839,6 +842,41 @@ export function VncView({
     boundDismissed.current = true;
     setBoundNotice(false);
   };
+
+  // Files dragged from the OS file manager onto the pane, received as RDP's pane receives them
+  // (R10b): VNC has no file transfer and the TightVNC/UltraVNC extensions are not implemented
+  // (`docs/vnc-prd.md:46`), so the pane says so instead of staying silent. Nothing is sent to the
+  // session for a drop -- no pointer, click or key event -- and no session state changes.
+  useEffect(() => {
+    if (phase.kind !== "connected") return;
+    let stop: (() => void) | undefined;
+    let disposed = false;
+    /** Whether a physical point (the OS reports device pixels) is over this pane. */
+    const inside = ({ x, y }: { x: number; y: number }) => {
+      const rect = pane.current?.getBoundingClientRect();
+      if (!rect) return false;
+      const [cx, cy] = [x / (globalThis.devicePixelRatio || 1), y / (globalThis.devicePixelRatio || 1)];
+      return cx >= rect.left && cx <= rect.right && cy >= rect.top && cy <= rect.bottom;
+    };
+    try {
+      getCurrentWebview()
+        .onDragDropEvent(({ payload }) => {
+          // Only a drop says anything: nothing shows while files are dragged over the desktop, and a
+          // drop that carries no files (text, a link) keeps the behaviour it has today.
+          if (payload.type !== "drop" || !inside(payload.position)) return;
+          if (payload.paths.length === 0) return;
+          setDropNotice(true);
+        })
+        .then((unlisten) => (disposed ? unlisten() : (stop = unlisten)))
+        .catch(() => {});
+    } catch {
+      // Not running inside Tauri (e.g. tests): no desktop drops.
+    }
+    return () => {
+      disposed = true;
+      stop?.();
+    };
+  }, [phase.kind]);
 
   /** R8: shows the server's cursor shape at the local pointer. */
   const showCursor = (shape: CursorShape | null) => {
@@ -1738,6 +1776,15 @@ export function VncView({
               setLatin1Notice(false);
             }}
           >
+            {t("vnc.notice.dismiss")}
+          </button>
+        </p>
+      )}
+      {/* A file dropped on the desktop: VNC cannot transfer files (`docs/vnc-prd.md:46`). */}
+      {dropNotice && (
+        <p className="rdp-files vnc-pane__notice vnc-pane__drop-notice" role="status">
+          {t("vnc.notice.fileDrop")}
+          <button type="button" className="btn rdp-files__dismiss" onClick={() => setDropNotice(false)}>
             {t("vnc.notice.dismiss")}
           </button>
         </p>

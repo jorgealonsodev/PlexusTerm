@@ -142,6 +142,9 @@ export const vnc = {
     h264Fallback: "이 탭에서 H.264 디코딩에 실패하여 H.264 없이 다시 연결했습니다.",
     latin1Replaced:
       "이 VNC 서버는 클립보드에서 Latin-1 텍스트만 지원하므로 지원되지 않는 문자는 '?'로 대체되었습니다.",
+    /** 패널에 놓인 파일: VNC는 파일을 전송할 수 없습니다(`docs/vnc-prd.md:46`). */
+    fileDrop:
+      "VNC는 파일을 전송할 수 없습니다. 파일을 옮기려면 SSH를 통한 SFTP 또는 SCP를 사용하고, 텍스트와 이미지에는 공유 클립보드를 사용하세요.",
     dismiss: "닫기",
   },
   screenshot: {

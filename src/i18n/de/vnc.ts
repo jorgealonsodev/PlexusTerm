@@ -142,6 +142,9 @@ export const vnc = {
     h264Fallback: "Die H.264-Dekodierung ist in diesem Tab fehlgeschlagen; die Verbindung wurde ohne H.264 neu aufgebaut.",
     latin1Replaced:
       "Dieser VNC-Server unterstützt nur Latin-1-Text in der Zwischenablage; nicht unterstützte Zeichen wurden durch '?' ersetzt.",
+    /** Eine auf den Bereich abgelegte Datei: VNC überträgt keine Dateien (`docs/vnc-prd.md:46`). */
+    fileDrop:
+      "VNC kann keine Dateien übertragen. Verwende SFTP oder SCP über SSH, um Dateien zu verschieben, oder die gemeinsame Zwischenablage für Text und Bilder.",
     dismiss: "Ausblenden",
   },
   screenshot: {

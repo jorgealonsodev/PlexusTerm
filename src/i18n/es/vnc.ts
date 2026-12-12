@@ -142,6 +142,9 @@ export const vnc = {
     h264Fallback: "La decodificación H.264 falló en esta pestaña, así que se volvió a conectar sin H.264.",
     latin1Replaced:
       "Este servidor VNC solo admite texto Latin-1 en el portapapeles; los caracteres no compatibles se reemplazaron por '?'.",
+    /** Un archivo soltado en el panel: VNC no transfiere archivos (`docs/vnc-prd.md:46`). */
+    fileDrop:
+      "VNC no puede transferir archivos. Usa SFTP o SCP sobre SSH para mover archivos, o el portapapeles compartido para texto e imágenes.",
     dismiss: "Descartar",
   },
   screenshot: {
