@@ -313,6 +313,51 @@ fn privacy_focus_grace_disabled_view_only_and_debug_never_leaks_text() {
     );
 }
 
+#[test]
+fn unfocused_request_does_not_serve_local_text() {
+    let t0 = Instant::now();
+    let mut state = ClipboardState::new(true, false);
+
+    // Negotiate Extended Clipboard CAPS while unfocused.
+    let mut caps_payload = Vec::new();
+    caps_payload.extend_from_slice(&clipboard::CLIENT_CAPS_FLAGS.to_be_bytes());
+    caps_payload.extend_from_slice(&0u32.to_be_bytes());
+    assert!(matches!(
+        state
+            .handle_server_cut_text(true, &caps_payload, t0)
+            .unwrap(),
+        ServerCutAction::Send(_)
+    ));
+
+    let req_payload = (clipboard::FLAG_REQUEST | clipboard::FLAG_TEXT).to_be_bytes();
+
+    // Unfocused: unsolicited server REQUEST(TEXT) must return None (never read local clipboard).
+    assert!(matches!(
+        state
+            .handle_server_cut_text(true, &req_payload, t0)
+            .unwrap(),
+        ServerCutAction::None
+    ));
+
+    // Focused: REQUEST(TEXT) is served.
+    state.set_focus(true, t0);
+    assert!(matches!(
+        state
+            .handle_server_cut_text(true, &req_payload, t0)
+            .unwrap(),
+        ServerCutAction::ServeLocalText
+    ));
+
+    // After blur (even within the 1 s remote->local grace window): REQUEST(TEXT) must return None.
+    state.set_focus(false, t0 + Duration::from_millis(10));
+    assert!(matches!(
+        state
+            .handle_server_cut_text(true, &req_payload, t0 + Duration::from_millis(100))
+            .unwrap(),
+        ServerCutAction::None
+    ));
+}
+
 // ---------------------------------------------------------------- Full session integration tests
 
 #[tokio::test]
@@ -810,4 +855,87 @@ async fn live_clipboard_toggle_and_classic_latin1_end_to_end() {
     assert!(view.clipboard_enabled);
     assert!(!view.clipboard_extended);
     assert!(view.clipboard_latin1_replaced);
+}
+
+#[tokio::test]
+async fn unfocused_session_ignores_unsolicited_server_request_without_reading_clipboard() {
+    let (listener, port) = listening().await;
+    let fake = FakeClipboard::new(Some("SECRET_LOCAL_CLIPBOARD"));
+    let fake_check = fake.clone();
+
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(4, 2, true).await;
+
+        // 1. Negotiate Extended Clipboard CAPS.
+        mock.send(&server_extended_cut_text(
+            clipboard::CLIENT_CAPS_FLAGS,
+            &0u32.to_be_bytes(),
+        ))
+        .await;
+        let (ext, payload) = read_client_cut_text(&mut mock).await;
+        assert!(ext);
+        assert_eq!(
+            u32::from_be_bytes(payload[0..4].try_into().unwrap()),
+            clipboard::CLIENT_CAPS_FLAGS
+        );
+
+        // 2. While pane is unfocused, server sends unsolicited REQUEST(TEXT).
+        mock.send(&server_extended_cut_text(
+            clipboard::FLAG_TEXT | clipboard::FLAG_REQUEST,
+            &[],
+        ))
+        .await;
+
+        // 3. Follow immediately with a framebuffer update and expect the next
+        //    FramebufferUpdateRequest (type 3) — if the client sent a PROVIDE (type 6),
+        //    expect_request() will fail.
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0);
+    });
+
+    let connected = connect(&request(port))
+        .await
+        .expect("connected")
+        .with_timings(Timings {
+            clipboard_poll: Duration::from_millis(50),
+            tick: Duration::from_millis(25),
+            ..Timings::default()
+        });
+    let queue = FrameQueue::new(FRAME_BUDGET);
+    let sink: Arc<dyn FrameSink> = queue.clone();
+    let (_controls_tx, controls_rx) = mpsc::channel(16);
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let stats = Arc::new(Stats::new());
+    let hooks = SessionHooks {
+        clipboard: Some(fake),
+        on_desktop_name: None,
+    };
+
+    let session = tokio::spawn(async move {
+        session::run_with(connected, sink, controls_rx, cmd_rx, stats, hooks).await
+    });
+
+    let result = tokio::time::timeout(TEST_TIMEOUT, session)
+        .await
+        .expect("session finishes")
+        .expect("task ok");
+    tokio::time::timeout(TEST_TIMEOUT, server)
+        .await
+        .expect("server finishes")
+        .expect("server task ok");
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        fake_check.reads(),
+        0,
+        "unfocused session must make 0 FakeClipboard::read_text() calls on unsolicited REQUEST"
+    );
+    assert_eq!(fake_check.writes(), 0);
 }

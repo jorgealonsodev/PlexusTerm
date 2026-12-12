@@ -311,9 +311,9 @@ impl ClipboardState {
             return Ok(ServerCutAction::ApplyLocal(text));
         }
 
-        // 4. REQUEST: serve local text only if enabled and not view-only.
+        // 4. REQUEST: serve local text only when focused, enabled, available, and not view-only (§9).
         if flags & FLAG_REQUEST != 0 {
-            if (flags & FLAG_TEXT != 0) && self.enabled && !self.view_only && self.available {
+            if (flags & FLAG_TEXT != 0) && self.can_send_local() {
                 return Ok(ServerCutAction::ServeLocalText);
             }
             return Ok(ServerCutAction::None);
