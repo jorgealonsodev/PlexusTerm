@@ -26,8 +26,6 @@ export const rdp: Messages<typeof en> = {
     lostCancel: "Cancelar",
     lostCancelled: "Se detuvo la reconexión automática. La sesión remota probablemente sigue iniciada: reconecta para volver a ella.",
     keyboard: "Teclado del escritorio remoto",
-    captured: "Teclado capturado — Ctrl+Alt+Inicio lo libera",
-    capturedShort: "Teclado capturado",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "No se pudo usar el vídeo H.264 aquí, así que PlexusTerm se conectó al escritorio remoto sin él. La imagen consume más ancho de banda.",
   },
@@ -43,6 +41,8 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Enviar Ctrl+Alt+Supr",
     ctrlAltDelFailed: "No se envió Ctrl+Alt+Supr: el escritorio remoto no está conectado.",
     toggleHud: "Pantalla de estado",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "Teclado capturado — Ctrl+Alt+Inicio para liberarlo",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

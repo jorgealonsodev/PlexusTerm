@@ -28,8 +28,6 @@ export const rdp = {
       "Automatic reconnection stopped. The remote session is probably still signed in: reconnect to get back to it.",
     /** The hidden field that holds the keyboard while the pane has it (R9). */
     keyboard: "Remote desktop keyboard",
-    captured: "Keyboard captured — Ctrl+Alt+Home releases",
-    capturedShort: "Keyboard captured",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "H.264 video could not be used here, so PlexusTerm connected to the remote desktop without it. The picture uses more bandwidth.",
   },
@@ -47,6 +45,8 @@ export const rdp = {
     ctrlAltDelFailed: "Ctrl+Alt+Del was not sent: the remote desktop is not connected.",
     /** R13: the status HUD, from this tab's menu. */
     toggleHud: "Status display",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "Keyboard captured — Ctrl+Alt+Home to release",
   },
   /** The status HUD itself (R13). */
   hud: {

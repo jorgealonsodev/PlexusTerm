@@ -26,8 +26,6 @@ export const rdp: Messages<typeof en> = {
     lostCancel: "취소",
     lostCancelled: "자동 재연결을 중지했습니다. 원격 세션은 계속 로그인되어 있을 가능성이 큽니다. 다시 연결하면 돌아갑니다.",
     keyboard: "원격 데스크톱 키보드",
-    captured: "키보드 캡처됨 — Ctrl+Alt+Home으로 해제",
-    capturedShort: "키보드 캡처됨",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "여기에서는 H.264 비디오를 사용할 수 없어 PlexusTerm이 H.264 없이 원격 데스크톱에 연결했습니다. 화면이 더 많은 대역폭을 사용합니다.",
   },
@@ -43,6 +41,8 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Ctrl+Alt+Del 보내기",
     ctrlAltDelFailed: "Ctrl+Alt+Del을 보내지 못했습니다. 원격 데스크톱이 연결되어 있지 않습니다.",
     toggleHud: "상태 표시",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "키보드 캡처됨 — Ctrl+Alt+Home으로 해제",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

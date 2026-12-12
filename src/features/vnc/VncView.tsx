@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { CompositionEvent, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
-import { CircleAlert, CircleCheck, Eye, Loader2, Lock, Monitor } from "lucide-react";
+import { CircleAlert, CircleCheck, Eye, Loader2, Monitor } from "lucide-react";
 import { useT } from "../../i18n/i18n";
 import { vncAddress, type PasswordStorage, type VncTarget } from "../sessions/types";
 import { PasswordPrompt } from "../sessions/PasswordPrompt";
@@ -17,7 +17,6 @@ import { scancodeOf, strokesOf, type Scancode } from "../rdp/scancodes";
 import {
   isFullScreenChord,
   RemoteFullScreenBar,
-  RemoteFullScreenButton,
   useRemoteFullScreen,
 } from "../rdp/RemoteFullScreen";
 import { DIAG_PROTOCOL, diagConnectFailure, diagError, diagSessionFailure, diagWarn, errorFacts } from "../rdp/remoteDiag";
@@ -139,9 +138,6 @@ type ConnectOutcome =
   /** The attempt is no longer the tab's (it was replaced, or the pane is gone). */
   | { kind: "stale" };
 
-/** How long the "Keyboard captured" badge shows before it becomes a lock icon (as RDP's R9). */
-const CAPTURE_BADGE_MS = 3000;
-
 /** `MouseEvent.button` (0 left, 1 middle, 2 right, 3 back, 4 forward) as the wire numbers it. */
 const BUTTONS: readonly MouseButton[] = [
   MOUSE_BUTTON.LEFT,
@@ -240,8 +236,13 @@ interface VncViewProps {
    * its own state. Leaving it any way at all reports `false` through `onFullScreenChange`.
    */
   fullScreen?: boolean;
-  /** T27: the pane asks to enter or leave full screen (its button, Ctrl+Alt+Enter, the bar). */
+  /** T27: the pane asks to enter or leave full screen (the tab's button, Ctrl+Alt+Enter, the bar). */
   onFullScreenChange?: (on: boolean) => void;
+  /**
+   * Whether the pane has the keyboard: the tab shows it as a lock, since nothing of PlexusTerm's is
+   * ever drawn over the remote desktop (its window buttons stay reachable).
+   */
+  onCapturedChange?: (captured: boolean) => void;
 }
 
 /**
@@ -322,6 +323,7 @@ export function VncView({
   onSecurityChange,
   fullScreen: fullScreenProp,
   onFullScreenChange,
+  onCapturedChange,
 }: VncViewProps) {
   const t = useT();
   const id = vncSessionId(tabKey);
@@ -475,7 +477,6 @@ export function VncView({
   /** R12/§9: last focus state reported on the video socket (`[5, 1]` / `[5, 0]`). */
   const focusNow = useRef<boolean | null>(null);
   const [captured, setCaptured] = useState(false);
-  const [badge, setBadge] = useState(false);
   /** Keys pressed on the remote and not released yet, by `KeyboardEvent.code`. */
   const pressed = useRef(new Map<string, Scancode>());
   const locksSent = useRef(false);
@@ -502,13 +503,12 @@ export function VncView({
     video.current?.send(focusMessage(focused));
   };
 
-  /** Takes the keyboard: the badge shows, and keys go to the remote. */
+  /** Takes the keyboard: the tab shows a lock, and keys go to the remote. */
   const capture = () => {
     if (capturedNow.current || !queue.current) return;
     capturedNow.current = true;
     locksSent.current = false;
     setCaptured(true);
-    setBadge(true);
     reportFocus();
   };
 
@@ -522,7 +522,6 @@ export function VncView({
     pressed.current.clear();
     if (mounted.current) {
       setCaptured(false);
-      setBadge(false);
     }
     reportFocus();
     if (blur && keys.current && document.activeElement === keys.current) keys.current.blur();
@@ -592,12 +591,15 @@ export function VncView({
     [id],
   );
 
-  // The badge shows for 3 s, then only the lock.
+
+  // The tab shows the capture (a lock); the pane draws nothing over the desktop. A pane that goes
+  // away no longer has the keyboard.
+  const onCapturedChangeNow = useRef(onCapturedChange);
+  onCapturedChangeNow.current = onCapturedChange;
   useEffect(() => {
-    if (!badge) return;
-    const timer = setTimeout(() => setBadge(false), CAPTURE_BADGE_MS);
-    return () => clearTimeout(timer);
-  }, [badge]);
+    onCapturedChangeNow.current?.(captured);
+  }, [captured]);
+  useEffect(() => () => onCapturedChangeNow.current?.(false), []);
 
   // R5/R5a: the refusal's choice is only a head start for the library write. Once the saved session
   // says the same — or the editor changed it to something else — the saved session wins again.
@@ -1688,8 +1690,8 @@ export function VncView({
       )}
       {/* R14: the status HUD, in the pane's top-left corner. */}
       {hud && phase.kind === "connected" && <VncStatusHud values={hudValues} />}
-      {/* T27: full screen, from the pane's button; in it, the connection bar at the top edge. */}
-      {showDesktop && !fullScreen.on && <RemoteFullScreenButton onClick={() => fullScreen.set(true)} />}
+      {/* T27: in full screen, the connection bar at the top edge. Outside it nothing is drawn over the
+          desktop: the tab carries the Full screen button and the keyboard's lock. */}
       {fullScreen.on && (
         <RemoteFullScreenBar
           label={address}
@@ -1740,14 +1742,6 @@ export function VncView({
           </button>
         </p>
       )}
-      {captured &&
-        (badge ? (
-          <p className="rdp-pane__badge">{t("rdp.view.captured")}</p>
-        ) : (
-          <span className="rdp-pane__lock" role="img" aria-label={t("rdp.view.capturedShort")} title={t("rdp.view.captured")}>
-            <Lock size={12} aria-hidden="true" />
-          </span>
-        ))}
       {phase.kind === "connected" && viewOnly && (
         <p className="vnc-pane__view-only">
           <Eye size={12} aria-hidden="true" /> {t("vnc.view.viewOnly")}

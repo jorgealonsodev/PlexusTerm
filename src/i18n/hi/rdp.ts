@@ -26,8 +26,6 @@ export const rdp: Messages<typeof en> = {
     lostCancel: "रद्द करें",
     lostCancelled: "स्वचालित पुनः कनेक्शन रोक दिया गया। रिमोट सत्र शायद अभी भी साइन इन है: वापस जाने के लिए फिर कनेक्ट करें।",
     keyboard: "रिमोट डेस्कटॉप कीबोर्ड",
-    captured: "कीबोर्ड कैप्चर किया गया — Ctrl+Alt+Home से छोड़ें",
-    capturedShort: "कीबोर्ड कैप्चर किया गया",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "यहाँ H.264 वीडियो का उपयोग नहीं हो सका, इसलिए PlexusTerm ने रिमोट डेस्कटॉप से इसके बिना कनेक्ट किया। चित्र अधिक बैंडविड्थ लेता है।",
   },
@@ -43,6 +41,8 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Ctrl+Alt+Del भेजें",
     ctrlAltDelFailed: "Ctrl+Alt+Del नहीं भेजा गया: रिमोट डेस्कटॉप जुड़ा नहीं है।",
     toggleHud: "स्थिति प्रदर्शन",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "कीबोर्ड कैप्चर किया गया — छोड़ने के लिए Ctrl+Alt+Home",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

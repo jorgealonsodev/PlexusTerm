@@ -1325,3 +1325,89 @@ describe("Full screen in a remote desktop's menu (T27)", () => {
     expect(screen.queryByRole("menuitem", { name: "Full screen" })).toBeNull();
   });
 });
+
+describe("a remote desktop tab's Full screen button and keyboard lock (nothing over the desktop)", () => {
+  const rdpTab = {
+    ...tab("t1", "rdp desk.example"),
+    target: {
+      type: "rdp" as const,
+      host: "desk.example",
+      port: 3389,
+      adminSession: false,
+      resolution: "fit" as const,
+      scale: 100,
+      mode: "embedded" as const,
+      performance: "auto" as const,
+      clipboard: true,
+      audio: false,
+      allowNonNla: false,
+    },
+  };
+  const vncTab = {
+    ...tab("t2", "vnc 10.0.0.5:5901"),
+    target: {
+      type: "vnc" as const,
+      host: "10.0.0.5",
+      port: 5901,
+      mode: "embedded" as const,
+      security: "auto" as const,
+      quality: "auto" as const,
+      viewOnly: false,
+      sharedSession: true,
+      clipboard: true,
+      scaling: "remote" as const,
+    },
+  };
+  const bar = (
+    status: Map<string, { state: "connected" | "closed" }>,
+    onRdpFullScreen: (key: string) => void,
+    captured: ReadonlySet<string> = new Set(),
+    onClose: (key: string) => void = () => {},
+  ) => (
+    <TabBar
+      tabs={[rdpTab, vncTab, tab("t3", "shell")]}
+      activeKey="t1"
+      onActivate={() => {}}
+      onNew={() => {}}
+      onClose={onClose}
+      rdpStatus={status}
+      rdpCaptured={captured}
+      onRdpFullScreen={onRdpFullScreen}
+    />
+  );
+  const tabOf = (title: string) => screen.getByTitle(title);
+
+  it("shows Full screen on connected RDP and VNC tabs, before the close button, and runs it", () => {
+    const onRdpFullScreen = vi.fn();
+    const onClose = vi.fn();
+    render(bar(new Map([["t1", { state: "connected" }], ["t2", { state: "connected" }]]), onRdpFullScreen, new Set(), onClose));
+    const rdp = within(tabOf("rdp desk.example")).getByRole("button", { name: "Full screen" });
+    expect(rdp.title).toBe("Full screen (Ctrl+Alt+Enter)");
+    // Placed right before the tab's ×.
+    expect(rdp.nextElementSibling?.classList.contains("tab__close")).toBe(true);
+    fireEvent.click(rdp);
+    expect(onRdpFullScreen).toHaveBeenCalledWith("t1");
+    fireEvent.click(within(tabOf("vnc 10.0.0.5:5901")).getByRole("button", { name: "Full screen" }));
+    expect(onRdpFullScreen).toHaveBeenLastCalledWith("t2");
+    expect(onRdpFullScreen).toHaveBeenCalledTimes(2);
+    expect(onClose).not.toHaveBeenCalled();
+    // A terminal never has one.
+    expect(within(tabOf("shell")).queryByRole("button", { name: "Full screen" })).toBeNull();
+  });
+
+  it("hides Full screen while the remote desktop is not connected", () => {
+    render(bar(new Map([["t1", { state: "closed" }]]), vi.fn()));
+    expect(within(tabOf("rdp desk.example")).queryByRole("button", { name: "Full screen" })).toBeNull();
+    expect(within(tabOf("vnc 10.0.0.5:5901")).queryByRole("button", { name: "Full screen" })).toBeNull();
+  });
+
+  it("shows a lock on a tab while its pane has the keyboard, and hides it on release", () => {
+    const status = new Map([["t1", { state: "connected" as const }], ["t2", { state: "connected" as const }]]);
+    const view = render(bar(status, vi.fn(), new Set(["t1"])));
+    const lock = within(tabOf("rdp desk.example")).getByRole("img", { name: "Keyboard captured — Ctrl+Alt+Home to release" });
+    expect(lock.title).toBe("Keyboard captured — Ctrl+Alt+Home to release");
+    expect(within(tabOf("vnc 10.0.0.5:5901")).queryByRole("img", { name: /Keyboard captured/ })).toBeNull();
+    view.rerender(bar(status, vi.fn(), new Set()));
+    expect(screen.queryByRole("img", { name: /Keyboard captured/ })).toBeNull();
+  });
+});

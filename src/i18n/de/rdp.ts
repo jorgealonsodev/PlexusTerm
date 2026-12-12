@@ -26,8 +26,6 @@ export const rdp: Messages<typeof en> = {
     lostCancel: "Abbrechen",
     lostCancelled: "Das automatische Wiederverbinden wurde beendet. Die Remotesitzung ist wahrscheinlich weiterhin angemeldet: verbinde dich erneut, um zurückzukehren.",
     keyboard: "Tastatur des Remotedesktops",
-    captured: "Tastatur erfasst — Strg+Alt+Pos1 gibt sie frei",
-    capturedShort: "Tastatur erfasst",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "H.264-Video konnte hier nicht verwendet werden, daher hat PlexusTerm den Remotedesktop ohne H.264 verbunden. Das Bild verbraucht mehr Bandbreite.",
   },
@@ -43,6 +41,8 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Strg+Alt+Entf senden",
     ctrlAltDelFailed: "Strg+Alt+Entf wurde nicht gesendet: Der Remote-Desktop ist nicht verbunden.",
     toggleHud: "Statusanzeige",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "Tastatur erfasst — Strg+Alt+Pos1 zum Freigeben",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

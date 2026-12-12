@@ -157,8 +157,20 @@ afterEach(() => {
 const settle = () => act(() => vi.advanceTimersByTimeAsync(20));
 
 /** Renders a connected pane showing a 64×32 desktop; returns its socket and keyboard. */
+/** What the pane last reported about having the keyboard (the tab shows it as a lock). */
+const capturedReports: boolean[] = [];
+const isCaptured = () => capturedReports[capturedReports.length - 1] ?? false;
+
 async function connected(view: Partial<RdpTarget> = {}) {
-  render(<RdpView target={{ ...target, ...view }} active tabKey="pane-1" />);
+  capturedReports.length = 0;
+  render(
+    <RdpView
+      target={{ ...target, ...view }}
+      active
+      tabKey="pane-1"
+      onCapturedChange={(captured) => capturedReports.push(captured)}
+    />,
+  );
   await settle();
   const socket = sockets.opened[0];
   act(() => socket.onFrame(sizeMessage(64, 32)));
@@ -167,8 +179,6 @@ async function connected(view: Partial<RdpTarget> = {}) {
   return { socket, keyboard, desktop: screen.getByLabelText("Remote desktop") as HTMLCanvasElement };
 }
 
-const BADGE = "Keyboard captured — Ctrl+Alt+Home releases";
-
 describe("the remote desktop's input (slice 9)", () => {
   it("opens the session's video socket with the ticket rdp_connect returned", async () => {
     await connected();
@@ -176,13 +186,15 @@ describe("the remote desktop's input (slice 9)", () => {
     expect(sockets.opened[0].ticket).toEqual(TICKET);
   });
 
-  it("captures the keyboard on focus: a badge for 3 s, then a lock; keys go as scancodes", async () => {
+  it("captures the keyboard on focus, telling the tab (never drawn over the desktop); keys go as scancodes", async () => {
     const { socket, keyboard } = await connected();
+    expect(isCaptured()).toBe(false);
     act(() => keyboard.focus());
-    expect(screen.getByText(BADGE)).toBeTruthy();
+    expect(isCaptured()).toBe(true);
+    expect(screen.queryByText(/Keyboard captured/)).toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(3000));
-    expect(screen.queryByText(BADGE)).toBeNull();
-    expect(screen.getByLabelText("Keyboard captured")).toBeTruthy();
+    expect(screen.queryByLabelText(/Keyboard captured/)).toBeNull();
+    expect(isCaptured()).toBe(true);
 
     fireEvent.keyDown(keyboard, { code: "KeyA", key: "a" });
     fireEvent.keyUp(keyboard, { code: "KeyA", key: "a" });
@@ -212,8 +224,7 @@ describe("the remote desktop's input (slice 9)", () => {
 
       fireEvent.keyDown(keyboard, { code: "Home", key: "Home", ctrlKey: true, altKey: true });
       expect(document.activeElement).not.toBe(keyboard);
-      expect(screen.queryByText(BADGE)).toBeNull();
-      expect(screen.queryByLabelText("Keyboard captured")).toBeNull();
+      expect(isCaptured()).toBe(false);
       // The key still held is released on the remote, so it does not stick.
       expect(events(socket.sent)).toContainEqual([1, 1, 0x19, 0, 0]);
       expect(events(socket.sent)).not.toContainEqual([1, 0, 0x47, 0, 0]);
@@ -230,7 +241,7 @@ describe("the remote desktop's input (slice 9)", () => {
     act(() => keyboard.focus());
     fireEvent.keyDown(keyboard, { code: "ShiftLeft", key: "Shift", shiftKey: true });
     act(() => keyboard.blur());
-    expect(screen.queryByLabelText("Keyboard captured")).toBeNull();
+    expect(isCaptured()).toBe(false);
     expect(events(socket.sent).slice(-1)[0]).toEqual([1, 1, 0x2a, 0, 0]);
     // Keys typed elsewhere are not sent.
     const count = socket.sent.length;
@@ -293,7 +304,7 @@ describe("the remote desktop's input (slice 9)", () => {
     fireEvent.pointerUp(desktop, { clientX: 9, clientY: 10, button: 0, pointerId: 1 });
     expect(events(socket.sent).slice(-1)[0]).toEqual([4, 1, 9, 10, 0]);
     // The click captured the keyboard.
-    expect(screen.getByText(BADGE)).toBeTruthy();
+    expect(isCaptured()).toBe(true);
   });
 
   it("sends the wheel and the horizontal wheel in notches", async () => {
@@ -372,7 +383,7 @@ describe("the video socket's end (L55)", () => {
     expect(screen.getByText(/carries the remote desktop's picture closed/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeTruthy();
     // The keyboard is given back here; nothing more goes to a socket that is gone.
-    expect(screen.queryByLabelText("Keyboard captured")).toBeNull();
+    expect(isCaptured()).toBe(false);
     expect(screen.queryByLabelText("Remote desktop keyboard")).toBeNull();
     expect(socket.sent).toHaveLength(sentBefore);
     expect(sendRdpCtrlAltDel("rdp:pane-1")).toBe(false);

@@ -26,8 +26,6 @@ export const rdp: Messages<typeof en> = {
     lostCancel: "Annuler",
     lostCancelled: "La reconnexion automatique est arrêtée. La session distante est probablement toujours ouverte : reconnectez-vous pour y revenir.",
     keyboard: "Clavier du bureau distant",
-    captured: "Clavier capturé — Ctrl+Alt+Origine le libère",
-    capturedShort: "Clavier capturé",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "La vidéo H.264 n\'a pas pu être utilisée ici : PlexusTerm s\'est connecté au bureau à distance sans elle. L\'image consomme plus de bande passante.",
   },
@@ -43,6 +41,8 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Envoyer Ctrl+Alt+Suppr",
     ctrlAltDelFailed: "Ctrl+Alt+Suppr n’a pas été envoyé : le bureau distant n’est pas connecté.",
     toggleHud: "Affichage de l’état",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "Clavier capturé — Ctrl+Alt+Origine pour le libérer",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

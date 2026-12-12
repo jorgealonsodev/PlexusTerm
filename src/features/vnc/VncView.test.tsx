@@ -11,6 +11,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import type { VncTarget } from "../sessions/types";
+import type { ComponentProps } from "react";
 import { VncView } from "./VncView";
 import { SEND_KEYS, SEND_RESULT, sendVncKeys } from "./vncKeys";
 
@@ -156,8 +157,8 @@ const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 20))
 const connectCalls = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "vnc_connect");
 
 /** Renders a connected pane whose desktop is 100×50, with the canvas laid out at that size. */
-async function connected(overrides: Partial<VncTarget> = {}) {
-  const view = render(<VncView target={{ ...target, ...overrides }} active tabKey="tab-1" />);
+async function connected(overrides: Partial<VncTarget> = {}, props: Pick<ComponentProps<typeof VncView>, "onCapturedChange"> = {}) {
+  const view = render(<VncView target={{ ...target, ...overrides }} active tabKey="tab-1" {...props} />);
   await settle();
   act(() => sockets.opened[0].onFrame(sizeMessage(100, 50)));
   const canvas = screen.getByLabelText("VNC remote desktop") as HTMLCanvasElement;
@@ -422,9 +423,13 @@ describe("input (R11)", () => {
   });
 
   it("gives the keyboard back with Ctrl+Alt+Home, releasing held keys", async () => {
-    await connected();
+    const captured = vi.fn();
+    await connected({}, { onCapturedChange: captured });
     const keys = screen.getByLabelText("VNC desktop keyboard");
     act(() => keys.focus());
+    // The tab shows the capture (a lock); nothing is drawn over the desktop.
+    expect(captured).toHaveBeenLastCalledWith(true);
+    expect(screen.queryByText(/Keyboard captured/)).toBeNull();
     fireEvent.keyDown(keys, { code: "ShiftLeft", key: "Shift", shiftKey: true });
     fireEvent.keyDown(keys, { code: "Home", key: "Home", ctrlKey: true, altKey: true });
     const events = inputEvents(sockets.opened[0].sent).filter(([kind]) => kind !== 6);
@@ -432,7 +437,7 @@ describe("input (R11)", () => {
       [1, 0, 0x2a, 0, 0],
       [1, 1, 0x2a, 0, 0],
     ]);
-    expect(screen.queryByText(/Keyboard captured/)).toBeNull();
+    expect(captured).toHaveBeenLastCalledWith(false);
   });
 
   it("sends the Send keys sequences from the tab menu or the palette (R14b)", async () => {

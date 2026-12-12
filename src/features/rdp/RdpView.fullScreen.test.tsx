@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
- * T27 (L95): a connected RDP pane goes full screen from its own button or Ctrl+Alt+Enter (captured
- * or not, never sent to the remote): the window goes full screen and the pane covers it. The
+ * T27 (L95): a connected RDP pane goes full screen from its tab's button, the tab menu, the palette
+ * or Ctrl+Alt+Enter (captured or not, never sent to the remote); nothing of PlexusTerm's is drawn
+ * over the desktop outside full screen: the window goes full screen and the pane covers it. The
  * connection bar slides down only when the pointer rests on the small handle at the top edge's
  * middle for a second (the rest of the top edge is the remote's: a remote browser's tabs stay
  * usable), takes the pointer away from the remote while it shows, and hides a moment after the
@@ -146,9 +147,9 @@ async function connected(props: { active?: boolean } = {}) {
   };
 }
 
-/** Enters full screen with the pane's own button. */
+/** Enters full screen with Ctrl+Alt+Enter (the pane has no button of its own: the tab has it). */
 async function enter() {
-  fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+  fireEvent.keyDown(window, CHORD);
   await settle();
 }
 
@@ -161,16 +162,19 @@ async function hoverHandle(ms = FULL_SCREEN_BAR_REVEAL_MS) {
 }
 
 describe("full screen of an RDP pane (T27)", () => {
-  it("offers a Full screen button only while the desktop is shown", async () => {
-    render(<RdpView target={target} active tabKey="pane-1" />);
-    await settle();
+  it("draws nothing over the desktop: no Full screen button, no keyboard badge or lock", async () => {
+    const { keyboard } = await connected();
     expect(screen.queryByRole("button", { name: "Full screen" })).toBeNull();
-    act(() => sockets.opened[0].onFrame(sizeMessage(64, 32)));
-    await settle();
-    expect(screen.getByRole("button", { name: "Full screen" })).toBeTruthy();
+    expect(document.querySelector(".remote-fullscreen-button")).toBeNull();
+    act(() => keyboard.focus());
+    expect(screen.queryByText(/Keyboard captured/)).toBeNull();
+    expect(screen.queryByLabelText(/Keyboard captured/)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(4000));
+    expect(screen.queryByLabelText(/Keyboard captured/)).toBeNull();
+    expect(pane().querySelector(".rdp-pane__lock, .rdp-pane__badge")).toBeNull();
   });
 
-  it("the button puts the window in full screen and the pane over the whole window", async () => {
+  it("Ctrl+Alt+Enter puts the window in full screen and the pane over the whole window", async () => {
     await connected();
     expect(isFull()).toBe(false);
     await enter();

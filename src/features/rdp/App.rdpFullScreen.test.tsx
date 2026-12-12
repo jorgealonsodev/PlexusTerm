@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 /**
  * T27 (L95): a connected remote desktop tab goes full screen from the command palette and from its
- * tab menu; the window goes full screen and the pane covers it, and switching tabs leaves it.
+ * tab menu and its tab's own button; the window goes full screen and the pane covers it, and
+ * switching tabs leaves it. The tab's lock follows the pane's keyboard.
  */
 import { useEffect } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import App from "../../App";
@@ -106,5 +107,23 @@ describe("full screen of a remote desktop tab (T27)", () => {
     await settle();
     expect(isFull()).toBe(false);
     expect(fullCalls()).toEqual([true, false]);
+  });
+
+  it("the tab's own Full screen button enters full screen, and its lock follows the pane's keyboard", async () => {
+    await start([rdpTab]);
+    const tab = document.querySelector(".tabbar [role=tab]") as HTMLElement;
+    const lock = () => within(tab).queryByRole("img", { name: "Keyboard captured — Ctrl+Alt+Home to release" });
+    expect(lock()).toBeNull();
+    const keyboard = screen.getByLabelText("Remote desktop keyboard") as HTMLTextAreaElement;
+    act(() => keyboard.focus());
+    expect(lock()).toBeTruthy();
+    act(() => keyboard.blur());
+    expect(lock()).toBeNull();
+    // Nothing of PlexusTerm's is drawn over the desktop: the button is the tab's.
+    expect(document.querySelector(".rdp-pane")!.querySelector("button[aria-label='Full screen']")).toBeNull();
+    fireEvent.click(within(tab).getByRole("button", { name: "Full screen" }));
+    await settle();
+    await waitFor(() => expect(isFull()).toBe(true));
+    expect(fullCalls()).toEqual([true]);
   });
 });

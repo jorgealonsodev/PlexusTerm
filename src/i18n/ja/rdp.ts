@@ -26,8 +26,6 @@ export const rdp: Messages<typeof en> = {
     lostCancel: "キャンセル",
     lostCancelled: "自動再接続を停止しました。リモート セッションはおそらくサインインしたままです。再接続すると戻れます。",
     keyboard: "リモート デスクトップのキーボード",
-    captured: "キーボードをキャプチャ中 — Ctrl+Alt+Home で解除",
-    capturedShort: "キーボードをキャプチャ中",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "ここでは H.264 ビデオを使用できなかったため、PlexusTerm は H.264 なしでリモートデスクトップに接続しました。画面の帯域使用量が増えます。",
   },
@@ -43,6 +41,8 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Ctrl+Alt+Del を送信",
     ctrlAltDelFailed: "Ctrl+Alt+Del は送信されませんでした。リモート デスクトップが接続されていません。",
     toggleHud: "状態表示",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "キーボードをキャプチャ中 — Ctrl+Alt+Home で解除",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

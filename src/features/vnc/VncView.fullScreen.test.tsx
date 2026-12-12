@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * T27 (L95): a connected VNC pane goes full screen as an RDP one does (`RemoteFullScreen.tsx`):
- * its button or Ctrl+Alt+Enter (never sent to the remote), the window in full screen, the
+ * its tab's button or Ctrl+Alt+Enter (never sent to the remote; nothing drawn over the desktop), the window in full screen, the
  * connection bar shown only after the pointer rests on the top edge's handle for a second (the rest
  * of the top edge is the remote's), with Exit full screen and Disconnect, and the session's end
  * leaving full screen.
@@ -117,6 +117,12 @@ const isFull = () => (document.querySelector(".rdp-pane") as HTMLElement).classL
 const fullCalls = () => win.setFullscreen.mock.calls.map(([on]) => on);
 const CHORD = { code: "Enter", key: "Enter", ctrlKey: true, altKey: true };
 
+/** Enters full screen with Ctrl+Alt+Enter (the pane has no button of its own: the tab has it). */
+async function enter() {
+  fireEvent.keyDown(window, CHORD);
+  await settle();
+}
+
 async function connected(overrides: Partial<VncTarget> = {}) {
   render(<VncView target={{ ...target, ...overrides }} active tabKey="tab-1" />);
   await settle();
@@ -126,10 +132,22 @@ async function connected(overrides: Partial<VncTarget> = {}) {
 }
 
 describe("full screen of a VNC pane (T27)", () => {
-  it("the pane's button puts the window in full screen; Exit full screen in the bar restores it", async () => {
+  it("draws nothing over the desktop: no Full screen button, no keyboard badge or lock", async () => {
     await connected();
-    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
-    await settle();
+    expect(screen.queryByRole("button", { name: "Full screen" })).toBeNull();
+    expect(document.querySelector(".remote-fullscreen-button")).toBeNull();
+    const keyboard = screen.getByLabelText("VNC desktop keyboard") as HTMLTextAreaElement;
+    act(() => keyboard.focus());
+    expect(screen.queryByText(/Keyboard captured/)).toBeNull();
+    expect(screen.queryByLabelText(/Keyboard captured/)).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(4000));
+    expect(screen.queryByLabelText(/Keyboard captured/)).toBeNull();
+    expect(document.querySelector(".rdp-pane__lock, .rdp-pane__badge")).toBeNull();
+  });
+
+  it("Ctrl+Alt+Enter puts the window in full screen; Exit full screen in the bar restores it", async () => {
+    await connected();
+    await enter();
     expect(isFull()).toBe(true);
     expect(fullCalls()).toEqual([true]);
     await hoverHandle();
@@ -166,8 +184,7 @@ describe("full screen of a VNC pane (T27)", () => {
 
   it("Disconnect in the bar closes the connection as the tab menu's does and leaves full screen", async () => {
     await connected();
-    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
-    await settle();
+    await enter();
     await hoverHandle();
     fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
     await settle();
@@ -183,8 +200,7 @@ describe("full screen of a VNC pane (T27)", () => {
     const canvas = screen.getByLabelText("VNC remote desktop") as HTMLCanvasElement;
     vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 50));
     act(() => keyboard.focus());
-    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
-    await settle();
+    await enter();
     expect(handle()).toBeTruthy();
     fireEvent.mouseMove(window, { clientX: 10, clientY: 0 });
     await act(() => vi.advanceTimersByTimeAsync(FULL_SCREEN_BAR_REVEAL_MS * 3));
@@ -199,8 +215,7 @@ describe("full screen of a VNC pane (T27)", () => {
 
   it("the bar shows only after a second on the handle", async () => {
     await connected();
-    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
-    await settle();
+    await enter();
     await hoverHandle(FULL_SCREEN_BAR_REVEAL_MS - 50);
     expect(bar()).toBeNull();
     await act(() => vi.advanceTimersByTimeAsync(50));
@@ -209,8 +224,7 @@ describe("full screen of a VNC pane (T27)", () => {
 
   it("leaves full screen when the session ends", async () => {
     await connected();
-    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
-    await settle();
+    await enter();
     act(() => {
       for (const handler of listeners.handlers) handler({ payload: { id: "vnc:tab-1", kind: "closed" } });
     });

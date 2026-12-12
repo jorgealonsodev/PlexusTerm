@@ -5,7 +5,9 @@
  *   active pane is, and comes back when the pane leaves it any way at all -- Exit, Ctrl+Alt+Enter,
  *   Escape while the keyboard is not captured, the window manager, the tab going away, the session
  *   ending or reconnecting. The window is never left stuck in full screen.
- * - {@link RemoteFullScreenButton} is the pane's small button that enters it.
+ * - Nothing enters it from inside the pane: the tab's small Full screen button (`TabBar.tsx`), the
+ *   tab menu, the palette and Ctrl+Alt+Enter do, so nothing is ever drawn over the remote desktop
+ *   (its windows' own buttons stay reachable, as in mstsc and Remmina).
  * - {@link RemoteFullScreenBar} is the connection bar: a small handle stays at the middle of the
  *   window's top edge, and only when the pointer rests on it for {@link FULL_SCREEN_BAR_REVEAL_MS}
  *   does the bar slide down with the connection's address, Exit full screen, Ctrl+Alt+Del and
@@ -18,7 +20,7 @@
  * rules (RDP's `fit`, VNC's `remote`) follow the new size as they follow any other.
  */
 import { useEffect, useRef, useState } from "react";
-import { Keyboard, Maximize, Minimize, Monitor, Unplug } from "lucide-react";
+import { Keyboard, Minimize, Monitor, Unplug } from "lucide-react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useT } from "../../i18n/i18n";
 import type { KeyLike } from "./keyboardCapture";
@@ -138,24 +140,6 @@ export function useRemoteFullScreen({ fullScreen, onFullScreenChange, available 
   }, [available]);
 
   return { on, set, toggle: () => set(!on) };
-}
-
-/** The pane's Full screen button, top right, shown while the pointer is over the desktop. */
-export function RemoteFullScreenButton({ onClick }: { onClick: () => void }) {
-  const t = useT();
-  return (
-    <button
-      type="button"
-      className="remote-fullscreen-button"
-      aria-label={t("rdp.fullScreen.enter")}
-      data-tooltip={t("rdp.fullScreen.enterHint")}
-      // The keyboard stays captured: a click here must not take the focus from the pane.
-      onMouseDown={(event) => event.preventDefault()}
-      onClick={onClick}
-    >
-      <Maximize size={14} aria-hidden="true" />
-    </button>
-  );
 }
 
 interface RemoteFullScreenBarProps {

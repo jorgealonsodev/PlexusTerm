@@ -2,7 +2,7 @@ import { Fragment, useEffect, useRef, useState, type CSSProperties, type Pointer
 import { useT } from "../../i18n/i18n";
 import { ContextMenu, type ContextMenuItem } from "../menu/ContextMenu";
 import { ColorMenu } from "../toolbar/ColorMenu";
-import { ChevronDown, ChevronRight, Code, Monitor, MonitorOff, MonitorX, Share2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Code, Lock, Maximize, Monitor, MonitorOff, MonitorX, Share2 } from "lucide-react";
 import { CliIcon, cliName } from "../devmode/CliIcon";
 import { titleWithoutCliMark } from "../devmode/devMode";
 import { mostUrgent, type AgentState } from "../devmode/agentState";
@@ -99,8 +99,16 @@ interface TabBarProps {
   onRdpDisconnect?: (key: string) => void;
   /** Sends Ctrl+Alt+Del to a connected RDP tab (R9): the local OS keeps the real chord. */
   onRdpCtrlAltDel?: (key: string) => void;
-  /** T27: shows a connected RDP or VNC tab in full screen (the tab becomes the active one). */
+  /**
+   * T27: shows a connected RDP or VNC tab in full screen (the tab becomes the active one), from its
+   * menu and from the small button before its close button: nothing is drawn over the desktop.
+   */
   onRdpFullScreen?: (key: string) => void;
+  /**
+   * The remote desktop tabs whose pane has the keyboard: each shows a lock, since the pane draws
+   * nothing over the remote desktop.
+   */
+  rdpCaptured?: ReadonlySet<string>;
   /**
    * Whether each remote desktop shows its status HUD (R13, VNC R14). The menu offers the toggle for
    * every remote desktop, connected or not: it says which state it is in.
@@ -776,6 +784,11 @@ export function TabBar(props: TabBarProps) {
             )}
             {column && <CliIcon cli={details?.get(tab.key)?.cli ?? null} />}
             {isRemoteDesktop(tab.target) && n === 0 && rdpMark(tab.key)}
+            {isRemoteDesktop(tab.target) && n === 0 && props.rdpCaptured?.has(tab.key) && (
+              <span className="tab__captured" role="img" aria-label={t("rdp.tab.captured")} title={t("rdp.tab.captured")}>
+                <Lock size={11} aria-hidden="true" />
+              </span>
+            )}
             {agentMark(agents?.get(tab.key) ?? (busy?.has(tab.key) ? "working" : null), "tab")}
             {logging?.has(tab.key) && (
               <span className="tab__log" role="img" aria-label={t("app.tabs.logging")} title={t("app.tabs.logging")}>
@@ -814,6 +827,27 @@ export function TabBar(props: TabBarProps) {
                 <Code size={12} aria-hidden="true" />
               </span>
             )}
+            {!folded &&
+              n === 0 &&
+              props.onRdpFullScreen &&
+              isRemoteDesktop(tab.target) &&
+              props.rdpStatus?.get(tab.key)?.state === "connected" && (
+                <button
+                  type="button"
+                  className="tab__fullscreen"
+                  aria-label={t("rdp.fullScreen.enter")}
+                  title={t("rdp.fullScreen.enterHint")}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onMouseDown={(e) => {
+                    e.stopPropagation();
+                    // A captured pane keeps the keyboard: the click must not take the focus from it.
+                    e.preventDefault();
+                  }}
+                  onClick={() => props.onRdpFullScreen!(tab.key)}
+                >
+                  <Maximize size={11} aria-hidden="true" />
+                </button>
+              )}
             {!folded && (
               <button
                 className="tab__close"

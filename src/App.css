@@ -1417,34 +1417,6 @@ textarea::placeholder {
   pointer-events: none;
 }
 
-/* "Keyboard captured" for 3 s, then a small lock in the corner (R9). */
-.rdp-pane__badge,
-.rdp-pane__lock {
-  position: absolute;
-  top: 8px;
-  z-index: 1;
-  margin: 0;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  pointer-events: none;
-}
-
-.rdp-pane__badge {
-  left: 50%;
-  transform: translateX(-50%);
-  padding: 4px 12px;
-  border-radius: 999px;
-}
-
-.rdp-pane__lock {
-  right: 8px;
-  display: flex;
-  padding: 3px;
-  border-radius: 4px;
-  opacity: 0.8;
-}
-
 /* R12: the connection was lost and the tab retries by itself. It sits over the pane's middle, with
    its countdown and the two ways out, and takes no clicks meant for the desktop. */
 .rdp-pane__lost {
@@ -1602,82 +1574,6 @@ textarea::placeholder {
   pointer-events: none;
 }
 
-/* The pane's Full screen button, top right; the lock of a captured keyboard moves left of it. */
-.rdp-pane--desktop .rdp-pane__lock {
-  right: calc(16px + 28px * var(--ui-scale, 1));
-}
-
-.remote-fullscreen-button {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  z-index: 3;
-  display: grid;
-  place-items: center;
-  width: calc(28px * var(--ui-scale, 1));
-  height: calc(28px * var(--ui-scale, 1));
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--surface) 82%, transparent);
-  color: var(--text);
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.35);
-  backdrop-filter: blur(8px);
-  cursor: pointer;
-  opacity: 0;
-  transition:
-    opacity 160ms ease,
-    color 120ms ease,
-    border-color 120ms ease,
-    background-color 120ms ease;
-}
-
-/* It fades in while the pointer is over the desktop, or when the keyboard reaches it. */
-.rdp-pane--desktop:hover .remote-fullscreen-button,
-.remote-fullscreen-button:focus-visible {
-  opacity: 1;
-}
-
-.remote-fullscreen-button:hover {
-  border-color: var(--accent);
-  background: var(--surface);
-  color: var(--accent);
-}
-
-.remote-fullscreen-button:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-/* Its tooltip, on the button's left so it never leaves the pane. */
-.remote-fullscreen-button::after {
-  position: absolute;
-  top: 50%;
-  right: calc(100% + 8px);
-  padding: 4px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text);
-  box-shadow: 0 6px 20px rgb(0 0 0 / 0.35);
-  font-size: calc(11px * var(--ui-scale, 1));
-  white-space: nowrap;
-  content: attr(data-tooltip);
-  opacity: 0;
-  transform: translate(4px, -50%);
-  transition:
-    opacity 120ms ease,
-    transform 120ms ease;
-  pointer-events: none;
-}
-
-.remote-fullscreen-button:hover::after,
-.remote-fullscreen-button:focus-visible::after {
-  opacity: 1;
-  transform: translate(0, -50%);
-  transition-delay: 250ms;
-}
-
 /* While the connection bar shows, the pointer is the bar's: this takes it from the desktop. */
 .remote-fullscreen__shield {
   position: fixed;
@@ -1828,8 +1724,6 @@ textarea::placeholder {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .remote-fullscreen-button,
-  .remote-fullscreen-button::after,
   .remote-fullscreen__handle,
   .remote-fullscreen__bar,
   .remote-fullscreen__bar--open,
@@ -2846,6 +2740,47 @@ body.is-moving-tab {
 
 .tab__rdp--closed {
   opacity: 0.55;
+}
+
+/* A remote desktop tab whose pane has the keyboard: a small lock in the tab, never over the
+   desktop, so the remote windows' own buttons stay reachable. */
+.tab__captured {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  color: var(--accent);
+}
+
+/* T27: a connected remote desktop's Full screen, before the tab's ×: as compact as the close
+   button, so the tab does not jump when it appears. */
+.tab__fullscreen {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 3px;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.tab__fullscreen:hover {
+  background: var(--surface-2);
+  color: var(--text);
+  opacity: 1;
+}
+
+.tab__fullscreen:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  opacity: 1;
 }
 
 /* Agent states (S2): blocked waits for you, done finished while you were not looking. */
@@ -4289,6 +4224,15 @@ body.is-dragging-path {
 
 .tab--row .tab__close {
   margin-inline-start: auto;
+}
+
+/* In a row the Full screen button goes to the end with the ×, right before it. */
+.tab--row .tab__fullscreen {
+  margin-inline-start: auto;
+}
+
+.tab--row .tab__fullscreen + .tab__close {
+  margin-inline-start: 0;
 }
 
 .tabbar--column .tabbar__new {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { CompositionEvent, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from "react";
-import { CircleAlert, CircleCheck, Loader2, Lock, Monitor } from "lucide-react";
+import { CircleAlert, CircleCheck, Loader2, Monitor } from "lucide-react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useT } from "../../i18n/i18n";
 import { rdpAddress, type RdpTarget } from "../sessions/types";
@@ -50,7 +50,7 @@ import { ackMessage, focusMessage, visibilityMessage } from "./sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "./inputQueue";
 import { fitSize, KEY_ACTION, keyAction, lockStates, toDesktop, WheelAccumulator, type FitSize } from "./keyboardCapture";
 import { registerRdpPane } from "./rdpControls";
-import { isFullScreenChord, RemoteFullScreenBar, RemoteFullScreenButton, useRemoteFullScreen } from "./RemoteFullScreen";
+import { isFullScreenChord, RemoteFullScreenBar, useRemoteFullScreen } from "./RemoteFullScreen";
 import { CTRL_ALT_DEL, scancodeOf, strokesOf, type Scancode } from "./scancodes";
 import { FRAME_KIND, SURFACE_FAILURE, SurfaceUploader, type TooLargeFailure } from "./surfaceUploader";
 import { COMPOSITOR_ERROR, type CompositorError } from "./pathACompositor";
@@ -149,8 +149,6 @@ type ConnectOutcome =
   | { kind: "ended" }
   | { kind: "failed"; error: RdpError };
 
-/** How long the "Keyboard captured" badge shows before it becomes a lock icon (R9). */
-export const CAPTURE_BADGE_MS = 3000;
 /** How long a drop's refusal or failure stays on the pane (R10b). */
 const FILES_NOTICE_MS = 6000;
 /** How long the pane's size must hold before the remote desktop is resized to it (R8). */
@@ -214,8 +212,13 @@ interface RdpViewProps {
    * its own state. Leaving it any way at all reports `false` through `onFullScreenChange`.
    */
   fullScreen?: boolean;
-  /** T27: the pane asks to enter or leave full screen (its button, Ctrl+Alt+Enter, the bar). */
+  /** T27: the pane asks to enter or leave full screen (the tab's button, Ctrl+Alt+Enter, the bar). */
   onFullScreenChange?: (on: boolean) => void;
+  /**
+   * Whether the pane has the keyboard: the tab shows it as a lock, since nothing of PlexusTerm's is
+   * ever drawn over the remote desktop (its window buttons stay reachable).
+   */
+  onCapturedChange?: (captured: boolean) => void;
 }
 
 /**
@@ -224,7 +227,7 @@ interface RdpViewProps {
  * failure in the user's language. The desktop is painted into a WebGL canvas from the frames the
  * session sends (slice 8, Path B: `surfaceUploader.ts`) on its video socket (`frameTransport.ts`).
  *
- * Slice 9 (R8, R9, P5): focusing the pane captures the keyboard (a badge for 3 s, then a lock):
+ * Slice 9 (R8, R9, P5): focusing the pane captures the keyboard (the tab shows a lock):
  * keys go to the remote as scancodes, PlexusTerm's own shortcuts included, through the input queue
  * that also carries the pointer and the wheels. Ctrl+Alt+Home, or a click outside, gives the
  * keyboard back, releasing on the remote any key still held. A session that fits its window
@@ -247,8 +250,8 @@ interface RdpViewProps {
  * the tab's status HUD (`RdpStatusHud.tsx`) shows what the session measured, toggled from the tab
  * menu and the palette. The embedded client is no longer a preview, so the pane carries no label.
  *
- * T27: the pane goes full screen (`RemoteFullScreen.tsx`) from its button, the tab menu, the palette
- * or Ctrl+Alt+Enter, which is handled before the remote sees it, like the release chord.
+ * T27: the pane goes full screen (`RemoteFullScreen.tsx`) from its tab's button, the tab menu, the
+ * palette or Ctrl+Alt+Enter, which is handled before the remote sees it, like the release chord.
  */
 export function RdpView({
   target,
@@ -262,6 +265,7 @@ export function RdpView({
   hud = false,
   fullScreen: fullScreenProp,
   onFullScreenChange,
+  onCapturedChange,
 }: RdpViewProps) {
   const t = useT();
   const id = rdpSessionId(tabKey);
@@ -323,7 +327,7 @@ export function RdpView({
   /** The session's video socket and the input queue on it, while connected. */
   const video = useRef<VideoLink | null>(null);
   const queue = useRef<InputQueue | null>(null);
-  /** Whether the pane has the keyboard (R9): what the handlers read, `captured` what renders. */
+  /** Whether the pane has the keyboard (R9): what the handlers read, `captured` what the tab is told. */
   const capturedNow = useRef(false);
   /** Whether the pane is on screen: its tab is the active one and it is in view (P6). */
   const paneVisible = useRef(false);
@@ -332,8 +336,6 @@ export function RdpView({
   /** Whether the pane is in the window's viewport (P6, `IntersectionObserver`). */
   const intersecting = useRef(true);
   const [captured, setCaptured] = useState(false);
-  /** The badge's first 3 s; then only the lock icon shows. */
-  const [badge, setBadge] = useState(false);
   /** Keys pressed on the remote and not released yet, by `KeyboardEvent.code`. */
   const pressed = useRef(new Map<string, Scancode>());
   /** The lock keys' states are sent with the first key of each capture. */
@@ -428,13 +430,12 @@ export function RdpView({
     video.current?.send(focusMessage(focused));
   };
 
-  /** Takes the keyboard (R9): the badge shows, and keys go to the remote. */
+  /** Takes the keyboard (R9): the tab shows a lock, and keys go to the remote. */
   const capture = () => {
     if (capturedNow.current) return;
     capturedNow.current = true;
     locksSent.current = false;
     setCaptured(true);
-    setBadge(true);
     reportFocus();
   };
 
@@ -448,7 +449,6 @@ export function RdpView({
     pressed.current.clear();
     if (mounted.current) {
       setCaptured(false);
-      setBadge(false);
     }
     reportFocus();
     if (blur && keys.current && document.activeElement === keys.current) keys.current.blur();
@@ -528,12 +528,15 @@ export function RdpView({
     [id],
   );
 
-  // The badge shows for 3 s, then only the lock (R9).
+
+  // The tab shows the capture (a lock); the pane draws nothing over the desktop. A pane that goes
+  // away no longer has the keyboard.
+  const onCapturedChangeNow = useRef(onCapturedChange);
+  onCapturedChangeNow.current = onCapturedChange;
   useEffect(() => {
-    if (!badge) return;
-    const timer = setTimeout(() => setBadge(false), CAPTURE_BADGE_MS);
-    return () => clearTimeout(timer);
-  }, [badge]);
+    onCapturedChangeNow.current?.(captured);
+  }, [captured]);
+  useEffect(() => () => onCapturedChangeNow.current?.(false), []);
 
   // A lost WebGL context (driver reset, sleep) drops the painter; a restored one gets a new painter
   // at the session's size. No backend command redraws the whole desktop, so the pane says the
@@ -1668,14 +1671,6 @@ export function RdpView({
           onInput={onInput}
         />
       )}
-      {captured &&
-        (badge ? (
-          <p className="rdp-pane__badge">{t("rdp.view.captured")}</p>
-        ) : (
-          <span className="rdp-pane__lock" role="img" aria-label={t("rdp.view.capturedShort")} title={t("rdp.view.captured")}>
-            <Lock size={12} aria-hidden="true" />
-          </span>
-        ))}
       {/* Slice 14: the embedded client is no longer a preview (S16), so it carries no label. */}
       {!showDesktop && (
         <>
@@ -1911,8 +1906,8 @@ export function RdpView({
       )}
       {/* R13: the status HUD, while the tab has it on. */}
       {hud && <RdpStatusHud values={hudValues} />}
-      {/* T27: full screen, from the pane's button; in it, the connection bar at the top edge. */}
-      {showDesktop && !fullScreen.on && <RemoteFullScreenButton onClick={() => fullScreen.set(true)} />}
+      {/* T27: in full screen, the connection bar at the top edge. Outside it nothing is drawn over the
+          desktop: the tab carries the Full screen button and the keyboard's lock. */}
       {fullScreen.on && (
         <RemoteFullScreenBar
           label={address}

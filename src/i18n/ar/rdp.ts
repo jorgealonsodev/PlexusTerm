@@ -26,8 +26,6 @@ export const rdp: Messages<typeof en> = {
     lostCancel: "إلغاء",
     lostCancelled: "تم إيقاف إعادة الاتصال التلقائي. من المرجح أن الجلسة البعيدة ما زالت مسجّلة الدخول: أعد الاتصال للعودة إليها.",
     keyboard: "لوحة مفاتيح سطح المكتب البعيد",
-    captured: "لوحة المفاتيح ملتقَطة — Ctrl+Alt+Home يحررها",
-    capturedShort: "لوحة المفاتيح ملتقَطة",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "تعذّر استخدام فيديو H.264 هنا، لذلك اتصل PlexusTerm بسطح المكتب البعيد بدونه. تستهلك الصورة نطاقًا تردديًا أكبر.",
   },
@@ -43,6 +41,8 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "إرسال Ctrl+Alt+Del",
     ctrlAltDelFailed: "لم يُرسَل Ctrl+Alt+Del: سطح المكتب البعيد غير متصل.",
     toggleHud: "عرض الحالة",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "لوحة المفاتيح ملتقَطة — Ctrl+Alt+Home لتحريرها",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {

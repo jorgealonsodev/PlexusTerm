@@ -622,6 +622,19 @@ function AppContent() {
   const [rdpStatus, setRdpStatus] = useState<ReadonlyMap<string, RdpTabStatus>>(() => new Map());
   const reportRdpStatus = (key: string, status: RdpTabStatus) =>
     setRdpStatus((current) => new Map(current).set(key, status));
+  /**
+   * The remote desktop tabs whose pane has the keyboard: the tab shows a lock, since the pane draws
+   * nothing over the remote desktop.
+   */
+  const [rdpCaptured, setRdpCaptured] = useState<ReadonlySet<string>>(() => new Set());
+  const reportRdpCaptured = (key: string, captured: boolean) =>
+    setRdpCaptured((current) => {
+      if (current.has(key) === captured) return current;
+      const next = new Set(current);
+      if (captured) next.add(key);
+      else next.delete(key);
+      return next;
+    });
   /** R13, VNC R14: the remote desktop tabs whose status HUD is on, toggled from the tab menu and the palette. */
   const [rdpHud, setRdpHud] = useState<ReadonlySet<string>>(() => new Set());
   /**
@@ -3495,6 +3508,7 @@ function AppContent() {
             nativeClientMissing={nativeClient === null}
             vncNativeClientMissing={vncNativeClient === null}
             rdpStatus={rdpStatus}
+            rdpCaptured={rdpCaptured}
             rdpFiles={rdpFiles}
             rdpHud={rdpHud}
             onRdpToggleHud={toggleRdpHud}
@@ -3678,6 +3692,7 @@ function AppContent() {
                                 onSecurityChange={(change) => setVncSecurity(tab.key, change)}
                                 fullScreen={fullScreenTab === tab.key}
                                 onFullScreenChange={fullScreenChange(tab.key)}
+                                onCapturedChange={(captured) => reportRdpCaptured(tab.key, captured)}
                               />
                             </div>
                           </div>
@@ -3705,6 +3720,7 @@ function AppContent() {
                                 onFilesChange={(files) => reportRdpFiles(tab.key, files.remoteFiles)}
                                 fullScreen={fullScreenTab === tab.key}
                                 onFullScreenChange={fullScreenChange(tab.key)}
+                                onCapturedChange={(captured) => reportRdpCaptured(tab.key, captured)}
                               />
                             </div>
                           </div>

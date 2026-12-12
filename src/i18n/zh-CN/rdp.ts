@@ -26,8 +26,6 @@ export const rdp: Messages<typeof en> = {
     lostCancel: "取消",
     lostCancelled: "已停止自动重新连接。远程会话可能仍处于登录状态：重新连接即可回到其中。",
     keyboard: "远程桌面键盘",
-    captured: "已捕获键盘 — 按 Ctrl+Alt+Home 释放",
-    capturedShort: "已捕获键盘",
     /** The desktop was reached again without H.264 (slice 11). */
     pathB: "此处无法使用 H.264 视频，因此 PlexusTerm 在不使用 H.264 的情况下连接了远程桌面。画面会占用更多带宽。",
   },
@@ -43,6 +41,8 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "发送 Ctrl+Alt+Del",
     ctrlAltDelFailed: "未发送 Ctrl+Alt+Del：远程桌面未连接。",
     toggleHud: "状态显示",
+    /** The lock on a remote desktop tab while its pane has the keyboard. */
+    captured: "已捕获键盘 — 按 Ctrl+Alt+Home 释放",
   },
   /** The first connection to a host without a pin (R6a). */
   trust: {
