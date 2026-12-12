@@ -216,6 +216,53 @@ fn extended_clipboard_refuses_zlib_bomb_over_16_mib() {
 }
 
 #[test]
+fn extended_clipboard_decodes_sync_flush_provide_without_z_finish() {
+    // TigerVNC's ZlibOutStream::flush() terminates PROVIDE streams with Z_SYNC_FLUSH
+    // (no Z_FINISH block and no Adler-32 trailer).
+    let wire_text = b"hello\r\nworld\0";
+    let mut plain = Vec::new();
+    plain.extend_from_slice(&(wire_text.len() as u32).to_be_bytes());
+    plain.extend_from_slice(wire_text);
+
+    let mut compressor = flate2::Compress::new(Compression::default(), true);
+    let mut compressed = Vec::with_capacity(plain.len() + 64);
+    let status = compressor
+        .compress_vec(&plain, &mut compressed, flate2::FlushCompress::Sync)
+        .expect("sync flush compress");
+    assert_eq!(status, flate2::Status::Ok);
+    assert_eq!(compressor.total_in(), plain.len() as u64);
+
+    let decoded = clipboard::decode_extended_provide_text(&compressed)
+        .expect("Z_SYNC_FLUSH provide must decode without Z_FINISH");
+    assert_eq!(decoded, "hello\nworld");
+}
+
+#[test]
+fn extended_clipboard_empty_provide_is_ignored_without_error() {
+    let now = Instant::now();
+    let mut state = ClipboardState::new(true, false);
+    state.set_focus(true, now);
+    let payload = (clipboard::FLAG_PROVIDE | clipboard::FLAG_TEXT).to_be_bytes();
+    let action = state
+        .handle_server_cut_text(true, &payload, now)
+        .expect("empty PROVIDE(TEXT) must not fail");
+    assert!(matches!(action, ServerCutAction::None));
+}
+
+#[test]
+fn corrupt_extended_clipboard_provide_is_still_a_protocol_error() {
+    // Tolerating a `Z_SYNC_FLUSH` ending must not turn genuinely corrupt zlib into "no text".
+    let err = clipboard::decode_extended_provide_text(&[0xde, 0xad, 0xbe, 0xef, 0x00, 0x01])
+        .expect_err("corrupt provide stays an error");
+    assert_eq!(
+        err,
+        VncError::Protocol {
+            stage: "clipboard".to_string()
+        }
+    );
+}
+
+#[test]
 fn classic_latin1_replaces_non_latin1_and_tracks_flag() {
     let now = Instant::now();
     let mut state = ClipboardState::new(true, false);
@@ -938,5 +985,70 @@ async fn unfocused_session_ignores_unsolicited_server_request_without_reading_cl
         0,
         "unfocused session must make 0 FakeClipboard::read_text() calls on unsolicited REQUEST"
     );
+    assert_eq!(fake_check.writes(), 0);
+}
+
+#[tokio::test]
+async fn malformed_extended_clipboard_provide_does_not_close_session() {
+    let (listener, port) = listening().await;
+    let fake = FakeClipboard::new(None);
+    let fake_check = fake.clone();
+
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read(1).await, vec![rfb::SECURITY_NONE]);
+        mock.send(&0u32.to_be_bytes()).await;
+        mock.client_init_and_requests(4, 2, true).await;
+
+        // 1. Send a malformed Extended Clipboard PROVIDE(TEXT) with corrupt zlib bytes.
+        mock.send(&server_extended_cut_text(
+            clipboard::FLAG_PROVIDE | clipboard::FLAG_TEXT,
+            &[0xde, 0xad, 0xbe, 0xef, 0x00, 0x01],
+        ))
+        .await;
+
+        // 2. Immediately follow with a valid DesktopName (-307) update and expect the
+        //    session to stay alive, process the name, and send the next update request.
+        let new_name = b"Still Alive";
+        let mut update = update_header(1);
+        update.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+        update.extend_from_slice(&rfb::ENCODING_DESKTOP_NAME.to_be_bytes());
+        update.extend_from_slice(&(new_name.len() as u32).to_be_bytes());
+        update.extend_from_slice(new_name);
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0);
+    });
+
+    let connected = connect(&request(port)).await.expect("connected");
+    let queue = FrameQueue::new(FRAME_BUDGET);
+    let sink: Arc<dyn FrameSink> = queue.clone();
+    let (_controls_tx, controls_rx) = mpsc::channel(8);
+    let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+    let stats = Arc::new(Stats::new());
+    let names = Arc::new(Mutex::new(Vec::<String>::new()));
+    let names_cb = names.clone();
+    let hooks = SessionHooks {
+        clipboard: Some(fake),
+        on_desktop_name: Some(Box::new(move |name| {
+            names_cb.lock().unwrap().push(name);
+        })),
+    };
+
+    let result = tokio::time::timeout(
+        TEST_TIMEOUT,
+        session::run_with(connected, sink, controls_rx, cmd_rx, stats, hooks),
+    )
+    .await
+    .expect("session finishes");
+    tokio::time::timeout(TEST_TIMEOUT, server)
+        .await
+        .expect("server finishes")
+        .expect("server task ok");
+
+    assert_eq!(result, Ok(()), "malformed PROVIDE must not terminate session");
+    assert_eq!(*names.lock().unwrap(), vec!["Still Alive".to_string()]);
     assert_eq!(fake_check.writes(), 0);
 }

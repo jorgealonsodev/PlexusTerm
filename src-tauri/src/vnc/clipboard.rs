@@ -13,7 +13,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::time::{Duration, Instant};
 
 use flate2::Compression;
@@ -303,6 +303,11 @@ impl ClipboardState {
             if flags & FLAG_TEXT == 0 {
                 return Ok(ServerCutAction::None);
             }
+            // An empty `TEXT` body carries no stream at all: the server's selection went away
+            // between `NOTIFY` and `REQUEST`. That is not a protocol failure, just nothing to apply.
+            if body.is_empty() {
+                return Ok(ServerCutAction::None);
+            }
             let text = decode_extended_provide_text(body)?;
             if !self.can_receive_remote(now) {
                 return Ok(ServerCutAction::None);
@@ -470,21 +475,29 @@ pub fn decode_latin1(bytes: &[u8]) -> String {
 }
 
 /// Stream-inflates zlib `compressed` bytes with a hard `cap` on decompressed output (§9 anti-bomb).
+///
+/// TigerVNC ends an Extended Clipboard `PROVIDE` stream with `ZlibOutStream::flush()`, i.e.
+/// `Z_SYNC_FLUSH`: there is no final block and no Adler-32 trailer, so once the last byte is
+/// decompressed the decoder reports end-of-input rather than a clean stream end. That end-of-input
+/// is how such a stream ends normally, so every byte already decompressed is returned; a corrupt
+/// stream still fails, and the `cap` is enforced whatever the stream claims.
 pub fn inflate_bounded(compressed: &[u8], cap: usize) -> Result<Vec<u8>, VncError> {
     let mut decoder = ZlibDecoder::new(compressed);
     let mut out = Vec::new();
     let mut chunk = [0u8; INFLATE_CHUNK];
     loop {
-        let n = decoder
-            .read(&mut chunk)
-            .map_err(|_| clipboard_protocol_err())?;
-        if n == 0 {
-            break;
+        match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > cap {
+                    return Err(clipboard_protocol_err());
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            // `Z_SYNC_FLUSH` leaves no `Z_FINISH` block behind, so the stream runs out of input.
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
+            Err(_) => return Err(clipboard_protocol_err()),
         }
-        if out.len().saturating_add(n) > cap {
-            return Err(clipboard_protocol_err());
-        }
-        out.extend_from_slice(&chunk[..n]);
     }
     Ok(out)
 }

@@ -1567,9 +1567,22 @@ impl Loop<'_> {
             .read_into(&mut payload)
             .await
             .map_err(rfb::io_error)?;
-        let action = self
+        let action = match self
             .clipboard
-            .handle_server_cut_text(extended, &payload, Instant::now())?;
+            .handle_server_cut_text(extended, &payload, Instant::now())
+        {
+            Ok(action) => action,
+            // R12 & §9: every byte of the `ServerCutText` body is already off the socket, so refusing
+            // one payload leaves the stream synchronized. A payload PlexusTerm cannot decode costs
+            // the clipboard update it carried, never the session.
+            Err(err) => {
+                crate::diaglog::warn(&format!(
+                    "vnc: clipboard payload discarded ({})",
+                    log_code(&err)
+                ));
+                return Ok(());
+            }
+        };
         self.stats.clipboard(self.clipboard.snapshot());
         match action {
             ServerCutAction::None => {}
