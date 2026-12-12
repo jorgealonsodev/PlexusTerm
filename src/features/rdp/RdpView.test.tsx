@@ -144,7 +144,11 @@ describe("an embedded RDP session (slice 7)", () => {
     renderPane();
     expect(await screen.findByRole("heading", { name: "Password for CORP\\alice@desk.example" })).toBeTruthy();
     fireEvent.change(passwordField(), { target: { value: "s3cret" } });
-    fireEvent.click(screen.getByLabelText("Save password in the system keyring"));
+    // The box stays disabled until `secret_available` answers (secrets.ts): ticking it before that
+    // is a no-op and the session would be asked again without saving anything.
+    const save = screen.getByLabelText<HTMLInputElement>("Save password in the system keyring");
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
     expect(await screen.findByText(CONNECTED)).toBeTruthy();
     expect(connects).toHaveLength(1);

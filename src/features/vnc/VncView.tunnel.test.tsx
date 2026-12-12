@@ -5,7 +5,7 @@
  * asks for the SSH host key and password **before any RFB byte**, and shows R5's refusal with its
  * three ways forward when a clear-text connection to a public peer is refused.
  */
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import type { LibrarySession, SavedSession } from "../sessions/library";
@@ -227,7 +227,9 @@ describe("the SSH login (R5a)", () => {
     await settle();
     expect(screen.getByRole("alert").textContent).toContain("refused the login");
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "ssh-pass" } });
-    fireEvent.click(screen.getByLabelText("Save password in the system keyring"));
+    const save = screen.getByLabelText<HTMLInputElement>("Save password in the system keyring");
+    await waitFor(() => expect(save.disabled).toBe(false));
+    fireEvent.click(save);
     fireEvent.click(screen.getByText("Connect"));
     await settle();
     const tunnel = lastRequest().tunnel as Record<string, unknown>;
