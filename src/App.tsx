@@ -143,13 +143,13 @@ import { AuditLogDialog } from "./features/share/AuditLogDialog";
 import { noticeText } from "./features/share/labels";
 import { SharedView } from "./features/share/SharedView";
 import { RdpView } from "./features/rdp/RdpView";
-import { isRemoteDesktop } from "./features/rdp/rdpTarget";
+import { isRemoteDesktop, RDP_DEFAULTS } from "./features/rdp/rdpTarget";
 import { disconnectRdp, rdpSessionId, signOutRdp, type RdpTabStatus } from "./features/rdp/rdpSession";
 import { filesErrorText, RDP_DROP_EVENT, saveCopiedFiles as saveRdpFiles } from "./features/rdp/rdpFiles";
 import { sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
 import { DIAG_PROTOCOL, diagError, diagWarn, errorFacts } from "./features/rdp/remoteDiag";
 import { VncView } from "./features/vnc/VncView";
-import { vncFields } from "./features/vnc/vncTarget";
+import { vncFields, VNC_DEFAULTS } from "./features/vnc/vncTarget";
 import { copyVncScreenshot, refreshVnc, saveVncScreenshot, vncSessionId } from "./features/vnc/vncSession";
 import { useVncNativeClient, useVncNativeLauncher } from "./features/vnc/useVncNativeLauncher";
 import { VNC_NATIVE_EXITED_EVENT, vncNativeExitText } from "./features/vnc/vncNative";
@@ -359,6 +359,12 @@ const draftSession = (folder: string): SavedSession => ({
   username: "",
   auth: { method: "password" },
 });
+
+/** A new RDP or VNC session for the full form (toolbar RDP… / VNC…), with the R1 defaults. */
+const draftRemoteDesktop = (kind: "rdp" | "vnc"): SavedRdpSession | SavedVncSession =>
+  kind === "rdp"
+    ? { kind: "rdp", id: crypto.randomUUID(), name: "", folder: "", host: "", ...RDP_DEFAULTS }
+    : { kind: "vnc", id: crypto.randomUUID(), name: "", folder: "", host: "", ...VNC_DEFAULTS };
 
 const draftTunnel = (): Tunnel => ({
   id: crypto.randomUUID(),
@@ -3042,8 +3048,8 @@ function AppContent() {
             shortcut: shortcutHint("newMosh", settings.shortcuts),
             onSelect: () => setModal({ kind: "mosh" }),
           },
-    rdp: { label: "RDP…", icon: Monitor, onSelect: () => setModal({ kind: "quickConnect", protocol: "rdp" }) },
-    vnc: { label: "VNC…", icon: ScreenShare, onSelect: () => setModal({ kind: "quickConnect", protocol: "vnc" }) },
+    rdp: { label: "RDP…", icon: Monitor, onSelect: () => setModal({ kind: "editSession", session: draftRemoteDesktop("rdp"), isNew: true }) },
+    vnc: { label: "VNC…", icon: ScreenShare, onSelect: () => setModal({ kind: "editSession", session: draftRemoteDesktop("vnc"), isNew: true }) },
     openShared: { label: t("share.view.open"), icon: Link, onSelect: () => setModal({ kind: "openShared" }) },
     playRecording: { label: t("terminal.player.open"), icon: Film, onSelect: () => void playRecording() },
     tabSets: { label: t("app.tabSets.menu"), icon: Layers, onSelect: () => setModal({ kind: "tabSets" }) },
