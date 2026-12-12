@@ -1106,6 +1106,8 @@ export function RdpView({
       return;
     }
     if (error.kind === COMPOSITOR_ERROR.TOO_LARGE) {
+      // No fallback: Path B draws with the same graphics card's textures, so it would not fit
+      // either; a smaller desktop later ends the notice on this path.
       showDrawing(false);
       showNotice({
         kind: DRAW_NOTICE.TOO_LARGE,
@@ -1113,6 +1115,13 @@ export function RdpView({
         height: error.height ?? 0,
         max: error.max ?? 0,
       });
+      return;
+    }
+    if (pathAOn.current) {
+      // Path A's renderer cannot draw with WebGL (a webview whose Worker has none on an
+      // OffscreenCanvas, or a Worker that fails to load): Path B draws on this thread's WebGL.
+      diagWarn(DIAG_PROTOCOL.RDP, `path A's renderer failed (${error.kind}), connecting again on path B`);
+      void fallBackToPathB(mine);
       return;
     }
     showNotice({ kind: DRAW_NOTICE.NO_WEBGL });

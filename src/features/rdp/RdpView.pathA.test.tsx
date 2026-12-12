@@ -263,17 +263,61 @@ describe("Path A in a tab (slice 11)", () => {
     expect(connects).toHaveLength(1);
   });
 
-  it("shows why the desktop cannot be drawn in this window, and stays connected", async () => {
-    backend();
+  it("shows why a desktop too large for the textures cannot be drawn, and stays connected", async () => {
+    const { connects } = backend();
     renderPane();
     await settle();
     act(() => channels.opened[0].onFrame(frame()));
     act(() => renderers.made[0].events.onError?.({ kind: "tooLarge", width: 5000, height: 10, max: 4096 }));
     expect(screen.getByText(/cannot draw a 5000×10 desktop/)).toBeTruthy();
-    // Nothing is drawn: the pane says so and the session keeps running.
+    // Nothing is drawn: the pane says so and the session keeps running. Path B is bound by the
+    // same graphics card's textures, so a reconnection would not draw it either.
     expect((screen.getByLabelText("Remote desktop") as HTMLCanvasElement).hidden).toBe(true);
+    expect(connects).toHaveLength(1);
+    expect(video.remembered).toEqual([]);
+  });
+
+  it("reconnects on Path B once when Path A's renderer cannot draw with WebGL (a webview's Worker)", async () => {
+    const { connects, closes } = backend();
+    renderPane();
+    await settle();
+    act(() => channels.opened[0].onFrame(frame()));
     act(() => renderers.made[0].events.onError?.({ kind: "noProgram" }));
-    expect(screen.getByText(/WebGL is not available/)).toBeTruthy();
+    expect(await screen.findByText(CONNECTED)).toBeTruthy();
+    expect(connects).toHaveLength(2);
+    expect(connects[0].webCodecsH264).toBe(true);
+    expect(connects[1].webCodecsH264).toBeUndefined();
+    expect(closes).toEqual(["rdp:pane-1"]);
+    expect(video.remembered).toEqual(["pane-1"]);
+    expect(await screen.findByText(PATH_B_NOTICE)).toBeTruthy();
+    expect(screen.queryByText(/WebGL is not available/)).toBeNull();
+    expect(renderers.made[0].disposed).toBe(1);
+    // A late report of the renderer it left behind does not connect a third time.
+    act(() => renderers.made[0].events.onError?.({ kind: "noProgram" }));
+    await settle();
+    expect(connects).toHaveLength(2);
+    expect(video.remembered).toEqual(["pane-1"]);
+  });
+
+  it("still says WebGL is not available when Path B cannot draw either, without connecting again", async () => {
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+    try {
+      const { connects } = backend();
+      renderPane();
+      await settle();
+      act(() => renderers.made[0].events.onError?.({ kind: "noProgram" }));
+      expect(await screen.findByText(CONNECTED)).toBeTruthy();
+      await settle();
+      expect(connects).toHaveLength(2);
+      // Path B's own canvas has no WebGL context either: the notice, as before, and no third try.
+      act(() => channels.opened[1].onFrame(frame()));
+      expect(screen.getByText(/WebGL is not available/)).toBeTruthy();
+      await settle();
+      expect(connects).toHaveLength(2);
+      expect(renderers.made).toHaveLength(1);
+    } finally {
+      getContext.mockRestore();
+    }
   });
 
   it("connects on Path B when the tab already fell back before it was shown", async () => {

@@ -28,6 +28,11 @@ export interface VideoEnvironment {
   VideoDecoder?: Pick<typeof globalThis.VideoDecoder, "isConfigSupported">;
   /** A canvas made for the probe alone: the pane's canvas must keep its OffscreenCanvas free. */
   createCanvas?: () => { getContext(kind: string): unknown } | null;
+  /**
+   * A throwaway OffscreenCanvas, or null where the window has none (Path A then draws on its own
+   * thread, which `createCanvas` already vouched for).
+   */
+  createOffscreenCanvas?: () => { getContext(kind: string): unknown } | null;
 }
 
 /** The probe's config: Annex B input and low latency, without the hardware hint (§8.1, P2). */
@@ -65,12 +70,47 @@ function hasWebgl(environment: VideoEnvironment): boolean {
   }
 }
 
+/** A 1×1 OffscreenCanvas, or null where this window has no OffscreenCanvas. */
+function defaultOffscreenCanvas(): { getContext(kind: string): unknown } | null {
+  if (typeof OffscreenCanvas === "undefined") return null;
+  try {
+    return new OffscreenCanvas(1, 1);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Whether the canvas Path A hands to its Worker can be drawn with WebGL. Asked on this thread as a
+ * cheap stand-in for the Worker: a webview (WebKitGTK) that gives the window WebGL but none to an
+ * OffscreenCanvas would otherwise pick Path A and draw nothing.
+ */
+function offscreenHasWebgl(environment: VideoEnvironment): boolean {
+  let offscreen: { getContext(kind: string): unknown } | null;
+  try {
+    offscreen = (environment.createOffscreenCanvas ?? defaultOffscreenCanvas)();
+  } catch {
+    return false;
+  }
+  // No OffscreenCanvas at all: Path A is drawn on this thread, whose WebGL was already checked.
+  if (!offscreen) return true;
+  try {
+    return Boolean(offscreen.getContext("webgl2") ?? offscreen.getContext("webgl"));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Probes this window without caching: the first codec of {@link H264_CODECS} it accepts decides
  * Path A. A probe that throws is a "no", never an error the session sees.
  */
 export async function detectVideoPath(environment: VideoEnvironment = globalThis): Promise<VideoCapability> {
-  if (!environment.VideoDecoder?.isConfigSupported || !hasWebgl(environment)) {
+  if (
+    !environment.VideoDecoder?.isConfigSupported ||
+    !hasWebgl(environment) ||
+    !offscreenHasWebgl(environment)
+  ) {
     return { path: VIDEO_PATH.B, codec: null };
   }
   for (const codec of H264_CODECS) {

@@ -83,6 +83,33 @@ describe("deciding the video path (§8.1, slice 11)", () => {
     expect(pathAFellBack("tab-1")).toBe(false);
   });
 
+  it("stays on Path B when an OffscreenCanvas cannot get WebGL (the Worker could not draw)", async () => {
+    const { env } = webCodecs(["avc1.42E01E"]);
+    const kinds: string[] = [];
+    const offscreen = (webgl: boolean) => () => ({
+      getContext: (kind: string) => {
+        kinds.push(kind);
+        return webgl && kind === "webgl2" ? {} : null;
+      },
+    });
+    const without = await detectVideoPath({ ...env, createCanvas: canvas(true), createOffscreenCanvas: offscreen(false) });
+    expect(without).toEqual({ path: VIDEO_PATH.B, codec: null });
+    expect(kinds).toEqual(["webgl2", "webgl"]);
+    const withGl = await detectVideoPath({ ...env, createCanvas: canvas(true), createOffscreenCanvas: offscreen(true) });
+    expect(withGl).toEqual({ path: VIDEO_PATH.A, codec: "avc1.42E01E" });
+    const throwing = () => ({
+      getContext: () => {
+        throw new Error("no");
+      },
+    });
+    expect((await detectVideoPath({ ...env, createCanvas: canvas(true), createOffscreenCanvas: throwing })).path).toBe(
+      VIDEO_PATH.B,
+    );
+    // A window without OffscreenCanvas draws Path A on its own thread: the main canvas decides.
+    const none = await detectVideoPath({ ...env, createCanvas: canvas(true), createOffscreenCanvas: () => null });
+    expect(none.path).toBe(VIDEO_PATH.A);
+  });
+
   it("has no WebGL context to probe outside a document (a Worker)", async () => {
     const { env } = webCodecs(H264_CODECS.slice());
     expect((await detectVideoPath(env)).path).toBe(VIDEO_PATH.B);
