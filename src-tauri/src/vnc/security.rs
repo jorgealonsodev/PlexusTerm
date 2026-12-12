@@ -133,6 +133,21 @@ pub fn choose(offered: &[u8], context: Context) -> Result<Choice, VncError> {
     }
 }
 
+/// Whether a session that chose VeNCrypt may fall back to VeNCrypt's own clear-text sub-types
+/// (`VncAuth` 2, `None` 1) when the server offers no usable X.509 sub-type: the exact same rule as
+/// top-level clear text (R5, R5b) — never after a pin, never on `tls`/`vencrypt`, and on `auto`
+/// only to a private peer (`none` and `ssh-tunnel` allow clear text by themselves).
+pub fn vencrypt_cleartext_allowed(context: Context) -> bool {
+    if context.pinned {
+        return false;
+    }
+    match context.setting {
+        VncSecurity::None | VncSecurity::SshTunnel => true,
+        VncSecurity::Auto => context.cleartext_allowed,
+        VncSecurity::Tls | VncSecurity::Vencrypt => false,
+    }
+}
+
 /// The clear-text type to use, or why clear text is refused: VNC Authentication when the server
 /// offers it (a password is the safer of the two, and its absence is what asks the tab for one),
 /// `None` otherwise.

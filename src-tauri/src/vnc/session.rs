@@ -559,9 +559,16 @@ async fn handshake(
     let (mut wire, security) = match choice {
         security::Choice::VenCrypt => {
             rfb::select_security_type(&mut wire, version, security::VENCRYPT).await?;
-            let (wire, subtype) =
-                vencrypt::negotiate(wire, credentials, pin, &target.host, version).await?;
-            (wire, Security::VenCrypt { subtype })
+            let cleartext_subtype = security::vencrypt_cleartext_allowed(context);
+            vencrypt::negotiate(
+                wire,
+                credentials,
+                pin,
+                &target.host,
+                version,
+                cleartext_subtype,
+            )
+            .await?
         }
         security::Choice::VncAuth | security::Choice::None => {
             let kind = if choice == security::Choice::VncAuth {

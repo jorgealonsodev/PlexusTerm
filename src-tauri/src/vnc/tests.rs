@@ -5812,10 +5812,22 @@ fn server_config(certificate: Vec<u8>, key: Vec<u8>) -> tokio_rustls::rustls::Se
 /// The plain part of a mock VeNCrypt server: the RFB version, security type 19, the VeNCrypt version
 /// exchange and the sub-type list. Returns the mock positioned before the client's choice.
 async fn accept_vencrypt(listener: &TcpListener, subtypes: &[u32]) -> Mock<TcpStream> {
+    accept_vencrypt_offering(listener, &[vencrypt::SECURITY_VENCRYPT], subtypes).await
+}
+
+/// [`accept_vencrypt`] with the top-level security list `types` (which must include 19), as a
+/// TigerVNC server that also lists VNC Authentication sends it: `[19, 2]`.
+async fn accept_vencrypt_offering(
+    listener: &TcpListener,
+    types: &[u8],
+    subtypes: &[u32],
+) -> Mock<TcpStream> {
     let mut mock = Mock::accept(listener).await;
     mock.send(b"RFB 003.008\n").await;
     assert_eq!(mock.read(12).await, b"RFB 003.008\n");
-    mock.send(&[1, vencrypt::SECURITY_VENCRYPT]).await;
+    let mut list = vec![u8::try_from(types.len()).expect("at most 255 types")];
+    list.extend_from_slice(types);
+    mock.send(&list).await;
     assert_eq!(
         mock.read(1).await,
         vec![vencrypt::SECURITY_VENCRYPT],
@@ -6205,4 +6217,366 @@ async fn a_vencrypt_tls_handshake_that_fails_is_typed() {
         Ok(_) => panic!("expected a TLS failure, got a session"),
     }
     server.await.expect("the server finishes");
+}
+
+// ---------------------------------------------------------------- VeNCrypt's clear-text sub-types
+
+/// TigerVNC's default with a password set: `[19, 2]` at the top level and, inside VeNCrypt,
+/// `[2 VncAuth, 258 TLSVnc]`.
+const TIGERVNC_SUBTYPES: [u32; 2] = [vencrypt::SUBTYPE_VNC_AUTH, vencrypt::SUBTYPE_TLS_VNC];
+
+/// R5, R5b: VeNCrypt's clear-text sub-types are allowed exactly where top-level clear text is: `auto`
+/// to a private peer, `none`, or inside an SSH tunnel — never on `tls`/`vencrypt`, never to a public
+/// peer on `auto`, and never after a pin.
+#[test]
+fn vencrypt_cleartext_follows_the_top_level_cleartext_rule() {
+    assert!(security::vencrypt_cleartext_allowed(context(
+        VncSecurity::Auto
+    )));
+    assert!(security::vencrypt_cleartext_allowed(context(
+        VncSecurity::None
+    )));
+    let mut tunnel = context(VncSecurity::SshTunnel);
+    tunnel.cleartext_allowed = false;
+    assert!(security::vencrypt_cleartext_allowed(tunnel));
+    for setting in [VncSecurity::Tls, VncSecurity::Vencrypt] {
+        assert!(
+            !security::vencrypt_cleartext_allowed(context(setting)),
+            "{setting:?}"
+        );
+    }
+    let mut public = context(VncSecurity::Auto);
+    public.cleartext_allowed = false;
+    assert!(!security::vencrypt_cleartext_allowed(public));
+    for setting in [VncSecurity::Auto, VncSecurity::None, VncSecurity::SshTunnel] {
+        let mut pinned = context(setting);
+        pinned.pinned = true;
+        assert!(!security::vencrypt_cleartext_allowed(pinned), "{setting:?}");
+    }
+}
+
+/// R5: with clear text allowed and no usable X.509 sub-type, VeNCrypt's `VncAuth` (2) is used when
+/// the session has a password or the server lists only it, `None` (1) otherwise; `Plain` (256) and
+/// anonymous TLS never; and an X.509 sub-type still comes first.
+#[test]
+fn vencrypt_uses_its_cleartext_subtypes_only_where_allowed() {
+    let password = vencrypt::Credentials {
+        username: None,
+        password: Some("password"),
+    };
+    let nothing = vencrypt::Credentials::default();
+    let (none, vnc) = (vencrypt::SUBTYPE_NONE, vencrypt::SUBTYPE_VNC_AUTH);
+    assert_eq!(
+        vencrypt::choose_subtype(&TIGERVNC_SUBTYPES, password, true),
+        vencrypt::Plan::Use(vnc)
+    );
+    assert_eq!(
+        vencrypt::choose_subtype(&TIGERVNC_SUBTYPES, nothing, true),
+        vencrypt::Plan::NeedsPassword(vnc)
+    );
+    assert_eq!(
+        vencrypt::choose_subtype(&[none, vnc], password, true),
+        vencrypt::Plan::Use(vnc)
+    );
+    assert_eq!(
+        vencrypt::choose_subtype(&[none, vnc], nothing, true),
+        vencrypt::Plan::Use(none)
+    );
+    assert_eq!(
+        vencrypt::choose_subtype(&[none], password, true),
+        vencrypt::Plan::Use(none)
+    );
+    // Not allowed: exactly today's answer.
+    for offered in [vec![vnc, vencrypt::SUBTYPE_TLS_VNC], vec![none], vec![vnc]] {
+        assert_eq!(
+            vencrypt::choose_subtype(&offered, password, false),
+            vencrypt::Plan::NoUsableSubtype,
+            "{offered:?}"
+        );
+    }
+    // Never `Plain` or anonymous TLS, even where clear text is allowed.
+    for subtype in [
+        vencrypt::SUBTYPE_PLAIN,
+        vencrypt::SUBTYPE_TLS_NONE,
+        vencrypt::SUBTYPE_TLS_VNC,
+        vencrypt::SUBTYPE_TLS_PLAIN,
+    ] {
+        assert_eq!(
+            vencrypt::choose_subtype(&[subtype], password, true),
+            vencrypt::Plan::NoUsableSubtype,
+            "{subtype}"
+        );
+    }
+    // X.509 first, and an X.509 sub-type that needs a password asks for it before going clear.
+    assert_eq!(
+        vencrypt::choose_subtype(&[vnc, vencrypt::SUBTYPE_X509_VNC], password, true),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_VNC)
+    );
+    assert_eq!(
+        vencrypt::choose_subtype(&[none, vencrypt::SUBTYPE_X509_NONE], nothing, true),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_NONE)
+    );
+    assert_eq!(
+        vencrypt::choose_subtype(&[none, vencrypt::SUBTYPE_X509_VNC], nothing, true),
+        vencrypt::Plan::NeedsPassword(vencrypt::SUBTYPE_X509_VNC)
+    );
+    // The refusal still names the anonymous TLS type, not the clear-text one.
+    assert_eq!(
+        vencrypt::describe(&TIGERVNC_SUBTYPES),
+        "VeNCrypt TLS without a certificate"
+    );
+}
+
+/// The request TigerVNC's default answers: `auto`, loopback (private), with or without a password.
+fn tigervnc_request(port: u16, password: Option<&str>) -> VncConnectRequest {
+    let mut request = request(port);
+    request.password =
+        password.map(|password| crate::rdp::native::Password::from(password.to_string()));
+    request
+}
+
+/// Connects with a bounded wait, so a hung handshake fails the test instead of the suite.
+async fn connect_bounded(
+    request: &VncConnectRequest,
+    store: &Path,
+) -> Result<session::Connected, VncError> {
+    tokio::time::timeout(TEST_TIMEOUT, connect_with(request, store))
+        .await
+        .expect("the connection attempt ends")
+}
+
+/// The mock server's own end, bounded.
+async fn finish(server: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(TEST_TIMEOUT, server)
+        .await
+        .expect("the server ends")
+        .expect("the server finishes");
+}
+
+/// The real TigerVNC bug: `[19, 2]` with sub-types `[2, 258]` on a private peer with `auto` and a
+/// password connects through VeNCrypt's `VncAuth` (2), answering the DES challenge exactly as
+/// top-level VNC Authentication does.
+#[tokio::test]
+async fn vencrypt_vnc_auth_subtype_connects_a_private_peer_in_clear_text() {
+    let (listener, port) = listening().await;
+    let challenge = [
+        0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+        0xFF,
+    ];
+    let server = tokio::spawn(async move {
+        let mut mock = accept_vencrypt_offering(
+            &listener,
+            &[vencrypt::SECURITY_VENCRYPT, rfb::SECURITY_VNC_AUTH],
+            &TIGERVNC_SUBTYPES,
+        )
+        .await;
+        let chosen = u32::from_be_bytes(mock.read(4).await.try_into().expect("four bytes"));
+        assert_eq!(chosen, vencrypt::SUBTYPE_VNC_AUTH, "the client's sub-type");
+        mock.send(&challenge).await;
+        assert_eq!(
+            mock.read(16).await,
+            vec![
+                0xB7, 0xB9, 0xC8, 0x77, 0x77, 0x66, 0x1A, 0x7A, 0x22, 0x99, 0x73, 0x32, 0x09, 0xBF,
+                0xDF, 0xCE,
+            ],
+            "the DES response for \"password\""
+        );
+        mock.send(&0u32.to_be_bytes()).await;
+        assert_eq!(mock.read(1).await, vec![1], "ClientInit shared");
+        mock.server_init(4, 2, "mock desktop").await;
+    });
+    let (_dir, store) = pin_store();
+    let connected = connect_bounded(&tigervnc_request(port, Some("password")), &store)
+        .await
+        .expect("connected");
+    assert_eq!(connected.security(), rfb::Security::VncAuth, "clear text");
+    assert_eq!((connected.width(), connected.height()), (4, 2));
+    finish(server).await;
+}
+
+/// VeNCrypt's `None` (1): no TLS, no challenge, then the `SecurityResult`.
+#[tokio::test]
+async fn vencrypt_none_subtype_connects_a_private_peer_without_a_password() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = accept_vencrypt(
+            &listener,
+            &[vencrypt::SUBTYPE_NONE, vencrypt::SUBTYPE_TLS_NONE],
+        )
+        .await;
+        let chosen = u32::from_be_bytes(mock.read(4).await.try_into().expect("four bytes"));
+        assert_eq!(chosen, vencrypt::SUBTYPE_NONE, "the client's sub-type");
+        mock.send(&0u32.to_be_bytes()).await;
+        assert_eq!(mock.read(1).await, vec![1], "ClientInit shared");
+        mock.server_init(4, 2, "mock desktop").await;
+    });
+    let (_dir, store) = pin_store();
+    let connected = connect_bounded(&tigervnc_request(port, None), &store)
+        .await
+        .expect("connected");
+    assert_eq!(connected.security(), rfb::Security::None, "clear text");
+    finish(server).await;
+}
+
+/// Without a password, VeNCrypt's `VncAuth` asks the tab for one, as top-level VNC Authentication
+/// does, and no sub-type is chosen.
+#[tokio::test]
+async fn vencrypt_vnc_auth_subtype_without_a_password_asks_for_one() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = accept_vencrypt_offering(
+            &listener,
+            &[vencrypt::SECURITY_VENCRYPT, rfb::SECURITY_VNC_AUTH],
+            &TIGERVNC_SUBTYPES,
+        )
+        .await;
+        assert_eq!(
+            mock.read_until_close().await,
+            Vec::<u8>::new(),
+            "nothing chosen"
+        );
+    });
+    let (_dir, store) = pin_store();
+    assert_eq!(
+        connect_bounded(&tigervnc_request(port, None), &store)
+            .await
+            .err(),
+        Some(VncError::PasswordRequired)
+    );
+    finish(server).await;
+}
+
+/// `tls` and `vencrypt` never use VeNCrypt's clear-text sub-types: today's refusal, nothing chosen.
+#[tokio::test]
+async fn vencrypt_cleartext_subtypes_are_refused_on_tls_and_vencrypt() {
+    for setting in [VncSecurity::Tls, VncSecurity::Vencrypt] {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let mut mock = accept_vencrypt_offering(
+                &listener,
+                &[vencrypt::SECURITY_VENCRYPT, rfb::SECURITY_VNC_AUTH],
+                &TIGERVNC_SUBTYPES,
+            )
+            .await;
+            assert_eq!(
+                mock.read_until_close().await,
+                Vec::<u8>::new(),
+                "nothing chosen"
+            );
+        });
+        let (_dir, store) = pin_store();
+        let mut request = tigervnc_request(port, Some("password"));
+        request.target.security = setting;
+        assert_eq!(
+            connect_bounded(&request, &store).await.err(),
+            Some(VncError::UnsupportedSecurity {
+                requested: "VeNCrypt TLS without a certificate".to_string()
+            }),
+            "{setting:?}"
+        );
+        finish(server).await;
+    }
+}
+
+/// A pinned host never goes clear through VeNCrypt either: a downgrade, nothing chosen.
+#[tokio::test]
+async fn a_pinned_host_offering_vencrypt_cleartext_subtypes_is_a_downgrade() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = accept_vencrypt_offering(
+            &listener,
+            &[vencrypt::SECURITY_VENCRYPT, rfb::SECURITY_VNC_AUTH],
+            &TIGERVNC_SUBTYPES,
+        )
+        .await;
+        assert_eq!(
+            mock.read_until_close().await,
+            Vec::<u8>::new(),
+            "nothing chosen"
+        );
+    });
+    let (_dir, store) = pin_store();
+    trust(&store, &format!("127.0.0.1:{port}"), "AA:BB");
+    assert_eq!(
+        connect_bounded(&tigervnc_request(port, Some("password")), &store)
+            .await
+            .err(),
+        Some(VncError::Downgrade)
+    );
+    finish(server).await;
+}
+
+/// `Plain` (256) alone, or anonymous TLS (258) alone, is still refused by name on a private peer.
+#[tokio::test]
+async fn vencrypt_plain_or_anonymous_tls_alone_is_still_refused() {
+    for (subtype, name) in [
+        (vencrypt::SUBTYPE_PLAIN, "VeNCrypt Plain without TLS"),
+        (
+            vencrypt::SUBTYPE_TLS_VNC,
+            "VeNCrypt TLS without a certificate",
+        ),
+    ] {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let mut mock = accept_vencrypt_offering(
+                &listener,
+                &[vencrypt::SECURITY_VENCRYPT, rfb::SECURITY_VNC_AUTH],
+                &[subtype],
+            )
+            .await;
+            assert_eq!(
+                mock.read_until_close().await,
+                Vec::<u8>::new(),
+                "nothing chosen"
+            );
+        });
+        let (_dir, store) = pin_store();
+        assert_eq!(
+            connect_bounded(&tigervnc_request(port, Some("password")), &store)
+                .await
+                .err(),
+            Some(VncError::UnsupportedSecurity {
+                requested: name.to_string()
+            }),
+            "{subtype}"
+        );
+        finish(server).await;
+    }
+}
+
+/// An X.509 sub-type listed next to the clear-text ones is still chosen first: the client picks
+/// `X509Vnc` and stops at the unknown certificate, before any credential.
+#[tokio::test]
+async fn vencrypt_x509_is_still_chosen_over_the_cleartext_subtypes() {
+    let (listener, port) = listening().await;
+    let (der, key, fingerprint) = certificate("127.0.0.1");
+    let server = tokio::spawn(async move {
+        let plain = accept_vencrypt_offering(
+            &listener,
+            &[vencrypt::SECURITY_VENCRYPT, rfb::SECURITY_VNC_AUTH],
+            &[
+                vencrypt::SUBTYPE_VNC_AUTH,
+                vencrypt::SUBTYPE_TLS_VNC,
+                vencrypt::SUBTYPE_X509_VNC,
+            ],
+        )
+        .await;
+        let mut mock = upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_VNC, (&der, &key)).await;
+        assert_eq!(
+            mock.read_until_close().await,
+            Vec::<u8>::new(),
+            "no credential"
+        );
+    });
+    let (_dir, store) = pin_store();
+    match connect_bounded(&tigervnc_request(port, Some("password")), &store)
+        .await
+        .err()
+    {
+        Some(VncError::UnknownHost {
+            fingerprint: shown, ..
+        }) => assert_eq!(shown, fingerprint),
+        other => panic!("expected unknownHost, got {other:?}"),
+    }
+    finish(server).await;
 }

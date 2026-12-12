@@ -1,5 +1,6 @@
-//! VeNCrypt (security type 19) with an X.509 sub-type (R5): the version exchange, the sub-type
-//! choice, the TLS upgrade, the pin check and the authentication inside it.
+//! VeNCrypt (security type 19) (R5): the version exchange, the sub-type choice, the TLS upgrade,
+//! the pin check and the authentication inside it — plus, when no X.509 sub-type is usable and R5b
+//! permits clear text, VeNCrypt's own clear-text sub-types (`VncAuth` 2 and `None` 1).
 //!
 //! # The protocol
 //!
@@ -12,16 +13,22 @@
 //!   X509None  (260): SecurityResult
 //!   X509Vnc   (261): 16-byte challenge → DES response → SecurityResult
 //!   X509Plain (262): U32+user name, U32+password → SecurityResult
+//!   ── Clear-text sub-types (only where R5b allows clear text, never after a pin): ──
+//!   None      (1):   SecurityResult (on RFB 3.8)
+//!   VncAuth   (2):   16-byte challenge → DES response → SecurityResult
 //! ```
 //!
 //! # What this client does with it (R5)
 //!
-//! - It only ever chooses `X509Plain`, `X509Vnc` or `X509None`, in that order of preference (a user
-//!   name and a password make `Plain` the strongest; without either, the next one), and only one the
-//!   server listed. The clear-text `Plain` (256) and the anonymous-TLS sub-types (257, 258, 259) are
+//! - It always prefers `X509Plain`, `X509Vnc` or `X509None`, in that order (a user name and a
+//!   password make `Plain` the strongest; without either, the next one), and only one the server
+//!   listed. Only when no X.509 sub-type is usable and the session permits clear text
+//!   ([`super::security::vencrypt_cleartext_allowed`]: private peer on `auto`, `none`, or inside an
+//!   SSH tunnel, and never after a pin) may it fall back to VeNCrypt's `VncAuth` (2) or `None` (1)
+//!   without TLS. The clear-text `Plain` (256) and the anonymous-TLS sub-types (257, 258, 259) are
 //!   never chosen: rustls has no anonymous key exchange (vnc-prd §13 Q4), and `TLSPlain` puts a
-//!   password inside a session nobody authenticated. A server that offers nothing else is refused by
-//!   name (R6).
+//!   password inside a session nobody authenticated. A server that offers nothing usable is refused
+//!   by name (R6).
 //! - The TLS certificate is accepted as a certificate and trusted only by its pinned
 //!   SubjectPublicKeyInfo ([`super::known_hosts`]). The handshake signature is still verified with
 //!   rustls' own algorithms ([`AnyCertificate`]), so replaying a pinned certificate without its
@@ -41,7 +48,7 @@ use crate::rdp::known_hosts::KnownHost;
 use crate::vnc::VncError;
 
 use super::known_hosts;
-use super::rfb::{self, Transport, Version, Wire};
+use super::rfb::{self, Security, Transport, Version, Wire};
 
 /// Security type 19: VeNCrypt (chosen by [`super::security`]).
 pub const SECURITY_VENCRYPT: u8 = 19;
@@ -50,6 +57,12 @@ pub const SECURITY_VENCRYPT: u8 = 19;
 /// and the acknowledgement byte.
 pub const VERSION: [u8; 2] = [0, 2];
 
+/// Sub-type 1: VeNCrypt's `None`, no TLS and no authentication. Chosen only where clear text is
+/// allowed (R5b) and no X.509 sub-type is usable ([`choose_subtype`]).
+pub const SUBTYPE_NONE: u32 = 1;
+/// Sub-type 2: VeNCrypt's `VncAuth`, VNC Authentication's DES challenge without TLS. Chosen only
+/// where clear text is allowed (R5b) and no X.509 sub-type is usable ([`choose_subtype`]).
+pub const SUBTYPE_VNC_AUTH: u32 = 2;
 /// Sub-type 256: `Plain`, a user name and a password in clear text. **Never chosen.**
 pub const SUBTYPE_PLAIN: u32 = 256;
 /// Sub-type 257: `TLSNone`, TLS with no server certificate. **Never chosen** (no anonymous TLS).
@@ -135,6 +148,28 @@ pub fn plan(offered: &[u32], credentials: Credentials<'_>) -> Plan {
     Plan::NoUsableSubtype
 }
 
+/// [`plan`], then — only when no X.509 sub-type is usable and `cleartext` says this session may use
+/// clear text (R5b, [`super::security::vencrypt_cleartext_allowed`]) — VeNCrypt's own clear-text
+/// sub-types (`VncAuth` 2 when a password is present, `None` 1 otherwise, or `NeedsPassword(2)` if
+/// only `VncAuth` is offered). `Plain` (256) and anonymous TLS (257–259) are never chosen.
+pub fn choose_subtype(offered: &[u32], credentials: Credentials<'_>, cleartext: bool) -> Plan {
+    let x509 = plan(offered, credentials);
+    if x509 != Plan::NoUsableSubtype || !cleartext {
+        return x509;
+    }
+    let has = |subtype: u32| offered.contains(&subtype);
+    if has(SUBTYPE_VNC_AUTH) && credentials.has_password() {
+        return Plan::Use(SUBTYPE_VNC_AUTH);
+    }
+    if has(SUBTYPE_NONE) {
+        return Plan::Use(SUBTYPE_NONE);
+    }
+    if has(SUBTYPE_VNC_AUTH) {
+        return Plan::NeedsPassword(SUBTYPE_VNC_AUTH);
+    }
+    Plan::NoUsableSubtype
+}
+
 /// The name of a sub-type, for R6's refusal and the log line (never for the wire).
 pub fn name(subtype: u32) -> &'static str {
     match subtype {
@@ -162,16 +197,20 @@ pub fn describe(offered: &[u32]) -> String {
         .to_string()
 }
 
-/// Runs the VeNCrypt handshake on `wire` and returns it speaking through TLS, with the sub-type it
-/// settled on. `pin` is the host's entry in `vnc_known_hosts.json` (R5, R6a) and `version` the RFB
-/// version, which decides whether a refusal carries the server's reason.
+/// Runs the VeNCrypt handshake on `wire` and returns the authenticated wire and security type.
+///
+/// For X.509 sub-types, upgrades `wire` to TLS and verifies `pin` before sending any credential,
+/// returning [`Security::VenCrypt`]. When no X.509 sub-type is usable and `cleartext` allows it
+/// (R5b, never when `pin.is_some()`), falls back to VeNCrypt's `VncAuth` (2) or `None` (1) without
+/// TLS, returning [`Security::VncAuth`] or [`Security::None`].
 pub async fn negotiate(
     mut wire: Wire,
     credentials: Credentials<'_>,
     pin: Option<&KnownHost>,
     host: &str,
     version: Version,
-) -> Result<(Wire, u32), VncError> {
+    cleartext: bool,
+) -> Result<(Wire, Security), VncError> {
     // The version exchange: this client speaks 0.2, which has the acknowledgement and the sub-type
     // list. A server on another version is not spoken to with the wrong shape.
     wire.write(&VERSION).await.map_err(rfb::io_error)?;
@@ -192,7 +231,7 @@ pub async fn negotiate(
         wire.read_into(&mut subtype).await.map_err(rfb::io_error)?;
         offered.push(u32::from_be_bytes(subtype));
     }
-    let subtype = match plan(&offered, credentials) {
+    let subtype = match choose_subtype(&offered, credentials, cleartext && pin.is_none()) {
         Plan::Use(subtype) => subtype,
         Plan::NeedsPassword(_) => return Err(VncError::PasswordRequired),
         Plan::NoUsableSubtype => {
@@ -208,6 +247,21 @@ pub async fn negotiate(
     wire.write(&subtype.to_be_bytes())
         .await
         .map_err(rfb::io_error)?;
+    // Clear-text VeNCrypt sub-types (1 None, 2 VncAuth): no TLS upgrade; standard RFB auth follows.
+    if matches!(subtype, SUBTYPE_NONE | SUBTYPE_VNC_AUTH) {
+        let kind = if subtype == SUBTYPE_VNC_AUTH {
+            rfb::SECURITY_VNC_AUTH
+        } else {
+            rfb::SECURITY_NONE
+        };
+        let security =
+            rfb::authenticate_cleartext(&mut wire, version, kind, credentials.password).await?;
+        crate::diaglog::info(&format!(
+            "vnc: veNCrypt sub-type {} accepted (clear text)",
+            subtype
+        ));
+        return Ok((wire, security));
+    }
     // TLS comes under the stream now, and the certificate it presents is trusted only by its pin.
     let stream = match wire.into_transport() {
         Transport::Plain(stream) => stream,
@@ -259,7 +313,7 @@ pub async fn negotiate(
         }
     }
     crate::diaglog::info(&format!("vnc: veNCrypt sub-type {} accepted", subtype));
-    Ok((wire, subtype))
+    Ok((wire, Security::VenCrypt { subtype }))
 }
 
 /// One length-prefixed credential (`X509Plain`'s user name or password): bounded before a byte is
