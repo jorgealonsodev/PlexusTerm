@@ -16,7 +16,7 @@ const ids = (layout: ToolbarLayout) =>
   layout.bar.map((entry) => (entry.kind === "action" ? entry.id : `${entry.id}[${entry.items.join(",")}]`));
 
 describe("toolbar layout", () => {
-  it("places every action once by default, with More and Tools as groups", () => {
+  it("places every action once by default, with More and Tools as groups and the DEV column's button last", () => {
     expect(ids(DEFAULT_TOOLBAR_LAYOUT)).toEqual([
       "sidebar",
       "more[terminal,ssh,serial,telnet,mosh,openShared,playRecording,tabSets,recordMacro,multiExec]",
@@ -24,9 +24,9 @@ describe("toolbar layout", () => {
       "splitRight",
       "splitDown",
       "layoutHistory",
-      "devColumn",
       "rdp",
       "vnc",
+      "devColumn",
     ]);
     expect(DEFAULT_TOOLBAR_LAYOUT.hidden).toEqual([]);
     const placed = DEFAULT_TOOLBAR_LAYOUT.bar.flatMap((e) => (e.kind === "action" ? [e.id] : e.items));

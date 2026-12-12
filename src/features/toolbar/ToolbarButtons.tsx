@@ -33,7 +33,10 @@ export function useGroupName() {
     (group.id === "more" ? t("app.toolbar.more") : group.id === "tools" ? t("app.toolbar.tools") : t("settings.toolbar.group"));
 }
 
-/** The toolbar's actions and drop-down groups, in the layout's order (the logo and Settings are not part of it). */
+/**
+ * The toolbar's actions and drop-down groups, in the layout's order (the logo and Settings are not part of
+ * it). The DEV column's button starts out last, right before Settings, and stays wherever the user drags it.
+ */
 export function ToolbarButtons({ layout, specs }: { layout: ToolbarLayout; specs: ToolbarSpecs }) {
   const groupName = useGroupName();
   return (

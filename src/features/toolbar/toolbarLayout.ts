@@ -67,9 +67,10 @@ export const DEFAULT_TOOLBAR_LAYOUT: ToolbarLayout = {
     action("splitRight"),
     action("splitDown"),
     action("layoutHistory"),
-    action("devColumn"),
     action("rdp"),
     action("vnc"),
+    // Its place by default: the bar's end, right before Settings (PLX #55). The user may move it.
+    action("devColumn"),
   ],
   hidden: [],
 };
