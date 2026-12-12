@@ -77,7 +77,7 @@ Port detection reads `/sys/class/tty` and does not need libudev; it never opens 
 
 ## Telnet and Mosh
 
-The toolbar **More** menu opens **Telnet…** and **Mosh…** quick-connect dialogs; both can also be saved as sessions (see [Saved sessions](#saved-sessions)).
+The toolbar **More** menu opens **Telnet…** and **Mosh…** quick-connect dialogs, and **RDP…** and **VNC…** open quick connect with that protocol chosen; all of them can also be saved as sessions (see [Saved sessions](#saved-sessions)).
 
 **Telnet** uses a built-in client (host, port 23 by default, 15 s connect timeout).
 
@@ -619,7 +619,7 @@ PlexusTerm's interface comes in English, Spanish, German, French, Japanese, Port
 
 **Settings → Appearance → Show only icons in the toolbar** hides the top toolbar labels even in wide windows. Hover an icon to see its action and shortcut; accessible button names are kept. Turn it off to restore labels (narrow windows still switch to icons automatically). The choice is saved for the next launch.
 
-**Settings → Toolbar** arranges the toolbar. It shows the bar, with its drop-down groups (**More** and **Tools** at first), and a **Hidden** area. Drag a button to move it along the bar, into or out of a group, or to Hidden; drag a group by its handle to move it along the bar (groups do not go inside other groups). Every action can go anywhere, including the ones that start inside More and Tools (Telnet, Mosh, Open shared link, Play recording, Tab sets, Layout history, the SSH key generator, the port and network scanners, Wake On LAN and the remote monitor). Clicking a button or a group's handle opens a menu with the same moves (move left or right, to the toolbar, to a group, hide), for when dragging is not handy. **New group** adds a group; type its name in place, and the bin deletes it, putting its buttons back on the bar where it was. An empty group is not shown on the toolbar. **Reset** goes back to the default toolbar. Keyboard shortcuts keep working wherever an action sits, also when it is hidden. The logo and the Settings button always stay.
+**Settings → Toolbar** arranges the toolbar. It shows the bar, with its drop-down groups (**More** and **Tools** at first), and a **Hidden** area. Drag a button to move it along the bar, into or out of a group, or to Hidden; drag a group by its handle to move it along the bar (groups do not go inside other groups). Every action can go anywhere, including the ones that start inside More and Tools (Telnet, Mosh, RDP, VNC, Open shared link, Play recording, Tab sets, Layout history, the SSH key generator, the port and network scanners, Wake On LAN and the remote monitor). Clicking a button or a group's handle opens a menu with the same moves (move left or right, to the toolbar, to a group, hide), for when dragging is not handy. **New group** adds a group; type its name in place, and the bin deletes it, putting its buttons back on the bar where it was. An empty group is not shown on the toolbar. **Reset** goes back to the default toolbar. Keyboard shortcuts keep working wherever an action sits, also when it is hidden. The logo and the Settings button always stay.
 
 Web links in PlexusTerm (such as **How to install the relay** in Settings → Sharing) open in your default browser, never inside the PlexusTerm window.
 

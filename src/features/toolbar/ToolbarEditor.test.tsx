@@ -24,6 +24,8 @@ describe("ToolbarEditor", () => {
     expect(within(more).getAllByRole("button", { name: /: options$/ }).map((b) => b.textContent)).toEqual([
       "Telnet…",
       "Mosh…",
+      "RDP…",
+      "VNC…",
       "Open shared link…",
       "Play recording…",
       "Tab sets…",
@@ -36,7 +38,7 @@ describe("ToolbarEditor", () => {
     const { last } = setup();
     fireEvent.click(chip("SSH"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Move to “More”" }));
-    expect(whereIs(last()!, "ssh")).toEqual({ zone: "more", index: 6 });
+    expect(whereIs(last()!, "ssh")).toEqual({ zone: "more", index: 8 });
 
     cleanup();
     const second = setup(last());
@@ -72,10 +74,12 @@ describe("ToolbarEditor", () => {
     fireEvent.change(screen.getAllByRole("textbox", { name: "Group name" }).slice(-1)[0], { target: { value: "Remote" } });
     expect(second.last()!.bar.slice(-1)[0]).toMatchObject({ name: "Remote" });
     fireEvent.click(screen.getByRole("button", { name: "Delete the group “More”" }));
-    expect(second.last()!.bar.map((e) => (e.kind === "action" ? e.id : e.id)).slice(3, 7)).toEqual([
+    expect(second.last()!.bar.map((e) => (e.kind === "action" ? e.id : e.id)).slice(3, 9)).toEqual([
       "serial",
       "telnet",
       "mosh",
+      "rdp",
+      "vnc",
       "openShared",
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));
