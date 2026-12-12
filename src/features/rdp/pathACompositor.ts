@@ -363,7 +363,7 @@ export class PathACompositor {
         rect.height,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
-        new Uint8Array(buffer, rect.offset, rect.width * rect.height * 4),
+        opaqueRgba(buffer, rect),
       );
     }
     this.queuePaint();
@@ -388,7 +388,7 @@ export class PathACompositor {
         rect.height,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
-        new Uint8Array(buffer, rect.offset, rect.width * rect.height * 4),
+        opaqueRgba(buffer, rect),
       );
     }
     return true;
@@ -872,6 +872,23 @@ export class PathACompositor {
   private fail(kind: string): void {
     this.onError({ kind });
   }
+}
+
+/**
+ * A rectangle's pixels as WebGL takes them. The wire is BGRA whose fourth byte may be padding
+ * (`frames.rs`; VNC's shadow framebuffer is BGRX) and WebGL has no BGRA upload format: red and blue
+ * are swapped and the pixel made opaque in place, since the message is this compositor's alone once
+ * it is handed over (V11b). The surfaces' decoded pictures are RGBA already and never come here.
+ */
+function opaqueRgba(buffer: ArrayBuffer, rect: WirePixelRect): Uint8Array {
+  const pixels = new Uint8Array(buffer, rect.offset, rect.width * rect.height * 4);
+  for (let i = 0; i < pixels.length; i += 4) {
+    const blue = pixels[i];
+    pixels[i] = pixels[i + 2];
+    pixels[i + 2] = blue;
+    pixels[i + 3] = 255;
+  }
+  return pixels;
 }
 
 /** Whether `data` carries an IDR slice (P3): the decoder may start, or resume, there. */

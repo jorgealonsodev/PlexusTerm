@@ -125,17 +125,21 @@ export const vnc = {
       tightJpeg: "Tight + JPEG",
       zrle: "ZRLE",
       hextile: "Hextile",
+      h264: "H.264 (WebCodecs)",
     },
     quality: "画質",
     level: "レベル",
     throughput: "スループット",
     compositor: "描画",
     compositorMain: "メインスレッド (2D キャンバス)",
+    compositorGpu: "GPU (WebGL、WebCodecs)",
     serverBound: "サーバー側が上限",
   },
   /** R14: 状態表示が閉じているときに遅いサーバーが一度だけ出す通知。 */
   notice: {
     serverBound: "サーバーが更新の送信に時間がかかっています。高速化のヒント",
+    /** V11 (R9a): H.264 failed in this tab, which reconnected without it (once). */
+    h264Fallback: "このタブで H.264 のデコードに失敗したため、H.264 なしで再接続しました。",
     latin1Replaced:
       "この VNC サーバーはクリップボードで Latin-1 テキストのみをサポートしているため、未対応の文字は '?' に置き換えられました。",
     dismiss: "閉じる",

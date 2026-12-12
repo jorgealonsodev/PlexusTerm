@@ -65,7 +65,21 @@ describe("the VNC status HUD (R14)", () => {
   });
 
   it("names an encoding this version does not know as its own token", () => {
-    const { container } = render(<VncStatusHud values={{ ...values, encoding: "h264" }} />);
-    expect(container.querySelectorAll("dd")[0].textContent).toBe("h264");
+    const { container } = render(<VncStatusHud values={{ ...values, encoding: "zlibhex" }} />);
+    expect(container.querySelectorAll("dd")[0].textContent).toBe("zlibhex");
+  });
+
+  it("V11 (R9a): names Open H.264 as decoded with WebCodecs, on the GPU compositor", () => {
+    const { container } = render(<VncStatusHud values={{ ...values, encoding: "h264", gpu: true }} />);
+    const shown = [...container.querySelectorAll("dd")].map((value) => value.textContent);
+    expect(shown[0]).toBe("H.264 (WebCodecs)");
+    expect(shown[7]).toBe("GPU (WebGL, WebCodecs)");
+  });
+
+  it("V11: keeps the previous encoding's name and the 2D compositor without H.264", () => {
+    const { container } = render(<VncStatusHud values={{ ...values, encoding: "zrle", gpu: false }} />);
+    const shown = [...container.querySelectorAll("dd")].map((value) => value.textContent);
+    expect(shown[0]).toBe("ZRLE");
+    expect(shown[7]).toBe("Main thread (2D canvas)");
   });
 });

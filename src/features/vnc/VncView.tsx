@@ -17,11 +17,15 @@ import { scancodeOf, strokesOf, type Scancode } from "../rdp/scancodes";
 import { DIAG_PROTOCOL, diagConnectFailure, diagError, diagSessionFailure, diagWarn, errorFacts } from "../rdp/remoteDiag";
 import { FRAME_KIND, MAX_SURFACE_SIDE, parseFrame } from "../rdp/surfaceUploader";
 import type { RdpTabStatus } from "../rdp/rdpSession";
+import { createPathARenderer, type DesktopRenderer } from "../rdp/pathARenderer";
+import type { CompositorError } from "../rdp/pathACompositor";
+import { pathAFellBack, rememberPathAFallback, videoCapability, VIDEO_PATH } from "../rdp/videoPath";
 import {
   closeVnc,
   connectVnc,
   forgetVncHost,
   isVncError,
+  isVncH264Failure,
   setVncClipboard,
   setVncViewOnly,
   trustVncHost,
@@ -271,6 +275,15 @@ interface VncViewProps {
  * logged by code only, never with a password or a fingerprint.
  *
  * V10 removed V3's "Preview" label: the viewer is no longer a preview.
+ *
+ * V11 (R9a) decodes Open H.264 in the tab with RDP's Path A renderer and compositor
+ * (`pathARenderer.ts`, unchanged): `h264` is asked of `vnc_connect` only when `videoPath.ts`'s one
+ * decision says this window decodes H.264 with WebCodecs and WebGL and this tab never fell back.
+ * Such a session hands its whole stream to the renderer (the shadow framebuffer's `KIND_RECTS` under
+ * one surface per H.264 context); the cursor stays the pane's own. VNC has no frame
+ * acknowledgements, so the renderer's are never sent. A renderer failure (a decoder error) or a
+ * session ending with stage `h264` reconnects once without the flag on the 2D canvas, is remembered
+ * for the tab, and says so.
  */
 export function VncView({
   target,
@@ -382,6 +395,23 @@ export function VncView({
   const canvas = useRef<HTMLCanvasElement>(null);
   const cursorLayer = useRef<HTMLCanvasElement>(null);
   const keys = useRef<HTMLTextAreaElement>(null);
+  /** V11 (R9a): this attempt asked for Open H.264: its whole stream goes to the Path A renderer. */
+  const h264On = useRef(false);
+  /** V11: the AVC codec the capability probe accepted. */
+  const codec = useRef<string | null>(null);
+  /** V11: the Path A renderer of the H.264 attempt, and the messages that arrived before it. */
+  const renderer = useRef<DesktopRenderer | null>(null);
+  const pendingH264 = useRef<ArrayBuffer[]>([]);
+  /**
+   * V11: a canvas handed to the renderer cannot be handed over again nor drawn on in 2D, so an H.264
+   * attempt, and the attempt after it, gets a canvas of its own (its `key`).
+   */
+  const canvasTransferred = useRef(false);
+  const [canvasEpoch, setCanvasEpoch] = useState(0);
+  /** V11: the HUD's compositor is the GPU one while the attempt decodes H.264. */
+  const [gpu, setGpu] = useState(false);
+  /** V11: the tab fell back from H.264; one dismissible notice says so. */
+  const [h264Notice, setH264Notice] = useState(false);
   const video = useRef<VideoLink | null>(null);
   const queue = useRef<InputQueue | null>(null);
   /** The desktop's size, from the last `KIND_SIZE`; rectangles before one are dropped. */
@@ -575,14 +605,17 @@ export function VncView({
     };
     element.addEventListener("wheel", onWheel, { passive: false });
     return () => element.removeEventListener("wheel", onWheel);
+    // A new canvas (V11's H.264 attempts) needs its own listener.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [canvasEpoch]);
 
   /** P6 & §9: tells the session whether the pane is on screen, whether the page is hidden, and focus. */
   const reportVisibility = () => {
     const visible = activeNow.current && intersecting.current;
     const pageHidden = typeof document !== "undefined" && document.hidden === true;
     video.current?.send(visibilityMessage(visible, pageHidden));
+    // V11: a hidden pane stops painting; the renderer is local to the tab, nothing goes on the socket.
+    renderer.current?.setHidden(!visible || pageHidden);
     reportFocus();
   };
 
@@ -818,11 +851,37 @@ export function VncView({
     layer.style.transform = `translate(${x}px, ${y}px)`;
   };
 
+  /**
+   * V11: one message of an H.264 attempt, handed to the Path A renderer (or kept until it exists).
+   * The desktop's size is read first, for the pointer and the pane: the renderer takes the buffer.
+   */
+  const forwardH264 = (message: ArrayBuffer) => {
+    if (message.byteLength > 0 && new DataView(message).getUint8(0) === FRAME_KIND.SIZE) {
+      const frame = parseFrame(message);
+      if (frame?.kind === FRAME_KIND.SIZE && frame.surface === 0) {
+        const { width, height } = frame;
+        // A size the compositor cannot draw is refused by it, which falls back without H.264.
+        if (width >= 1 && height >= 1 && width <= MAX_SURFACE_SIDE && height <= MAX_SURFACE_SIDE) {
+          reconnectAttempts.current = 0;
+          surface.current = { width, height };
+          setDesktop((current) => (current?.width === width && current.height === height ? current : { width, height }));
+        }
+      }
+    }
+    const current = renderer.current;
+    if (current) current.handle(message);
+    else pendingH264.current.push(message);
+  };
+
   /** Draws one frame message of the attempt `mine`; messages of an older attempt are ignored. */
   const paint = (mine: number, message: ArrayBuffer) => {
     if (!mounted.current || mine !== generation.current) return;
     if (message.byteLength > 0 && new DataView(message).getUint8(0) === KIND_CURSOR) {
       showCursor(parseCursor(message));
+      return;
+    }
+    if (h264On.current) {
+      forwardH264(message);
       return;
     }
     const frame = parseFrame(message);
@@ -878,6 +937,67 @@ export function VncView({
     presents.current += 1;
   };
 
+  /**
+   * V11 (R9a): H.264 did not work in this tab (a decoder error, or the session ended with stage
+   * `h264`): it connects once more without the flag, on the 2D canvas, with the credentials it was
+   * connected with, and remembers it for the rest of the tab's life. It never loops: the flag is
+   * never asked for again here.
+   */
+  const fallBackFromH264 = async (mine: number) => {
+    if (!mounted.current || mine !== generation.current || !h264On.current) return;
+    h264On.current = false;
+    rememberPathAFallback(tabKey);
+    setH264Notice(true);
+    // Taken first: the session's own end may clear them meanwhile.
+    const kept = { ...credentials.current };
+    closeVideo();
+    resetCursor();
+    setPhase({ kind: "connecting" });
+    // The backend session may still be open (a decoder error) or already ended (stage `h264`).
+    await closeVnc(id).catch(() => false);
+    if (!mounted.current || mine !== generation.current) return;
+    void connect(kept);
+  };
+
+  /** V11: the Path A renderer of the attempt `mine` cannot draw: the tab falls back without H.264. */
+  const h264Failed = (mine: number, error: CompositorError) => {
+    if (!mounted.current || mine !== generation.current || !h264On.current) return;
+    // S21: the compositor's fixed code only, never a byte of the stream.
+    diagWarn(DIAG_PROTOCOL.VNC, `session ${id}: H.264 could not be drawn (${error.kind}), connecting again without it`);
+    void fallBackFromH264(mine);
+  };
+
+  // V11: the Path A renderer of an H.264 attempt, made once its canvas is in place and freed with it.
+  useEffect(() => {
+    if (!h264On.current) return;
+    const element = canvas.current;
+    if (!element) return;
+    const mine = generation.current;
+    const made = createPathARenderer({
+      canvas: element,
+      codec: codec.current ?? "",
+      // No `onAck`: VNC has no frame acknowledgements, so nothing but its own controls is sent.
+      events: {
+        onPresent: () => {
+          if (mounted.current && mine === generation.current) presents.current += 1;
+        },
+        onError: (error) => h264Failed(mine, error),
+      },
+    });
+    renderer.current = made;
+    const pageHidden = typeof document !== "undefined" && document.hidden === true;
+    made?.setHidden(!(activeNow.current && intersecting.current) || pageHidden);
+    const waiting = pendingH264.current;
+    pendingH264.current = [];
+    if (made) for (const message of waiting) made.handle(message);
+    return () => {
+      made?.dispose();
+      if (renderer.current === made) renderer.current = null;
+    };
+    // Rebuilt only for a new canvas: the attempt's state lives in refs.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canvasEpoch]);
+
   /** The video socket of the attempt `mine` closed while connected: the backend ends the session. */
   const videoClosed = (mine: number) => {
     if (!mounted.current || mine !== generation.current || !video.current) return;
@@ -929,6 +1049,16 @@ export function VncView({
       setLatin1Notice(false);
     }
     try {
+      // V11 (R9a): H.264 only when this window decodes it (probed once) and this tab never fell back.
+      const capability = await videoCapability();
+      if (!mounted.current || mine !== generation.current) return { kind: "stale" };
+      const useH264 = capability.path === VIDEO_PATH.A && capability.codec !== null && !pathAFellBack(tabKey);
+      h264On.current = useH264;
+      codec.current = capability.codec;
+      pendingH264.current = [];
+      if (useH264 || canvasTransferred.current) setCanvasEpoch((epoch) => epoch + 1);
+      canvasTransferred.current = useH264;
+      setGpu(useH264);
       const built = await buildRequest(options);
       if (!mounted.current || mine !== generation.current) return { kind: "stale" };
       if (!built.ok) {
@@ -943,7 +1073,7 @@ export function VncView({
         }
         return { kind: "failed", error: { kind: VNC_ERROR.SSH_TUNNEL, reason: "missing" } };
       }
-      const connected = await connectVnc(built.request);
+      const connected = await connectVnc({ ...built.request, ...(useH264 ? { h264: true } : {}) });
       if (!mounted.current || mine !== generation.current) return { kind: "stale" };
       const link = connected.video
         ? openVideo(connected.video, { onFrame: (message) => paint(mine, message), onClose: () => videoClosed(mine) })
@@ -1267,6 +1397,12 @@ export function VncView({
       }
       if (end.kind === VNC_SESSION_END.FAILED && end.error) diagSessionFailure(DIAG_PROTOCOL.VNC, id, end.error);
       else if (end.kind === VNC_SESSION_END.VIDEO_CLOSED) diagWarn(DIAG_PROTOCOL.VNC, `session ${id} ended: its video socket closed`);
+      // V11 (R9a): an Open H.264 failure connects again without the flag, once for the tab.
+      if (end.kind === VNC_SESSION_END.FAILED && isVncH264Failure(end.error) && h264On.current) {
+        diagWarn(DIAG_PROTOCOL.VNC, `session ${id} ended on H.264 (stage=h264), connecting again without it`);
+        void fallBackFromH264(generation.current);
+        return;
+      }
       // R14: a connection the network took away is retried by itself, with the credentials it was
       // connected with. The socket is gone with it, and the last desktop stays on screen.
       if (end.kind === VNC_SESSION_END.FAILED && isVncNetworkLoss(end.error)) {
@@ -1462,6 +1598,7 @@ export function VncView({
     roundTripMs: stats?.roundTripMs ?? null,
     decodeMs: stats?.decodeMs ?? null,
     serverBound: stats?.serverBound ?? false,
+    gpu,
   };
 
   return (
@@ -1475,6 +1612,7 @@ export function VncView({
       aria-label={t("vnc.view.label", { address })}
     >
       <canvas
+        key={canvasEpoch}
         ref={canvas}
         className={`rdp-pane__desktop vnc-pane__desktop vnc-pane__desktop--${oneToOne ? "none" : "fit"}`}
         hidden={!showDesktop}
@@ -1516,6 +1654,15 @@ export function VncView({
         <p className="rdp-files vnc-pane__notice" role="status">
           {t("vnc.notice.serverBound")}
           <button type="button" className="btn rdp-files__dismiss" onClick={dismissBoundNotice}>
+            {t("vnc.notice.dismiss")}
+          </button>
+        </p>
+      )}
+      {/* V11 (R9a): the tab fell back from H.264; said once, dismissible. */}
+      {h264Notice && (
+        <p className="rdp-files vnc-pane__notice vnc-pane__h264-notice" role="status">
+          {t("vnc.notice.h264Fallback")}
+          <button type="button" className="btn rdp-files__dismiss" onClick={() => setH264Notice(false)}>
             {t("vnc.notice.dismiss")}
           </button>
         </p>

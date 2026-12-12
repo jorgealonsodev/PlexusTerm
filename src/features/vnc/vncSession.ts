@@ -158,6 +158,19 @@ export interface VncConnectRequest {
   storage?: PasswordStorage;
   /** R5a: the saved SSH session `tunnelVia` names, resolved by the tab (`VncTunnel` in vnc/tunnel.rs). */
   tunnel?: VncTunnel;
+  /**
+   * R9a (V11): this tab decodes H.264 with WebCodecs (`videoPath.ts`), so the session may offer Open
+   * H.264. Sent only when true: absent is `false` for the backend.
+   */
+  h264?: boolean;
+}
+
+/** The protocol stage every Open H.264 failure ends a session with (`vnc/h264.rs` `STAGE`). */
+export const VNC_H264_STAGE = "h264";
+
+/** Whether `error` is an Open H.264 failure: the tab connects again without `h264` (V11). */
+export function isVncH264Failure(error: VncError | undefined): boolean {
+  return error?.kind === VNC_ERROR.PROTOCOL && error.stage === VNC_H264_STAGE;
 }
 
 /** Lifecycle and metadata events a live session emits (`VncEvent` in session.rs). */
@@ -213,6 +226,7 @@ export function connectVnc(request: VncConnectRequest): Promise<VncConnected> {
     ...(request.password ? { password: request.password } : {}),
     ...(request.storage ? { storage: request.storage } : {}),
     ...(request.tunnel ? { tunnel: request.tunnel } : {}),
+    ...(request.h264 ? { h264: true } : {}),
   };
   return invoke<VncConnected>("vnc_connect", { request: body });
 }

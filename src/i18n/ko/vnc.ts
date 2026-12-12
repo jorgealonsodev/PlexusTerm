@@ -125,17 +125,21 @@ export const vnc = {
       tightJpeg: "Tight + JPEG",
       zrle: "ZRLE",
       hextile: "Hextile",
+      h264: "H.264 (WebCodecs)",
     },
     quality: "품질",
     level: "수준",
     throughput: "처리량",
     compositor: "합성",
     compositorMain: "메인 스레드(2D 캔버스)",
+    compositorGpu: "GPU(WebGL, WebCodecs)",
     serverBound: "서버 제한",
   },
   /** R14: 상태 표시가 닫혀 있을 때 느린 서버가 한 번만 보여 주는 알림. */
   notice: {
     serverBound: "서버가 업데이트를 보내는 속도가 느립니다. 빠르게 만드는 방법",
+    /** V11 (R9a): H.264 failed in this tab, which reconnected without it (once). */
+    h264Fallback: "이 탭에서 H.264 디코딩에 실패하여 H.264 없이 다시 연결했습니다.",
     latin1Replaced:
       "이 VNC 서버는 클립보드에서 Latin-1 텍스트만 지원하므로 지원되지 않는 문자는 '?'로 대체되었습니다.",
     dismiss: "닫기",

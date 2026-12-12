@@ -143,18 +143,22 @@ export const vnc = {
       tightJpeg: "Tight + JPEG",
       zrle: "ZRLE",
       hextile: "Hextile",
+      h264: "H.264 (WebCodecs)",
     },
     quality: "Quality",
     level: "Level",
     throughput: "Throughput",
     compositor: "Compositor",
     compositorMain: "Main thread (2D canvas)",
+    compositorGpu: "GPU (WebGL, WebCodecs)",
     /** R14: a fast link with slow updates: the server, not the network, holds them back. */
     serverBound: "Server-bound",
   },
   /** R14, R12: dismissible session notices in the VNC pane. */
   notice: {
     serverBound: "The server is slow to send updates. Tips to make it faster",
+    /** V11 (R9a): H.264 failed in this tab, which reconnected without it (once). */
+    h264Fallback: "H.264 decoding failed in this tab, so it reconnected without H.264.",
     latin1Replaced:
       "This VNC server only supports Latin-1 text in the clipboard; unsupported characters were replaced with '?'.",
     dismiss: "Dismiss",

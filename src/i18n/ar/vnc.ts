@@ -125,17 +125,21 @@ export const vnc = {
       tightJpeg: "Tight + JPEG",
       zrle: "ZRLE",
       hextile: "Hextile",
+      h264: "H.264 (WebCodecs)",
     },
     quality: "الجودة",
     level: "المستوى",
     throughput: "معدل النقل",
     compositor: "التركيب",
     compositorMain: "الخيط الرئيسي (لوحة 2D)",
+    compositorGpu: "GPU (WebGL، WebCodecs)",
     serverBound: "محدود من الخادم",
   },
   /** R14: التنبيه الوحيد الذي يعرضه خادم بطيء بينما عرض الحالة مخفي. */
   notice: {
     serverBound: "الخادم بطيء في إرسال التحديثات. نصائح لتسريعه",
+    /** V11 (R9a): H.264 failed in this tab, which reconnected without it (once). */
+    h264Fallback: "فشل فك ترميز H.264 في علامة التبويب هذه، لذا أُعيد الاتصال بدون H.264.",
     latin1Replaced:
       "يدعم خادم VNC هذا نص Latin-1 فقط في الحافظة؛ استُبدلت الأحرف غير المدعومة بـ '?'.",
     dismiss: "تجاهل",

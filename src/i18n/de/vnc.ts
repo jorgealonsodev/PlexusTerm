@@ -125,17 +125,21 @@ export const vnc = {
       tightJpeg: "Tight + JPEG",
       zrle: "ZRLE",
       hextile: "Hextile",
+      h264: "H.264 (WebCodecs)",
     },
     quality: "Qualität",
     level: "Stufe",
     throughput: "Durchsatz",
     compositor: "Darstellung",
     compositorMain: "Hauptthread (2D-Canvas)",
+    compositorGpu: "GPU (WebGL, WebCodecs)",
     serverBound: "Serverbegrenzt",
   },
   /** R14: der eine Hinweis, den ein langsamer Server bei geschlossener Statusanzeige zeigt. */
   notice: {
     serverBound: "Der Server sendet die Aktualisierungen langsam. Tipps, um ihn zu beschleunigen",
+    /** V11 (R9a): H.264 failed in this tab, which reconnected without it (once). */
+    h264Fallback: "Die H.264-Dekodierung ist in diesem Tab fehlgeschlagen; die Verbindung wurde ohne H.264 neu aufgebaut.",
     latin1Replaced:
       "Dieser VNC-Server unterstützt nur Latin-1-Text in der Zwischenablage; nicht unterstützte Zeichen wurden durch '?' ersetzt.",
     dismiss: "Ausblenden",

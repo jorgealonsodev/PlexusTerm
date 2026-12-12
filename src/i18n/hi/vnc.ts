@@ -125,17 +125,21 @@ export const vnc = {
       tightJpeg: "Tight + JPEG",
       zrle: "ZRLE",
       hextile: "Hextile",
+      h264: "H.264 (WebCodecs)",
     },
     quality: "गुणवत्ता",
     level: "स्तर",
     throughput: "थ्रूपुट",
     compositor: "कंपोज़िटर",
     compositorMain: "मुख्य थ्रेड (2D कैनवास)",
+    compositorGpu: "GPU (WebGL, WebCodecs)",
     serverBound: "सर्वर-सीमित",
   },
   /** R14: स्थिति प्रदर्शन बंद होने पर धीमा सर्वर केवल एक बार यह सूचना दिखाता है। */
   notice: {
     serverBound: "सर्वर अपडेट भेजने में धीमा है। इसे तेज़ करने के सुझाव",
+    /** V11 (R9a): H.264 failed in this tab, which reconnected without it (once). */
+    h264Fallback: "इस टैब में H.264 डिकोडिंग विफल रही, इसलिए H.264 के बिना फिर से कनेक्ट किया गया।",
     latin1Replaced:
       "यह VNC सर्वर क्लिपबोर्ड में केवल Latin-1 टेक्स्ट का समर्थन करता है; असमर्थित अक्षरों को '?' से बदल दिया गया।",
     dismiss: "खारिज करें",

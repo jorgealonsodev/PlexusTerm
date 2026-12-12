@@ -125,17 +125,21 @@ export const vnc = {
       tightJpeg: "Tight + JPEG",
       zrle: "ZRLE",
       hextile: "Hextile",
+      h264: "H.264 (WebCodecs)",
     },
     quality: "质量",
     level: "级别",
     throughput: "吞吐量",
     compositor: "合成器",
     compositorMain: "主线程（2D 画布）",
+    compositorGpu: "GPU（WebGL、WebCodecs）",
     serverBound: "受服务器限制",
   },
   /** R14：状态显示关闭时，服务器较慢只会提示一次。 */
   notice: {
     serverBound: "服务器发送更新较慢。加快速度的建议",
+    /** V11 (R9a): H.264 failed in this tab, which reconnected without it (once). */
+    h264Fallback: "此标签页中的 H.264 解码失败，已在不使用 H.264 的情况下重新连接。",
     latin1Replaced: "此 VNC 服务器在剪贴板中仅支持 Latin-1 文本；不支持的字符已替换为 '?'。",
     dismiss: "关闭",
   },
