@@ -29,7 +29,7 @@
 //! `KIND_RECTS` on the output, *under* every surface. An H.264 region is therefore authoritative
 //! until a non-H.264 rectangle paints over it: then the part it covers is also painted on the
 //! context's surface (a `KIND_SURFACE_RECTS` "mirror" from the shadow framebuffer, [`Op::Mirror`]),
-//! so the last writer wins pixel by pixel, until the context's next chunk paints over it again. The
+//! so the last writer normally wins pixel by pixel (see vnc-prd §10a V11 for the tab-side limit), until the context's next chunk paints over it again. The
 //! context itself (and its decoder's reference pictures) is untouched. One update's H.264 messages
 //! follow its `KIND_SIZE` and `KIND_RECTS`, in the server's order among themselves. A `CopyRect`
 //! whose source lies under an H.264 region copies the shadow framebuffer's pixels there, which the
