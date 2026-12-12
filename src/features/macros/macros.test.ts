@@ -8,6 +8,7 @@ import {
   parseMacros,
   recordedSteps,
   recorderReduce,
+  renameMacro,
   serializeMacros,
   type Macro,
   type MacroList,
@@ -143,6 +144,15 @@ describe("macrosReducer (S16.3, S16.4)", () => {
 
   it("labels hotkeys", () => {
     expect(hotkeyLabel(7)).toBe("Ctrl+Alt+7");
+  });
+
+  it("renames a macro while preserving its hotkey and steps", () => {
+    const initial = listOf(macro("a", { hotkey: 2 }), macro("b"));
+    const renamed = macrosReducer(initial, { type: "rename", id: "a", name: "  Deploy prod  " });
+    expect(renamed.macros[0]).toEqual({ id: "a", name: "Deploy prod", hotkey: 2, steps: [{ kind: "send", text: "ls\\r" }] });
+    expect(renamed.macros[1]).toEqual(initial.macros[1]);
+    expect(renameMacro(initial, "a", "   ")).toBe(initial);
+    expect(renameMacro(initial, "missing", "Other")).toBe(initial);
   });
 });
 

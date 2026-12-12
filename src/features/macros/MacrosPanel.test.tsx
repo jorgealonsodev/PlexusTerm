@@ -64,6 +64,51 @@ describe("MacrosPanel (S16.3)", () => {
     expect(screen.queryByRole("button", { name: "Edit Deploy" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete Deploy" })).toBeNull();
   });
+
+  it("opens context menu on right-click with Rename, Edit, and Delete, and renames inline", () => {
+    const onRename = vi.fn();
+    const props = renderPanel({ onRename });
+    const row = screen.getByText("Deploy").closest(".tree-row")!;
+    fireEvent.contextMenu(row, { clientX: 10, clientY: 10 });
+    expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual(["Rename", "Edit", "Delete"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const input = screen.getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    expect(input.value).toBe("Deploy");
+    fireEvent.change(input, { target: { value: "Release" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onRename).toHaveBeenCalledWith("m1", "Release");
+
+    fireEvent.contextMenu(row, { clientX: 10, clientY: 10 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    expect(props.onEdit).toHaveBeenCalledWith(deploy);
+
+    fireEvent.contextMenu(row, { clientX: 10, clientY: 10 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(props.onDelete).toHaveBeenCalledWith(deploy);
+  });
+
+  it("renames a macro inline with F2 when hovered or focused", () => {
+    const onRename = vi.fn();
+    renderPanel({ onRename });
+    const row = screen.getByText("Deploy").closest(".tree-row") as HTMLElement;
+
+    // Hover + F2
+    fireEvent.mouseEnter(row);
+    fireEvent.keyDown(window, { key: "F2" });
+    const hoverInput = screen.getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    expect(hoverInput.value).toBe("Deploy");
+    fireEvent.keyDown(hoverInput, { key: "Escape" });
+    expect(onRename).not.toHaveBeenCalled();
+    fireEvent.mouseLeave(row);
+
+    // Focus + F2
+    row.focus();
+    fireEvent.keyDown(row, { key: "F2" });
+    const focusInput = screen.getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    fireEvent.change(focusInput, { target: { value: "Ship" } });
+    fireEvent.keyDown(focusInput, { key: "Enter" });
+    expect(onRename).toHaveBeenCalledWith("m1", "Ship");
+  });
 });
 
 describe("MacrosPanel empty text", () => {

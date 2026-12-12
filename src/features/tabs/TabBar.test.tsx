@@ -757,7 +757,11 @@ describe("tab groups", () => {
     const open = () => fireEvent.contextMenu(screen.getByTitle("Group: proyecto1"), { clientX: 1, clientY: 1 });
     open();
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename group…" }));
-    expect(onRenameGroup).toHaveBeenCalledWith("proyecto1");
+    const input = screen.getByRole("textbox", { name: "Rename group…" }) as HTMLInputElement;
+    expect(input.value).toBe("proyecto1");
+    fireEvent.change(input, { target: { value: "backend" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onRenameGroup).toHaveBeenCalledWith("proyecto1", "backend");
     open();
     fireEvent.click(screen.getByRole("menuitem", { name: "Group colour…" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Green" }));
@@ -765,6 +769,60 @@ describe("tab groups", () => {
     open();
     fireEvent.click(screen.getByRole("menuitem", { name: "Ungroup" }));
     expect(onUngroup).toHaveBeenCalledWith("proyecto1");
+  });
+
+  it("renames a group inline with F2 when hovered or focused in horizontal bar and DEV column", () => {
+    const onRenameGroup = vi.fn();
+    render(
+      <TabBar
+        tabs={grouped}
+        activeKey="t1"
+        onActivate={noop}
+        onClose={noop}
+        onNew={noop}
+        onRenameGroup={onRenameGroup}
+      />,
+    );
+    const chip = screen.getByTitle("Group: proyecto1");
+    // Hover + F2
+    fireEvent.mouseEnter(chip);
+    fireEvent.keyDown(window, { key: "F2" });
+    const hoverInput = screen.getByRole("textbox", { name: "Rename group…" }) as HTMLInputElement;
+    expect(hoverInput.value).toBe("proyecto1");
+    fireEvent.keyDown(hoverInput, { key: "Escape" });
+    expect(onRenameGroup).not.toHaveBeenCalled();
+    fireEvent.mouseLeave(chip);
+
+    // Focus + F2
+    chip.focus();
+    fireEvent.keyDown(chip, { key: "F2" });
+    const focusInput = screen.getByRole("textbox", { name: "Rename group…" }) as HTMLInputElement;
+    fireEvent.change(focusInput, { target: { value: "frontend" } });
+    fireEvent.keyDown(focusInput, { key: "Enter" });
+    expect(onRenameGroup).toHaveBeenCalledWith("proyecto1", "frontend");
+
+    // DEV vertical column hover + F2
+    cleanup();
+    onRenameGroup.mockClear();
+    render(
+      <TabBar
+        tabs={grouped}
+        activeKey="t1"
+        column
+        onActivate={noop}
+        onClose={noop}
+        onNew={noop}
+        onToggleGroup={noop}
+        onRenameGroup={onRenameGroup}
+      />,
+    );
+    const header = screen.getByTitle("Group: proyecto1");
+    fireEvent.mouseEnter(header);
+    fireEvent.keyDown(window, { key: "F2" });
+    const colInput = screen.getByRole("textbox", { name: "Rename group…" }) as HTMLInputElement;
+    fireEvent.change(colInput, { target: { value: "dev-group" } });
+    fireEvent.keyDown(colInput, { key: "Enter" });
+    expect(onRenameGroup).toHaveBeenCalledWith("proyecto1", "dev-group");
   });
 
   it("a tab dropped on a group's name joins the group", () => {

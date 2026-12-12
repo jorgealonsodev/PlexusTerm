@@ -4,6 +4,7 @@ import {
   emptyTunnels,
   isLoopback,
   parseTunnels,
+  renameTunnel,
   serializeTunnels,
   tunnelsReducer,
   type Tunnel,
@@ -29,6 +30,15 @@ describe("tunnelsReducer", () => {
     expect(list.tunnels.map((t) => t.name)).toEqual(["renamed", "web"]);
     list = tunnelsReducer(list, { type: "delete", id: "t1" });
     expect(list.tunnels.map((t) => t.id)).toEqual(["t2"]);
+  });
+
+  it("renames a tunnel by id while preserving its other fields", () => {
+    const initial = { version: 1 as const, tunnels: [tunnel(), tunnel({ id: "t2", name: "web" })] };
+    const renamed = tunnelsReducer(initial, { type: "rename", id: "t1", name: "  primary-db  " });
+    expect(renamed.tunnels[0]).toEqual(tunnel({ name: "primary-db" }));
+    expect(renamed.tunnels[1]).toEqual(initial.tunnels[1]);
+    expect(renameTunnel(initial, "t1", "   ")).toBe(initial);
+    expect(renameTunnel(initial, "missing", "other")).toBe(initial);
   });
 });
 

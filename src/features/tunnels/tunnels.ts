@@ -29,7 +29,19 @@ export interface TunnelList {
   tunnels: Tunnel[];
 }
 
-export type TunnelAction = { type: "save"; tunnel: Tunnel } | { type: "delete"; id: string };
+export type TunnelAction =
+  | { type: "save"; tunnel: Tunnel }
+  | { type: "rename"; id: string; name: string }
+  | { type: "delete"; id: string };
+
+/** Renames the tunnel `id` to the trimmed `name`, returning `list` unchanged if blank, same, or missing. */
+export function renameTunnel(list: TunnelList, id: string, name: string): TunnelList {
+  const trimmed = name.trim();
+  if (!trimmed) return list;
+  const target = list.tunnels.find((t) => t.id === id);
+  if (!target || target.name === trimmed) return list;
+  return { ...list, tunnels: list.tunnels.map((t) => (t.id === id ? pick({ ...t, name: trimmed }) : t)) };
+}
 
 /** Mirrors the Rust `TunnelStatus` enum serialized with `#[serde(tag = "state")]`. */
 export type TunnelStatus =
@@ -51,6 +63,8 @@ export function tunnelsReducer(list: TunnelList, action: TunnelAction): TunnelLi
         tunnels: exists ? list.tunnels.map((t) => (t.id === tunnel.id ? tunnel : t)) : [...list.tunnels, tunnel],
       };
     }
+    case "rename":
+      return renameTunnel(list, action.id, action.name);
     case "delete":
       return { ...list, tunnels: list.tunnels.filter((t) => t.id !== action.id) };
   }

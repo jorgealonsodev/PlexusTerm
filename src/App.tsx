@@ -2352,9 +2352,9 @@ function AppContent() {
     open({ ...from.target, cwd: path });
     if (name) dispatch({ type: "setGroup", key, name, color });
   };
-  const renameGroup = async (name: string) => {
-    const to = await askGroupName(name);
-    if (!to) return;
+  const renameGroup = (name: string, next: string) => {
+    const to = cleanGroupName(next);
+    if (!to) return setNotice(t("app.tabs.groupNameInvalid", { max: MAX_GROUP_NAME }));
     const taken = findGroup(stateRef.current.tabs, to);
     if (taken && !sameGroup(taken.name, name)) return setNotice(t("app.tabs.groupNameTaken", { name: taken.name }));
     dispatch({ type: "renameGroup", name, to });
@@ -2797,10 +2797,14 @@ function AppContent() {
     setModal(null);
     if ((await openTabsDocument(set.tabs, true)) === 0) setNotice(t("app.tabSets.nothingLeft", { name: set.name }));
   };
-  const renameTabSetAsked = async (set: TabSet) => {
-    const name = await askTabSetName(set.name, t("common.rename"));
-    if (!name) return;
-    const renamed = renameTabSet(tabSetsRef.current, set.name, name);
+  const renameTabSetInline = (from: string, next: string) => {
+    if (tabSetsReadable.current !== true) {
+      setNotice(t("app.tabSets.unreadable"));
+      return;
+    }
+    const name = cleanTabSetName(next);
+    if (!name) return setNotice(t("app.tabSets.nameInvalid", { max: MAX_TAB_SET_NAME }));
+    const renamed = renameTabSet(tabSetsRef.current, from, name);
     if (renamed) writeTabSets(renamed);
     else setNotice(t("app.tabSets.nameTaken", { name }));
   };
@@ -3416,6 +3420,7 @@ function AppContent() {
                 }}
                 onNew={() => setModal({ kind: "editTunnel", tunnel: draftTunnel(), isNew: true })}
                 onEdit={(tunnel) => setModal({ kind: "editTunnel", tunnel, isNew: false })}
+                onRename={(id, name) => tunnels.renameTunnel(id, name)}
                 onDelete={async (tunnel) => {
                   if (await dialogs.confirm({ message: t("app.confirm.deleteTunnel", { name: tunnel.name }), confirmLabel: t("common.delete"), danger: true })) {
                     void launcher.stop(tunnel.id);
@@ -3438,6 +3443,7 @@ function AppContent() {
                   setModal({ kind: "editMacro", macro: { id: crypto.randomUUID(), name: "", steps: [] }, isNew: true })
                 }
                 onEdit={(macro) => setModal({ kind: "editMacro", macro, isNew: false })}
+                onRename={(id, name) => macros.renameMacro(id, name)}
                 onDuplicate={(macro) => macros.dispatch({ type: "duplicate", id: macro.id, newId: crypto.randomUUID() })}
                 onDelete={async (macro) => {
                   if (await dialogs.confirm({ message: t("app.confirm.deleteMacro", { name: macro.name }), confirmLabel: t("common.delete"), danger: true })) {
@@ -3504,7 +3510,7 @@ function AppContent() {
             onMove={(key, to, group) => dispatch({ type: "move", key, to, ...(group !== undefined ? { group } : {}) })}
             onGroup={(key) => void groupTab(key)}
             onLeaveGroup={(key) => dispatch({ type: "setGroup", key, name: null })}
-            onRenameGroup={(name) => void renameGroup(name)}
+            onRenameGroup={(name, next) => renameGroup(name, next)}
             onGroupColor={(name, color) => dispatch({ type: "setGroupColor", name, color })}
             onMoveGroup={(name, before) => dispatch({ type: "moveGroup", name, before })}
             onUngroup={(name) => dispatch({ type: "ungroup", name })}
@@ -4242,7 +4248,7 @@ function AppContent() {
           sets={tabSets}
           onSave={() => void saveTabSet()}
           onOpen={(set) => void openTabSet(set)}
-          onRename={(set) => void renameTabSetAsked(set)}
+          onRename={(id, name) => renameTabSetInline(id, name)}
           onDelete={(set) => void deleteTabSet(set)}
           onClose={() => setModal(null)}
         />

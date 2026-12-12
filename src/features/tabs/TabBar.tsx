@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { useT } from "../../i18n/i18n";
 import { ContextMenu, type ContextMenuItem } from "../menu/ContextMenu";
+import { InlineRename, useHoverF2 } from "../common/InlineRename";
 import { ColorMenu } from "../toolbar/ColorMenu";
 import { ChevronDown, ChevronRight, Code, Lock, Maximize, Monitor, MonitorOff, MonitorX, Share2 } from "lucide-react";
 import { CliIcon, cliName } from "../devmode/CliIcon";
@@ -149,7 +150,7 @@ interface TabBarProps {
   /** Takes a tab out of its group. */
   onLeaveGroup?: (key: string) => void;
   /** A group's own menu (right-click on its name): rename it, colour it, ungroup its tabs. */
-  onRenameGroup?: (name: string) => void;
+  onRenameGroup?: (name: string, next: string) => void;
   onGroupColor?: (name: string, color: string | null) => void;
   onUngroup?: (name: string) => void;
   /**
@@ -244,6 +245,9 @@ export function TabBar(props: TabBarProps) {
   /** The menu of a group's name, and the colour menu it opens. */
   const [groupMenu, setGroupMenu] = useState<{ name: string; x: number; y: number } | null>(null);
   const [groupColorMenu, setGroupColorMenu] = useState<{ name: string; x: number; y: number } | null>(null);
+  const [renamingGroup, setRenamingGroup] = useState<string | null>(null);
+  const [hoveredGroup, setHoveredGroup] = useState<string | null>(null);
+  useHoverF2(hoveredGroup, (name) => setRenamingGroup(name), !!props.onRenameGroup && renamingGroup === null && !folded);
   /** The right-click menu of the bar's + (or of a group's +, with `group`): a new terminal, or one in the starting folder. */
   const [newMenu, setNewMenu] = useState<{ x: number; y: number; group?: string } | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -657,13 +661,14 @@ export function TabBar(props: TabBarProps) {
   };
   const groupMenuItems = ({ name, x, y }: { name: string; x: number; y: number }) =>
     [
-      props.onRenameGroup && { label: t("app.tabs.renameGroup"), onSelect: () => props.onRenameGroup!(name) },
+      props.onRenameGroup && { label: t("app.tabs.renameGroup"), onSelect: () => setRenamingGroup(name) },
       props.onGroupColor && { label: t("app.tabs.groupColour"), onSelect: () => setGroupColorMenu({ name, x, y }) },
       props.onUngroup && { label: t("app.tabs.ungroup"), onSelect: () => props.onUngroup!(name) },
     ].filter((item) => !!item);
   /** A group's name before its tabs: a label in the bar, a heading row in the column; right-click for its menu. */
   const groupHeader = (group: TabGroup, count: number, holdsActive = false, first = "", last = false) => {
     const title = t("app.tabs.groupNamed", { name: group.name });
+    const isRenaming = renamingGroup !== null && sameGroup(renamingGroup, group.name);
     const toggle = column && props.onToggleGroup
       ? () => {
           if (groupDragged.current) {
@@ -681,21 +686,28 @@ export function TabBar(props: TabBarProps) {
         style={group.color ? ({ "--group-color": group.color } as CSSProperties) : undefined}
         data-group-name={group.name}
         role={toggle ? "button" : "presentation"}
-        tabIndex={toggle ? 0 : undefined}
+        tabIndex={toggle || props.onRenameGroup ? 0 : undefined}
         aria-label={toggle ? title : undefined}
         aria-expanded={toggle ? !shut : undefined}
         title={title}
-        onPointerDown={(e) => startGroupMove(e, group.name)}
-        onClick={toggle ?? undefined}
-        onKeyDown={
-          toggle
-            ? (e) => {
-                if (e.key !== "Enter" && e.key !== " ") return;
-                e.preventDefault();
-                toggle();
-              }
-            : undefined
-        }
+        onMouseEnter={() => setHoveredGroup(group.name)}
+        onMouseLeave={() => setHoveredGroup((prev) => (prev && sameGroup(prev, group.name) ? null : prev))}
+        onPointerDown={(e) => {
+          if (!isRenaming) startGroupMove(e, group.name);
+        }}
+        onClick={isRenaming ? undefined : (toggle ?? undefined)}
+        onKeyDown={(e) => {
+          if (props.onRenameGroup && !folded && e.key === "F2" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            setRenamingGroup(group.name);
+            return;
+          }
+          if (toggle && !isRenaming && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            toggle();
+          }
+        }}
         onContextMenu={(e) => {
           e.preventDefault();
           setGroupMenu({ name: group.name, x: e.clientX, y: e.clientY });
@@ -703,11 +715,22 @@ export function TabBar(props: TabBarProps) {
       >
         {toggle && !folded && (shut ? <ChevronRight size={12} className="tab-group__chevron" aria-hidden="true" /> : <ChevronDown size={12} className="tab-group__chevron" aria-hidden="true" />)}
         {agents && agentMark(mostUrgent(tabs.flatMap((tab) => (tab.group && sameGroup(tab.group.name, group.name) && agents.get(tab.key)) || [])), "tab-group")}
-        {!folded && (
-          <span className="tab-group__name" dir="auto">
-            {group.name}
-          </span>
-        )}
+        {!folded &&
+          (isRenaming ? (
+            <InlineRename
+              value={group.name}
+              ariaLabel={t("app.tabs.renameGroup")}
+              onCommit={(next) => {
+                setRenamingGroup(null);
+                props.onRenameGroup?.(group.name, next);
+              }}
+              onCancel={() => setRenamingGroup(null)}
+            />
+          ) : (
+            <span className="tab-group__name" dir="auto">
+              {group.name}
+            </span>
+          ))}
         {shut && !folded && <span className="tab-group__count">{count}</span>}
         {props.onNewInGroup && !folded && (
           <button

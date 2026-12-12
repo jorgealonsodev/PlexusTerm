@@ -100,13 +100,39 @@ describe("tab groups in the app", () => {
     expect(tabs().every((tab) => tab.classList.contains("tab--grouped"))).toBe(true);
   });
 
+  it("renames a group inline without a modal via right-click and hover+F2", async () => {
+    await start();
+    await answer(await groupFromMenu(tabs()[0]), "alpha");
+    fireEvent.contextMenu(screen.getByTitle("Group: alpha"), { clientX: 1, clientY: 1 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename group…" }));
+    expect(screen.queryByRole("dialog", { name: "Group name" })).toBeNull();
+    const input = screen.getByRole("textbox", { name: "Rename group…" });
+    fireEvent.change(input, { target: { value: "beta" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await settle();
+    expect(screen.getByTitle("Group: beta")).toBeTruthy();
+
+    fireEvent.mouseEnter(screen.getByTitle("Group: beta"));
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(screen.queryByRole("dialog", { name: "Group name" })).toBeNull();
+    const f2Input = screen.getByRole("textbox", { name: "Rename group…" });
+    fireEvent.change(f2Input, { target: { value: "gamma" } });
+    fireEvent.keyDown(f2Input, { key: "Enter" });
+    await settle();
+    expect(screen.getByTitle("Group: gamma")).toBeTruthy();
+  });
+
   it("refuses to rename a group to the name of another group", async () => {
     await start();
     await answer(await groupFromMenu(tabs()[0]), "a");
     await answer(await groupFromMenu(tabs()[1]), "b");
     fireEvent.contextMenu(screen.getByTitle("Group: b"), { clientX: 1, clientY: 1 });
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename group…" }));
-    await answer(await screen.findByRole("dialog", { name: "Group name" }), "A");
+    expect(screen.queryByRole("dialog", { name: "Group name" })).toBeNull();
+    const input = screen.getByRole("textbox", { name: "Rename group…" });
+    fireEvent.change(input, { target: { value: "A" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await settle();
     expect(screen.getByTitle("Group: b")).toBeTruthy();
     expect(await screen.findByText("Another group is already called “a”.")).toBeTruthy();
   });

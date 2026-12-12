@@ -106,9 +106,19 @@ export function formatEscapes(raw: string): string {
 
 export type MacroAction =
   | { type: "save"; macro: Macro }
+  | { type: "rename"; id: string; name: string }
   | { type: "delete"; id: string }
   /** `newId` keeps the reducer pure. */
   | { type: "duplicate"; id: string; newId: string };
+
+/** Renames the macro `id` to the trimmed `name`, returning `list` unchanged if blank, same, or missing. */
+export function renameMacro(list: MacroList, id: string, name: string): MacroList {
+  const trimmed = name.trim();
+  if (!trimmed) return list;
+  const target = list.macros.find((m) => m.id === id);
+  if (!target || target.name === trimmed) return list;
+  return { ...list, macros: list.macros.map((m) => (m.id === id ? pick({ ...m, name: trimmed }) : m)) };
+}
 
 /** Gives `hotkey` to `id` only: any other macro that used it loses it (S16.4). */
 const withHotkeyMovedTo = (macros: Macro[], id: string, hotkey: number | undefined) =>
@@ -122,6 +132,8 @@ export function macrosReducer(list: MacroList, action: MacroAction): MacroList {
       const exists = others.some((m) => m.id === macro.id);
       return { ...list, macros: exists ? others.map((m) => (m.id === macro.id ? macro : m)) : [...others, macro] };
     }
+    case "rename":
+      return renameMacro(list, action.id, action.name);
     case "delete":
       return { ...list, macros: list.macros.filter((m) => m.id !== action.id) };
     case "duplicate": {

@@ -99,5 +99,7 @@ export function useTunnels() {
     [applyStatus],
   );
 
-  return { list, status, saveError, statusOf, reportError, dispatch };
+  const renameTunnel = (id: string, name: string) => dispatch({ type: "rename", id, name });
+
+  return { list, status, saveError, statusOf, reportError, dispatch, renameTunnel };
 }

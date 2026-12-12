@@ -195,16 +195,40 @@ describe("Opening a tab set", () => {
 });
 
 describe("Managing tab sets", () => {
-  it("renames a set", async () => {
+  it("renames a set inline via Rename button, right-click menu, and hover+F2 without a modal", async () => {
     await start(tabSetsFile(tabSet("Work", [fishTab])));
     const manager = await openManager();
     fireEvent.click(within(manager).getByRole("button", { name: "Rename the tab set “Work”" }));
-    const prompt = await screen.findByRole("dialog", { name: "Tab set name" });
-    expect(within(prompt).getByRole("textbox")).toHaveProperty("value", "Work");
-    await answerPrompt("Project X", "Rename");
+    expect(screen.queryByRole("dialog", { name: "Tab set name" })).toBeNull();
+    const input = within(manager).getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    expect(input.value).toBe("Work");
+    fireEvent.change(input, { target: { value: "Project X" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await settle();
     expect(lastSets().map((s: { name: string }) => s.name)).toEqual(["Project X"]);
     expect(lastSets()[0].tabs.tabs).toHaveLength(1);
     expect(within(manager).getByText("Project X")).toBeTruthy();
+
+    // Right-click context menu -> Rename
+    const row = within(manager).getByText("Project X").closest("li")!;
+    fireEvent.contextMenu(row, { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    expect(screen.queryByRole("dialog", { name: "Tab set name" })).toBeNull();
+    const menuInput = within(manager).getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    fireEvent.change(menuInput, { target: { value: "Project Y" } });
+    fireEvent.keyDown(menuInput, { key: "Enter" });
+    await settle();
+    expect(lastSets().map((s: { name: string }) => s.name)).toEqual(["Project Y"]);
+
+    // Hover + F2
+    const updatedRow = within(manager).getByText("Project Y").closest("li")!;
+    fireEvent.mouseEnter(updatedRow);
+    fireEvent.keyDown(window, { key: "F2" });
+    const f2Input = within(manager).getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    fireEvent.change(f2Input, { target: { value: "Project Z" } });
+    fireEvent.keyDown(f2Input, { key: "Enter" });
+    await settle();
+    expect(lastSets().map((s: { name: string }) => s.name)).toEqual(["Project Z"]);
   });
 
   it("deletes a set once confirmed", async () => {

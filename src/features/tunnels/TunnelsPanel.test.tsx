@@ -76,4 +76,49 @@ describe("TunnelsPanel", () => {
     expect(screen.queryByText("New")).toBeNull();
     expect(screen.queryByTitle("Edit")).toBeNull();
   });
+
+  it("opens context menu on right-click with Rename, Edit, and Delete, and renames inline", () => {
+    const onRename = vi.fn();
+    const props = renderPanel({ state: "stopped" }, { onRename });
+    const row = screen.getByText("db").closest(".tree-row")!;
+    fireEvent.contextMenu(row, { clientX: 10, clientY: 10 });
+    expect(screen.getAllByRole("menuitem").map((el) => el.textContent)).toEqual(["Rename", "Edit", "Delete"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    const input = screen.getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    expect(input.value).toBe("db");
+    fireEvent.change(input, { target: { value: "postgres" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onRename).toHaveBeenCalledWith("t1", "postgres");
+
+    fireEvent.contextMenu(row, { clientX: 10, clientY: 10 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit" }));
+    expect(props.onEdit).toHaveBeenCalledWith(db);
+
+    fireEvent.contextMenu(row, { clientX: 10, clientY: 10 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
+    expect(props.onDelete).toHaveBeenCalledWith(db);
+  });
+
+  it("renames a tunnel inline with F2 when hovered or focused", () => {
+    const onRename = vi.fn();
+    renderPanel({ state: "stopped" }, { onRename });
+    const row = screen.getByText("db").closest(".tree-row") as HTMLElement;
+
+    // Hover + F2
+    fireEvent.mouseEnter(row);
+    fireEvent.keyDown(window, { key: "F2" });
+    const hoverInput = screen.getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    expect(hoverInput.value).toBe("db");
+    fireEvent.keyDown(hoverInput, { key: "Escape" });
+    expect(onRename).not.toHaveBeenCalled();
+    fireEvent.mouseLeave(row);
+
+    // Focus + F2
+    row.focus();
+    fireEvent.keyDown(row, { key: "F2" });
+    const focusInput = screen.getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    fireEvent.change(focusInput, { target: { value: "prod-db" } });
+    fireEvent.keyDown(focusInput, { key: "Enter" });
+    expect(onRename).toHaveBeenCalledWith("t1", "prod-db");
+  });
 });

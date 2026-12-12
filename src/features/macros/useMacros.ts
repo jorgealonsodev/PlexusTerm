@@ -42,5 +42,7 @@ export function useMacros() {
     [status.state],
   );
 
-  return { list, status, saveError, dispatch };
+  const renameMacro = (id: string, name: string) => dispatch({ type: "rename", id, name });
+
+  return { list, status, saveError, dispatch, renameMacro };
 }
