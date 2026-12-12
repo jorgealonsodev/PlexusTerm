@@ -1255,3 +1255,73 @@ describe("a VNC tab's menu (R9, R10, R14)", () => {
     expect(unavailableClip.title).toContain("disabled clipboard");
   });
 });
+
+describe("Full screen in a remote desktop's menu (T27)", () => {
+  const rdpTab = {
+    ...tab("t1", "rdp desk.example"),
+    target: {
+      type: "rdp" as const,
+      host: "desk.example",
+      port: 3389,
+      adminSession: false,
+      resolution: "fit" as const,
+      scale: 100,
+      mode: "embedded" as const,
+      performance: "auto" as const,
+      clipboard: true,
+      audio: false,
+      allowNonNla: false,
+    },
+  };
+  const vncTab = {
+    ...tab("t2", "vnc 10.0.0.5:5901"),
+    target: {
+      type: "vnc" as const,
+      host: "10.0.0.5",
+      port: 5901,
+      mode: "embedded" as const,
+      security: "auto" as const,
+      quality: "auto" as const,
+      viewOnly: false,
+      sharedSession: true,
+      clipboard: true,
+      scaling: "remote" as const,
+    },
+  };
+  const bar = (status: Map<string, { state: "connected" | "closed" }>, onRdpFullScreen: (key: string) => void) => (
+    <TabBar
+      tabs={[rdpTab, vncTab, tab("t3", "shell")]}
+      activeKey="t1"
+      onActivate={() => {}}
+      onNew={() => {}}
+      onClose={() => {}}
+      rdpStatus={status}
+      onRdpFullScreen={onRdpFullScreen}
+    />
+  );
+
+  it("offers Full screen on connected RDP and VNC tabs and runs it", () => {
+    const onRdpFullScreen = vi.fn();
+    render(bar(new Map([["t1", { state: "connected" }], ["t2", { state: "connected" }]]), onRdpFullScreen));
+    fireEvent.contextMenu(screen.getByTitle("rdp desk.example"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Full screen" }));
+    expect(onRdpFullScreen).toHaveBeenCalledWith("t1");
+    fireEvent.contextMenu(screen.getByTitle("vnc 10.0.0.5:5901"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Full screen" }));
+    expect(onRdpFullScreen).toHaveBeenLastCalledWith("t2");
+  });
+
+  it("greys it out while not connected, and never offers it on a terminal", () => {
+    const onRdpFullScreen = vi.fn();
+    render(bar(new Map([["t1", { state: "closed" }]]), onRdpFullScreen));
+    fireEvent.contextMenu(screen.getByTitle("rdp desk.example"), { clientX: 5, clientY: 5 });
+    const item = screen.getByRole("menuitem", { name: "Full screen" }) as HTMLButtonElement;
+    expect(item.disabled).toBe(true);
+    expect(item.title).toBe("The remote desktop is not connected");
+    fireEvent.click(item);
+    expect(onRdpFullScreen).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.contextMenu(screen.getByTitle("shell"), { clientX: 5, clientY: 5 });
+    expect(screen.queryByRole("menuitem", { name: "Full screen" })).toBeNull();
+  });
+});

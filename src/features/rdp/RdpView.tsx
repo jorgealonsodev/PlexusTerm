@@ -50,6 +50,7 @@ import { ackMessage, focusMessage, visibilityMessage } from "./sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "./inputQueue";
 import { fitSize, KEY_ACTION, keyAction, lockStates, toDesktop, WheelAccumulator, type FitSize } from "./keyboardCapture";
 import { registerRdpPane } from "./rdpControls";
+import { isFullScreenChord, RemoteFullScreenBar, RemoteFullScreenButton, useRemoteFullScreen } from "./RemoteFullScreen";
 import { CTRL_ALT_DEL, scancodeOf, strokesOf, type Scancode } from "./scancodes";
 import { FRAME_KIND, SURFACE_FAILURE, SurfaceUploader, type TooLargeFailure } from "./surfaceUploader";
 import { COMPOSITOR_ERROR, type CompositorError } from "./pathACompositor";
@@ -59,6 +60,7 @@ import { DIAG_PROTOCOL, diagConnectFailure, diagError, diagSessionFailure, diagW
 import {
   closeRdp,
   connectRdp,
+  disconnectRdp,
   isRdpError,
   MAX_PASSWORD_ATTEMPTS,
   RDP_ERROR,
@@ -207,6 +209,13 @@ interface RdpViewProps {
    * it and measures what only it can while it is open.
    */
   hud?: boolean;
+  /**
+   * T27: whether the app shows this pane in full screen (one pane at a time); absent, the pane keeps
+   * its own state. Leaving it any way at all reports `false` through `onFullScreenChange`.
+   */
+  fullScreen?: boolean;
+  /** T27: the pane asks to enter or leave full screen (its button, Ctrl+Alt+Enter, the bar). */
+  onFullScreenChange?: (on: boolean) => void;
 }
 
 /**
@@ -237,6 +246,9 @@ interface RdpViewProps {
  * every 30 s, ten attempts, with a countdown and Reconnect now/Cancel; see `rdpReconnect.ts`), and
  * the tab's status HUD (`RdpStatusHud.tsx`) shows what the session measured, toggled from the tab
  * menu and the palette. The embedded client is no longer a preview, so the pane carries no label.
+ *
+ * T27: the pane goes full screen (`RemoteFullScreen.tsx`) from its button, the tab menu, the palette
+ * or Ctrl+Alt+Enter, which is handled before the remote sees it, like the release chord.
  */
 export function RdpView({
   target,
@@ -248,6 +260,8 @@ export function RdpView({
   onStateChange,
   onFilesChange,
   hud = false,
+  fullScreen: fullScreenProp,
+  onFullScreenChange,
 }: RdpViewProps) {
   const t = useT();
   const id = rdpSessionId(tabKey);
@@ -374,6 +388,14 @@ export function RdpView({
   /** Whether the session shares its clipboard: without it a drop is refused (R10b). */
   const clipboardOff = target.clipboard === false;
   const fits = target.resolution === "fit";
+  /** T27: full screen, while the tab is the active one and the session is connected. */
+  const fullScreen = useRemoteFullScreen({
+    fullScreen: fullScreenProp,
+    onFullScreenChange,
+    available: active && phase.kind === "connected",
+  });
+  /** T27: the connection bar shows: the pointer is the bar's, not the remote's. */
+  const barOpen = useRef(false);
 
   const showDrawing = (value: boolean) => {
     if (drawingNow.current === value) return;
@@ -490,18 +512,18 @@ export function RdpView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
+  /** Sends Ctrl+Alt+Del to the remote (the local OS keeps the real chord); false when not connected. */
+  const sendCtrlAltDel = () => {
+    const input = queue.current;
+    if (!input) return false;
+    for (const stroke of CTRL_ALT_DEL) input.press(stroke.code, stroke.extended, false);
+    for (const stroke of [...CTRL_ALT_DEL].reverse()) input.press(stroke.code, stroke.extended, true);
+    return true;
+  };
+
   // The tab menu and the palette reach this pane's keyboard by its session id (R3b, R9).
   useEffect(
-    () =>
-      registerRdpPane(id, {
-        sendCtrlAltDel: () => {
-          const input = queue.current;
-          if (!input) return false;
-          for (const stroke of CTRL_ALT_DEL) input.press(stroke.code, stroke.extended, false);
-          for (const stroke of [...CTRL_ALT_DEL].reverse()) input.press(stroke.code, stroke.extended, true);
-          return true;
-        },
-      }),
+    () => registerRdpPane(id, { sendCtrlAltDel }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [id],
   );
@@ -604,7 +626,7 @@ export function RdpView({
     const element = canvas.current;
     if (!element) return;
     const onWheel = (event: WheelEvent) => {
-      if (!capturedNow.current || !queue.current) return;
+      if (!capturedNow.current || !queue.current || barOpen.current) return;
       event.preventDefault();
       const point = pointAt(event);
       if (!point) return;
@@ -979,7 +1001,8 @@ export function RdpView({
   };
 
   const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!queue.current) return;
+    // T27: while the connection bar shows, the pointer is the bar's.
+    if (!queue.current || barOpen.current) return;
     // Clicking the desktop captures the keyboard (R9).
     keys.current?.focus({ preventScroll: true });
     try {
@@ -995,7 +1018,7 @@ export function RdpView({
 
   const onPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     // Input is dropped while the pane does not have the keyboard (PRD §9).
-    if (!capturedNow.current || !queue.current) return;
+    if (!capturedNow.current || !queue.current || barOpen.current) return;
     const point = pointAt(event);
     if (!point) return;
     lastPoint.current = point;
@@ -1003,7 +1026,7 @@ export function RdpView({
   };
 
   const onPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!queue.current) return;
+    if (!queue.current || barOpen.current) return;
     const button = BUTTONS[event.button];
     const point = pointAt(event) ?? lastPoint.current;
     if (button !== undefined && point) queue.current.button(button, point.x, point.y, true);
@@ -1013,6 +1036,13 @@ export function RdpView({
     const input = queue.current;
     if (!capturedNow.current || !input) return;
     const native = event.nativeEvent;
+    // T27: Ctrl+Alt+Enter enters or leaves full screen, and never reaches the remote.
+    if (isFullScreenChord(native)) {
+      event.preventDefault();
+      event.stopPropagation();
+      fullScreen.toggle();
+      return;
+    }
     const action = keyAction(native);
     // What the OS reserves is left to it (Ctrl+Alt+Del, the Linux console switch).
     if (action === KEY_ACTION.OS) return;
@@ -1598,7 +1628,7 @@ export function RdpView({
   return (
     <div
       ref={pane}
-      className={showDesktop ? "rdp-pane rdp-pane--desktop" : "rdp-pane"}
+      className={`${showDesktop ? "rdp-pane rdp-pane--desktop" : "rdp-pane"}${fullScreen.on ? " rdp-pane--fullscreen" : ""}`}
       hidden={!active}
       role="status"
       aria-live="polite"
@@ -1881,6 +1911,23 @@ export function RdpView({
       )}
       {/* R13: the status HUD, while the tab has it on. */}
       {hud && <RdpStatusHud values={hudValues} />}
+      {/* T27: full screen, from the pane's button; in it, the connection bar at the top edge. */}
+      {showDesktop && !fullScreen.on && <RemoteFullScreenButton onClick={() => fullScreen.set(true)} />}
+      {fullScreen.on && (
+        <RemoteFullScreenBar
+          label={address}
+          onExit={() => fullScreen.set(false)}
+          onDisconnect={() => {
+            fullScreen.set(false);
+            // As the tab menu's Disconnect (R14a): the remote session stays signed in.
+            void disconnectRdp(id).catch(() => {});
+          }}
+          onCtrlAltDel={() => void sendCtrlAltDel()}
+          onOpenChange={(open) => {
+            barOpen.current = open;
+          }}
+        />
+      )}
       {/* S19b: the explicit Cisco consent, over the pane it was opened from. */}
       {openH264Prompt && openH264 && (
         <RdpOpenH264Prompt status={openH264} onInstalled={installOpenH264} onDismiss={dismissOpenH264Offer} />

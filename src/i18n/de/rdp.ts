@@ -293,4 +293,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Strg+Alt+Entf senden",
     toggleHud: "Statusanzeige des Remotedesktops ein- oder ausblenden",
   },
+  fullScreen: {
+    enter: "Vollbild",
+    enterHint: "Vollbild (Strg+Alt+Eingabe)",
+    bar: "Verbindungsleiste",
+    exit: "Vollbild beenden",
+    exitHint: "Zurück zum Tab (Strg+Alt+Eingabe)",
+    disconnect: "Trennen",
+    disconnectHint: "Verbindung schließen",
+    ctrlAltDel: "Strg+Alt+Entf",
+    ctrlAltDelHint: "Strg+Alt+Entf senden",
+    palette: "Remotedesktop im Vollbild anzeigen",
+  },
 };

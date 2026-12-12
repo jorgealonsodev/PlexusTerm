@@ -292,4 +292,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Ctrl+Alt+Del を送信",
     toggleHud: "リモート デスクトップの状態表示を切り替え",
   },
+  fullScreen: {
+    enter: "全画面表示",
+    enterHint: "全画面表示 (Ctrl+Alt+Enter)",
+    bar: "接続バー",
+    exit: "全画面表示を終了",
+    exitHint: "タブに戻る (Ctrl+Alt+Enter)",
+    disconnect: "切断",
+    disconnectHint: "接続を閉じる",
+    ctrlAltDel: "Ctrl+Alt+Del",
+    ctrlAltDelHint: "Ctrl+Alt+Del を送信",
+    palette: "リモート デスクトップを全画面表示",
+  },
 };

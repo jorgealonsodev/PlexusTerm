@@ -313,4 +313,20 @@ export const rdp = {
     sendCtrlAltDel: "Send Ctrl+Alt+Del",
     toggleHud: "Toggle the remote desktop's status display",
   },
+  /**
+   * T27: full screen of an RDP or VNC pane: the pane's button, the tab menu and the palette, and
+   * the connection bar that slides down from the top edge.
+   */
+  fullScreen: {
+    enter: "Full screen",
+    enterHint: "Full screen (Ctrl+Alt+Enter)",
+    bar: "Connection bar",
+    exit: "Exit full screen",
+    exitHint: "Back to the tab (Ctrl+Alt+Enter)",
+    disconnect: "Disconnect",
+    disconnectHint: "Close the connection",
+    ctrlAltDel: "Ctrl+Alt+Del",
+    ctrlAltDelHint: "Send Ctrl+Alt+Del",
+    palette: "Show the remote desktop in full screen",
+  },
 };

@@ -293,4 +293,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Enviar Ctrl+Alt+Del",
     toggleHud: "Mostrar ou ocultar o painel de status da área de trabalho remota",
   },
+  fullScreen: {
+    enter: "Tela cheia",
+    enterHint: "Tela cheia (Ctrl+Alt+Enter)",
+    bar: "Barra de conexão",
+    exit: "Sair da tela cheia",
+    exitHint: "Voltar à aba (Ctrl+Alt+Enter)",
+    disconnect: "Desconectar",
+    disconnectHint: "Fechar a conexão",
+    ctrlAltDel: "Ctrl+Alt+Del",
+    ctrlAltDelHint: "Enviar Ctrl+Alt+Del",
+    palette: "Mostrar a área de trabalho remota em tela cheia",
+  },
 };

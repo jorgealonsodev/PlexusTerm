@@ -293,4 +293,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Envoyer Ctrl+Alt+Suppr",
     toggleHud: "Afficher ou masquer l’état du bureau distant",
   },
+  fullScreen: {
+    enter: "Plein écran",
+    enterHint: "Plein écran (Ctrl+Alt+Entrée)",
+    bar: "Barre de connexion",
+    exit: "Quitter le plein écran",
+    exitHint: "Revenir à l’onglet (Ctrl+Alt+Entrée)",
+    disconnect: "Déconnecter",
+    disconnectHint: "Fermer la connexion",
+    ctrlAltDel: "Ctrl+Alt+Suppr",
+    ctrlAltDelHint: "Envoyer Ctrl+Alt+Suppr",
+    palette: "Afficher le bureau distant en plein écran",
+  },
 };

@@ -99,6 +99,8 @@ interface TabBarProps {
   onRdpDisconnect?: (key: string) => void;
   /** Sends Ctrl+Alt+Del to a connected RDP tab (R9): the local OS keeps the real chord. */
   onRdpCtrlAltDel?: (key: string) => void;
+  /** T27: shows a connected RDP or VNC tab in full screen (the tab becomes the active one). */
+  onRdpFullScreen?: (key: string) => void;
   /**
    * Whether each remote desktop shows its status HUD (R13, VNC R14). The menu offers the toggle for
    * every remote desktop, connected or not: it says which state it is in.
@@ -603,6 +605,9 @@ export function TabBar(props: TabBarProps) {
             label: t("vnc.menu.copyScreenshot"),
             onSelect: () => props.onVncCopyScreenshot!(key),
           },
+        // T27: the remote desktop over the whole window, while it is connected.
+        props.onRdpFullScreen &&
+          desktop && { label: t("rdp.fullScreen.enter"), onSelect: () => props.onRdpFullScreen!(key), ...notConnected },
         props.onRdpSignOut &&
           tab.target.type === "rdp" && { label: t("rdp.tab.signOut"), onSelect: () => props.onRdpSignOut!(key), ...notConnected },
         props.onRdpDisconnect &&

@@ -293,4 +293,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Enviar Ctrl+Alt+Supr",
     toggleHud: "Mostrar u ocultar la pantalla de estado del escritorio remoto",
   },
+  fullScreen: {
+    enter: "Pantalla completa",
+    enterHint: "Pantalla completa (Ctrl+Alt+Intro)",
+    bar: "Barra de conexión",
+    exit: "Salir de pantalla completa",
+    exitHint: "Volver a la pestaña (Ctrl+Alt+Intro)",
+    disconnect: "Desconectar",
+    disconnectHint: "Cerrar la conexión",
+    ctrlAltDel: "Ctrl+Alt+Supr",
+    ctrlAltDelHint: "Enviar Ctrl+Alt+Supr",
+    palette: "Mostrar el escritorio remoto en pantalla completa",
+  },
 };

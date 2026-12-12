@@ -291,4 +291,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Ctrl+Alt+Del 보내기",
     toggleHud: "원격 데스크톱 상태 표시 전환",
   },
+  fullScreen: {
+    enter: "전체 화면",
+    enterHint: "전체 화면 (Ctrl+Alt+Enter)",
+    bar: "연결 표시줄",
+    exit: "전체 화면 종료",
+    exitHint: "탭으로 돌아가기 (Ctrl+Alt+Enter)",
+    disconnect: "연결 끊기",
+    disconnectHint: "연결 닫기",
+    ctrlAltDel: "Ctrl+Alt+Del",
+    ctrlAltDelHint: "Ctrl+Alt+Del 보내기",
+    palette: "원격 데스크톱을 전체 화면으로 표시",
+  },
 };

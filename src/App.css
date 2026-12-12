@@ -1569,6 +1569,248 @@ textarea::placeholder {
   bottom: 40px;
 }
 
+/* T27: a remote desktop in full screen covers the whole window, above the tab bar, the toolbar and
+   the sidebar, but under dialogs, menus and toasts (z-index 10 and up), which still reach the user.
+   Only CSS changes: the session's canvas and keyboard capture stay as they are. */
+.rdp-pane--fullscreen {
+  position: fixed;
+  inset: 0;
+  z-index: 9;
+  background: var(--bg);
+}
+
+/* A desktop that does not resize to the screen is scaled to it, its aspect kept (the pointer maths
+   in keyboardCapture.ts' toDesktop accounts for the bars); VNC's 1:1 keeps its scrollbars. */
+.rdp-pane--fullscreen .rdp-pane__desktop:not(.vnc-pane__desktop--none) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+/* The handle that says where the connection bar comes from: a faint line at the top edge's middle. */
+.rdp-pane--fullscreen::after {
+  position: absolute;
+  top: 3px;
+  left: 50%;
+  width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--muted);
+  content: "";
+  opacity: 0.35;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+/* The pane's Full screen button, top right; the lock of a captured keyboard moves left of it. */
+.rdp-pane--desktop .rdp-pane__lock {
+  right: calc(16px + 28px * var(--ui-scale, 1));
+}
+
+.remote-fullscreen-button {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: calc(28px * var(--ui-scale, 1));
+  height: calc(28px * var(--ui-scale, 1));
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  color: var(--text);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.35);
+  backdrop-filter: blur(8px);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 160ms ease,
+    color 120ms ease,
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+/* It fades in while the pointer is over the desktop, or when the keyboard reaches it. */
+.rdp-pane--desktop:hover .remote-fullscreen-button,
+.remote-fullscreen-button:focus-visible {
+  opacity: 1;
+}
+
+.remote-fullscreen-button:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+  color: var(--accent);
+}
+
+.remote-fullscreen-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Its tooltip, on the button's left so it never leaves the pane. */
+.remote-fullscreen-button::after {
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 8px);
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 0.35);
+  font-size: calc(11px * var(--ui-scale, 1));
+  white-space: nowrap;
+  content: attr(data-tooltip);
+  opacity: 0;
+  transform: translate(4px, -50%);
+  transition:
+    opacity 120ms ease,
+    transform 120ms ease;
+  pointer-events: none;
+}
+
+.remote-fullscreen-button:hover::after,
+.remote-fullscreen-button:focus-visible::after {
+  opacity: 1;
+  transform: translate(0, -50%);
+  transition-delay: 250ms;
+}
+
+/* While the connection bar shows, the pointer is the bar's: this takes it from the desktop. */
+.remote-fullscreen__shield {
+  position: fixed;
+  inset: 0;
+  z-index: 4;
+}
+
+/* The connection bar: a compact pill that slides down from the top edge's middle. */
+.remote-fullscreen__bar {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100vw - 32px);
+  padding: 4px 4px 4px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  color: var(--text);
+  box-shadow: 0 16px 48px rgb(0 0 0 / 0.45);
+  backdrop-filter: blur(12px) saturate(1.2);
+  font-size: calc(12px * var(--ui-scale, 1));
+  opacity: 0;
+  transform: translate(-50%, calc(-100% - 8px));
+  visibility: hidden;
+  transition:
+    transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 180ms ease,
+    visibility 0s linear 220ms;
+}
+
+.remote-fullscreen__bar--open {
+  opacity: 1;
+  transform: translate(-50%, 8px);
+  visibility: visible;
+  transition:
+    transform 220ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    opacity 180ms ease,
+    visibility 0s;
+}
+
+.remote-fullscreen__label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 36ch;
+}
+
+.remote-fullscreen__label svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.remote-fullscreen__address {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-fullscreen__divider {
+  flex: none;
+  align-self: stretch;
+  width: 1px;
+  margin: 4px 8px;
+  background: var(--border);
+}
+
+.remote-fullscreen__action {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: calc(28px * var(--ui-scale, 1));
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    border-color 120ms ease,
+    background-color 120ms ease;
+}
+
+.remote-fullscreen__action svg {
+  color: var(--muted);
+  transition: color 120ms ease;
+}
+
+.remote-fullscreen__action:hover {
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
+.remote-fullscreen__action:hover,
+.remote-fullscreen__action:hover svg {
+  color: var(--accent);
+}
+
+.remote-fullscreen__action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.remote-fullscreen__action--danger:hover {
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.remote-fullscreen__action--danger:hover,
+.remote-fullscreen__action--danger:hover svg {
+  color: var(--danger);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .remote-fullscreen-button,
+  .remote-fullscreen-button::after,
+  .remote-fullscreen__bar,
+  .remote-fullscreen__bar--open,
+  .remote-fullscreen__action,
+  .remote-fullscreen__action svg {
+    transition: none;
+  }
+}
+
 .rdp-pane__address {
   margin: 0;
   color: var(--text);

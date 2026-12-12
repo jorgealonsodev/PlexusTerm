@@ -291,4 +291,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "إرسال Ctrl+Alt+Del",
     toggleHud: "إظهار أو إخفاء عرض حالة سطح المكتب البعيد",
   },
+  fullScreen: {
+    enter: "ملء الشاشة",
+    enterHint: "ملء الشاشة (Ctrl+Alt+Enter)",
+    bar: "شريط الاتصال",
+    exit: "الخروج من ملء الشاشة",
+    exitHint: "العودة إلى علامة التبويب (Ctrl+Alt+Enter)",
+    disconnect: "قطع الاتصال",
+    disconnectHint: "إغلاق الاتصال",
+    ctrlAltDel: "Ctrl+Alt+Del",
+    ctrlAltDelHint: "إرسال Ctrl+Alt+Del",
+    palette: "عرض سطح المكتب البعيد بملء الشاشة",
+  },
 };

@@ -291,4 +291,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "发送 Ctrl+Alt+Del",
     toggleHud: "显示或隐藏远程桌面的状态显示",
   },
+  fullScreen: {
+    enter: "全屏",
+    enterHint: "全屏 (Ctrl+Alt+Enter)",
+    bar: "连接栏",
+    exit: "退出全屏",
+    exitHint: "返回标签页 (Ctrl+Alt+Enter)",
+    disconnect: "断开连接",
+    disconnectHint: "关闭连接",
+    ctrlAltDel: "Ctrl+Alt+Del",
+    ctrlAltDelHint: "发送 Ctrl+Alt+Del",
+    palette: "全屏显示远程桌面",
+  },
 };

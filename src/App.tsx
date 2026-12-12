@@ -625,6 +625,23 @@ function AppContent() {
   /** R13, VNC R14: the remote desktop tabs whose status HUD is on, toggled from the tab menu and the palette. */
   const [rdpHud, setRdpHud] = useState<ReadonlySet<string>>(() => new Set());
   /**
+   * T27: the remote desktop tab shown in full screen, if any: only one at a time. Its pane puts the
+   * window in full screen and covers it, and reports when it leaves.
+   */
+  const [fullScreenTab, setFullScreenTab] = useState<string | null>(null);
+  /** T27: the tab menu's and the palette's Full screen: the tab comes forward, over the whole window. */
+  const enterFullScreen = (key: string) => {
+    if (key !== state.activeKey) dispatch({ type: "activate", key });
+    setFullScreenTab(key);
+  };
+  /** T27: a pane entering or leaving full screen itself (its button, Ctrl+Alt+Enter, its bar). */
+  const fullScreenChange = (key: string) => (on: boolean) =>
+    setFullScreenTab((current) => (on ? key : current === key ? null : current));
+  // T27: another tab (or none) became the active one: the full screen tab leaves it.
+  useEffect(() => {
+    if (fullScreenTab !== null && fullScreenTab !== state.activeKey) setFullScreenTab(null);
+  }, [fullScreenTab, state.activeKey]);
+  /**
    * VNC (R9, R10): the level and the scaling each VNC tab shows now, from its tab menu or the
    * palette. A tab missing here shows the ones its session saved.
    */
@@ -2912,6 +2929,18 @@ function AppContent() {
           },
         ]
       : []),
+    // T27: a connected remote desktop over the whole window.
+    ...(activeTab && isRemoteDesktop(activeTab.target) && rdpStatus.get(activeTab.key)?.state === "connected"
+      ? [
+          {
+            id: "rdpFullScreen",
+            group: "actions" as const,
+            label: t("rdp.fullScreen.palette"),
+            shortcut: "Ctrl+Alt+Enter",
+            run: () => enterFullScreen(activeTab.key),
+          },
+        ]
+      : []),
     // A connected remote desktop's Ctrl+Alt+Del, which the local OS keeps (R3b, R9). There is no
     // "Release keyboard": while captured the palette shortcut goes to the remote, and opening the
     // palette takes the focus, which releases the keyboard (L55).
@@ -3481,6 +3510,7 @@ function AppContent() {
             onRdpSignOut={signOutTab}
             onRdpDisconnect={disconnectTab}
             onRdpCtrlAltDel={sendCtrlAltDel}
+            onRdpFullScreen={enterFullScreen}
             shared={sharedTabs}
             onShare={openShare}
           />
@@ -3646,6 +3676,8 @@ function AppContent() {
                                 }
                                 onEditSession={() => editVncSession(tab.key)}
                                 onSecurityChange={(change) => setVncSecurity(tab.key, change)}
+                                fullScreen={fullScreenTab === tab.key}
+                                onFullScreenChange={fullScreenChange(tab.key)}
                               />
                             </div>
                           </div>
@@ -3671,6 +3703,8 @@ function AppContent() {
                                 onOpenNative={() => openTabNative(tab.key)}
                                 onStateChange={(status) => reportRdpStatus(tab.key, status)}
                                 onFilesChange={(files) => reportRdpFiles(tab.key, files.remoteFiles)}
+                                fullScreen={fullScreenTab === tab.key}
+                                onFullScreenChange={fullScreenChange(tab.key)}
                               />
                             </div>
                           </div>

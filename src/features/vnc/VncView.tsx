@@ -14,6 +14,12 @@ import { focusMessage, visibilityMessage } from "../rdp/sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "../rdp/inputQueue";
 import { fitSize, KEY_ACTION, lockStates, toDesktop, WheelAccumulator } from "../rdp/keyboardCapture";
 import { scancodeOf, strokesOf, type Scancode } from "../rdp/scancodes";
+import {
+  isFullScreenChord,
+  RemoteFullScreenBar,
+  RemoteFullScreenButton,
+  useRemoteFullScreen,
+} from "../rdp/RemoteFullScreen";
 import { DIAG_PROTOCOL, diagConnectFailure, diagError, diagSessionFailure, diagWarn, errorFacts } from "../rdp/remoteDiag";
 import { FRAME_KIND, MAX_SURFACE_SIDE, parseFrame } from "../rdp/surfaceUploader";
 import type { RdpTabStatus } from "../rdp/rdpSession";
@@ -66,9 +72,12 @@ import {
 } from "./vncCursor";
 import {
   ALTGR_MODIFIERS,
+  disconnectVnc,
   registerVncPane,
+  SEND_KEYS,
   SEND_RESULT,
   sendKeysEvents,
+  sendVncKeys,
   vncKeyAction,
 } from "./vncKeys";
 import { isVncNetworkLoss, vncReconnectDelayMs, VNC_RECONNECT_MAX_ATTEMPTS } from "./vncReconnect";
@@ -226,6 +235,13 @@ interface VncViewProps {
   onDesktopName?: (name: string) => void;
   /** R12: the server reported whether clipboard exchange is available (`-318`). */
   onClipboardAvailability?: (available: boolean) => void;
+  /**
+   * T27: whether the app shows this pane in full screen (one pane at a time); absent, the pane keeps
+   * its own state. Leaving it any way at all reports `false` through `onFullScreenChange`.
+   */
+  fullScreen?: boolean;
+  /** T27: the pane asks to enter or leave full screen (its button, Ctrl+Alt+Enter, the bar). */
+  onFullScreenChange?: (on: boolean) => void;
 }
 
 /**
@@ -284,6 +300,9 @@ interface VncViewProps {
  * acknowledgements, so the renderer's are never sent. A renderer failure (a decoder error) or a
  * session ending with stage `h264` reconnects once without the flag on the 2D canvas, is remembered
  * for the tab, and says so.
+ *
+ * T27 shows the pane in full screen as RDP's does (`RemoteFullScreen.tsx`): its button, the tab
+ * menu, the palette or Ctrl+Alt+Enter (never sent to the remote, view-only sessions included).
  */
 export function VncView({
   target,
@@ -301,6 +320,8 @@ export function VncView({
   onClipboardAvailability,
   onEditSession,
   onSecurityChange,
+  fullScreen: fullScreenProp,
+  onFullScreenChange,
 }: VncViewProps) {
   const t = useT();
   const id = vncSessionId(tabKey);
@@ -319,6 +340,14 @@ export function VncView({
   const onClipboardAvailabilityRef = useRef(onClipboardAvailability);
   onClipboardAvailabilityRef.current = onClipboardAvailability;
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
+  /** T27: full screen, while the tab is the active one and the session is connected. */
+  const fullScreen = useRemoteFullScreen({
+    fullScreen: fullScreenProp,
+    onFullScreenChange,
+    available: active && phase.kind === "connected",
+  });
+  /** T27: the connection bar shows: the pointer is the bar's, not the remote's. */
+  const barOpen = useRef(false);
   const [waited, setWaited] = useState(0);
   const [hadSecret, setHadSecret] = useState(false);
   /** A trust or forget is being applied: the prompt's buttons wait (R6). */
@@ -594,7 +623,7 @@ export function VncView({
     const element = canvas.current;
     if (!element) return;
     const onWheel = (event: WheelEvent) => {
-      if (!capturedNow.current || !queue.current) return;
+      if (!capturedNow.current || !queue.current || barOpen.current) return;
       event.preventDefault();
       const point = pointAt(event);
       if (!point) return;
@@ -1473,7 +1502,8 @@ export function VncView({
   }, [phase.kind]);
 
   const onPointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!queue.current) return;
+    // T27: while the connection bar shows, the pointer is the bar's.
+    if (!queue.current || barOpen.current) return;
     // Clicking the desktop captures the keyboard.
     keys.current?.focus({ preventScroll: true });
     try {
@@ -1490,7 +1520,7 @@ export function VncView({
   const onPointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     moveLayer(event);
     // Input is dropped while the pane does not have the keyboard (as RDP's PRD §9).
-    if (!capturedNow.current || !queue.current) return;
+    if (!capturedNow.current || !queue.current || barOpen.current) return;
     const point = pointAt(event);
     if (!point) return;
     lastPoint.current = point;
@@ -1498,7 +1528,7 @@ export function VncView({
   };
 
   const onPointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!queue.current) return;
+    if (!queue.current || barOpen.current) return;
     const button = BUTTONS[event.button];
     const point = pointAt(event) ?? lastPoint.current;
     if (button !== undefined && point) queue.current.button(button, point.x, point.y, true);
@@ -1520,6 +1550,13 @@ export function VncView({
     const input = queue.current;
     if (!capturedNow.current || !input) return;
     const native = event.nativeEvent;
+    // T27: Ctrl+Alt+Enter enters or leaves full screen, and never reaches the remote.
+    if (isFullScreenChord(native)) {
+      event.preventDefault();
+      event.stopPropagation();
+      fullScreen.toggle();
+      return;
+    }
     const action = vncKeyAction(native);
     if (action === KEY_ACTION.OS) return;
     event.stopPropagation();
@@ -1604,7 +1641,9 @@ export function VncView({
   return (
     <div
       ref={pane}
-      className={showDesktop ? `rdp-pane rdp-pane--desktop vnc-pane${oneToOne ? " vnc-pane--none" : ""}` : "rdp-pane vnc-pane"}
+      className={`${
+        showDesktop ? `rdp-pane rdp-pane--desktop vnc-pane${oneToOne ? " vnc-pane--none" : ""}` : "rdp-pane vnc-pane"
+      }${fullScreen.on ? " rdp-pane--fullscreen" : ""}`}
       hidden={!active}
       role="status"
       aria-live="polite"
@@ -1649,6 +1688,24 @@ export function VncView({
       )}
       {/* R14: the status HUD, in the pane's top-left corner. */}
       {hud && phase.kind === "connected" && <VncStatusHud values={hudValues} />}
+      {/* T27: full screen, from the pane's button; in it, the connection bar at the top edge. */}
+      {showDesktop && !fullScreen.on && <RemoteFullScreenButton onClick={() => fullScreen.set(true)} />}
+      {fullScreen.on && (
+        <RemoteFullScreenBar
+          label={address}
+          onExit={() => fullScreen.set(false)}
+          onDisconnect={() => {
+            fullScreen.set(false);
+            // As the tab menu's Disconnect (R14): the remote desktop keeps running.
+            disconnectVnc(id);
+          }}
+          // A view-only session sends no keys (R13).
+          {...(viewOnly ? {} : { onCtrlAltDel: () => void sendVncKeys(id, { kind: SEND_KEYS.CTRL_ALT_DEL }) })}
+          onOpenChange={(open) => {
+            barOpen.current = open;
+          }}
+        />
+      )}
       {/* R14: one dismissible notice per session, while the HUD is hidden (its own badge says the same). */}
       {boundNotice && !hud && (
         <p className="rdp-files vnc-pane__notice" role="status">

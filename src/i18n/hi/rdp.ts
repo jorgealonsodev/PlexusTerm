@@ -292,4 +292,16 @@ export const rdp: Messages<typeof en> = {
     sendCtrlAltDel: "Ctrl+Alt+Del भेजें",
     toggleHud: "रिमोट डेस्कटॉप का स्थिति प्रदर्शन दिखाएँ या छिपाएँ",
   },
+  fullScreen: {
+    enter: "पूर्ण स्क्रीन",
+    enterHint: "पूर्ण स्क्रीन (Ctrl+Alt+Enter)",
+    bar: "कनेक्शन बार",
+    exit: "पूर्ण स्क्रीन से बाहर निकलें",
+    exitHint: "टैब पर लौटें (Ctrl+Alt+Enter)",
+    disconnect: "डिस्कनेक्ट करें",
+    disconnectHint: "कनेक्शन बंद करें",
+    ctrlAltDel: "Ctrl+Alt+Del",
+    ctrlAltDelHint: "Ctrl+Alt+Del भेजें",
+    palette: "रिमोट डेस्कटॉप को पूर्ण स्क्रीन में दिखाएँ",
+  },
 };
