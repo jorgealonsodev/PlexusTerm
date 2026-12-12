@@ -55,6 +55,7 @@ import { FRAME_KIND, SURFACE_FAILURE, SurfaceUploader, type TooLargeFailure } fr
 import { COMPOSITOR_ERROR, type CompositorError } from "./pathACompositor";
 import { createPathARenderer, type DesktopRenderer } from "./pathARenderer";
 import { pathAFellBack, rememberPathAFallback, videoCapability, VIDEO_PATH } from "./videoPath";
+import { DIAG_PROTOCOL, diagConnectFailure, diagError, diagSessionFailure, diagWarn, errorFacts } from "./remoteDiag";
 import {
   closeRdp,
   connectRdp,
@@ -250,6 +251,8 @@ export function RdpView({
 }: RdpViewProps) {
   const t = useT();
   const id = rdpSessionId(tabKey);
+  /** What a log line names this session by: `host:port`, never a user name or a password (S21). */
+  const logAddress = rdpAddress({ host: target.host, port: target.port }, true);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   /** What the phase is now, for the timers and socket callbacks that run outside a render. */
   const phaseNow = useRef<Phase>(phase);
@@ -381,6 +384,12 @@ export function RdpView({
     if (sameNotice(noticeNow.current, next)) return;
     noticeNow.current = next;
     setNotice(next);
+    // S21: once per change (a refused frame repeating one renders nothing), the reason the picture
+    // is missing, by code and size only: no pixel, no address of the desktop.
+    if (next?.kind === DRAW_NOTICE.NO_WEBGL) diagWarn(DIAG_PROTOCOL.RDP, "the desktop cannot be drawn: no WebGL");
+    else if (next?.kind === DRAW_NOTICE.CONTEXT_LOST) diagWarn(DIAG_PROTOCOL.RDP, "the WebGL context was lost");
+    else if (next?.kind === DRAW_NOTICE.TOO_LARGE)
+      diagWarn(DIAG_PROTOCOL.RDP, `the desktop is too large to draw (${next.width}x${next.height}, max ${next.max})`);
   };
 
   /**
@@ -434,6 +443,7 @@ export function RdpView({
     attempt.current = {};
     closeVideo();
     endSession();
+    diagWarn(DIAG_PROTOCOL.RDP, `session ${id} ended: its video socket closed`);
     setPhase({ kind: "videoClosed" });
   };
 
@@ -518,6 +528,7 @@ export function RdpView({
       contextLost.current = true;
       painter.current?.dispose();
       painter.current = null;
+      diagWarn(DIAG_PROTOCOL.RDP, "the canvas lost its WebGL context (a driver reset, or sleep)");
       // A desktop too large to draw stays explained: nothing was drawn to lose (R3-003).
       if (mounted.current && noticeNow.current?.kind !== DRAW_NOTICE.TOO_LARGE) {
         showNotice({ kind: DRAW_NOTICE.CONTEXT_LOST });
@@ -527,7 +538,11 @@ export function RdpView({
       if (pathAOn.current) return;
       contextLost.current = false;
       const gl = element.getContext("webgl", GL_OPTIONS);
-      if (!gl || !mounted.current) return;
+      if (!gl) {
+        diagWarn(DIAG_PROTOCOL.RDP, "the canvas could not get its WebGL context back");
+        return;
+      }
+      if (!mounted.current) return;
       painter.current = new SurfaceUploader(gl);
       if (lastSize.current) painter.current.handle(lastSize.current);
     };
@@ -709,12 +724,15 @@ export function RdpView({
       if (!mounted.current) return;
       const input = queue.current;
       if (!copied.acknowledged || !input) {
+        // S21: the remote never took the list. Counted files only: never their names.
+        diagWarn(DIAG_PROTOCOL.RDP, `the remote did not accept ${copied.files} offered files`);
         setFilesNotice(t("rdp.files.pasteFailed"));
         return;
       }
       pasteDroppedFiles(input, point);
     } catch (err) {
       if (!mounted.current) return;
+      diagError(DIAG_PROTOCOL.RDP, `local files could not be offered (${errorFacts(DIAG_PROTOCOL.RDP, err)})`);
       setFilesNotice(t("rdp.files.copyFailed", { reason: filesErrorText(err) }));
     }
   };
@@ -835,7 +853,7 @@ export function RdpView({
         // over; one opened before it is offered the reconnect by `installOpenH264`.
         else if (status.installed) setOpenH264(null);
       })
-      .catch(() => {});
+      .catch((error: unknown) => diagWarn(DIAG_PROTOCOL.RDP, `the OpenH264 status could not be read (${errorFacts(DIAG_PROTOCOL.RDP, error)})`));
     return () => {
       live = false;
     };
@@ -1074,11 +1092,14 @@ export function RdpView({
   const rendererFailed = (mine: number, error: CompositorError) => {
     if (!mounted.current || mine !== generation.current) return;
     if (error.kind === COMPOSITOR_ERROR.DECODER) {
+      // S21: the H.264 decoder of Path A, and the fallback the tab takes because of it.
+      diagWarn(DIAG_PROTOCOL.RDP, "path A's H.264 decoder failed, connecting again on path B");
       void fallBackToPathB(mine);
       return;
     }
     if (error.kind === COMPOSITOR_ERROR.PROTOCOL) {
       // A message the tab cannot read: nothing can be drawn of it, so the session ends (§9).
+      diagError(DIAG_PROTOCOL.RDP, "a frame message could not be read (stage=graphics), ending the session");
       closeVideo();
       endSession();
       setPhase({ kind: "error", error: { kind: RDP_ERROR.PROTOCOL, stage: "graphics" } });
@@ -1225,6 +1246,7 @@ export function RdpView({
         : null;
       if (!link) {
         // Without its socket the session can show nothing and take no input: end it (L55).
+        diagError(DIAG_PROTOCOL.RDP, `session ${id} ended: no video socket`);
         endSession();
         setPhase({ kind: "error", error: { kind: RDP_ERROR.VIDEO } });
         return { kind: "failed", error: { kind: RDP_ERROR.VIDEO } };
@@ -1246,12 +1268,22 @@ export function RdpView({
       const error = rdpErrorOf(err);
       if (!error) {
         // No typed error: whatever it was, it is not something R12 could retry.
+        diagError(DIAG_PROTOCOL.RDP, `session ${id} to ${logAddress} ended without a typed error`);
         setPhase({ kind: "closed" });
         return { kind: "ended" };
       }
+      // A cancelled attempt is the user's own doing, not a failure worth a log line (S21).
       if (isRdpError(err, RDP_ERROR.CANCELLED)) {
         setPhase({ kind: "cancelled" });
         return { kind: "cancelled" };
+      }
+      // A prompt the user answers (a password, a certificate) is part of connecting, not a failure.
+      if (error.kind === RDP_ERROR.PASSWORD_REQUIRED || error.kind === RDP_ERROR.UNKNOWN_HOST) {
+        // Nothing to log: the pane is asking.
+      } else if (error.kind === RDP_ERROR.AUTH_FAILED) {
+        diagWarn(DIAG_PROTOCOL.RDP, `the server rejected the login (${errorFacts(DIAG_PROTOCOL.RDP, error)})`);
+      } else {
+        diagConnectFailure(DIAG_PROTOCOL.RDP, logAddress, error);
       }
       if (error.kind === RDP_ERROR.PROTOCOL && error.stage === "pathA" && pathAOn.current) {
         // Path A could not even start here: the tab tries Path B (§8.1).
@@ -1331,9 +1363,17 @@ export function RdpView({
       reconnectAttempts.current = made;
       if (made >= RDP_RECONNECT_MAX_ATTEMPTS) {
         // Out of attempts: the pane says why the host cannot be reached, with Reconnect.
+        diagError(
+          DIAG_PROTOCOL.RDP,
+          `reconnection to ${logAddress} gave up after ${RDP_RECONNECT_MAX_ATTEMPTS} attempts (${errorFacts(DIAG_PROTOCOL.RDP, outcome.error)})`,
+        );
         setPhase({ kind: "error", error: outcome.error });
         return;
       }
+      diagWarn(
+        DIAG_PROTOCOL.RDP,
+        `reconnection attempt ${made} to ${logAddress} failed (${errorFacts(DIAG_PROTOCOL.RDP, outcome.error)})`,
+      );
       setPhase({ kind: "lost", error: outcome.error, attempt: made, trying: false });
     }
     // Everything else set its own phase (a prompt, a certificate, a refusal): the retries stop.
@@ -1387,6 +1427,10 @@ export function RdpView({
     listenHere(RDP_SESSION_EVENT, ({ payload }) => {
       const end = rdpSessionEndOf(payload);
       if (!end || end.id !== id || !mounted.current) return;
+      // S21: a session that ended in a failure, or whose socket went away, says so in the log with
+      // its id and its codes (a Path A end reconnects, and is logged here too).
+      if (end.kind === RDP_SESSION_END.FAILED && end.error) diagSessionFailure(DIAG_PROTOCOL.RDP, id, end.error);
+      else if (end.kind === RDP_SESSION_END.VIDEO_CLOSED) diagWarn(DIAG_PROTOCOL.RDP, `session ${id} ended: its video socket closed`);
       if (
         end.kind === RDP_SESSION_END.FAILED &&
         end.error?.kind === RDP_ERROR.PROTOCOL &&

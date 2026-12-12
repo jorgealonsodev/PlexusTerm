@@ -160,11 +160,15 @@ where
 {
     let (controls, receiver) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
     let socket_queue = queue.clone();
+    let log = session::log_id(&id);
     // The socket runs on its own task, so writing frames never waits for the session loop; the guard
     // aborts it when the session ends or this task is aborted (the tab closed).
     let mut socket = AbortOnDrop(tokio::spawn(async move {
-        if let Ok(socket) = video.accept().await {
-            crate::rdp::transport::serve(socket, socket_queue, controls).await;
+        match video.accept().await {
+            Ok(socket) => crate::rdp::transport::serve(socket, socket_queue, controls).await,
+            Err(_) => crate::diaglog::warn(&format!(
+                "vnc: session {log} video socket not accepted (its ticket or origin was refused)"
+            )),
         }
     }));
     let sink: Arc<dyn FrameSink> = queue.clone();
@@ -181,7 +185,15 @@ where
     }
     let event = match result {
         Some(Ok(())) => VncEvent::Closed { id },
-        Some(Err(error)) => VncEvent::Failed { id, error },
+        Some(Err(error)) => {
+            // S21: the live session's own failure, with the session's id and the error's codes.
+            crate::diaglog::error(&format!(
+                "vnc: session {} failed ({})",
+                session::log_id(&id),
+                session::log_code(&error)
+            ));
+            VncEvent::Failed { id, error }
+        }
         None => VncEvent::VideoClosed { id },
     };
     announce(&event);
@@ -224,8 +236,9 @@ pub async fn vnc_connect(
         Ok(connected) => connected,
         Err(err) => {
             manager.take(&id, generation);
-            crate::diaglog::warn(&format!(
-                "vnc: session {log_id} to {address} failed: {err}"
+            crate::diaglog::error(&format!(
+                "vnc: session {log_id} to {address} failed ({})",
+                session::log_code(&err)
             ));
             return Err(err);
         }
@@ -237,7 +250,7 @@ pub async fn vnc_connect(
         Ok(bound) => bound,
         Err(_) => {
             manager.take(&id, generation);
-            crate::diaglog::warn(&format!("vnc: session {log_id} has no video socket"));
+            crate::diaglog::error(&format!("vnc: session {log_id} has no video socket"));
             return Err(VncError::Protocol {
                 stage: "transport".to_string(),
             });

@@ -342,7 +342,8 @@ impl GraphicsFailure {
 
 /// Logs `kind` and returns the error the session ends with.
 pub fn fail(kind: GraphicsFailure) -> RdpError {
-    crate::diaglog::warn(&kind.log_line());
+    // S21: every failure that ends a session is an error entry, by kind only.
+    crate::diaglog::error(&kind.log_line());
     kind.error()
 }
 

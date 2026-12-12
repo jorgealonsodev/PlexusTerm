@@ -113,6 +113,8 @@ fn write_line(sink: &mut Option<Sink>, level: &str, message: &str) {
 
 /// Appends one entry when the log is on.
 pub fn log(level: &str, message: &str) {
+    #[cfg(test)]
+    capture::record(level, message);
     let mut sink = sink().lock().unwrap_or_else(|e| e.into_inner());
     write_line(&mut sink, level, message);
 }
@@ -123,6 +125,62 @@ pub fn info(message: &str) {
 
 pub fn warn(message: &str) {
     log("WARN", message);
+}
+
+/// A failure: something a session or a command could not do (never a password, a clipboard's
+/// contents or a keystroke, see the module docs).
+pub fn error(message: &str) {
+    log("ERROR", message);
+}
+
+/// Test-only: the entries the log received, so a test can prove a failure is logged without
+/// reading a file. It changes nothing else: `log` records the same line it writes to the sink, and
+/// records it whether the log is on or not.
+#[cfg(test)]
+pub(crate) mod capture {
+    use std::sync::{Mutex, OnceLock};
+
+    static LINES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+    fn lines() -> &'static Mutex<Vec<String>> {
+        LINES.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    /// One test's view of the log: the entries written after it started.
+    pub(crate) struct Captured {
+        /// How many entries the log already held; a capture reads only what comes after.
+        base: usize,
+    }
+
+    impl Captured {
+        /// Every entry written since this capture started, as `"LEVEL message"`. Entries another
+        /// test wrote meanwhile are in there too, so a test asserts on its own lines only.
+        pub(crate) fn entries(&self) -> Vec<String> {
+            let lines = lines().lock().unwrap_or_else(|e| e.into_inner());
+            lines.get(self.base..).unwrap_or_default().to_vec()
+        }
+
+        /// The entries as one text, for `contains` assertions.
+        pub(crate) fn text(&self) -> String {
+            self.entries().join("\n")
+        }
+    }
+
+    /// Starts reading the log: the entries written from here on are this test's.
+    pub(crate) fn start() -> Captured {
+        let base = lines().lock().unwrap_or_else(|e| e.into_inner()).len();
+        Captured { base }
+    }
+
+    /// Records one entry as the file would keep it: one line, the level padded, whether the log is
+    /// on or not.
+    pub(super) fn record(level: &str, message: &str) {
+        let message = message.replace(['\n', '\r'], " ");
+        lines()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(format!("{level:<5} {message}"));
+    }
 }
 
 /// Last heartbeat of the interface and the last tick of the async runtime, in ms since the epoch.
@@ -401,6 +459,22 @@ mod tests {
             )]
         );
         assert!(watch.step(t + 13_000, t + 13_000, t + 13_000).is_empty());
+    }
+
+    #[test]
+    fn an_error_is_written_as_an_error_entry() {
+        let captured = capture::start();
+        error("test: an error entry");
+        warn("test: a warning entry");
+        let entries = captured.entries();
+        assert!(
+            entries.contains(&"ERROR test: an error entry".to_string()),
+            "{entries:?}"
+        );
+        assert!(
+            entries.contains(&"WARN  test: a warning entry".to_string()),
+            "{entries:?}"
+        );
     }
 
     #[test]

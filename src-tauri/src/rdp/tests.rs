@@ -4516,6 +4516,79 @@ mod embedded {
             other => panic!("{other:?}"),
         }
     }
+
+    /// The password these tests carry through a failing connection: it must never reach the log.
+    const LOG_SECRET: &str = "hunter2-not-in-the-log";
+
+    /// S21: a connection that fails is written to the diagnostic log with its typed code, and the
+    /// password the request carried is not.
+    #[tokio::test]
+    async fn a_failed_connection_is_logged_without_its_password() {
+        let captured = crate::diaglog::capture::start();
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("rdp_known_hosts.json");
+        let secrets: SharedSecrets = crate::secrets::MemoryStore::shared();
+        // Port 1 on loopback: privileged, so no test (and nothing else here) ever listens on it, and
+        // the connection is refused deterministically. An ephemeral port released by a test could be
+        // taken by another test's mock server in between, and that server would answer instead.
+        let port = 1;
+        let err = connect(
+            &request(
+                "tab-log",
+                target("127.0.0.1", port, false),
+                Some(LOG_SECRET),
+            ),
+            &secrets,
+            &store,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("nothing listens there");
+        assert!(matches!(err, RdpError::Unreachable { .. }), "{err:?}");
+        let text = captured.text();
+        assert!(text.contains("ERROR rdp:"), "no entry was written: {text}");
+        assert!(text.contains("unreachable"), "no error code: {text}");
+        assert!(
+            !text.contains(LOG_SECRET),
+            "the password reached the log: {text}"
+        );
+    }
+
+    /// S21: a live session that ends in a typed failure is logged with the session's id, its code
+    /// and its stage.
+    #[tokio::test]
+    async fn a_live_session_failure_is_logged_with_its_id() {
+        let captured = crate::diaglog::capture::start();
+        let (server, _ticket) =
+            crate::rdp::transport::bind(crate::rdp::transport::app_origins())
+                .await
+                .expect("bind");
+        let queue = crate::rdp::transport::FrameQueue::new(crate::rdp::transport::FRAME_BUDGET);
+        let event = crate::rdp::supervise(
+            |_sink, _controls| async move {
+                Err(RdpError::Protocol {
+                    stage: "graphics".to_string(),
+                })
+            },
+            server,
+            queue,
+            "tab-log".to_string(),
+            || true,
+            |_| {},
+        )
+        .await;
+        assert!(
+            matches!(event, Some(SessionEvent::Failed { .. })),
+            "{event:?}"
+        );
+        let text = captured.text();
+        assert!(text.contains("ERROR rdp: session"), "no entry: {text}");
+        assert!(text.contains("tab-log"), "no session id: {text}");
+        assert!(text.contains("protocol"), "no error code: {text}");
+        assert!(text.contains("stage=graphics"), "no stage: {text}");
+    }
 }
 
 // ---------------------------------------------------------------- Path B rendering (slice 8)

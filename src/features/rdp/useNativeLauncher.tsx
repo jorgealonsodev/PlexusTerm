@@ -3,6 +3,7 @@ import { t } from "../../i18n/i18n";
 import { SAVED_PASSWORD_FAILURE } from "../sessions/passwordFlow";
 import { PasswordPrompt } from "../sessions/PasswordPrompt";
 import { rdpAddress, type RdpTarget } from "../sessions/types";
+import { DIAG_PROTOCOL, diagError, diagWarn, errorFacts } from "./remoteDiag";
 import {
   isNativeError,
   launchNative,
@@ -85,9 +86,14 @@ export function useNativeLauncher(clientPath: string, onNotice: (text: string) =
 
   const launch = async (target: RdpTarget, sessionId: string | undefined, handlers: NativeLaunchHandlers = {}) => {
     const notice = (text: string) => noticeRef.current(text);
+    /** The session a log line names: `host:port`, never a user name or a password (S21). */
+    const logAddress = (session: RdpTarget) => rdpAddress({ host: session.host, port: session.port }, true);
     const attempt = (password?: string) => launchNative({ target, sessionId, password, clientPath });
     const launched = async (password?: string) => notice(nativeLaunchedText(await attempt(password)));
     const failed = (err: unknown) => {
+      // S21: the launch failed. The client, its exit and the error's codes are logged; the
+      // password, the connection file and its path are not.
+      diagError(DIAG_PROTOCOL.RDP, `the native client could not open ${logAddress(target)} (${errorFacts(DIAG_PROTOCOL.RDP, err)})`);
       if (isNativeError(err, NATIVE_ERROR.NO_CLIENT) && handlers.onNoClient) return handlers.onNoClient();
       if (isNativeError(err, NATIVE_ERROR.USERNAME_REQUIRED) && handlers.onUsernameRequired?.(t("rdp.native.usernameRequiredEdit"))) {
         return;
@@ -107,8 +113,10 @@ export function useNativeLauncher(clientPath: string, onNotice: (text: string) =
       await launched(password);
     } catch (err) {
       // PlexusTerm does not ask again, so this refusal does not say "type it when asked".
-      if (nativePasswordFailure(err) === SAVED_PASSWORD_FAILURE.MISSING) notice(t("rdp.native.error.passwordStillRequired"));
-      else failed(err);
+      if (nativePasswordFailure(err) === SAVED_PASSWORD_FAILURE.MISSING) {
+        diagWarn(DIAG_PROTOCOL.RDP, `the native client asked for the password again (${logAddress(target)})`);
+        notice(t("rdp.native.error.passwordStillRequired"));
+      } else failed(err);
     }
   };
 

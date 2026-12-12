@@ -241,8 +241,8 @@ pub async fn rdp_launch_native(
             conn.address(),
             client.label
         )),
-        Err(err) => crate::diaglog::warn(&format!(
-            "rdp: {} could not be opened in {}: {err}",
+        Err(err) => crate::diaglog::error(&format!(
+            "rdp: {} could not be opened in {} ({err})",
             conn.address(),
             client.label
         )),
@@ -280,7 +280,19 @@ fn known_hosts_path(app: &AppHandle) -> Result<PathBuf, RdpError> {
 /// would invite the user to trust every host again.
 #[tauri::command]
 pub fn rdp_known_hosts(app: AppHandle) -> Result<Vec<KnownRdpHost>, RdpError> {
-    let store = KnownHosts::load(known_hosts_path(&app)?).map_err(|_| RdpError::KnownHosts {
+    let result = known_hosts_list(&app);
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "rdp: the known hosts could not be read ({})",
+            session::log_code(err)
+        ));
+    }
+    result
+}
+
+/// [`rdp_known_hosts`], which writes its failure to the diagnostic log (S21).
+fn known_hosts_list(app: &AppHandle) -> Result<Vec<KnownRdpHost>, RdpError> {
+    let store = KnownHosts::load(known_hosts_path(app)?).map_err(|_| RdpError::KnownHosts {
         reason: "unreadable".to_string(),
     })?;
     Ok(store
@@ -299,11 +311,23 @@ pub fn rdp_known_hosts(app: AppHandle) -> Result<Vec<KnownRdpHost>, RdpError> {
 /// was not pinned.
 #[tauri::command]
 pub fn rdp_forget_host(app: AppHandle, address: String) -> Result<bool, RdpError> {
-    let path = known_hosts_path(&app)?;
+    let result = forget_host(&app, &address);
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "rdp: the pin of {address} could not be forgotten ({})",
+            session::log_code(err)
+        ));
+    }
+    result
+}
+
+/// [`rdp_forget_host`], which writes its failure to the diagnostic log (S21).
+fn forget_host(app: &AppHandle, address: &str) -> Result<bool, RdpError> {
+    let path = known_hosts_path(app)?;
     let mut store = KnownHosts::load(&path).map_err(|_| RdpError::KnownHosts {
         reason: "unreadable".to_string(),
     })?;
-    let forgotten = store.forget(&address).map_err(|_| RdpError::KnownHosts {
+    let forgotten = store.forget(address).map_err(|_| RdpError::KnownHosts {
         reason: "unwritable".to_string(),
     })?;
     if forgotten {
@@ -357,9 +381,10 @@ pub async fn rdp_connect(
         Ok(connected) => connected,
         Err(err) => {
             manager.take(&id, generation);
-            crate::diaglog::warn(&format!(
-                "rdp: session {log_id} to {} failed: {err}",
-                address_of(&request)
+            crate::diaglog::error(&format!(
+                "rdp: session {log_id} to {} failed ({})",
+                address_of(&request),
+                session::log_code(&err)
             ));
             return Err(err);
         }
@@ -374,7 +399,7 @@ pub async fn rdp_connect(
         Ok(bound) => bound,
         Err(_) => {
             manager.take(&id, generation);
-            crate::diaglog::warn(&format!("rdp: session {log_id} has no video socket"));
+            crate::diaglog::error(&format!("rdp: session {log_id} has no video socket"));
             return Err(RdpError::Protocol {
                 stage: "transport".to_string(),
             });
@@ -462,11 +487,15 @@ where
 {
     let (controls_tx, controls_rx) = tokio::sync::mpsc::channel(CONTROL_QUEUE);
     let socket_queue = queue.clone();
+    let log = log_id(&id);
     // The socket runs on its own task, so writing frames never waits for the session loop; the
     // guard aborts it when the session ends or this task is aborted (the tab closed).
     let mut socket = AbortOnDrop(tokio::spawn(async move {
-        if let Ok(socket) = video.accept().await {
-            transport::serve(socket, socket_queue, controls_tx).await;
+        match video.accept().await {
+            Ok(socket) => transport::serve(socket, socket_queue, controls_tx).await,
+            Err(_) => crate::diaglog::warn(&format!(
+                "rdp: session {log} video socket not accepted (its ticket or origin was refused)"
+            )),
         }
     }));
     let sink: std::sync::Arc<dyn transport::FrameSink> = queue.clone();
@@ -489,7 +518,15 @@ where
         Some(Ok(Ended::ByServer)) => SessionEvent::Closed { id },
         Some(Ok(Ended::SignedOut)) => SessionEvent::SignedOut { id },
         Some(Ok(Ended::SignOutRefused)) => SessionEvent::SignOutRefused { id },
-        Some(Err(error)) => SessionEvent::Failed { id, error },
+        Some(Err(error)) => {
+            // S21: the live session's own failure, with the session's id and the error's codes.
+            crate::diaglog::error(&format!(
+                "rdp: session {} failed ({})",
+                log_id(&id),
+                session::log_code(&error)
+            ));
+            SessionEvent::Failed { id, error }
+        }
         None => SessionEvent::VideoClosed { id },
     };
     announce(&event);
@@ -531,6 +568,11 @@ pub fn rdp_disconnect(
     });
     if disconnected {
         crate::diaglog::info(&format!("rdp: session {} disconnected", log_id(&id)));
+    } else {
+        crate::diaglog::warn(&format!(
+            "rdp: session {} was not connected to disconnect",
+            log_id(&id)
+        ));
     }
     disconnected
 }
@@ -542,6 +584,11 @@ pub fn rdp_sign_out(id: String, manager: State<'_, RdpManager>) -> bool {
     let asked = manager.sign_out(&id);
     if asked {
         crate::diaglog::info(&format!("rdp: session {} signing out", log_id(&id)));
+    } else {
+        crate::diaglog::warn(&format!(
+            "rdp: session {} was not connected to sign out",
+            log_id(&id)
+        ));
     }
     asked
 }
@@ -565,9 +612,24 @@ pub async fn rdp_copy_files(
     id: String,
     paths: Vec<String>,
 ) -> Result<FilesCopied, files::FileFailure> {
-    let share = manager
-        .files(&id)
-        .ok_or(files::FileFailure::NotConnected)?;
+    let result = copy_files(&manager, &id, paths).await;
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "rdp: session {} could not offer local files ({err:?})",
+            log_id(&id)
+        ));
+    }
+    result
+}
+
+/// [`rdp_copy_files`], which writes its failure to the diagnostic log (S21). The paths are never
+/// logged: only how many files a session could not offer.
+async fn copy_files(
+    manager: &RdpManager,
+    id: &str,
+    paths: Vec<String>,
+) -> Result<FilesCopied, files::FileFailure> {
+    let share = manager.files(id).ok_or(files::FileFailure::NotConnected)?;
     let listed = files::collect_local(&paths)?;
     let count = listed.len();
     let bytes = listed.iter().map(|file| file.size).sum();
@@ -581,7 +643,7 @@ pub async fn rdp_copy_files(
         .unwrap_or(false);
     crate::diaglog::info(&format!(
         "rdp: session {} offered {count} local files ({bytes} bytes, acknowledged: {accepted})",
-        log_id(&id)
+        log_id(id)
     ));
     Ok(FilesCopied {
         files: count,
@@ -616,6 +678,10 @@ pub fn rdp_files_state(manager: State<'_, RdpManager>, id: String) -> files::Fil
 #[tauri::command]
 pub fn rdp_files_cancel(manager: State<'_, RdpManager>, id: String) -> bool {
     let Some(share) = manager.files(&id) else {
+        crate::diaglog::warn(&format!(
+            "rdp: session {} has no live session to cancel a transfer",
+            log_id(&id)
+        ));
         return false;
     };
     share.cancel();
@@ -631,9 +697,20 @@ pub fn rdp_save_files(
     id: String,
     dir: String,
 ) -> Result<(), files::FileFailure> {
-    let share = manager
-        .files(&id)
-        .ok_or(files::FileFailure::NotConnected)?;
+    let result = save_files(&manager, &id, dir);
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "rdp: session {} could not save the remote's files ({err:?})",
+            log_id(&id)
+        ));
+    }
+    result
+}
+
+/// [`rdp_save_files`], which writes its failure to the diagnostic log (S21). The destination is
+/// never logged, only that the save was refused.
+fn save_files(manager: &RdpManager, id: &str, dir: String) -> Result<(), files::FileFailure> {
+    let share = manager.files(id).ok_or(files::FileFailure::NotConnected)?;
     let path = std::path::PathBuf::from(&dir);
     if !path.is_absolute() {
         return Err(files::FileFailure::NotLocal);
@@ -648,7 +725,7 @@ pub fn rdp_save_files(
     share.request_save(path);
     crate::diaglog::info(&format!(
         "rdp: session {} saving the remote's copied files",
-        log_id(&id)
+        log_id(id)
     ));
     Ok(())
 }
@@ -672,7 +749,7 @@ pub async fn rdp_download_openh264(app: AppHandle) -> Result<OpenH264Status, Ope
             openh264::VERSION,
             status.binary_name.as_deref().unwrap_or("no binary")
         )),
-        Err(err) => crate::diaglog::warn(&format!("rdp: OpenH264 not installed: {err}")),
+        Err(err) => crate::diaglog::error(&format!("rdp: OpenH264 not installed ({err})")),
     }
     status
 }
@@ -683,7 +760,9 @@ pub async fn rdp_download_openh264(app: AppHandle) -> Result<OpenH264Status, Ope
 pub fn rdp_remove_openh264(app: AppHandle) -> Result<OpenH264Status, OpenH264Error> {
     let dir = openh264_dir(&app)?;
     let was_installed = openh264::status(&dir).installed;
-    let status = openh264::remove(&dir)?;
+    let status = openh264::remove(&dir).inspect_err(|err| {
+        crate::diaglog::error(&format!("rdp: OpenH264 not removed ({err})"));
+    })?;
     if was_installed {
         crate::diaglog::info("rdp: OpenH264 removed");
     }

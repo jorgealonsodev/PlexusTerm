@@ -90,7 +90,9 @@ describe("the OpenH264 consent prompt (S19b)", () => {
 
   it("explains a failed download and lets the user try again", async () => {
     let attempt = 0;
-    vi.mocked(invoke).mockImplementation(async () => {
+    // Only the download counts: a failed one also writes a `diag_log` entry (S21).
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command !== "rdp_download_openh264") return null;
       attempt += 1;
       if (attempt === 1) throw { kind: "network", reason: "timeout" };
       return INSTALLED;

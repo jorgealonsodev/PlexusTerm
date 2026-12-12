@@ -283,6 +283,31 @@ impl From<NativeError> for RdpError {
     }
 }
 
+/// The error as a log line carries it: its fixed code and the codes it holds, never the server's
+/// own text and never a password, a challenge or a byte of the session (S21).
+pub fn log_code(err: &RdpError) -> String {
+    match err {
+        RdpError::InvalidField { field, reason } => {
+            format!("invalidField field={field} reason={reason}")
+        }
+        RdpError::PasswordRequired => "passwordRequired".to_string(),
+        RdpError::UsernameRequired => "usernameRequired".to_string(),
+        RdpError::UnknownHost { .. } => "unknownHost".to_string(),
+        RdpError::CertificateChanged { .. } => "certificateChanged".to_string(),
+        RdpError::AuthFailed => "authFailed".to_string(),
+        RdpError::AccountUnavailable { .. } => "accountUnavailable".to_string(),
+        RdpError::NlaNotAvailable => "nlaNotAvailable".to_string(),
+        RdpError::StandardSecurityOnly => "standardSecurityOnly".to_string(),
+        RdpError::Protocol { stage } => format!("protocol stage={stage}"),
+        RdpError::Unreachable { reason } => format!("unreachable reason={reason}"),
+        RdpError::Tls { reason } => format!("tls reason={reason}"),
+        RdpError::CertificateUnreadable => "certificateUnreadable".to_string(),
+        RdpError::KnownHosts { reason } => format!("knownHosts reason={reason}"),
+        RdpError::AlreadyOpen => "alreadyOpen".to_string(),
+        RdpError::Cancelled => "cancelled".to_string(),
+    }
+}
+
 /// What a live session's window is told when it ends by itself (`rdp-session`).
 #[derive(Debug, Serialize)]
 #[serde(
@@ -624,6 +649,28 @@ pub async fn connect(
     local: Option<Box<dyn SystemClipboard>>,
     openh264_dir: Option<&Path>,
 ) -> Result<Connected, RdpError> {
+    let address = request
+        .target
+        .validate()
+        .map_or_else(|_| "an invalid target".to_string(), |conn| conn.address());
+    let result = connect_inner(request, secrets, known_hosts_path, local, openh264_dir).await;
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "rdp: connection to {address} failed ({})",
+            log_code(err)
+        ));
+    }
+    result
+}
+
+/// [`connect`], which writes its failure to the diagnostic log (S21).
+async fn connect_inner(
+    request: &RdpConnectRequest,
+    secrets: &SharedSecrets,
+    known_hosts_path: &Path,
+    local: Option<Box<dyn SystemClipboard>>,
+    openh264_dir: Option<&Path>,
+) -> Result<Connected, RdpError> {
     let conn = request.target.validate()?;
     let address = conn.address();
     let host = conn.host().to_string();
@@ -793,6 +840,20 @@ pub fn clipboard_channel(
 /// Sign out (R14a); the desktop's frames go to `sink`, starting with its size, and the tab's
 /// input and resize requests come from `controls`.
 pub async fn run(
+    connected: Connected,
+    sign_out: oneshot::Receiver<()>,
+    sink: Arc<dyn FrameSink>,
+    controls: mpsc::Receiver<Control>,
+) -> Result<Ended, RdpError> {
+    let result = run_inner(connected, sign_out, sink, controls).await;
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!("rdp: session loop failed ({})", log_code(err)));
+    }
+    result
+}
+
+/// [`run`], which writes the session's own failure to the diagnostic log (S21).
+async fn run_inner(
     connected: Connected,
     sign_out: oneshot::Receiver<()>,
     sink: Arc<dyn FrameSink>,

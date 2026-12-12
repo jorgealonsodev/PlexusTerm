@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Video } from "lucide-react";
 import { useT } from "../../i18n/i18n";
 import { openH264ErrorText, rdpDownloadOpenH264, type OpenH264Status } from "./rdpOpenH264";
+import { DIAG_PROTOCOL, diagError, errorFacts } from "./remoteDiag";
 
 interface RdpOpenH264PromptProps {
   /** What the backend reported: the pinned version and Cisco address the download would read. */
@@ -41,6 +42,8 @@ export function RdpOpenH264Prompt({ status, onInstalled, onDismiss }: RdpOpenH26
       const installed = await rdpDownloadOpenH264();
       if (live.current) onInstalled(installed);
     } catch (err) {
+      // S21: the pinned download or its SHA-256 check failed; the URL and the bytes are not logged.
+      diagError(DIAG_PROTOCOL.RDP, `OpenH264 was not installed (${errorFacts(DIAG_PROTOCOL.RDP, err)})`);
       if (live.current) setError(openH264ErrorText(err));
     } finally {
       if (live.current) setDownloading(false);

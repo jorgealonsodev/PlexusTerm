@@ -2773,3 +2773,85 @@ async fn send_ctrl_alt_del_reaches_the_server() {
     .await;
     assert_eq!(result, Ok(()));
 }
+
+// ---------------------------------------------------------------- Diagnostic log (S21, T19b)
+
+/// The password these tests carry through a failing connection: it must never reach the log.
+const LOG_SECRET: &str = "hunter2-not-in-the-log";
+
+/// S21: a connection that fails is written to the diagnostic log with its typed code, and the
+/// password the request carried is not.
+#[tokio::test]
+async fn a_failed_connection_is_logged_without_its_password() {
+    let captured = crate::diaglog::capture::start();
+    // Port 1 on loopback: privileged, so nothing in this test binary ever listens on it and the
+    // connection is refused deterministically (an ephemeral port released here could be taken by
+    // another test's mock server in between, which would answer instead).
+    let port = 1;
+    let mut request = request(port);
+    request.password = Some(crate::rdp::native::Password::from(LOG_SECRET.to_string()));
+    let result = session::connect(&request, None).await;
+    assert_eq!(
+        result.err(),
+        Some(VncError::Unreachable {
+            reason: "refused".to_string()
+        })
+    );
+    let text = captured.text();
+    assert!(text.contains("ERROR vnc:"), "no entry was written: {text}");
+    assert!(text.contains("refused"), "no reason code: {text}");
+    assert!(
+        !text.contains(LOG_SECRET),
+        "the password reached the log: {text}"
+    );
+}
+
+/// S21: a session refused before anything is sent (TLS, §9) is logged with its code.
+#[tokio::test]
+async fn a_refused_session_is_logged() {
+    let captured = crate::diaglog::capture::start();
+    let (listener, port) = listening().await;
+    let mut request = request(port);
+    request.target.security = VncSecurity::Tls;
+    assert_eq!(
+        session::connect(&request, None).await.err(),
+        Some(VncError::EncryptionRequired)
+    );
+    drop(listener);
+    let text = captured.text();
+    assert!(text.contains("ERROR vnc:"), "no entry was written: {text}");
+    assert!(text.contains("encryptionRequired"), "no error code: {text}");
+}
+
+/// S21: a live session that ends in a typed failure is logged with the session's id, its code and
+/// its stage (what the tab is told, and what the log keeps).
+#[tokio::test]
+async fn a_live_session_failure_is_logged_with_its_id() {
+    let captured = crate::diaglog::capture::start();
+    let (server, _ticket) = crate::rdp::transport::bind(crate::rdp::transport::app_origins())
+        .await
+        .expect("bind");
+    let queue = FrameQueue::new(FRAME_BUDGET);
+    let event = super::supervise(
+        |_sink, _controls| async move {
+            Err(VncError::Protocol {
+                stage: "rect".to_string(),
+            })
+        },
+        server,
+        queue,
+        "vnc:logged".to_string(),
+        || true,
+        |_| {},
+    )
+    .await;
+    assert!(
+        matches!(event, Some(super::session::VncEvent::Failed { .. })),
+        "{event:?}"
+    );
+    let text = captured.text();
+    assert!(text.contains("ERROR vnc: session"), "no entry: {text}");
+    assert!(text.contains("vnc:logged"), "no session id: {text}");
+    assert!(text.contains("protocol"), "no error code: {text}");
+    assert!(text.contains("stage=rect"), "no stage: {text}");
+}

@@ -12,6 +12,7 @@ import { visibilityMessage } from "../rdp/sessionControl";
 import { InputQueue, MOUSE_BUTTON, type MouseButton } from "../rdp/inputQueue";
 import { KEY_ACTION, lockStates, toDesktop, WheelAccumulator } from "../rdp/keyboardCapture";
 import { scancodeOf, strokesOf, type Scancode } from "../rdp/scancodes";
+import { DIAG_PROTOCOL, diagConnectFailure, diagError, diagSessionFailure, diagWarn, errorFacts } from "../rdp/remoteDiag";
 import { FRAME_KIND, MAX_SURFACE_SIDE, parseFrame } from "../rdp/surfaceUploader";
 import type { RdpTabStatus } from "../rdp/rdpSession";
 import {
@@ -134,6 +135,10 @@ interface VncViewProps {
 export function VncView({ target, active, tabKey, sessionId, onStateChange }: VncViewProps) {
   const t = useT();
   const id = vncSessionId(tabKey);
+  /** What a log line names this session by: `host:port`, never a user name or a password (S21). */
+  const logAddress = vncAddress({ host: target.host, port: target.port }, true);
+  /** The drops this attempt already reported, so a broken frame cannot fill the log (S21). */
+  const logged = useRef(new Set<string>());
   const viewOnly = target.viewOnly === true;
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [waited, setWaited] = useState(0);
@@ -193,6 +198,13 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     if (blur && keys.current && document.activeElement === keys.current) keys.current.blur();
   };
 
+  /** A drop worth a log line, once per attempt: a server repeating it cannot fill the log (S21). */
+  const logOnce = (key: string, message: string) => {
+    if (logged.current.has(key)) return;
+    logged.current.add(key);
+    diagWarn(DIAG_PROTOCOL.VNC, message);
+  };
+
   /** Closes the session's video socket and its input queue (a new attempt, the end, the tab). */
   const closeVideo = () => {
     release();
@@ -228,7 +240,10 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
           // R13: a view-only session sends no input, Send keys included.
           if (viewOnlyNow.current) return SEND_RESULT.VIEW_ONLY;
           const input = queue.current;
-          if (!input) return SEND_RESULT.NOT_CONNECTED;
+          if (!input) {
+            diagWarn(DIAG_PROTOCOL.VNC, `session ${id} has no live session to send keys to`);
+            return SEND_RESULT.NOT_CONNECTED;
+          }
           for (const event of sendKeysEvents(action)) input.press(event.code, event.extended, event.released);
           return SEND_RESULT.SENT;
         },
@@ -315,7 +330,10 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     const layer = cursorLayer.current;
     if (!shape || !element) return;
     const view = cursorView(shape);
-    if (view === CURSOR_VIEW.REFUSED) return;
+    if (view === CURSOR_VIEW.REFUSED) {
+      logOnce(`cursor:${shape.width}x${shape.height}`, "the server's cursor shape cannot be shown (too large)");
+      return;
+    }
     layerShape.current = null;
     if (layer) layer.hidden = true;
     if (view === CURSOR_VIEW.HIDDEN) {
@@ -328,6 +346,7 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
       return;
     }
     if (!layer || !drawCursor(layer, shape)) {
+      logOnce("cursor:draw", "the server's cursor shape could not be drawn");
       element.style.cursor = "";
       return;
     }
@@ -356,10 +375,17 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     }
     const frame = parseFrame(message);
     const element = canvas.current;
-    if (!frame || frame.surface !== 0 || !element) return;
+    if (!frame) {
+      logOnce("frame:unreadable", `a frame message could not be read (${message.byteLength} bytes)`);
+      return;
+    }
+    if (frame.surface !== 0 || !element) return;
     if (frame.kind === FRAME_KIND.SIZE) {
       const { width, height } = frame;
-      if (width < 1 || height < 1 || width > MAX_SURFACE_SIDE || height > MAX_SURFACE_SIDE) return;
+      if (width < 1 || height < 1 || width > MAX_SURFACE_SIDE || height > MAX_SURFACE_SIDE) {
+        logOnce(`size:${width}x${height}`, `the server announced a size that cannot be drawn (${width}x${height})`);
+        return;
+      }
       // Setting the size clears the canvas: the session sends the whole picture next.
       element.width = width;
       element.height = height;
@@ -368,9 +394,15 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
       return;
     }
     const size = surface.current;
-    if (!size) return;
+    if (!size) {
+      logOnce("frame:no-size", "a frame arrived before the desktop's size, and was dropped");
+      return;
+    }
     const context = element.getContext("2d");
-    if (!context) return;
+    if (!context) {
+      logOnce("frame:no-context", "the canvas has no 2D context to draw a frame on");
+      return;
+    }
     for (const rect of frame.rects) {
       if (rect.width < 1 || rect.height < 1 || rect.x + rect.width > size.width || rect.y + rect.height > size.height) {
         continue;
@@ -397,6 +429,7 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     closeVideo();
     resetCursor();
     void closeVnc(id).catch(() => false);
+    diagWarn(DIAG_PROTOCOL.VNC, `session ${id} ended: its video socket closed`);
     setPhase({ kind: "videoClosed" });
   };
 
@@ -405,6 +438,7 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     if (!mounted.current) return;
     generation.current += 1;
     const mine = generation.current;
+    logged.current.clear();
     closeVideo();
     resetCursor();
     surface.current = null;
@@ -424,6 +458,7 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
         ? openVideo(connected.video, { onFrame: (message) => paint(mine, message), onClose: () => videoClosed(mine) })
         : null;
       if (!link) {
+        diagError(DIAG_PROTOCOL.VNC, `session ${id} ended: no video socket`);
         void closeVnc(id).catch(() => false);
         setPhase({ kind: "error", error: { kind: VNC_ERROR.VIDEO } });
         return;
@@ -437,12 +472,21 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
       if (!mounted.current || mine !== generation.current) return;
       const error = vncErrorOf(err);
       if (!error) {
+        diagError(DIAG_PROTOCOL.VNC, `session ${id} to ${logAddress} ended without a typed error`);
         setPhase({ kind: "error", error: { kind: "unknown" } });
         return;
       }
+      // A cancelled attempt is the user's own doing, not a failure worth a log line (S21).
       if (isVncError(err, VNC_ERROR.CANCELLED)) {
         setPhase({ kind: "cancelled" });
         return;
+      }
+      // A prompt the user answers (a password to type) is part of connecting, not a failure. R6's
+      // server sentence is shown in the tab: the log keeps the code only.
+      if (error.kind === VNC_ERROR.AUTH_FAILED) {
+        diagWarn(DIAG_PROTOCOL.VNC, `the server rejected the login (${errorFacts(DIAG_PROTOCOL.VNC, error)})`);
+      } else if (error.kind !== VNC_ERROR.PASSWORD_REQUIRED) {
+        diagConnectFailure(DIAG_PROTOCOL.VNC, logAddress, error);
       }
       if (error.kind === VNC_ERROR.PASSWORD_REQUIRED) {
         setPhase({ kind: "password" });
@@ -461,7 +505,12 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
   /** The first attempt of a sequence: the saved password when there is one, else none (R6). */
   const begin = async () => {
     attempts.current = 0;
-    const saved = sessionId ? await secretExists(sessionId).catch(() => false) : false;
+    const saved = sessionId
+      ? await secretExists(sessionId).catch((error: unknown) => {
+          diagWarn(DIAG_PROTOCOL.VNC, `the saved password could not be read (${errorFacts(DIAG_PROTOCOL.VNC, error)})`);
+          return false;
+        })
+      : false;
     if (!mounted.current) return;
     setHadSecret(saved);
     void connect({ useSaved: saved });
@@ -482,6 +531,8 @@ export function VncView({ target, active, tabKey, sessionId, onStateChange }: Vn
     listenHere(VNC_SESSION_EVENT, ({ payload }) => {
       const end = vncSessionEndOf(payload);
       if (!end || end.id !== id || !mounted.current) return;
+      if (end.kind === VNC_SESSION_END.FAILED && end.error) diagSessionFailure(DIAG_PROTOCOL.VNC, id, end.error);
+      else if (end.kind === VNC_SESSION_END.VIDEO_CLOSED) diagWarn(DIAG_PROTOCOL.VNC, `session ${id} ended: its video socket closed`);
       // The socket closing says less than the session's own end, which replaces it.
       if (end.kind === VNC_SESSION_END.VIDEO_CLOSED && !video.current) return;
       closeVideo();

@@ -1948,7 +1948,8 @@ pub async fn supervise(
     }?;
     let elapsed = started.elapsed();
     let note = early_exit_note(&label, status, elapsed)?;
-    crate::diaglog::warn(&note);
+    // S21: a client that exits with a failure at once is an error entry (its exit code, no host).
+    crate::diaglog::error(&note);
     if let (Some(notify), Some(exit)) = (on_early_exit, early_exit(&label, status, elapsed)) {
         notify(exit);
     }

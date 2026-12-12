@@ -347,6 +347,22 @@ pub async fn connect(
     request: &VncConnectRequest,
     secrets: Option<&SharedSecrets>,
 ) -> Result<Connected, VncError> {
+    let address = request.target.address();
+    let result = connect_inner(request, secrets).await;
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "vnc: connection to {address} failed ({})",
+            log_code(err)
+        ));
+    }
+    result
+}
+
+/// [`connect`], which writes its failure to the diagnostic log (S21).
+async fn connect_inner(
+    request: &VncConnectRequest,
+    secrets: Option<&SharedSecrets>,
+) -> Result<Connected, VncError> {
     let target = &request.target;
     target.validate()?;
     // §9: this version speaks only clear text. A session that demands encryption is refused here,
@@ -489,11 +505,46 @@ fn stamp(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// The error as a log line carries it: its fixed code and the codes it holds, never the server's
+/// own text (R6's rejection reason is shown in the tab, not written to the log) and never a
+/// password, a challenge or a key (S21).
+pub fn log_code(err: &VncError) -> String {
+    match err {
+        VncError::InvalidField { field, reason } => {
+            format!("invalidField field={field} reason={reason}")
+        }
+        VncError::PasswordRequired => "passwordRequired".to_string(),
+        VncError::AuthFailed { .. } => "authFailed".to_string(),
+        VncError::UnsupportedSecurity { .. } => "unsupportedSecurity".to_string(),
+        VncError::InsecurePeer => "insecurePeer".to_string(),
+        VncError::EncryptionRequired => "encryptionRequired".to_string(),
+        VncError::Unavailable { feature } => format!("unavailable feature={feature}"),
+        VncError::Unreachable { reason } => format!("unreachable reason={reason}"),
+        VncError::Protocol { stage } => format!("protocol stage={stage}"),
+        VncError::Connection { reason } => format!("connection reason={reason}"),
+        VncError::AlreadyOpen => "alreadyOpen".to_string(),
+        VncError::Cancelled => "cancelled".to_string(),
+    }
+}
+
 /// Runs a connected session until the server closes it: the RFB loop of the module docs.
 ///
 /// Every frame goes to `sink`; `controls` carries what the tab asks for: input (R11, dropped when
 /// the session is view-only), a resync (P6), and resize requests, which are ignored.
 pub async fn run(
+    connected: Connected,
+    sink: Arc<dyn FrameSink>,
+    controls: mpsc::Receiver<Control>,
+) -> Result<(), VncError> {
+    let result = run_inner(connected, sink, controls).await;
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!("vnc: session loop failed ({})", log_code(err)));
+    }
+    result
+}
+
+/// [`run`], which writes the session's own failure to the diagnostic log (S21).
+async fn run_inner(
     connected: Connected,
     sink: Arc<dyn FrameSink>,
     controls: mpsc::Receiver<Control>,
