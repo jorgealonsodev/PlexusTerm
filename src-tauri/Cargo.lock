@@ -4802,6 +4802,7 @@ dependencies = [
  "x509-cert",
  "zbus",
  "zeroize",
+ "zlib-rs",
  "zmodem2",
  "zune-jpeg",
 ]

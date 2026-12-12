@@ -28,8 +28,11 @@
 //!   instead, which costs no server round trip).
 //! - The local cursor's shape (R8, [`super::cursor`]) becomes one `KIND_CURSOR` message; the last
 //!   one is sent again after a resync, because the transport may have dropped it.
-//! - Rectangles are decoded on this task in the server's order: `Raw`, `CopyRect` and Tight
-//!   ([`super::tight`], whose four zlib streams live as long as the session, P4).
+//! - Rectangles are applied in the server's order by the session's decoders ([`Decoders`]): `Raw`,
+//!   `CopyRect`, Tight ([`super::tight`], whose four zlib streams live as long as the session, P4),
+//!   ZRLE ([`super::zrle`], one stream for the session) and Hextile ([`super::hextile`]). A Tight
+//!   JPEG is decoded on the pool ([`super::decode::DecodePool`], P2) while the reader goes on, and
+//!   applied in that order before the next rectangle that writes pixels.
 //! - Each applied update becomes one `KIND_RECTS` message. While the tab is behind, the transport
 //!   drops frames and asks for a resync ([`crate::rdp::transport::FrameQueue`]); the session then
 //!   sends the whole shadow framebuffer in one message, because it already holds every pixel — no
@@ -73,12 +76,12 @@ use crate::rdp::transport::{FrameSink, Ticket};
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
 use crate::vnc::VncError;
 use crate::vnc::cursor::CursorShape;
+use crate::vnc::decode::Decoders;
 use crate::vnc::fb::{FbError, Framebuffer};
 use crate::vnc::input::VncInput;
 use crate::vnc::rfb::{self, Message, Wire};
 #[cfg(test)]
 use crate::vnc::rfb::{Security, Version};
-use crate::vnc::tight::TightState;
 
 /// The event a tab's window gets about its session: `vnc-session`, mirroring RDP's event.
 pub const SESSION_EVENT: &str = "vnc-session";
@@ -558,8 +561,9 @@ async fn run_inner(
     } = connected;
     let mut input = VncInput::new();
     let mut framebuffer = Framebuffer::new(init.width, init.height).map_err(VncError::from)?;
-    // P4: Tight's four zlib streams live for the whole session.
-    let mut tight = TightState::new();
+    // P4/P2: the decoders of the whole session (Tight's four zlib streams, ZRLE's one, and the pool
+    // JPEG rectangles are decoded on).
+    let mut decoders = Decoders::new();
     let started = Instant::now();
     // P1: the tab is told the surface's size before any rectangle reaches it.
     sink.send(framebuffer.size_message(stamp(started)));
@@ -635,7 +639,8 @@ async fn run_inner(
                     outstanding += 1;
                 }
                 let outcome =
-                    rfb::read_update(&mut wire, rectangles, &mut framebuffer, &mut tight).await?;
+                    rfb::read_update(&mut wire, rectangles, &mut framebuffer, &mut decoders)
+                        .await?;
                 input.confirm(outcome.input);
                 if outcome.resized {
                     sink.send(framebuffer.size_message(stamp(started)));

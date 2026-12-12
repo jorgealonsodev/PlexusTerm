@@ -50,6 +50,11 @@ encoding_rs = "0.8.42"
 # Verified update payloads and safe, non-extracting portable archive reads.
 sha2 = "0.11"
 flate2 = "1"
+# ZRLE's persistent zlib stream (docs/vnc-prd.md V5, P2): the Rust zlib. Driven directly rather
+# than through flate2's `zlib-rs` feature, which cannot take effect in this tree because `winscard`
+# (through `sspi`'s smart-card support) enables flate2's C `zlib` backend and flate2 only uses
+# zlib-rs when no C backend is compiled.
+zlib-rs = "0.6"
 # VNC Tight JPEG rectangles (docs/vnc-prd.md V3). Pure Rust (no C libjpeg-turbo), so the build
 # is the same on Linux, macOS and Windows; already in the tree through `tiff`.
 zune-jpeg = "0.5"

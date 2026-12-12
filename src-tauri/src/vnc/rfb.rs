@@ -8,8 +8,9 @@
 //!   true colour with maxima 255 and shifts 16/8/0. Every pixel is then four bytes on the wire in
 //!   **BGRA** order, which is exactly what [`crate::rdp::frames`] carries, so no conversion happens
 //!   anywhere (P1).
-//! - `SetEncodings`, in order of preference: `Tight` (7, [`super::tight`]), `CopyRect` (1), `Raw`
-//!   (0), the `DesktopSize` pseudo-encoding (−223), then the Tight JPEG quality (−32..=−23) and
+//! - `SetEncodings`, in order of preference: `Tight` (7, [`super::tight`]), `ZRLE` (16,
+//!   [`super::zrle`]), `Hextile` (5, [`super::hextile`]), `CopyRect` (1), `Raw` (0), the
+//!   `DesktopSize` pseudo-encoding (−223), then the Tight JPEG quality (−32..=−23) and
 //!   compression level (−256..=−247) pseudo-encodings of the session's quality
 //!   ([`super::session::VncQuality::levels`]). Tight leads so a server never falls back to `Raw`
 //!   while it can compress; `CopyRect` stays ahead of `Raw` as in V2. Then the cursor
@@ -31,8 +32,9 @@
 //!
 //! # Server messages
 //!
-//! `FramebufferUpdate` (rectangles are applied to the shadow framebuffer in the order they arrive;
-//! Tight rectangles go through the session's four persistent zlib streams, [`super::tight`]; cursor
+//! `FramebufferUpdate` (rectangles are applied to the shadow framebuffer in the order they arrive,
+//! through the session's decoders, [`super::decode`]: Tight's four persistent zlib streams and its
+//! JPEGs on the pool, ZRLE's one, and Hextile; cursor
 //! rectangles become the update's cursor shape, [`super::cursor`]; the input extensions' pseudo-rectangles
 //! become the update's [`super::input::ServerInput`]), `EndOfContinuousUpdates` (150),
 //! `Fence` (248, a payload of at most [`MAX_FENCE_PAYLOAD`] bytes), and `SetColourMapEntries`, `Bell` and `ServerCutText`, which are skipped safely: their bodies are
@@ -86,6 +88,10 @@ pub const ENCODING_COPY_RECT: i32 = 1;
 pub const ENCODING_DESKTOP_SIZE: i32 = -223;
 /// Encoding 7: Tight (fill, JPEG and zlib rectangles on four persistent streams), [`super::tight`].
 pub const ENCODING_TIGHT: i32 = 7;
+/// Encoding 5: Hextile, 16 × 16 tiles of a background with RRE subrectangles, [`super::hextile`].
+pub const ENCODING_HEXTILE: i32 = 5;
+/// Encoding 16: ZRLE, zlib-compressed tiles with palettes and run lengths, [`super::zrle`].
+pub const ENCODING_ZRLE: i32 = 16;
 /// Pseudo-encodings −32..=−23: the JPEG quality level 0..=9 a Tight server uses.
 pub const ENCODING_JPEG_QUALITY_0: i32 = -32;
 /// Pseudo-encodings −256..=−247: the compression level 0..=9 a Tight server uses.
@@ -604,14 +610,16 @@ pub fn set_pixel_format() -> [u8; 20] {
     message
 }
 
-/// The `SetEncodings` message: `Tight`, `CopyRect`, `Raw` and `DesktopSize`, in that order, then the
-/// JPEG quality and compression level pseudo-encodings of `levels` (each clamped to 0..=9), the
-/// cursor pseudo-encodings in R8's order (Cursor With Alpha, Cursor, XCursor), R7's Continuous
-/// Updates and Fence, and R11's input extensions (QEMU Extended Key Event, QEMU Pointer Motion
-/// Change, QEMU LED State, ExtendedMouseButtons).
+/// The `SetEncodings` message: `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` and `DesktopSize`, in
+/// that order (R9), then the JPEG quality and compression level pseudo-encodings of `levels` (each
+/// clamped to 0..=9), the cursor pseudo-encodings in R8's order (Cursor With Alpha, Cursor, XCursor),
+/// R7's Continuous Updates and Fence, and R11's input extensions (QEMU Extended Key Event, QEMU
+/// Pointer Motion Change, QEMU LED State, ExtendedMouseButtons).
 pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
     let encodings = [
         ENCODING_TIGHT,
+        ENCODING_ZRLE,
+        ENCODING_HEXTILE,
         ENCODING_COPY_RECT,
         ENCODING_RAW,
         ENCODING_DESKTOP_SIZE,
@@ -630,7 +638,7 @@ pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
     let mut message = Vec::with_capacity(4 + encodings.len() * 4);
     message.push(2); // SetEncodings
     message.push(0); // padding
-    let count = u16::try_from(encodings.len()).expect("fifteen encodings");
+    let count = u16::try_from(encodings.len()).expect("seventeen encodings");
     message.extend_from_slice(&count.to_be_bytes());
     for encoding in encodings {
         message.extend_from_slice(&encoding.to_be_bytes());
@@ -807,16 +815,19 @@ pub struct UpdateOutcome {
 }
 
 /// Reads the rectangles of a `FramebufferUpdate` and applies them to `framebuffer` in the order they
-/// arrive; Tight rectangles use the session's zlib streams in `tight`, and cursor rectangles become
-/// the outcome's cursor shape.
+/// arrive; Tight, ZRLE and Hextile rectangles use the session's decoders ([`super::decode::Decoders`])
+/// and cursor rectangles become the outcome's cursor shape.
 pub async fn read_update(
     wire: &mut Wire,
     rectangles: u16,
     framebuffer: &mut super::fb::Framebuffer,
-    tight: &mut super::tight::TightState,
+    decoders: &mut super::decode::Decoders,
 ) -> Result<UpdateOutcome, VncError> {
     let mut outcome = UpdateOutcome::default();
     for _ in 0..rectangles {
+        // P2: a JPEG a worker already decoded is applied in the server's order before this
+        // rectangle is read, and never waits for one that is still running.
+        decoders.pool.apply_ready(framebuffer)?;
         let x = wire.read_u16().await?;
         let y = wire.read_u16().await?;
         let width = wire.read_u16().await?;
@@ -830,11 +841,15 @@ pub async fn read_update(
         };
         match encoding {
             ENCODING_RAW => {
+                // The pixels this rectangle writes may be read below by a `CopyRect`, so every
+                // earlier rectangle, decoded or not, is in place first.
+                decoders.pool.apply_pending(framebuffer).await?;
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
                 read_pixels(wire, framebuffer, rect).await?;
                 framebuffer.damage(rect);
             }
             ENCODING_COPY_RECT => {
+                decoders.pool.apply_pending(framebuffer).await?;
                 let source_x = wire.read_u16().await?;
                 let source_y = wire.read_u16().await?;
                 let source = Rect {
@@ -849,11 +864,33 @@ pub async fn read_update(
             }
             ENCODING_TIGHT => {
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
-                super::tight::read_rect(wire.reader(), tight, framebuffer, rect).await?;
+                super::tight::read_rect(
+                    wire.reader(),
+                    &mut decoders.tight,
+                    framebuffer,
+                    rect,
+                    &mut decoders.pool,
+                )
+                .await?;
+                framebuffer.damage(rect);
+            }
+            ENCODING_ZRLE => {
+                framebuffer.check(rect).map_err(|_| protocol("rect"))?;
+                decoders.pool.apply_pending(framebuffer).await?;
+                super::zrle::read_rect(wire.reader(), &mut decoders.zrle, framebuffer, rect)
+                    .await?;
+                framebuffer.damage(rect);
+            }
+            ENCODING_HEXTILE => {
+                framebuffer.check(rect).map_err(|_| protocol("rect"))?;
+                decoders.pool.apply_pending(framebuffer).await?;
+                super::hextile::read_rect(wire.reader(), framebuffer, rect).await?;
                 framebuffer.damage(rect);
             }
             ENCODING_DESKTOP_SIZE => {
-                // The rectangle names the whole new framebuffer, anchored at its origin.
+                // The rectangle names the whole new framebuffer, anchored at its origin. A JPEG the
+                // pool still holds belongs to the picture being replaced, so it is applied first.
+                decoders.pool.apply_pending(framebuffer).await?;
                 if x != 0 || y != 0 {
                     return Err(protocol("rect"));
                 }
@@ -877,6 +914,8 @@ pub async fn read_update(
             _ => return Err(protocol("encoding")),
         }
     }
+    // P2: the last rectangles of the update may still be on the pool.
+    decoders.pool.apply_pending(framebuffer).await?;
     Ok(outcome)
 }
 

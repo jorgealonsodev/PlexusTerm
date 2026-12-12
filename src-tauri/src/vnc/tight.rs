@@ -7,7 +7,9 @@
 //! 0–3 before the rectangle is read; its upper four bits say what follows:
 //!
 //! - `1000` **Fill**: one TPIXEL paints the whole rectangle.
-//! - `1001` **JPEG**: a compact length and a JPEG blob, decoded with the pure-Rust `zune-jpeg`.
+//! - `1001` **JPEG**: a compact length and a JPEG blob, decoded with the pure-Rust `zune-jpeg` on
+//!   the session's decode pool (P2, [`super::decode::DecodePool`]) — nothing of it depends on an
+//!   earlier rectangle, so a worker may decode it while the reader goes on.
 //! - `0xyz` **Basic**: bits 4–5 pick a zlib stream, bit 6 says a filter id follows (otherwise Copy):
 //!   - Copy (0): one TPIXEL per pixel.
 //!   - Palette (1): a colour count (1–256) and the colours as TPIXELs, then one bit per pixel for
@@ -28,7 +30,8 @@
 //! A server keeps four zlib streams for the whole session and flushes each rectangle's data with a
 //! sync flush, so later rectangles continue a stream without a zlib header. [`TightState`] holds the
 //! client side of those streams for the session; a stream starts on its first use and after each
-//! reset bit.
+//! reset bit. Those rectangles are decoded on the reader, never on the pool: their bytes only mean
+//! something after every earlier rectangle of the same stream.
 //!
 //! # Bound checks (§9)
 //!
@@ -41,7 +44,8 @@
 //!
 //! Every violation is a [`VncError::Protocol`] with the stage `tight` (the format), `tightLength`
 //! (a length cap), `tightZlib` (the zlib data) or `tightJpeg` (the JPEG data). The JPEG decoder runs
-//! behind `catch_unwind`, so even a decoder defect ends the session instead of the backend.
+//! behind `catch_unwind`, so even a decoder defect ends the session instead of the backend, on the
+//! reader or on a worker of the pool.
 
 use flate2::{Decompress, FlushDecompress, Status};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -157,17 +161,28 @@ enum Filter {
 
 /// Reads one Tight rectangle body (everything after the rectangle header) and writes its pixels to
 /// `framebuffer`. `rect` must already be inside the framebuffer; it is checked again here, so a
-/// caller cannot get it wrong. Damage is the caller's to mark.
+/// caller cannot get it wrong. Damage is the caller's to mark, except for a JPEG, which the pool
+/// marks when it applies it.
+///
+/// A JPEG is queued on `pool` (P2) instead of being decoded here: the reader goes on with the next
+/// rectangles while a worker decodes it, and every rectangle that writes pixels applies the queued
+/// JPEGs first, so the server's order holds. A Tight zlib rectangle stays here: its bytes continue
+/// one of the session's four streams (P4), so it cannot be decoded ahead of the reader.
 pub async fn read_rect<R: AsyncRead + Unpin>(
     reader: &mut R,
     state: &mut TightState,
     framebuffer: &mut Framebuffer,
     rect: Rect,
+    pool: &mut super::decode::DecodePool,
 ) -> Result<(), VncError> {
     framebuffer.check(rect).map_err(|_| error("rect"))?;
     let control = read_u8(reader).await?;
     state.reset(control);
     let pixels = usize::from(rect.width) * usize::from(rect.height);
+    // P2: a JPEG decoded while the reader went on is applied before this rectangle's pixels.
+    if control >> 4 != 0x9 {
+        pool.apply_pending(framebuffer).await?;
+    }
     match control >> 4 {
         0x8 => {
             let mut rgb = [0u8; TPIXEL];
@@ -178,9 +193,7 @@ pub async fn read_rect<R: AsyncRead + Unpin>(
         0x9 => {
             let length = read_compact_length(reader, length_cap(pixels.saturating_mul(4))).await?;
             let jpeg = read_exact(reader, length).await?;
-            let bgra = decode_jpeg(&jpeg, rect)?;
-            blit(framebuffer, rect, &bgra);
-            Ok(())
+            pool.dispatch(rect, jpeg, framebuffer).await
         }
         basic if basic & 0x8 == 0 => {
             let stream = usize::from(basic & 0x3);
@@ -281,8 +294,9 @@ fn step(
 }
 
 /// Decodes a JPEG blob to BGRA, refusing one whose size is not exactly `rect`'s before any pixel is
-/// decoded: the decoder is also told the rectangle as its size limit.
-fn decode_jpeg(jpeg: &[u8], rect: Rect) -> Result<Vec<u8>, VncError> {
+/// decoded: the decoder is also told the rectangle as its size limit. It is the decode the pool
+/// ([`super::decode`]) runs off the reader (P2), so it takes nothing of the session but the blob.
+pub(crate) fn decode_jpeg(jpeg: &[u8], rect: Rect) -> Result<Vec<u8>, VncError> {
     let (width, height) = (usize::from(rect.width), usize::from(rect.height));
     let decoded = std::panic::catch_unwind(|| {
         let options = DecoderOptions::default()
@@ -323,7 +337,7 @@ fn fill(framebuffer: &mut Framebuffer, rect: Rect, rgb: [u8; TPIXEL]) {
 
 /// Copies `bgra` (the rectangle's own pixels, `width * 4` bytes per row) into place, with the
 /// fourth byte forced opaque.
-fn blit(framebuffer: &mut Framebuffer, rect: Rect, bgra: &[u8]) {
+pub(crate) fn blit(framebuffer: &mut Framebuffer, rect: Rect, bgra: &[u8]) {
     let stride = usize::from(rect.width) * 4;
     for (offset, source) in bgra.chunks_exact(stride).enumerate() {
         let Ok(offset) = u16::try_from(offset) else {

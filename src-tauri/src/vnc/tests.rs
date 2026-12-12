@@ -16,11 +16,14 @@ use crate::rdp::frames;
 use crate::rdp::input::{Button, Control, InputEvent};
 use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, Next};
 
+use super::decode;
 use super::des;
 use super::fb::{FbError, Framebuffer};
+use super::hextile;
 use super::rfb::{self, Version};
 use super::session::{self, VncConnectRequest, VncManager, VncQuality, VncSecurity, VncTarget};
 use super::tight::{self, TightState};
+use super::zrle;
 use super::VncError;
 
 /// How long a test may take before it counts as hung (a session that waits forever fails here).
@@ -1211,12 +1214,16 @@ async fn decode_tight(
     bytes: &[u8],
 ) -> Result<usize, VncError> {
     let mut reader = bytes;
+    // A pool of its own without workers: these are the Tight decoder's own rules, decoded where the
+    // test reads them, and the pool's parallelism has its own tests.
+    let mut pool = decode::DecodePool::with_workers(0);
     tokio::time::timeout(
         TIGHT_TIMEOUT,
-        tight::read_rect(&mut reader, state, framebuffer, area),
+        tight::read_rect(&mut reader, state, framebuffer, area, &mut pool),
     )
     .await
     .expect("the Tight decoder does not hang")?;
+    pool.apply_pending(framebuffer).await?;
     Ok(reader.len())
 }
 
@@ -1599,8 +1606,8 @@ async fn tight_unknown_control_bytes_and_filters_are_refused() {
     }
 }
 
-/// `SetEncodings` puts Tight first, before CopyRect and Raw, and carries the JPEG quality and
-/// compression pseudo-encodings of the session's quality.
+/// `SetEncodings` puts Tight first, then ZRLE and Hextile, before CopyRect and Raw (R9), and
+/// carries the JPEG quality and compression pseudo-encodings of the session's quality.
 #[test]
 fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
     let decode = |message: &[u8]| -> Vec<i32> {
@@ -1617,6 +1624,9 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
         encodings,
         vec![
             rfb::ENCODING_TIGHT,
+            // V5: ZRLE and Hextile follow Tight and lead CopyRect and Raw (R9).
+            rfb::ENCODING_ZRLE,
+            rfb::ENCODING_HEXTILE,
             rfb::ENCODING_COPY_RECT,
             rfb::ENCODING_RAW,
             rfb::ENCODING_DESKTOP_SIZE,
@@ -2854,4 +2864,1178 @@ async fn a_live_session_failure_is_logged_with_its_id() {
     assert!(text.contains("vnc:logged"), "no session id: {text}");
     assert!(text.contains("protocol"), "no error code: {text}");
     assert!(text.contains("stage=rect"), "no stage: {text}");
+}
+
+// ---------------------------------------------------------------- ZRLE (V5, encoding 16)
+
+/// How long one ZRLE decode may take before it counts as hung.
+const ZRLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A CPIXEL on the wire (RFC 6143 §7.7.6): the three least significant bytes of the negotiated BGRX
+/// pixel, which are blue, green and red in that order.
+fn cpixel(rgb: [u8; 3]) -> [u8; 3] {
+    [rgb[2], rgb[1], rgb[0]]
+}
+
+/// A ZRLE rectangle body: its 4-byte length and the zlib bytes of `data`, as a server sends them.
+fn zrle_body(deflater: &mut Deflater, data: &[u8]) -> Vec<u8> {
+    let compressed = deflater.chunk(data);
+    let mut bytes = u32::try_from(compressed.len())
+        .expect("a length")
+        .to_be_bytes()
+        .to_vec();
+    bytes.extend_from_slice(&compressed);
+    bytes
+}
+
+/// Decodes one ZRLE rectangle body from `bytes` (bounded by [`ZRLE_TIMEOUT`]) and answers how many
+/// bytes it left unread: a correct decoder reads exactly its rectangle, so the stream stays in step.
+async fn decode_zrle(
+    framebuffer: &mut Framebuffer,
+    state: &mut zrle::ZrleState,
+    area: frames::Rect,
+    bytes: &[u8],
+) -> Result<usize, VncError> {
+    let mut reader = bytes;
+    tokio::time::timeout(
+        ZRLE_TIMEOUT,
+        zrle::read_rect(&mut reader, state, framebuffer, area),
+    )
+    .await
+    .expect("the ZRLE decoder does not hang")?;
+    Ok(reader.len())
+}
+
+fn zrle_error(stage: &str) -> Result<usize, VncError> {
+    Err(VncError::Protocol {
+        stage: stage.to_string(),
+    })
+}
+
+/// Solid (1): one CPIXEL paints the whole tile, and nothing outside the rectangle.
+#[tokio::test]
+async fn zrle_solid_tile_paints_the_whole_rectangle() {
+    let mut data = vec![1u8];
+    data.extend_from_slice(&cpixel([200, 40, 20]));
+    let mut fb = Framebuffer::new(6, 3).expect("framebuffer");
+    let area = rect(1, 1, 4, 2);
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(&mut fb, &mut zrle::ZrleState::new(), area, &bytes).await,
+        Ok(0)
+    );
+    assert_eq!(area_pixels(&fb, area), vec![bgrx([200, 40, 20]); 8]);
+    assert_eq!(at(&fb, 0, 1), [0, 0, 0, 0]);
+    assert_eq!(at(&fb, 5, 2), [0, 0, 0, 0]);
+    assert_eq!(at(&fb, 1, 0), [0, 0, 0, 0], "above the rectangle");
+}
+
+/// Raw (0): one CPIXEL per pixel, row by row.
+#[tokio::test]
+async fn zrle_raw_tile_writes_each_pixel() {
+    let pixels: Vec<[u8; 3]> = (0..6u8).map(|i| [i * 10, 255 - i, i]).collect();
+    let mut data = vec![0u8];
+    for pixel in &pixels {
+        data.extend_from_slice(&cpixel(*pixel));
+    }
+    let mut fb = Framebuffer::new(5, 4).expect("framebuffer");
+    let area = rect(1, 2, 3, 2);
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(&mut fb, &mut zrle::ZrleState::new(), area, &bytes).await,
+        Ok(0)
+    );
+    assert_eq!(
+        area_pixels(&fb, area),
+        pixels.into_iter().map(bgrx).collect::<Vec<_>>()
+    );
+    assert_eq!(at(&fb, 0, 2), [0, 0, 0, 0]);
+    assert_eq!(at(&fb, 4, 2), [0, 0, 0, 0]);
+}
+
+/// Decompression streams through its staging buffer: a 64 × 64 Raw tile is 12 KiB, more than one
+/// buffer, and every pixel still lands in its place.
+#[tokio::test]
+async fn zrle_a_tile_larger_than_the_staging_buffer_is_decoded() {
+    let pixels: Vec<[u8; 3]> = (0..64 * 64u32)
+        .map(|i| [(i % 251) as u8, (i % 97) as u8, (i % 61) as u8])
+        .collect();
+    let mut data = vec![0u8];
+    for pixel in &pixels {
+        data.extend_from_slice(&cpixel(*pixel));
+    }
+    let mut fb = Framebuffer::new(64, 64).expect("framebuffer");
+    let area = rect(0, 0, 64, 64);
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(&mut fb, &mut zrle::ZrleState::new(), area, &bytes).await,
+        Ok(0)
+    );
+    assert_eq!(
+        area_pixels(&fb, area),
+        pixels.into_iter().map(bgrx).collect::<Vec<_>>()
+    );
+}
+
+/// The bit fields of a packed palette, written independently of the decoder: `bits` bits per index,
+/// most significant bit first, each row padded to a whole byte.
+fn packed_row(indices: &[usize], bits: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; (indices.len() * bits as usize).div_ceil(8)];
+    for (x, index) in indices.iter().enumerate() {
+        let at = x * bits as usize;
+        let shift = 8 - bits as usize - at % 8;
+        bytes[at / 8] |= u8::try_from(index << shift).expect("a byte");
+    }
+    bytes
+}
+
+/// Packed palette (2..=16): 1 bit for two colours, 2 bits for three or four and 4 bits for five or
+/// more, each row padded to a whole byte.
+#[tokio::test]
+async fn zrle_packed_palettes_use_one_two_and_four_bits_per_pixel() {
+    type Case = (Vec<[u8; 3]>, Vec<Vec<usize>>);
+    let cases: [Case; 3] = [
+        (
+            vec![[10, 20, 30], [200, 100, 50]],
+            vec![
+                vec![1, 0, 1, 1, 0, 0, 0, 0, 1, 1],
+                vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+            ],
+        ),
+        (
+            vec![[1, 2, 3], [4, 5, 6], [7, 8, 9]],
+            vec![vec![0, 1, 2, 1, 0], vec![2, 2, 0, 1, 2]],
+        ),
+        (
+            vec![[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12], [13, 14, 15]],
+            vec![vec![0, 4, 2], vec![3, 1, 0]],
+        ),
+    ];
+    for (colours, rows) in cases {
+        let bits = match colours.len() {
+            2 => 1,
+            3..=4 => 2,
+            _ => 4,
+        };
+        let width = u16::try_from(rows[0].len()).expect("a width");
+        let height = u16::try_from(rows.len()).expect("a height");
+        let mut data = vec![u8::try_from(colours.len()).expect("a palette")];
+        for colour in &colours {
+            data.extend_from_slice(&cpixel(*colour));
+        }
+        for row in &rows {
+            data.extend_from_slice(&packed_row(row, bits));
+        }
+        let mut fb = Framebuffer::new(width + 2, height + 1).expect("framebuffer");
+        let area = rect(1, 0, width, height);
+        let bytes = zrle_body(&mut Deflater::new(), &data);
+        assert_eq!(
+            decode_zrle(&mut fb, &mut zrle::ZrleState::new(), area, &bytes).await,
+            Ok(0),
+            "{} colours",
+            colours.len()
+        );
+        let expected: Vec<[u8; 4]> = rows
+            .iter()
+            .flatten()
+            .map(|index| bgrx(colours[*index]))
+            .collect();
+        assert_eq!(
+            area_pixels(&fb, area),
+            expected,
+            "{} colours",
+            colours.len()
+        );
+    }
+}
+
+/// Plain RLE (128): each run is a CPIXEL and its length as one or more bytes, one more than their
+/// sum; runs continue across rows, so 300 pixels are `[255, 44]` and the rest of the tile follows.
+#[tokio::test]
+async fn zrle_plain_rle_runs_continue_across_rows() {
+    let mut data = vec![128u8];
+    data.extend_from_slice(&cpixel([1, 2, 3]));
+    data.extend_from_slice(&[255, 44]); // 1 + 255 + 44 = 300 pixels
+    data.extend_from_slice(&cpixel([4, 5, 6]));
+    data.push(99); // 1 + 99 = 100 pixels
+    let mut fb = Framebuffer::new(20, 20).expect("framebuffer");
+    let area = rect(0, 0, 20, 20);
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(&mut fb, &mut zrle::ZrleState::new(), area, &bytes).await,
+        Ok(0)
+    );
+    let pixels = area_pixels(&fb, area);
+    assert_eq!(pixels.len(), 400);
+    for (index, pixel) in pixels.iter().enumerate() {
+        let expected = if index < 300 {
+            bgrx([1, 2, 3])
+        } else {
+            bgrx([4, 5, 6])
+        };
+        assert_eq!(*pixel, expected, "pixel {index}");
+    }
+}
+
+/// Palette RLE (130..=255): an index alone is a run of one; an index with the top bit set is followed
+/// by the length bytes.
+#[tokio::test]
+async fn zrle_palette_rle_uses_an_index_and_a_run_flag() {
+    let colours = [[9u8, 8, 7], [1, 2, 3]];
+    let mut data = vec![130u8];
+    for colour in colours {
+        data.extend_from_slice(&cpixel(colour));
+    }
+    data.push(1); // one pixel of colour 1
+    data.extend_from_slice(&[0x80, 4]); // 1 + 4 = 5 pixels of colour 0
+    data.extend_from_slice(&[0x81, 1]); // 1 + 1 = 2 pixels of colour 1
+    let mut fb = Framebuffer::new(8, 2).expect("framebuffer");
+    let area = rect(0, 0, 8, 1);
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(&mut fb, &mut zrle::ZrleState::new(), area, &bytes).await,
+        Ok(0)
+    );
+    let expected: Vec<[u8; 4]> = [1usize, 0, 0, 0, 0, 0, 1, 1]
+        .into_iter()
+        .map(|index| bgrx(colours[index]))
+        .collect();
+    assert_eq!(area_pixels(&fb, area), expected);
+}
+
+/// A packed-palette index past the palette is refused before a pixel of its row is written (§9).
+#[tokio::test]
+async fn zrle_a_packed_palette_index_past_the_palette_is_refused() {
+    let colours: Vec<[u8; 3]> = (0..5u8).map(|i| [i, i, i]).collect();
+    let mut data = vec![5u8];
+    for colour in &colours {
+        data.extend_from_slice(&cpixel(*colour));
+    }
+    data.extend_from_slice(&packed_row(&[0, 5], 4));
+    let mut fb = Framebuffer::new(2, 1).expect("framebuffer");
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(
+            &mut fb,
+            &mut zrle::ZrleState::new(),
+            rect(0, 0, 2, 1),
+            &bytes
+        )
+        .await,
+        zrle_error("zrlePalette")
+    );
+    assert!(untouched(&fb), "nothing of a refused row is drawn");
+}
+
+/// A palette-RLE index past its palette is refused, in both the run-of-one and the run-with-length
+/// forms.
+#[tokio::test]
+async fn zrle_a_palette_rle_index_past_the_palette_is_refused() {
+    for run in [vec![2u8], vec![0x82, 3]] {
+        let mut data = vec![130u8];
+        for colour in [[9u8, 8, 7], [1, 2, 3]] {
+            data.extend_from_slice(&cpixel(colour));
+        }
+        data.extend_from_slice(&run);
+        let mut fb = Framebuffer::new(4, 1).expect("framebuffer");
+        let bytes = zrle_body(&mut Deflater::new(), &data);
+        assert_eq!(
+            decode_zrle(
+                &mut fb,
+                &mut zrle::ZrleState::new(),
+                rect(0, 0, 4, 1),
+                &bytes
+            )
+            .await,
+            zrle_error("zrlePalette"),
+            "{run:02x?}"
+        );
+    }
+}
+
+/// A run longer than the pixels the tile has left is refused, and a length made of `255` bytes stops
+/// as soon as it passes the tile.
+#[tokio::test]
+async fn zrle_a_run_longer_than_the_tile_is_refused() {
+    // Plain RLE over four pixels: a run of five.
+    let mut data = vec![128u8];
+    data.extend_from_slice(&cpixel([0, 0, 0]));
+    data.push(4);
+    let mut fb = Framebuffer::new(4, 1).expect("framebuffer");
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(
+            &mut fb,
+            &mut zrle::ZrleState::new(),
+            rect(0, 0, 4, 1),
+            &bytes
+        )
+        .await,
+        zrle_error("zrleRun")
+    );
+    // A run whose length bytes never stop.
+    let mut data = vec![128u8];
+    data.extend_from_slice(&cpixel([0, 0, 0]));
+    data.extend_from_slice(&[255, 255, 255, 255]);
+    let mut fb = Framebuffer::new(4, 1).expect("framebuffer");
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(
+            &mut fb,
+            &mut zrle::ZrleState::new(),
+            rect(0, 0, 4, 1),
+            &bytes
+        )
+        .await,
+        zrle_error("zrleRun")
+    );
+    // Palette RLE over four pixels: a run of five.
+    let mut data = vec![130u8];
+    for colour in [[1u8, 2, 3], [4, 5, 6]] {
+        data.extend_from_slice(&cpixel(colour));
+    }
+    data.extend_from_slice(&[0x80, 4]);
+    let mut fb = Framebuffer::new(4, 1).expect("framebuffer");
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(
+            &mut fb,
+            &mut zrle::ZrleState::new(),
+            rect(0, 0, 4, 1),
+            &bytes
+        )
+        .await,
+        zrle_error("zrleRun")
+    );
+}
+
+/// The unused subencodings are refused (17..=127 and 129).
+#[tokio::test]
+async fn zrle_unused_subencodings_are_refused() {
+    for subencoding in [17u8, 100, 127, 129] {
+        let mut fb = Framebuffer::new(2, 1).expect("framebuffer");
+        let bytes = zrle_body(&mut Deflater::new(), &[subencoding]);
+        assert_eq!(
+            decode_zrle(
+                &mut fb,
+                &mut zrle::ZrleState::new(),
+                rect(0, 0, 2, 1),
+                &bytes
+            )
+            .await,
+            zrle_error("zrle"),
+            "subencoding {subencoding}"
+        );
+        assert!(untouched(&fb));
+    }
+}
+
+/// Tiles are read left to right and top to bottom, and the last tile of a row or column is smaller:
+/// a 70 × 66 rectangle in a larger framebuffer is four tiles, and nothing outside it is drawn.
+#[tokio::test]
+async fn zrle_tiles_cover_the_rectangle_in_order() {
+    let colours = [[1u8, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]];
+    let mut data = Vec::new();
+    for colour in colours {
+        data.push(1u8); // solid
+        data.extend_from_slice(&cpixel(colour));
+    }
+    let mut fb = Framebuffer::new(100, 100).expect("framebuffer");
+    let area = rect(2, 1, 70, 66);
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(&mut fb, &mut zrle::ZrleState::new(), area, &bytes).await,
+        Ok(0)
+    );
+    let corners = [(2, 1, 0usize), (66, 1, 1), (2, 65, 2), (66, 65, 3)];
+    for (x, y, index) in corners {
+        assert_eq!(
+            at(&fb, x, y),
+            bgrx(colours[index]),
+            "tile {index} at ({x}, {y})"
+        );
+    }
+    assert_eq!(
+        at(&fb, 71, 1),
+        bgrx(colours[1]),
+        "the narrow tile's last column"
+    );
+    assert_eq!(
+        at(&fb, 2, 66),
+        bgrx(colours[2]),
+        "the short tile's last row"
+    );
+    assert_eq!(at(&fb, 71, 66), bgrx(colours[3]), "the small last tile");
+    assert_eq!(at(&fb, 72, 1), [0, 0, 0, 0], "right of the rectangle");
+    assert_eq!(at(&fb, 2, 67), [0, 0, 0, 0], "below the rectangle");
+    assert_eq!(at(&fb, 1, 1), [0, 0, 0, 0], "left of the rectangle");
+}
+
+/// P4: the zlib stream lives for the whole session, so a second rectangle continues it without a
+/// zlib header.
+#[tokio::test]
+async fn zrle_zlib_stream_persists_across_rectangles() {
+    let mut fb = Framebuffer::new(3, 1).expect("framebuffer");
+    let mut state = zrle::ZrleState::new();
+    let area = rect(0, 0, 3, 1);
+    let mut server = Deflater::new();
+    for colour in [[10u8, 20, 30], [40, 50, 60]] {
+        let mut data = vec![1u8];
+        data.extend_from_slice(&cpixel(colour));
+        let bytes = zrle_body(&mut server, &data);
+        assert_eq!(decode_zrle(&mut fb, &mut state, area, &bytes).await, Ok(0));
+        assert_eq!(area_pixels(&fb, area), vec![bgrx(colour); 3]);
+    }
+}
+
+/// §9: the announced compressed length is capped by the rectangle's raw size before a byte of it is
+/// read, and never passes 16 MiB.
+#[tokio::test]
+async fn zrle_the_compressed_length_is_capped() {
+    assert!(zrle::length_cap(4 * 4 * 3) < 4096);
+    assert_eq!(zrle::length_cap(usize::MAX / 2), zrle::MAX_COMPRESSED);
+    assert_eq!(zrle::MAX_COMPRESSED, 16 * 1024 * 1024);
+    let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+    for length in [
+        4096u32,
+        u32::try_from(zrle::MAX_COMPRESSED).expect("a length") + 1,
+        u32::MAX,
+    ] {
+        let bytes = length.to_be_bytes().to_vec();
+        assert_eq!(
+            decode_zrle(
+                &mut fb,
+                &mut zrle::ZrleState::new(),
+                rect(0, 0, 4, 4),
+                &bytes
+            )
+            .await,
+            zrle_error("zrleLength"),
+            "length {length}"
+        );
+    }
+    assert!(untouched(&fb), "nothing of a refused body is drawn");
+}
+
+/// §9: the decompressed size is bounded and must be exactly what the tiles need — a bomb, a stream
+/// that ends early and bytes the tiles do not use are all refused.
+#[tokio::test]
+async fn zrle_decompressed_output_must_match_the_rectangle() {
+    // A zlib bomb: 64 KiB of output for a 4 × 4 rectangle.
+    let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+    let bytes = zrle_body(&mut Deflater::new(), &vec![0u8; 64 * 1024]);
+    assert_eq!(
+        decode_zrle(
+            &mut fb,
+            &mut zrle::ZrleState::new(),
+            rect(0, 0, 4, 4),
+            &bytes
+        )
+        .await,
+        zrle_error("zrleZlib")
+    );
+    assert!(untouched(&fb));
+
+    // A Raw tile of 4 × 4 that the stream stops in the middle of.
+    let mut data = vec![0u8];
+    data.extend_from_slice(&cpixel([1, 2, 3]));
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(
+            &mut fb,
+            &mut zrle::ZrleState::new(),
+            rect(0, 0, 4, 4),
+            &bytes
+        )
+        .await,
+        zrle_error("zrleZlib")
+    );
+
+    // A solid tile plus ten bytes no tile uses.
+    let mut data = vec![1u8];
+    data.extend_from_slice(&cpixel([1, 2, 3]));
+    data.extend_from_slice(&[0u8; 10]);
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(
+            &mut fb,
+            &mut zrle::ZrleState::new(),
+            rect(0, 0, 4, 4),
+            &bytes
+        )
+        .await,
+        zrle_error("zrleData")
+    );
+}
+
+/// A rectangle that is empty or reaches outside the framebuffer is refused before anything is read
+/// (§9), and so is a framebuffer the caller got wrong.
+#[tokio::test]
+async fn zrle_a_rectangle_outside_the_framebuffer_is_refused() {
+    let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+    for area in [
+        rect(0, 0, 5, 1),
+        rect(3, 3, 2, 2),
+        rect(0, 0, 0, 1),
+        rect(0, 0, 1, 0),
+    ] {
+        assert_eq!(
+            decode_zrle(&mut fb, &mut zrle::ZrleState::new(), area, &[]).await,
+            zrle_error("rect"),
+            "{area:?}"
+        );
+    }
+    assert!(untouched(&fb));
+}
+
+/// §7.7.6's CPIXEL rule: three bytes for the format every session negotiates, and for a 32-bit
+/// format whose colour bits sit in the most significant three; the whole pixel otherwise.
+#[test]
+fn zrle_cpixel_size_follows_the_pixel_format() {
+    assert_eq!(zrle::cpixel_bytes(&rfb::bgra32_pixel_format()), 3);
+    assert_eq!(zrle::CPIXEL, 3);
+    // The colour bits in the three most significant bytes of a little-endian pixel: still three.
+    let mut high = rfb::bgra32_pixel_format();
+    high[10] = 24;
+    high[11] = 16;
+    high[12] = 8;
+    assert_eq!(zrle::cpixel_bytes(&high), 3);
+    // A 32-bit format whose depth uses every byte carries the whole pixel.
+    let mut deep = rfb::bgra32_pixel_format();
+    deep[1] = 32;
+    assert_eq!(zrle::cpixel_bytes(&deep), 4);
+    // Not true colour: the whole pixel.
+    let mut indexed = rfb::bgra32_pixel_format();
+    indexed[3] = 0;
+    assert_eq!(zrle::cpixel_bytes(&indexed), 4);
+    // A 16-bit format carries a two-byte pixel.
+    let mut narrow = rfb::bgra32_pixel_format();
+    narrow[0] = 16;
+    narrow[1] = 16;
+    assert_eq!(zrle::cpixel_bytes(&narrow), 2);
+}
+
+/// A format whose CPIXEL is the whole pixel is decoded too: the four bytes are the pixel, and the
+/// fourth is sent opaque like every other pixel of the shadow framebuffer.
+#[tokio::test]
+async fn zrle_a_full_pixel_cpixel_is_accepted() {
+    let mut data = vec![1u8];
+    data.extend_from_slice(&[6, 5, 4, 0x7F]);
+    let mut fb = Framebuffer::new(2, 1).expect("framebuffer");
+    let bytes = zrle_body(&mut Deflater::new(), &data);
+    assert_eq!(
+        decode_zrle(
+            &mut fb,
+            &mut zrle::ZrleState::with_cpixel(4),
+            rect(0, 0, 2, 1),
+            &bytes
+        )
+        .await,
+        Ok(0)
+    );
+    assert_eq!(area_pixels(&fb, rect(0, 0, 2, 1)), vec![[6, 5, 4, 255]; 2]);
+}
+
+// ---------------------------------------------------------------- Hextile (V5, encoding 5)
+
+/// How long one Hextile decode may take before it counts as hung.
+const HEXTILE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Decodes one Hextile rectangle from `bytes` (bounded by [`HEXTILE_TIMEOUT`]) and answers how many
+/// bytes it left unread.
+async fn decode_hextile(
+    framebuffer: &mut Framebuffer,
+    area: frames::Rect,
+    bytes: &[u8],
+) -> Result<usize, VncError> {
+    let mut reader = bytes;
+    tokio::time::timeout(
+        HEXTILE_TIMEOUT,
+        hextile::read_rect(&mut reader, framebuffer, area),
+    )
+    .await
+    .expect("the Hextile decoder does not hang")?;
+    Ok(reader.len())
+}
+
+fn hextile_error(stage: &str) -> Result<usize, VncError> {
+    Err(VncError::Protocol {
+        stage: stage.to_string(),
+    })
+}
+
+/// One `PIXEL` of a Hextile tile: the session's 4-byte BGRA pixel.
+fn pixel_bytes(rgb: [u8; 3]) -> [u8; 4] {
+    [rgb[2], rgb[1], rgb[0], 0]
+}
+
+/// A subrectangle's two bytes: x and y nibbles, then width − 1 and height − 1.
+fn subrect(x: u8, y: u8, width: u8, height: u8) -> [u8; 2] {
+    [(x << 4) | y, ((width - 1) << 4) | (height - 1)]
+}
+
+/// Raw (1): every pixel of the tile follows as it is.
+#[tokio::test]
+async fn hextile_raw_tile_writes_each_pixel() {
+    let pixels: Vec<[u8; 3]> = (0..6u8).map(|i| [i * 10, 255 - i, i]).collect();
+    let mut bytes = vec![hextile::RAW];
+    for pixel in &pixels {
+        bytes.extend_from_slice(&pixel_bytes(*pixel));
+    }
+    let mut fb = Framebuffer::new(5, 4).expect("framebuffer");
+    let area = rect(1, 2, 3, 2);
+    assert_eq!(decode_hextile(&mut fb, area, &bytes).await, Ok(0));
+    assert_eq!(
+        area_pixels(&fb, area),
+        pixels.into_iter().map(bgrx).collect::<Vec<_>>()
+    );
+    assert_eq!(at(&fb, 0, 2), [0, 0, 0, 0]);
+    assert_eq!(at(&fb, 4, 3), [0, 0, 0, 0]);
+}
+
+/// A tile of a background with foreground subrectangles: the subrectangles' nibbles are x, y, width
+/// − 1 and height − 1, and the rest of the tile keeps the background.
+#[tokio::test]
+async fn hextile_background_and_foreground_subrects() {
+    let background = [10u8, 20, 30];
+    let foreground = [200u8, 100, 50];
+    let mut bytes =
+        vec![hextile::BACKGROUND_SPECIFIED | hextile::FOREGROUND_SPECIFIED | hextile::ANY_SUBRECTS];
+    bytes.extend_from_slice(&pixel_bytes(background));
+    bytes.extend_from_slice(&pixel_bytes(foreground));
+    bytes.push(2); // two subrectangles
+    bytes.extend_from_slice(&subrect(0, 0, 2, 1));
+    bytes.extend_from_slice(&subrect(2, 1, 1, 2));
+    let mut fb = Framebuffer::new(4, 3).expect("framebuffer");
+    let area = rect(0, 0, 4, 3);
+    assert_eq!(decode_hextile(&mut fb, area, &bytes).await, Ok(0));
+    let mut expected = vec![bgrx(background); 12];
+    for (x, y) in [(0usize, 0usize), (1, 0), (2, 1), (2, 2)] {
+        expected[y * 4 + x] = bgrx(foreground);
+    }
+    assert_eq!(area_pixels(&fb, area), expected);
+}
+
+/// Coloured subrectangles carry their own pixel; the background still fills the tile.
+#[tokio::test]
+async fn hextile_coloured_subrects_carry_a_pixel_each() {
+    let background = [1u8, 2, 3];
+    let colours = [[4u8, 5, 6], [7, 8, 9]];
+    let mut bytes =
+        vec![hextile::BACKGROUND_SPECIFIED | hextile::ANY_SUBRECTS | hextile::SUBRECTS_COLOURED];
+    bytes.extend_from_slice(&pixel_bytes(background));
+    bytes.push(2);
+    for (index, colour) in colours.iter().enumerate() {
+        bytes.extend_from_slice(&pixel_bytes(*colour));
+        let at = u8::try_from(index).expect("a nibble");
+        bytes.extend_from_slice(&subrect(at, 0, 1, 1));
+    }
+    let mut fb = Framebuffer::new(3, 1).expect("framebuffer");
+    let area = rect(0, 0, 3, 1);
+    assert_eq!(decode_hextile(&mut fb, area, &bytes).await, Ok(0));
+    assert_eq!(
+        area_pixels(&fb, area),
+        vec![bgrx(colours[0]), bgrx(colours[1]), bgrx(background)]
+    );
+}
+
+/// RFC 6143 §7.7.4: the background and the foreground carry over to the next tile — unless the
+/// previous tile was raw (the background) or coloured (the foreground).
+#[tokio::test]
+async fn hextile_colours_carry_over_until_a_raw_or_coloured_tile() {
+    let background = [10u8, 20, 30];
+    let foreground = [200u8, 100, 50];
+    let mut bytes =
+        vec![hextile::BACKGROUND_SPECIFIED | hextile::FOREGROUND_SPECIFIED | hextile::ANY_SUBRECTS];
+    bytes.extend_from_slice(&pixel_bytes(background));
+    bytes.extend_from_slice(&pixel_bytes(foreground));
+    bytes.push(1);
+    bytes.extend_from_slice(&subrect(0, 0, 1, 1));
+    // The second tile specifies neither colour and uses both.
+    bytes.push(hextile::ANY_SUBRECTS);
+    bytes.push(1);
+    bytes.extend_from_slice(&subrect(1, 0, 2, 1));
+    let mut fb = Framebuffer::new(32, 1).expect("framebuffer");
+    let area = rect(0, 0, 32, 1);
+    assert_eq!(decode_hextile(&mut fb, area, &bytes).await, Ok(0));
+    let pixels = area_pixels(&fb, area);
+    for (x, pixel) in pixels.iter().enumerate() {
+        let expected = if x == 0 || (17..19).contains(&x) {
+            bgrx(foreground)
+        } else {
+            bgrx(background)
+        };
+        assert_eq!(*pixel, expected, "pixel {x}");
+    }
+}
+
+/// A raw tile leaves no background to carry: the next non-raw tile must name one.
+#[tokio::test]
+async fn hextile_a_raw_tile_drops_the_background() {
+    let mut bytes = vec![hextile::BACKGROUND_SPECIFIED];
+    bytes.extend_from_slice(&pixel_bytes([1, 2, 3]));
+    bytes.push(hextile::RAW);
+    for _ in 0..16 {
+        bytes.extend_from_slice(&pixel_bytes([4, 5, 6]));
+    }
+    bytes.push(hextile::ANY_SUBRECTS); // no background specified
+    bytes.push(0);
+    let mut fb = Framebuffer::new(48, 1).expect("framebuffer");
+    assert_eq!(
+        decode_hextile(&mut fb, rect(0, 0, 48, 1), &bytes).await,
+        hextile_error("hextile")
+    );
+    // Naming the background again makes the same third tile valid.
+    let mut named = vec![hextile::BACKGROUND_SPECIFIED];
+    named.extend_from_slice(&pixel_bytes([1, 2, 3]));
+    named.push(hextile::RAW);
+    for _ in 0..16 {
+        named.extend_from_slice(&pixel_bytes([4, 5, 6]));
+    }
+    named.push(hextile::BACKGROUND_SPECIFIED | hextile::ANY_SUBRECTS);
+    named.extend_from_slice(&pixel_bytes([7, 8, 9]));
+    named.push(0);
+    let mut fb = Framebuffer::new(48, 1).expect("framebuffer");
+    assert_eq!(
+        decode_hextile(&mut fb, rect(0, 0, 48, 1), &named).await,
+        Ok(0)
+    );
+}
+
+/// A tile with coloured subrectangles passes no foreground on; a later tile that uses one without
+/// naming it is refused.
+#[tokio::test]
+async fn hextile_a_coloured_tile_drops_the_foreground() {
+    let mut bytes =
+        vec![hextile::BACKGROUND_SPECIFIED | hextile::ANY_SUBRECTS | hextile::SUBRECTS_COLOURED];
+    bytes.extend_from_slice(&pixel_bytes([1, 2, 3]));
+    bytes.push(1);
+    bytes.extend_from_slice(&pixel_bytes([4, 5, 6]));
+    bytes.extend_from_slice(&subrect(0, 0, 1, 1));
+    bytes.push(hextile::ANY_SUBRECTS);
+    bytes.push(1);
+    bytes.extend_from_slice(&subrect(1, 0, 1, 1));
+    let mut fb = Framebuffer::new(32, 1).expect("framebuffer");
+    assert_eq!(
+        decode_hextile(&mut fb, rect(0, 0, 32, 1), &bytes).await,
+        hextile_error("hextile")
+    );
+    // Naming the foreground again makes the same second tile valid.
+    let mut named =
+        vec![hextile::BACKGROUND_SPECIFIED | hextile::ANY_SUBRECTS | hextile::SUBRECTS_COLOURED];
+    named.extend_from_slice(&pixel_bytes([1, 2, 3]));
+    named.push(1);
+    named.extend_from_slice(&pixel_bytes([4, 5, 6]));
+    named.extend_from_slice(&subrect(0, 0, 1, 1));
+    named.push(hextile::FOREGROUND_SPECIFIED | hextile::ANY_SUBRECTS);
+    named.extend_from_slice(&pixel_bytes([7, 8, 9]));
+    named.push(1);
+    named.extend_from_slice(&subrect(1, 0, 1, 1));
+    let mut fb = Framebuffer::new(32, 1).expect("framebuffer");
+    assert_eq!(
+        decode_hextile(&mut fb, rect(0, 0, 32, 1), &named).await,
+        Ok(0)
+    );
+}
+
+/// **SubrectsColoured** without **AnySubrects** names no subrectangle at all: the bit is ignored and
+/// the tile is its background, so a contradictory mask cannot make the decoder expect pixels that
+/// are not there.
+#[tokio::test]
+async fn hextile_coloured_without_subrects_is_ignored() {
+    let background = [10u8, 20, 30];
+    let mut bytes = vec![hextile::BACKGROUND_SPECIFIED | hextile::FOREGROUND_SPECIFIED];
+    bytes.extend_from_slice(&pixel_bytes(background));
+    bytes.extend_from_slice(&pixel_bytes([200, 100, 50]));
+    bytes.push(hextile::SUBRECTS_COLOURED);
+    let mut fb = Framebuffer::new(32, 1).expect("framebuffer");
+    let area = rect(0, 0, 32, 1);
+    assert_eq!(decode_hextile(&mut fb, area, &bytes).await, Ok(0));
+    assert_eq!(area_pixels(&fb, area), vec![bgrx(background); 32]);
+}
+
+/// The first non-raw tile of a rectangle must name its background.
+#[tokio::test]
+async fn hextile_the_first_non_raw_tile_needs_a_background() {
+    for bytes in [vec![hextile::ANY_SUBRECTS, 0u8], vec![0u8]] {
+        let mut fb = Framebuffer::new(16, 16).expect("framebuffer");
+        assert_eq!(
+            decode_hextile(&mut fb, rect(0, 0, 16, 16), &bytes).await,
+            hextile_error("hextile"),
+            "{bytes:02x?}"
+        );
+    }
+    // The same tiles with the background named are accepted: the error is the missing colour, not
+    // the data after it.
+    let mut bytes = vec![hextile::BACKGROUND_SPECIFIED | hextile::ANY_SUBRECTS];
+    bytes.extend_from_slice(&pixel_bytes([1, 2, 3]));
+    bytes.push(0);
+    let mut fb = Framebuffer::new(16, 16).expect("framebuffer");
+    assert_eq!(
+        decode_hextile(&mut fb, rect(0, 0, 16, 16), &bytes).await,
+        Ok(0)
+    );
+}
+
+/// A foreground may not be named for a tile whose subrectangles carry their own colours.
+#[tokio::test]
+async fn hextile_a_foreground_with_coloured_subrects_is_refused() {
+    let mut bytes = vec![
+        hextile::BACKGROUND_SPECIFIED
+            | hextile::FOREGROUND_SPECIFIED
+            | hextile::ANY_SUBRECTS
+            | hextile::SUBRECTS_COLOURED,
+    ];
+    bytes.extend_from_slice(&pixel_bytes([1, 2, 3]));
+    bytes.extend_from_slice(&pixel_bytes([4, 5, 6]));
+    bytes.push(0);
+    let mut fb = Framebuffer::new(16, 16).expect("framebuffer");
+    assert_eq!(
+        decode_hextile(&mut fb, rect(0, 0, 16, 16), &bytes).await,
+        hextile_error("hextile")
+    );
+    // The same tile without the foreground is valid: the error is the contradiction, not the data.
+    let mut coloured =
+        vec![hextile::BACKGROUND_SPECIFIED | hextile::ANY_SUBRECTS | hextile::SUBRECTS_COLOURED];
+    coloured.extend_from_slice(&pixel_bytes([1, 2, 3]));
+    coloured.push(0);
+    let mut fb = Framebuffer::new(16, 16).expect("framebuffer");
+    assert_eq!(
+        decode_hextile(&mut fb, rect(0, 0, 16, 16), &coloured).await,
+        Ok(0)
+    );
+}
+
+/// A subrectangle that leaves its tile is refused before a pixel of it is written (§9), whether it
+/// leaves it on the right or at the bottom, by one pixel or by a whole nibble.
+#[tokio::test]
+async fn hextile_a_subrect_outside_its_tile_is_refused() {
+    let cases = [
+        (subrect(3, 0, 2, 1), "x + width"),
+        (subrect(0, 3, 1, 2), "y + height"),
+        (subrect(0, 0, 16, 1), "the widest subrect"),
+        (subrect(0, 0, 1, 16), "the highest subrect"),
+        (subrect(15, 15, 2, 1), "the last pixel"),
+    ];
+    for (bad, reason) in cases {
+        let mut bytes = vec![
+            hextile::BACKGROUND_SPECIFIED | hextile::FOREGROUND_SPECIFIED | hextile::ANY_SUBRECTS,
+        ];
+        bytes.extend_from_slice(&pixel_bytes([1, 2, 3]));
+        bytes.extend_from_slice(&pixel_bytes([4, 5, 6]));
+        bytes.push(1);
+        bytes.extend_from_slice(&bad);
+        let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+        assert_eq!(
+            decode_hextile(&mut fb, rect(0, 0, 4, 4), &bytes).await,
+            hextile_error("hextileSubrect"),
+            "{reason}"
+        );
+    }
+}
+
+/// Tiles are read left to right and top to bottom, and the last tile of a row or column is smaller.
+#[tokio::test]
+async fn hextile_tiles_cover_the_rectangle_in_order() {
+    let colours = [[1u8, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]];
+    let mut bytes = Vec::new();
+    for (index, colour) in colours.iter().enumerate() {
+        bytes.push(hextile::RAW);
+        let pixels = match index {
+            0 => 16 * 16,
+            1 => 16,
+            2 => 16,
+            _ => 1,
+        };
+        for _ in 0..pixels {
+            bytes.extend_from_slice(&pixel_bytes(*colour));
+        }
+    }
+    let mut fb = Framebuffer::new(20, 20).expect("framebuffer");
+    let area = rect(0, 0, 17, 17);
+    assert_eq!(decode_hextile(&mut fb, area, &bytes).await, Ok(0));
+    for (x, y, index) in [(0u16, 0u16, 0usize), (16, 0, 1), (0, 16, 2), (16, 16, 3)] {
+        assert_eq!(at(&fb, x, y), bgrx(colours[index]), "tile {index}");
+    }
+    assert_eq!(at(&fb, 17, 0), [0, 0, 0, 0], "right of the rectangle");
+    assert_eq!(at(&fb, 0, 17), [0, 0, 0, 0], "below the rectangle");
+}
+
+/// A rectangle that is empty or reaches outside the framebuffer is refused before anything is read
+/// (§9).
+#[tokio::test]
+async fn hextile_a_rectangle_outside_the_framebuffer_is_refused() {
+    let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
+    for area in [rect(0, 0, 5, 1), rect(3, 3, 2, 2), rect(0, 0, 0, 1)] {
+        assert_eq!(
+            decode_hextile(&mut fb, area, &[]).await,
+            hextile_error("rect"),
+            "{area:?}"
+        );
+    }
+    assert!(untouched(&fb));
+}
+
+// ---------------------------------------------------------------- decoder pool (V5, P2)
+
+/// One Tight JPEG rectangle body: the control byte, the compact length and the blob.
+fn tight_jpeg_body() -> Vec<u8> {
+    let mut bytes = vec![0x90u8];
+    bytes.extend_from_slice(&compact(JPEG_8X8.len()));
+    bytes.extend_from_slice(&JPEG_8X8);
+    bytes
+}
+
+/// Whether `pixel` is the BGRX of RGB (200, 40, 20) within the JPEG's own rounding.
+fn is_reference_colour(pixel: [u8; 4]) -> bool {
+    let close = |value: u8, expected: u8| value.abs_diff(expected) <= 3;
+    close(pixel[0], 20) && close(pixel[1], 40) && close(pixel[2], 200) && pixel[3] == 0xFF
+}
+
+/// P2: two JPEG rectangles are decoded off the reader and applied to the shadow framebuffer in the
+/// order the server sent them.
+#[tokio::test]
+async fn decoder_pool_decodes_jpegs_into_the_framebuffer() {
+    let mut fb = Framebuffer::new(16, 8).expect("framebuffer");
+    let mut pool = decode::DecodePool::with_workers(2);
+    assert_eq!(pool.workers(), 2);
+    for x in [0u16, 8] {
+        pool.dispatch(rect(x, 0, 8, 8), JPEG_8X8.to_vec(), &mut fb)
+            .await
+            .expect("queued");
+    }
+    pool.apply_pending(&mut fb).await.expect("decoded");
+    for area in [rect(0, 0, 8, 8), rect(8, 0, 8, 8)] {
+        for pixel in area_pixels(&fb, area) {
+            assert!(is_reference_colour(pixel), "{area:?}: {pixel:?}");
+        }
+    }
+}
+
+/// P2: the server's order is kept when rectangles overlap — the first result is applied before the
+/// second is even looked at, so a failure in the second leaves the first on the screen.
+#[tokio::test]
+async fn decoder_pool_keeps_the_servers_order_and_stops_at_a_failure() {
+    let mut fb = Framebuffer::new(8, 8).expect("framebuffer");
+    let mut pool = decode::DecodePool::with_workers(2);
+    pool.dispatch(rect(0, 0, 8, 8), JPEG_8X8.to_vec(), &mut fb)
+        .await
+        .expect("queued");
+    pool.dispatch(rect(0, 0, 8, 8), vec![0xFF, 0xD8, 0x00, 0x00], &mut fb)
+        .await
+        .expect("queued");
+    assert!(
+        matches!(
+            pool.apply_pending(&mut fb).await,
+            Err(VncError::Protocol { stage }) if stage == "tightJpeg"
+        ),
+        "a broken JPEG is refused"
+    );
+    let pixels = area_pixels(&fb, rect(0, 0, 8, 8));
+    assert!(
+        pixels.iter().all(|pixel| is_reference_colour(*pixel)),
+        "the rectangle before the failure was applied first"
+    );
+}
+
+/// A pool without workers decodes on the caller, in order: the picture is the same, and nothing
+/// waits on a thread that does not exist.
+#[tokio::test]
+async fn decoder_pool_without_workers_decodes_inline() {
+    let mut fb = Framebuffer::new(8, 8).expect("framebuffer");
+    let mut pool = decode::DecodePool::with_workers(0);
+    assert_eq!(pool.workers(), 0);
+    pool.dispatch(rect(0, 0, 8, 8), JPEG_8X8.to_vec(), &mut fb)
+        .await
+        .expect("decoded");
+    pool.apply_ready(&mut fb).expect("applied");
+    for pixel in area_pixels(&fb, rect(0, 0, 8, 8)) {
+        assert!(is_reference_colour(pixel), "{pixel:?}");
+    }
+}
+
+/// P2: the pool is bounded — never more than [`decode::MAX_WORKERS`], whatever the machine or the
+/// caller asks for, and never zero on a real machine.
+#[test]
+fn decoder_pool_is_bounded() {
+    assert_eq!(decode::MAX_WORKERS, 4);
+    assert_eq!(decode::DecodePool::with_workers(9).workers(), 4);
+    assert_eq!(decode::DecodePool::with_workers(1).workers(), 1);
+    let workers = decode::DecodePool::new().workers();
+    assert!((1..=decode::MAX_WORKERS).contains(&workers), "{workers}");
+}
+
+/// P2 through a session: an update with two Tight JPEG rectangles reaches the tab with both of
+/// them, decoded on the pool.
+#[tokio::test]
+async fn a_tight_jpeg_update_is_decoded_through_the_pool() {
+    let (result, frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 16, 8).await;
+            let mut update = update_header(2);
+            for x in [0u16, 8] {
+                update.extend_from_slice(&rect_header(x, 0, 8, 8, rfb::ENCODING_TIGHT));
+                update.extend_from_slice(&tight_jpeg_body());
+            }
+            mock.send(&update).await;
+            let _ = mock.finish().await;
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    let mut picture = vec![0u8; 16 * 8 * 4];
+    for (area, pixels) in rectangles(&frames[1]) {
+        for row in 0..usize::from(area.height) {
+            let start = ((usize::from(area.y) + row) * 16 + usize::from(area.x)) * 4;
+            let length = usize::from(area.width) * 4;
+            picture[start..start + length]
+                .copy_from_slice(&pixels[row * length..(row + 1) * length]);
+        }
+    }
+    for pixel in picture.as_chunks::<4>().0 {
+        assert!(is_reference_colour(*pixel), "{pixel:?}");
+    }
+}
+
+/// P2: a rectangle decoded on the pool is applied before a later rectangle the server sent, so a
+/// `Raw` rectangle that overwrites a JPEG's pixels wins.
+#[tokio::test]
+async fn a_raw_rectangle_after_a_jpeg_is_applied_after_it() {
+    let (result, frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 8, 8).await;
+            let mut update = update_header(2);
+            update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
+            update.extend_from_slice(&tight_jpeg_body());
+            update.extend_from_slice(&raw_rect(0, 0, &[[9, 8, 7, 0]]));
+            mock.send(&update).await;
+            let _ = mock.finish().await;
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    let mut picture = vec![0u8; 8 * 8 * 4];
+    for (area, pixels) in rectangles(&frames[1]) {
+        for row in 0..usize::from(area.height) {
+            let start = ((usize::from(area.y) + row) * 8 + usize::from(area.x)) * 4;
+            let length = usize::from(area.width) * 4;
+            picture[start..start + length]
+                .copy_from_slice(&pixels[row * length..(row + 1) * length]);
+        }
+    }
+    assert_eq!(picture[0..4], [9, 8, 7, 255], "the Raw pixel wins");
+}
+
+/// V5 through a session: `SetEncodings` names ZRLE and Hextile after Tight and before CopyRect and
+/// Raw, and a ZRLE rectangle reaches the tab as its pixels.
+#[tokio::test]
+async fn a_zrle_update_reaches_the_tab_as_rectangles() {
+    let (result, frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, encodings) = Mock::open(&listener, 4, 2).await;
+            let position = |encoding: i32| encodings.iter().position(|e| *e == encoding);
+            let (tight, zrle_at, hextile_at) = (
+                position(rfb::ENCODING_TIGHT),
+                position(rfb::ENCODING_ZRLE),
+                position(rfb::ENCODING_HEXTILE),
+            );
+            let (copy, raw) = (
+                position(rfb::ENCODING_COPY_RECT),
+                position(rfb::ENCODING_RAW),
+            );
+            assert!(tight < zrle_at && zrle_at < hextile_at, "{encodings:?}");
+            assert!(hextile_at < copy && copy < raw, "{encodings:?}");
+            let mut update = update_header(1);
+            update.extend_from_slice(&rect_header(0, 0, 4, 2, rfb::ENCODING_ZRLE));
+            let mut data = vec![1u8];
+            data.extend_from_slice(&cpixel([9, 8, 7]));
+            update.extend_from_slice(&zrle_body(&mut Deflater::new(), &data));
+            mock.send(&update).await;
+            let _ = mock.finish().await;
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(size_of(&frames[0]), (4, 2));
+    let rects = rectangles(&frames[1]);
+    assert_eq!(rects[0].0, rect(0, 0, 4, 2));
+    assert_eq!(rects[0].1, [7, 8, 9, 255].repeat(8));
+}
+
+/// V5 through a session: a Hextile rectangle reaches the tab as its pixels.
+#[tokio::test]
+async fn a_hextile_update_reaches_the_tab_as_rectangles() {
+    let pixels = [[1u8, 2, 3, 0], [4, 5, 6, 0]];
+    let (result, frames) = bounded(async move {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 2, 1).await;
+            let mut update = update_header(1);
+            update.extend_from_slice(&rect_header(0, 0, 2, 1, rfb::ENCODING_HEXTILE));
+            update.push(hextile::RAW);
+            for pixel in pixels {
+                update.extend_from_slice(&pixel);
+            }
+            mock.send(&update).await;
+            let _ = mock.finish().await;
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    let rects = rectangles(&frames[1]);
+    assert_eq!(rects[0].0, rect(0, 0, 2, 1));
+    assert_eq!(rects[0].1, [[1u8, 2, 3, 255], [4, 5, 6, 255]].concat());
+}
+
+/// S21 (§9): a rectangle a decoder refuses ends the session with its stage, and the diagnostic log
+/// keeps the code — never the server's bytes.
+#[tokio::test]
+async fn a_failed_zrle_decode_is_logged_with_its_code() {
+    let captured = crate::diaglog::capture::start();
+    let (result, frames) = bounded(async {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let (mut mock, _) = Mock::open(&listener, 4, 2).await;
+            let mut update = update_header(1);
+            update.extend_from_slice(&rect_header(0, 0, 4, 2, rfb::ENCODING_ZRLE));
+            update.extend_from_slice(&4u32.to_be_bytes());
+            update.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+            mock.send(&update).await;
+            let _ = mock.finish().await;
+        });
+        let outcome = run_session(port).await;
+        server.await.expect("the server finishes");
+        outcome
+    })
+    .await;
+    assert!(
+        matches!(result, Err(VncError::Protocol { ref stage }) if stage == "zrleZlib"),
+        "{result:?}"
+    );
+    assert_eq!(
+        frames.len(),
+        1,
+        "only the size: no pixels of a refused rectangle"
+    );
+    let text = captured.text();
+    assert!(
+        text.contains("ERROR vnc: session loop failed"),
+        "no entry: {text}"
+    );
+    assert!(text.contains("stage=zrleZlib"), "no code: {text}");
 }

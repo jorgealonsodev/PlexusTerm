@@ -22,6 +22,14 @@
 //! and Num Lock in step. A view-only session drops all of it, and resize requests are ignored until
 //! ExtendedDesktopSize (V6).
 //!
+//! V5 adds the other two encodings and decodes JPEG off the reader (P2): `SetEncodings` names `ZRLE`
+//! (16, [`zrle`]) and `Hextile` (5, [`hextile`]) after Tight and before `CopyRect` and `Raw`, and
+//! [`decode::Decoders`] holds everything a session decodes with — Tight's four zlib streams, ZRLE's
+//! single one ([`zrle::ZrleState`], `zlib-rs`) and the bounded pool Tight's JPEG rectangles are
+//! decoded on ([`decode::DecodePool`]). The rectangles that carry stream state stay on the reader,
+//! in the server's order; a JPEG is applied in that order too, before the next rectangle that
+//! writes pixels.
+//!
 //! # Transport (P1)
 //!
 //! A session's frames reach its tab exactly as an RDP session's do: [`crate::rdp::transport::bind`]
@@ -45,13 +53,16 @@
 //! was alive. A session the user closed with `vnc_close` emits nothing.
 
 pub mod cursor;
+pub mod decode;
 pub mod des;
 pub mod fb;
+pub mod hextile;
 pub mod input;
 pub mod keysym;
 pub mod rfb;
 pub mod session;
 pub mod tight;
+pub mod zrle;
 
 #[cfg(test)]
 mod tests;
