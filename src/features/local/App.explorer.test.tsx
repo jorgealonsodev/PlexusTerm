@@ -249,4 +249,23 @@ describe("Explorer tab", () => {
     await waitFor(() => expect(screen.getAllByTestId("terminal")).toHaveLength(2));
     await waitFor(() => expect(screen.getByRole("tab", { name: "Explorer" }).getAttribute("aria-selected")).toBe("true"));
   });
+
+  it("renames an Explorer row inline via hover+F2 without opening a modal dialog", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "settings_load") return JSON.stringify(DEFAULT_SETTINGS);
+      if (cmd === "local_home") return "/home/me";
+      if (cmd === "local_list") return [entry("/home/me/readme.md")];
+      return null;
+    });
+    render(<App />);
+    await screen.findByTestId("terminal");
+    const row = (await screen.findByText("readme.md")).closest("li")!;
+    fireEvent.mouseEnter(row);
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const field = await screen.findByRole<HTMLInputElement>("textbox", { name: 'Rename "readme.md" to' });
+    fireEvent.change(field, { target: { value: "README.md" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("local_rename", { from: "/home/me/readme.md", to: "/home/me/README.md" }));
+  });
 });

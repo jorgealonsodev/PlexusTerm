@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type LiHTMLAttributes } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useT } from "../../i18n/i18n";
+import { InlineRename, useHoverF2 } from "../common/InlineRename";
 import type { SftpEntry } from "../sftp/sftpClient";
 import { DIR_DROP_EVENT, type DirDrop } from "../drop/pathDrag";
 import { formatDate, formatSize } from "../sftp/format";
@@ -35,51 +36,18 @@ export interface FileTreeProps {
   /** A file to show: each change opens the folders down to it and scrolls its row into view. */
   reveal?: Reveal;
   /**
-   * Renames an entry in place, as VS Code does: F2 turns the selected row's name into a field;
+   * Renames an entry in place, as VS Code does: F2 turns the selected or hovered row's name into a field;
    * Enter or leaving it renames, Escape cancels. Without it, F2 does nothing.
    */
   onRename?: (entry: SftpEntry, name: string) => void;
+  /** Optional parent-controlled path to start inline rename (e.g. context menu or toolbar). */
+  renamingPath?: string | null;
+  /** Called when inline rename finishes (committed or cancelled) so parent can clear `renamingPath`. */
+  onRenameDone?: () => void;
   /** The icon pack its rows are drawn with (Settings → Files); VS Code's Seti when missing. */
   iconPack?: IconPack;
   /** A key pressed on a row before the tree's own (the list's shortcuts); true when it handled it. */
   onRowKey?: (entry: SftpEntry, e: KeyboardEvent<HTMLLIElement>) => boolean;
-}
-
-
-/** The name being edited in place; the file's name before its extension is selected first, as VS Code does. */
-function RenameField({ entry, onDone }: { entry: SftpEntry; onDone: (name: string | null) => void }) {
-  const t = useT();
-  const done = useRef(false);
-  const finish = (name: string | null) => {
-    if (done.current) return;
-    done.current = true;
-    onDone(name);
-  };
-  return (
-    <input
-      className="sftp-row__rename"
-      aria-label={t("sftp.dialog.renameTo", { name: entry.name })}
-      defaultValue={entry.name}
-      spellCheck={false}
-      autoFocus
-      ref={(el) => {
-        if (!el || done.current || el.dataset.selected) return;
-        el.dataset.selected = "1";
-        const dot = entry.kind === "dir" ? -1 : entry.name.lastIndexOf(".");
-        el.setSelectionRange(0, dot > 0 ? dot : entry.name.length);
-      }}
-      // The row's own handlers (open, drag, arrow keys) stay out of the field.
-      onClick={(e) => e.stopPropagation()}
-      onDoubleClick={(e) => e.stopPropagation()}
-      onPointerDown={(e) => e.stopPropagation()}
-      onKeyDown={(e) => {
-        e.stopPropagation();
-        if (e.key === "Enter") finish(e.currentTarget.value);
-        else if (e.key === "Escape") finish(null);
-      }}
-      onBlur={(e) => finish(e.currentTarget.value)}
-    />
-  );
 }
 
 /** A file to show in a list; `id` changes for each request, even for the same file. */
@@ -120,18 +88,28 @@ export function FileTree({
   onDirDrop,
   reveal,
   onRename,
+  renamingPath = null,
+  onRenameDone,
   iconPack = "seti",
   onRowKey,
 }: FileTreeProps) {
   const t = useT();
   /** The row whose name is being edited in place (F2). */
   const [editing, setEditing] = useState<string | null>(null);
-  const endRename = (entry: SftpEntry, name: string | null) => {
+  const [hovered, setHovered] = useState<string | null>(null);
+  const activeEditing = onRename ? (editing ?? renamingPath) : null;
+  const finishRename = (entry: SftpEntry) => {
     setEditing(null);
+    onRenameDone?.();
     rowRefs.current.get(entry.path)?.focus();
-    const trimmed = name?.trim();
-    if (onRename && trimmed && trimmed !== entry.name) onRename(entry, trimmed);
   };
+  useHoverF2(
+    hovered,
+    (path) => {
+      if (onRename) setEditing(path);
+    },
+    Boolean(onRename) && activeEditing === null,
+  );
   const treeRef = useRef<HTMLUListElement>(null);
   const onDirDropRef = useRef(onDirDrop);
   onDirDropRef.current = onDirDrop;
@@ -307,6 +285,7 @@ export function FileTree({
         const isDir = entry.kind === "dir";
         const open = isDir && expanded.has(entry.path);
         const decoration = decorationFor(gitIndex, rel, isDir);
+        const extra = rowProps(entry);
         return (
           <li
             key={entry.path}
@@ -322,7 +301,15 @@ export function FileTree({
             tabIndex={0}
             title={entry.path}
             data-drop-dir={dropDir === undefined ? undefined : isDir ? entry.path : (parent ?? dropDir)}
-            {...rowProps(entry)}
+            {...extra}
+            onMouseEnter={(e) => {
+              extra.onMouseEnter?.(e);
+              setHovered(entry.path);
+            }}
+            onMouseLeave={(e) => {
+              extra.onMouseLeave?.(e);
+              setHovered((prev) => (prev === entry.path ? null : prev));
+            }}
             onClick={() => {
               onSelect(entry);
               if (isDir) toggle(entry);
@@ -335,8 +322,18 @@ export function FileTree({
               {isDir && (open ? <ChevronDown size={14} /> : <ChevronRight size={14} />)}
             </span>
             <EntryIcon pack={iconPack} name={entry.name} kind={entry.kind} open={open} />
-            {editing === entry.path ? (
-              <RenameField entry={entry} onDone={(name) => endRename(entry, name)} />
+            {activeEditing === entry.path ? (
+              <InlineRename
+                value={entry.name}
+                ariaLabel={t("sftp.dialog.renameTo", { name: entry.name })}
+                selectStem={!isDir}
+                className="sftp-row__rename"
+                onCommit={(next) => {
+                  finishRename(entry);
+                  onRename?.(entry, next);
+                }}
+                onCancel={() => finishRename(entry)}
+              />
             ) : (
               <span className={`sftp-row__name${gitNameClass(decoration)}`}>{entry.name}</span>
             )}

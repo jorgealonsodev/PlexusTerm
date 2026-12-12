@@ -220,6 +220,7 @@ describe("LocalPanel", () => {
     await waitFor(() => expect(mocked.mkdir).toHaveBeenCalledWith("/home/me/docs"));
 
     await menu("notes.txt", "Rename…");
+    expect(screen.queryByRole("dialog")).toBeNull();
     await type('Rename "notes.txt" to', "todo.txt");
     await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith("/home/me/notes.txt", "/home/me/todo.txt"));
 
@@ -621,6 +622,7 @@ describe("LocalPanel tree", () => {
       render(panel({ devStyle: true }));
       const row = (await screen.findByText("notes.txt")).closest("li")!;
       fireEvent.keyDown(row, { key: "F2" });
+      expect(screen.queryByRole("dialog")).toBeNull();
       fireEvent.change(field()!, { target: { value: "other.txt" } });
       fireEvent.keyDown(field()!, { key: "Escape" });
       expect(field()).toBeNull();
@@ -631,6 +633,63 @@ describe("LocalPanel tree", () => {
       fireEvent.blur(field()!);
       await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith("/home/me/notes.txt", "/home/me/blurred.txt"));
       expect(mocked.rename).toHaveBeenCalledTimes(1);
+    });
+
+    it("renames inline in DEV tree via right-click, toolbar Rename, and hover+F2 without a modal dialog", async () => {
+      render(panel({ devStyle: true }));
+      const row = (await screen.findByText("notes.txt")).closest("li")!;
+
+      // Right-click Rename
+      await menu("notes.txt", "Rename…");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(field()?.value).toBe("notes.txt");
+      fireEvent.keyDown(field()!, { key: "Escape" });
+      expect(field()).toBeNull();
+
+      // Toolbar Rename
+      fireEvent.click(row);
+      fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.change(field()!, { target: { value: "toolbar.txt" } });
+      fireEvent.keyDown(field()!, { key: "Enter" });
+      await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith("/home/me/notes.txt", "/home/me/toolbar.txt"));
+
+      // Hover + F2
+      fireEvent.mouseEnter(row);
+      fireEvent.keyDown(window, { key: "F2" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.change(field()!, { target: { value: "hovered.txt" } });
+      fireEvent.keyDown(field()!, { key: "Enter" });
+      await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith("/home/me/notes.txt", "/home/me/hovered.txt"));
+    });
+
+    it("renames inline in the plain list via right-click, toolbar Rename, focused F2, and hover+F2", async () => {
+      render(panel({ devStyle: false }));
+      const row = (await screen.findByText("notes.txt")).closest("li")!;
+
+      // Focused F2
+      row.focus();
+      fireEvent.keyDown(row, { key: "F2" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(field()?.value).toBe("notes.txt");
+      fireEvent.keyDown(field()!, { key: "Escape" });
+      expect(field()).toBeNull();
+
+      // Toolbar Rename
+      fireEvent.click(row);
+      fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.change(field()!, { target: { value: "flat-toolbar.txt" } });
+      fireEvent.keyDown(field()!, { key: "Enter" });
+      await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith("/home/me/notes.txt", "/home/me/flat-toolbar.txt"));
+
+      // Hover + F2
+      fireEvent.mouseEnter(row);
+      fireEvent.keyDown(window, { key: "F2" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.change(field()!, { target: { value: "flat-hovered.txt" } });
+      fireEvent.keyDown(field()!, { key: "Enter" });
+      await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith("/home/me/notes.txt", "/home/me/flat-hovered.txt"));
     });
   });
 });
@@ -948,6 +1007,46 @@ describe("workspace folders in DEV mode", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open workspace" }));
     expect((await screen.findByRole("alert")).textContent).toContain("lists no folders");
     expect(onOpenFolders).toHaveBeenCalledTimes(1);
+  });
+
+  it("renames workspace root folders inline via right-click, focused F2, and hover+F2", async () => {
+    listing();
+    render(
+      panel({
+        devStyle: true,
+        workspace: { folders: ["/work/api"], onAdd: () => {}, onRemove: () => {}, onOpenFolders: () => {} },
+      }),
+    );
+    const main = await screen.findByRole("group", { name: "me" });
+    const added = await screen.findByRole("group", { name: "api" });
+
+    // Right-click Rename on added workspace root
+    fireEvent.contextMenu(within(added).getByRole("button", { name: "api" }), { clientX: 1, clientY: 1 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Rename…" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const addedField = await screen.findByRole<HTMLInputElement>("textbox", { name: 'Rename "api" to' });
+    fireEvent.change(addedField, { target: { value: "backend" } });
+    fireEvent.keyDown(addedField, { key: "Enter" });
+    await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith("/work/api", "/work/backend"));
+
+    // Focused F2 on main workspace root
+    const mainToggle = within(main).getByRole("button", { name: "me" });
+    mainToggle.focus();
+    fireEvent.keyDown(mainToggle, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const mainField = await screen.findByRole<HTMLInputElement>("textbox", { name: 'Rename "me" to' });
+    fireEvent.keyDown(mainField, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: 'Rename "me" to' })).toBeNull();
+
+    // Hover + F2 on added workspace root
+    const addedTitle = added.querySelector<HTMLElement>(".workspace-root__title")!;
+    fireEvent.mouseEnter(addedTitle);
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const hoverField = await screen.findByRole<HTMLInputElement>("textbox", { name: 'Rename "api" to' });
+    fireEvent.change(hoverField, { target: { value: "api-v2" } });
+    fireEvent.keyDown(hoverField, { key: "Enter" });
+    await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith("/work/api", "/work/api-v2"));
   });
 });
 

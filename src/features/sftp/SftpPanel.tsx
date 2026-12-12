@@ -69,6 +69,8 @@ export function SftpPanel({ sessionId, cwd, follow, onFollowChange, onPathToTerm
   const selected = selectedEntry?.path ?? null;
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  /** Path currently being renamed inline (from context menu or toolbar). */
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number; entry: SftpEntry } | null>(null);
   const [dialog, setDialog] = useState<{ kind: "properties" | "permissions"; entry: SftpEntry } | null>(null);
@@ -98,6 +100,7 @@ export function SftpPanel({ sessionId, cwd, follow, onFollowChange, onPathToTerm
         setEntries(list);
         setLoads((n) => n + 1);
         setSelectedEntry(null);
+        setRenamingPath(null);
         setError(null);
         if (user) onUserNavigateRef.current?.(target);
         return true;
@@ -211,20 +214,13 @@ export function SftpPanel({ sessionId, cwd, follow, onFollowChange, onPathToTerm
     if (await act(t("sftp.status.creating", { name }), () => sftp.createFile(sessionId, joinPath(dir, name)))) await navigate(dir);
   };
 
-  const renameEntry = async (entry: SftpEntry | null) => {
+  const renameEntry = (entry: SftpEntry | null) => {
     const dir = current.current.path;
     if (!entry || dir === null) return;
-    const name = (
-      await dialogs.prompt({
-        message: t("sftp.dialog.renameTo", { name: entry.name }),
-        defaultValue: entry.name,
-        confirmLabel: t("common.rename"),
-      })
-    )?.trim();
-    if (name) await renameTo(entry, name);
+    setRenamingPath(entry.path);
   };
 
-  /** Renames an entry (from the dialog, or typed in place in the tree) in its own folder. */
+  /** Renames an entry in place in its own folder. */
   const renameTo = async (entry: SftpEntry, name: string) => {
     const dir = current.current.path;
     if (dir === null || name === entry.name) return;
@@ -502,6 +498,8 @@ export function SftpPanel({ sessionId, cwd, follow, onFollowChange, onPathToTerm
           onSelect={setSelectedEntry}
           onOpen={(entry) => void openEntry(entry)}
           onRename={(entry, name) => void renameTo(entry, name)}
+          renamingPath={renamingPath}
+          onRenameDone={() => setRenamingPath(null)}
           details={details}
           iconPack={iconPacks.tree}
           gitIndex={gitIndex}
@@ -516,6 +514,9 @@ export function SftpPanel({ sessionId, cwd, follow, onFollowChange, onPathToTerm
           selected={selected}
           onSelect={setSelectedEntry}
           onOpen={(entry) => void openEntry(entry)}
+          onRename={(entry, name) => void renameTo(entry, name)}
+          renamingPath={renamingPath}
+          onRenameDone={() => setRenamingPath(null)}
           details={details}
           iconPack={iconPacks.list}
           rowProps={rowProps}

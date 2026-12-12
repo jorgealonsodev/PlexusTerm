@@ -252,19 +252,51 @@ describe("SftpPanel entry menu", () => {
     await waitFor(() => expect(mocked.remove).toHaveBeenCalledWith(1, "/home/u/notes.txt", false));
   });
 
-  it("Rename… renames the clicked entry, starting from its name, and nothing when cancelled", async () => {
+  it("Rename… renames the clicked entry inline, starting from its name, and nothing when cancelled", async () => {
     render(panel());
     await rightClick("notes.txt");
     fireEvent.click(menuItem("Rename…"));
-    expect(((await screen.findByRole("textbox", { name: 'Rename "notes.txt" to' })) as HTMLInputElement).value).toBe(
-      "notes.txt",
-    );
-    await answer('Rename "notes.txt" to', "Cancel");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const field = (await screen.findByRole("textbox", { name: 'Rename "notes.txt" to' })) as HTMLInputElement;
+    expect(field.value).toBe("notes.txt");
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("textbox", { name: 'Rename "notes.txt" to' })).toBeNull();
     expect(mocked.rename).not.toHaveBeenCalled();
     await rightClick("notes.txt");
     fireEvent.click(menuItem("Rename…"));
+    expect(screen.queryByRole("dialog")).toBeNull();
     await type('Rename "notes.txt" to', "todo.txt");
     await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith(1, "/home/u/notes.txt", "/home/u/todo.txt"));
+  });
+
+  it("renames inline in the plain list via toolbar Rename, focused F2, and hover+F2", async () => {
+    render(panel());
+    const row = (await screen.findByText("notes.txt")).closest("li")!;
+    const field = () => screen.queryByRole<HTMLInputElement>("textbox", { name: 'Rename "notes.txt" to' });
+
+    // Toolbar Rename
+    fireEvent.click(row);
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.change(field()!, { target: { value: "toolbar.txt" } });
+    fireEvent.keyDown(field()!, { key: "Enter" });
+    await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith(1, "/home/u/notes.txt", "/home/u/toolbar.txt"));
+
+    // Focused F2
+    row.focus();
+    fireEvent.keyDown(row, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.change(field()!, { target: { value: "focused.txt" } });
+    fireEvent.keyDown(field()!, { key: "Enter" });
+    await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith(1, "/home/u/notes.txt", "/home/u/focused.txt"));
+
+    // Hover + F2
+    fireEvent.mouseEnter(row);
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.change(field()!, { target: { value: "hovered.txt" } });
+    fireEvent.keyDown(field()!, { key: "Enter" });
+    await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith(1, "/home/u/notes.txt", "/home/u/hovered.txt"));
   });
 
   it("Copy file path puts the absolute path on the clipboard", async () => {
@@ -542,11 +574,42 @@ describe("SftpPanel tree", () => {
     fireEvent.click(await screen.findByText("src"));
     fireEvent.contextMenu(await screen.findByText("main.ts"));
     fireEvent.click(await screen.findByRole("menuitem", { name: "Rename…" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
     const field = await screen.findByRole("textbox", { name: 'Rename "main.ts" to' });
     fireEvent.change(field, { target: { value: "app.ts" } });
     fireEvent.keyDown(field, { key: "Enter" });
     await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith(1, "/home/u/src/main.ts", "/home/u/src/app.ts"));
     void nested;
+  });
+
+  it("renames inline in DEV tree via toolbar Rename, focused F2, and hover+F2", async () => {
+    render(panel({ devStyle: true }));
+    const notesRow = (await screen.findByText("notes.txt")).closest("li")!;
+    const field = () => screen.queryByRole<HTMLInputElement>("textbox", { name: 'Rename "notes.txt" to' });
+
+    // Toolbar Rename
+    fireEvent.click(notesRow);
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.change(field()!, { target: { value: "tree-toolbar.txt" } });
+    fireEvent.keyDown(field()!, { key: "Enter" });
+    await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith(1, "/home/u/notes.txt", "/home/u/tree-toolbar.txt"));
+
+    // Focused F2
+    notesRow.focus();
+    fireEvent.keyDown(notesRow, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.change(field()!, { target: { value: "tree-focused.txt" } });
+    fireEvent.keyDown(field()!, { key: "Enter" });
+    await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith(1, "/home/u/notes.txt", "/home/u/tree-focused.txt"));
+
+    // Hover + F2
+    fireEvent.mouseEnter(notesRow);
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.change(field()!, { target: { value: "tree-hovered.txt" } });
+    fireEvent.keyDown(field()!, { key: "Enter" });
+    await waitFor(() => expect(mocked.rename).toHaveBeenCalledWith(1, "/home/u/notes.txt", "/home/u/tree-hovered.txt"));
   });
 });
 

@@ -141,6 +141,8 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
   const selected = selectedEntry?.path ?? null;
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  /** Path currently being renamed inline (from context menu or toolbar). */
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
   /** The open right-click menu; `onRemove` for the root of a folder added to the workspace. */
   const [menu, setMenu] = useState<{ x: number; y: number; entry: SftpEntry; onRemove?: () => void } | null>(null);
   const [dialog, setDialog] = useState<{ kind: "properties" | "permissions"; entry: SftpEntry } | null>(null);
@@ -172,6 +174,7 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
       setEntries(list ?? []);
       setLoads((n) => n + 1);
       setSelectedEntry(null);
+      setRenamingPath(null);
       setError(null);
       if (user) onUserNavigateRef.current?.(target);
       return true;
@@ -324,26 +327,20 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
   /** Ids of the reveals of created entries: negative, apart from the ones `reveal` brings. */
   const createdReveals = useRef(0);
 
-  const renameEntry = async (entry: SftpEntry | null) => {
+  const renameEntry = (entry: SftpEntry | null) => {
     const dir = current.current.path;
     if (!entry || dir === null) return;
-    const name = (
-      await dialogs.prompt({
-        message: t("sftp.dialog.renameTo", { name: entry.name }),
-        defaultValue: entry.name,
-        confirmLabel: t("common.rename"),
-      })
-    )?.trim();
-    if (name) await renameTo(entry, name);
+    setRenamingPath(entry.path);
   };
 
-  /** Renames an entry (from the dialog, or typed in place in the tree) in its own folder. */
+  /** Renames an entry in place in its own folder. */
   const renameTo = async (entry: SftpEntry, name: string) => {
     const dir = current.current.path;
     if (dir === null || name === entry.name) return;
     if (!validName(name)) return setError(t("sftp.error.invalidName", { name }));
-    if (await act(t("sftp.status.renaming", { name: entry.name }), () => local.rename(entry.path, joinPath(parentPath(entry.path), name)))) {
-      await navigate(dir);
+    const target = joinPath(parentPath(entry.path), name);
+    if (await act(t("sftp.status.renaming", { name: entry.name }), () => local.rename(entry.path, target))) {
+      await navigate(entry.path === dir ? target : dir);
     }
   };
 
@@ -786,6 +783,8 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
       onSelect={setSelectedEntry}
       onOpen={(entry) => void openEntry(entry)}
       onRename={(entry, name) => void renameTo(entry, name)}
+      renamingPath={renamingPath}
+      onRenameDone={() => setRenamingPath(null)}
       onRowKey={onRowKey}
       details={details}
       iconPack={iconPacks.tree}
@@ -940,6 +939,14 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
               decoration={rootDecoration(gitEntries)}
               // Alone, the main folder cannot leave the workspace.
               titleProps={rootProps(path, showAdded && workspace.folders.length > 0 ? () => void removeMain() : undefined)}
+              renaming={renamingPath === path}
+              onRename={(name) =>
+                void renameTo(
+                  { name: basename(path), path, kind: "dir", size: 0, modified: null, permissions: null, uid: null, gid: null, user: null, group: null },
+                  name,
+                )
+              }
+              onRenameDone={() => setRenamingPath(null)}
             >
               {mainTree}
             </WorkspaceRoot>
@@ -952,6 +959,9 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
             selected={selected}
             onSelect={setSelectedEntry}
             onOpen={(entry) => void openEntry(entry)}
+            onRename={(entry, name) => void renameTo(entry, name)}
+            renamingPath={renamingPath}
+            onRenameDone={() => setRenamingPath(null)}
             details={details}
             iconPack={iconPacks.list}
             rowProps={rowProps}
@@ -971,6 +981,8 @@ export function LocalPanel({ cwd, follow, onFollowChange, pinned = false, onPinn
               onSelect={setSelectedEntry}
               onOpen={(entry) => void openEntry(entry)}
               onRename={(entry, name) => void renameTo(entry, name)}
+              renamingPath={renamingPath}
+              onRenameDone={() => setRenamingPath(null)}
               onRowKey={onRowKey}
               details={details}
               iconPack={iconPacks.tree}

@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type HTMLAttributes, type LiHTMLAttributes, type ReactNode } from "react";
 import type { IconPack } from "./iconPacks";
 import { ChevronDown, ChevronRight } from "lucide-react";
+import { useT } from "../../i18n/i18n";
+import { InlineRename, useHoverF2 } from "../common/InlineRename";
 import type { DirDrop } from "../drop/pathDrag";
 import type { SftpEntry } from "../sftp/sftpClient";
 import { FileTree, isInside, type FileTreeProps, type Reveal } from "./FileTree";
@@ -17,6 +19,12 @@ interface WorkspaceRootProps {
   decoration: Decoration | null;
   /** The title's handlers, as a folder row's: its right-click menu and its drag onto a terminal. */
   titleProps?: HTMLAttributes<HTMLDivElement>;
+  /** Renames this workspace root folder inline. */
+  onRename?: (name: string) => void;
+  /** Parent-controlled inline rename state for this root. */
+  renaming?: boolean;
+  /** Called when inline rename finishes (committed or cancelled). */
+  onRenameDone?: () => void;
   children: ReactNode;
 }
 
@@ -24,14 +32,82 @@ interface WorkspaceRootProps {
  * A root of a DEV mode workspace with several folders, as in VS Code: a row with a chevron and the
  * folder's name that folds its tree, and a dot coloured by its git changes.
  */
-export function WorkspaceRoot({ name, path, open, onToggle, decoration, titleProps, children }: WorkspaceRootProps) {
+export function WorkspaceRoot({
+  name,
+  path,
+  open,
+  onToggle,
+  decoration,
+  titleProps,
+  onRename,
+  renaming = false,
+  onRenameDone,
+  children,
+}: WorkspaceRootProps) {
+  const t = useT();
+  const [editing, setEditing] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const isEditing = Boolean(onRename) && (editing || renaming);
+
+  const finishRename = () => {
+    setEditing(false);
+    onRenameDone?.();
+    toggleRef.current?.focus();
+  };
+
+  useHoverF2(
+    hovered ? path : null,
+    () => {
+      if (onRename) setEditing(true);
+    },
+    Boolean(onRename) && !isEditing,
+  );
+
   return (
     <section className="workspace-root" role="group" aria-label={name}>
-      <div className="workspace-root__title" title={path} {...titleProps}>
-        <button type="button" className="workspace-root__toggle" aria-expanded={open} onClick={onToggle}>
-          {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-          <span className={`workspace-root__name${gitNameClass(decoration)}`}>{name}</span>
-        </button>
+      <div
+        className="workspace-root__title"
+        title={path}
+        {...titleProps}
+        onMouseEnter={(e) => {
+          titleProps?.onMouseEnter?.(e);
+          setHovered(true);
+        }}
+        onMouseLeave={(e) => {
+          titleProps?.onMouseLeave?.(e);
+          setHovered(false);
+        }}
+        onKeyDown={(e) => {
+          titleProps?.onKeyDown?.(e);
+          if (e.key === "F2" && onRename && !isEditing) {
+            e.preventDefault();
+            e.stopPropagation();
+            setEditing(true);
+          }
+        }}
+      >
+        {isEditing ? (
+          <div className="workspace-root__toggle">
+            {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+            <InlineRename
+              value={name}
+              ariaLabel={t("sftp.dialog.renameTo", { name })}
+              selectStem={false}
+              className="sftp-row__rename"
+              onCommit={(next) => {
+                finishRename();
+                onRename?.(next);
+              }}
+              onCancel={finishRename}
+            />
+          </div>
+        ) : (
+          <button ref={toggleRef} type="button" className="workspace-root__toggle" aria-expanded={open} onClick={onToggle}>
+            {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+            <span className={`workspace-root__name${gitNameClass(decoration)}`}>{name}</span>
+          </button>
+        )}
         {decoration && <GitBadge decoration={decoration} />}
       </div>
       {open && children}
@@ -54,6 +130,10 @@ interface WorkspaceFolderProps {
   onOpen: (entry: SftpEntry) => void;
   /** Renames an entry in place (see FileTree). */
   onRename?: (entry: SftpEntry, name: string) => void;
+  /** Parent-controlled path being renamed inline (root or tree entry). */
+  renamingPath?: string | null;
+  /** Called when inline rename finishes (committed or cancelled). */
+  onRenameDone?: () => void;
   rowProps: (entry: SftpEntry) => LiHTMLAttributes<HTMLLIElement>;
   details: boolean;
   /** The icon pack of its tree (Settings → Files). */
@@ -111,6 +191,19 @@ export function WorkspaceFolder(props: WorkspaceFolderProps) {
   const gitEntries = useGitStatus(readGit, path, git);
   const gitIndex = useMemo(() => indexGitStatus(gitEntries), [gitEntries]);
 
+  const rootEntry: SftpEntry = {
+    name,
+    path,
+    kind: "dir",
+    size: 0,
+    modified: null,
+    permissions: null,
+    uid: null,
+    gid: null,
+    user: null,
+    group: null,
+  };
+
   return (
     <WorkspaceRoot
       name={name}
@@ -119,6 +212,9 @@ export function WorkspaceFolder(props: WorkspaceFolderProps) {
       onToggle={() => setOpen((v) => !v)}
       decoration={rootDecoration(gitEntries)}
       titleProps={props.titleProps}
+      renaming={props.renamingPath === path}
+      onRename={props.onRename ? (next) => props.onRename?.(rootEntry, next) : undefined}
+      onRenameDone={props.onRenameDone}
     >
       {error ? (
         <p className="sidebar__note form-error" role="alert">
@@ -134,6 +230,8 @@ export function WorkspaceFolder(props: WorkspaceFolderProps) {
           onSelect={props.onSelect}
           onOpen={props.onOpen}
           onRename={props.onRename}
+          renamingPath={props.renamingPath}
+          onRenameDone={props.onRenameDone}
           details={props.details}
           iconPack={props.iconPack}
           onRowKey={props.onRowKey}
