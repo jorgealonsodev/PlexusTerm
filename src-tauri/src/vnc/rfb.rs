@@ -94,6 +94,8 @@ pub const ENCODING_DESKTOP_SIZE: i32 = -223;
 /// Pseudo-encoding −308: the server's screen layout, which the client may change with
 /// `SetDesktopSize` (R10).
 pub const ENCODING_EXTENDED_DESKTOP_SIZE: i32 = -308;
+/// Pseudo-encoding −307: the server's desktop name changed (R13, §9).
+pub const ENCODING_DESKTOP_NAME: i32 = -307;
 /// Pseudo-encoding −512: the fine-grained JPEG quality level 0; −412 is quality 100 (R9).
 pub const ENCODING_FINE_GRAINED_QUALITY_0: i32 = -512;
 /// Pseudo-encoding −768: no chrominance subsampling (R9's 1X).
@@ -134,6 +136,11 @@ pub const ENCODING_QEMU_POINTER_MOTION_CHANGE: i32 = -257;
 pub const ENCODING_QEMU_LED_STATE: i32 = -261;
 /// Pseudo-encoding −316: ExtendedMouseButtons; the server confirms it with an empty rectangle (R11).
 pub const ENCODING_EXTENDED_MOUSE_BUTTONS: i32 = -316;
+/// Pseudo-encoding −1063131698 (`0xc0a1e5ce`): Extended Clipboard (UTF-8, delayed rendering, R12).
+pub const ENCODING_EXTENDED_CLIPBOARD: i32 = -1_063_131_698;
+/// Pseudo-encoding −318: ClipboardAvailability; signals whether the server can exchange clipboard
+/// data (R12).
+pub const ENCODING_CLIPBOARD_AVAILABILITY: i32 = -318;
 
 /// Server message 150: the server supports Continuous Updates, or has stopped sending them.
 pub const MESSAGE_END_OF_CONTINUOUS_UPDATES: u8 = 150;
@@ -423,9 +430,7 @@ impl AsyncWrite for Transport {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(stream) => {
-                AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut **stream), cx)
-            }
+            Self::Plain(stream) => AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut **stream), cx),
             Self::Tls(tls) => AsyncWrite::poll_shutdown(std::pin::Pin::new(tls.as_mut()), cx),
         }
     }
@@ -823,6 +828,7 @@ pub fn set_encodings(encodings: &Encodings) -> Vec<u8> {
         ENCODING_RAW,
         ENCODING_DESKTOP_SIZE,
         ENCODING_EXTENDED_DESKTOP_SIZE,
+        ENCODING_DESKTOP_NAME,
     ];
     // R9: leaving the JPEG pseudo-encodings out is what turns JPEG off, so a lossless request lists
     // none of them.
@@ -842,11 +848,13 @@ pub fn set_encodings(encodings: &Encodings) -> Vec<u8> {
         ENCODING_QEMU_POINTER_MOTION_CHANGE,
         ENCODING_QEMU_LED_STATE,
         ENCODING_EXTENDED_MOUSE_BUTTONS,
+        ENCODING_EXTENDED_CLIPBOARD,
+        ENCODING_CLIPBOARD_AVAILABILITY,
     ]);
     let mut message = Vec::with_capacity(4 + list.len() * 4);
     message.push(2); // SetEncodings
     message.push(0); // padding
-    let count = u16::try_from(list.len()).expect("at most twenty-one encodings");
+    let count = u16::try_from(list.len()).expect("at most twenty-four encodings");
     message.extend_from_slice(&count.to_be_bytes());
     for encoding in list {
         message.extend_from_slice(&encoding.to_be_bytes());
@@ -1023,8 +1031,8 @@ pub enum Message {
     ColourMap { entries: u16 },
     /// `Bell`: nothing to do (V9 bounds it to one per second).
     Bell,
-    /// `ServerCutText` with this many bytes, which are skipped (the clipboard is V9).
-    CutText { length: u32 },
+    /// `ServerCutText` (classic Latin-1 or Extended Clipboard when bit 31 of length was set).
+    CutText { length: u32, extended: bool },
     /// `EndOfContinuousUpdates`: the server supports them (the first one), or stopped sending them.
     EndOfContinuousUpdates,
     /// `Fence`: its flags and its payload (`length` bytes of `payload`, at most
@@ -1072,11 +1080,27 @@ pub async fn read_message(wire: &mut Wire, kind: u8) -> Result<Message, VncError
         3 => {
             let mut header = [0u8; 7];
             wire.read_into(&mut header).await.map_err(io_error)?;
-            let length = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
-            if length > MAX_CUT_TEXT {
-                return Err(protocol("cutText"));
+            let raw_len = u32::from_be_bytes([header[3], header[4], header[5], header[6]]);
+            if (raw_len as i32) < 0 {
+                // Extended Clipboard: payload length is the absolute value of the negative i32,
+                // checked BEFORE allocating (§9).
+                let length = (raw_len as i32).unsigned_abs();
+                if !(4..=super::clipboard::MAX_EXTENDED_PAYLOAD).contains(&length) {
+                    return Err(protocol("cutText"));
+                }
+                Ok(Message::CutText {
+                    length,
+                    extended: true,
+                })
+            } else {
+                if raw_len > MAX_CUT_TEXT {
+                    return Err(protocol("cutText"));
+                }
+                Ok(Message::CutText {
+                    length: raw_len,
+                    extended: false,
+                })
             }
-            Ok(Message::CutText { length })
         }
         MESSAGE_END_OF_CONTINUOUS_UPDATES => Ok(Message::EndOfContinuousUpdates),
         MESSAGE_FENCE => {
@@ -1105,11 +1129,10 @@ pub async fn read_message(wire: &mut Wire, kind: u8) -> Result<Message, VncError
 /// Skips the body of a message this client does not use, so the stream stays in step.
 pub async fn skip_body(wire: &mut Wire, message: Message) -> Result<(), VncError> {
     match message {
-        Message::ColourMap { entries } => wire
-            .skip(usize::from(entries) * 6)
-            .await
-            .map_err(io_error),
-        Message::CutText { length } => wire
+        Message::ColourMap { entries } => {
+            wire.skip(usize::from(entries) * 6).await.map_err(io_error)
+        }
+        Message::CutText { length, .. } => wire
             .skip(usize::try_from(length).unwrap_or(usize::MAX))
             .await
             .map_err(io_error),
@@ -1141,6 +1164,10 @@ pub struct UpdateOutcome {
     /// The input extensions the update confirmed, and the pointer mode and lock states it reported
     /// (R11).
     pub input: ServerInput,
+    /// R13: the last desktop name announced by a `DesktopName` (`-307`) rectangle, if any.
+    pub desktop_name: Option<String>,
+    /// R12: server-reported clipboard availability (`-318`), if any.
+    pub clipboard_available: Option<bool>,
 }
 
 impl UpdateOutcome {
@@ -1248,7 +1275,9 @@ pub async fn read_update(
                 if x != 0 || y != 0 {
                     return Err(protocol("rect"));
                 }
-                framebuffer.resize(width, height).map_err(|_| protocol("rect"))?;
+                framebuffer
+                    .resize(width, height)
+                    .map_err(|_| protocol("rect"))?;
                 outcome.resized = true;
             }
             // R10: the server's screen layout. The rectangle's position carries why it changed and
@@ -1261,7 +1290,9 @@ pub async fn read_update(
                     return Err(protocol("rect"));
                 }
                 if layout.accepted() {
-                    framebuffer.resize(width, height).map_err(|_| protocol("rect"))?;
+                    framebuffer
+                        .resize(width, height)
+                        .map_err(|_| protocol("rect"))?;
                     outcome.resized = true;
                 }
                 outcome.layout = Some(layout);
@@ -1273,6 +1304,22 @@ pub async fn read_update(
             ENCODING_QEMU_POINTER_MOTION_CHANGE => outcome.input.pointer_absolute = Some(x != 0),
             ENCODING_QEMU_LED_STATE => {
                 outcome.input.leds = Some(wire.read_byte().await.map_err(io_error)?);
+            }
+            // R13 & §9: DesktopName (-307); bounded at 1 KiB before allocating.
+            ENCODING_DESKTOP_NAME => {
+                let length = wire.read_u32().await?;
+                let length =
+                    usize::try_from(length).map_err(|_| protocol("desktopNameTooLarge"))?;
+                if length > MAX_DESKTOP_NAME {
+                    return Err(protocol("desktopNameTooLarge"));
+                }
+                let mut name = vec![0u8; length];
+                wire.read_into(&mut name).await.map_err(io_error)?;
+                outcome.desktop_name = Some(sanitize(&name));
+            }
+            // R12: ClipboardAvailability (-318); pseudo-rectangle with no payload.
+            ENCODING_CLIPBOARD_AVAILABILITY => {
+                outcome.clipboard_available = Some(x != 0);
             }
             // R8: the rectangle is the cursor's shape, its position the hot spot; it is never
             // checked against the framebuffer, and touches none of it.

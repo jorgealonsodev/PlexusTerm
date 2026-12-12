@@ -22,6 +22,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
+use super::clipboard::ClipboardSnapshot;
 use super::quality::{Level, Mode};
 
 /// How much of a new decode time the smoothed one takes: one update in five.
@@ -32,7 +33,7 @@ pub const SLOW_ROUND_TRIP: Duration = Duration::from_millis(20);
 pub const SLOW_UPDATE: Duration = Duration::from_millis(150);
 
 /// What a session recorded for the HUD; every field is absent until something measured it.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Inner {
     encoding: Option<&'static str>,
     quality: Option<&'static str>,
@@ -42,6 +43,29 @@ struct Inner {
     decode_ns: Option<f64>,
     request_ns: Option<u64>,
     server_bound: bool,
+    clipboard_enabled: bool,
+    clipboard_extended: bool,
+    clipboard_available: bool,
+    clipboard_latin1_replaced: bool,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            encoding: None,
+            quality: None,
+            level: None,
+            throughput: None,
+            round_trip_ns: None,
+            decode_ns: None,
+            request_ns: None,
+            server_bound: false,
+            clipboard_enabled: false,
+            clipboard_extended: false,
+            clipboard_available: true,
+            clipboard_latin1_replaced: false,
+        }
+    }
 }
 
 /// A session's HUD values (see the module docs). Shared by the session loop and the `vnc_stats`
@@ -77,6 +101,14 @@ pub struct StatsView {
     /// R14: a fast round trip with slow updates, held long enough to say the server is the
     /// bottleneck.
     pub server_bound: bool,
+    /// R12: whether clipboard sharing is enabled on this session.
+    pub clipboard_enabled: bool,
+    /// R12: whether the server negotiated Extended Clipboard (UTF-8).
+    pub clipboard_extended: bool,
+    /// R12: whether the server reports clipboard exchange as available (`-318`).
+    pub clipboard_available: bool,
+    /// R12: whether classic Latin-1 encoding replaced any character outside Latin-1 with `'?'`.
+    pub clipboard_latin1_replaced: bool,
 }
 
 impl Stats {
@@ -139,6 +171,15 @@ impl Stats {
         self.lock().server_bound = bound;
     }
 
+    /// R12: updates the clipboard status exposed in `vnc_stats`.
+    pub fn clipboard(&self, snapshot: ClipboardSnapshot) {
+        let mut inner = self.lock();
+        inner.clipboard_enabled = snapshot.enabled;
+        inner.clipboard_extended = snapshot.extended;
+        inner.clipboard_available = snapshot.available;
+        inner.clipboard_latin1_replaced = snapshot.latin1_replaced;
+    }
+
     /// What the HUD shows now.
     pub fn view(&self) -> StatsView {
         let inner = *self.lock();
@@ -151,6 +192,10 @@ impl Stats {
             decode_ms: inner.decode_ns.map(|nanos| nanos_to_ms(nanos as u64)),
             request_to_update_ms: inner.request_ns.map(nanos_to_ms),
             server_bound: inner.server_bound,
+            clipboard_enabled: inner.clipboard_enabled,
+            clipboard_extended: inner.clipboard_extended,
+            clipboard_available: inner.clipboard_available,
+            clipboard_latin1_replaced: inner.clipboard_latin1_replaced,
         }
     }
 }

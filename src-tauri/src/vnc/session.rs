@@ -83,10 +83,11 @@ use crate::rdp::native::Password;
 use crate::rdp::transport::{FrameSink, Ticket};
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
 use crate::vnc::VncError;
+use crate::vnc::clipboard::{self, ClipboardBackend, ClipboardState, ServerCutAction};
 use crate::vnc::cursor::CursorShape;
 use crate::vnc::decode::Decoders;
-use crate::vnc::fb::{FbError, Framebuffer};
 use crate::vnc::fb;
+use crate::vnc::fb::{FbError, Framebuffer};
 use crate::vnc::input::VncInput;
 use crate::vnc::known_hosts;
 use crate::vnc::quality;
@@ -119,6 +120,11 @@ fn default_port() -> u16 {
 
 /// R13: sessions are shared by default, so another viewer stays connected.
 fn shared_by_default() -> bool {
+    true
+}
+
+/// R12: clipboard sharing is on by default (gated by focus and view-only, §9).
+fn clipboard_by_default() -> bool {
     true
 }
 
@@ -208,6 +214,9 @@ pub struct VncTarget {
     /// same either way.
     #[serde(default)]
     pub view_only: bool,
+    /// R12: share clipboard text (focus-gated, disabled in view-only mode).
+    #[serde(default = "clipboard_by_default")]
+    pub clipboard: bool,
 }
 
 impl VncTarget {
@@ -298,6 +307,8 @@ pub struct Connected {
     timings: Timings,
     /// R13: the tab's input is dropped.
     view_only: bool,
+    /// R12: whether clipboard sharing starts enabled.
+    clipboard: bool,
     storage_warning: Option<String>,
 }
 
@@ -314,8 +325,12 @@ impl Connected {
         self.security
     }
 
-    /// The desktop name the server announced (tests). R13 makes it the tab's title in V9, which adds
-    /// it to `vnc_connect`'s answer; until then the tab is not told it.
+    /// The desktop name the server announced in `ServerInit` (R13).
+    pub fn desktop_name(&self) -> &str {
+        &self.init.name
+    }
+
+    /// The desktop name the server announced (tests alias).
     #[cfg(test)]
     pub fn name(&self) -> &str {
         &self.init.name
@@ -346,18 +361,20 @@ impl Connected {
     }
 }
 
-/// The result of `vnc_connect`: the id and where the tab opens the session's video socket.
+/// The result of `vnc_connect`: the id, desktop name, and where the tab opens the session's video socket.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VncConnected {
     pub id: String,
+    /// R13: the server's initial desktop name from `ServerInit`.
+    pub desktop_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_warning: Option<String>,
     /// The same loopback WebSocket ticket RDP hands its tab (P1).
     pub video: Ticket,
 }
 
-/// What a live session's window is told when it ends by itself (`vnc-session`).
+/// What a live session's window is told about lifecycle and desktop name changes (`vnc-session`).
 #[derive(Debug, serde::Serialize)]
 #[serde(
     tag = "kind",
@@ -372,6 +389,8 @@ pub enum VncEvent {
     VideoClosed { id: String },
     /// The connection failed after it was established.
     Failed { id: String, error: VncError },
+    /// R13: the server updated the desktop name via the `DesktopName` (`-307`) pseudo-encoding.
+    DesktopName { id: String, name: String },
 }
 
 /// Opens the session of `request`: dial (or, for R5a's tunnel, open the SSH channel), the security
@@ -412,9 +431,10 @@ async fn connect_inner(
     let password = session_password(request, secrets).await?;
     // R5: the pin is read before the handshake can reach a certificate. An unreadable store is an
     // error, never an empty list: connecting would otherwise skip the pin without telling anyone.
-    let pins = known_hosts::KnownHosts::load(known_hosts_path).map_err(|_| VncError::KnownHosts {
-        reason: "unreadable".to_string(),
-    })?;
+    let pins =
+        known_hosts::KnownHosts::load(known_hosts_path).map_err(|_| VncError::KnownHosts {
+            reason: "unreadable".to_string(),
+        })?;
     let pin = pins.get(&address);
     let password = password.as_deref().map(String::as_str);
     let (wire, wake, cleartext, tunnel) = match target.security {
@@ -490,6 +510,7 @@ async fn connect_inner(
         mode: target.quality.mode(),
         timings: Timings::default(),
         view_only: target.view_only,
+        clipboard: target.clipboard,
         storage_warning,
     })
 }
@@ -692,6 +713,7 @@ pub fn log_code(err: &VncError) -> String {
         VncError::Connection { reason } => format!("connection reason={reason}"),
         VncError::AlreadyOpen => "alreadyOpen".to_string(),
         VncError::Cancelled => "cancelled".to_string(),
+        VncError::Screenshot { reason } => format!("screenshot reason={reason}"),
     }
 }
 
@@ -714,6 +736,8 @@ pub struct Timings {
     pub server_bound: Duration,
     /// How often the session looks at its deadlines.
     pub tick: Duration,
+    /// R12: how often the local clipboard is polled for changes while the pane is focused.
+    pub clipboard_poll: Duration,
 }
 
 impl Default for Timings {
@@ -723,12 +747,63 @@ impl Default for Timings {
             fence_probe: Duration::from_secs(2),
             server_bound: Duration::from_secs(5),
             tick: TICK,
+            clipboard_poll: clipboard::POLL_INTERVAL,
         }
     }
 }
 
+/// Snapshot of the live shadow framebuffer (BGRA pixels) for `vnc_screenshot_*`.
+pub struct Screenshot {
+    pub width: u16,
+    pub height: u16,
+    pub bgra: Vec<u8>,
+}
+
+/// §9: never prints frame pixels.
+impl std::fmt::Debug for Screenshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Screenshot")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Live commands sent from Tauri commands to a running VNC session loop.
+pub enum SessionCommand {
+    /// R9: change picture quality mode without reconnecting.
+    Quality(quality::Mode),
+    /// R13: toggle view-only mode without reconnecting.
+    ViewOnly(bool),
+    /// R12: toggle clipboard sharing without reconnecting.
+    Clipboard(bool),
+    /// R14b: send a non-incremental `FramebufferUpdateRequest` for the whole desktop.
+    Refresh,
+    /// R14b: capture a snapshot of the current shadow framebuffer.
+    Screenshot(oneshot::Sender<Option<Screenshot>>),
+}
+
+impl std::fmt::Debug for SessionCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Quality(mode) => f.debug_tuple("Quality").field(mode).finish(),
+            Self::ViewOnly(v) => f.debug_tuple("ViewOnly").field(v).finish(),
+            Self::Clipboard(v) => f.debug_tuple("Clipboard").field(v).finish(),
+            Self::Refresh => f.write_str("Refresh"),
+            Self::Screenshot(_) => f.write_str("Screenshot(..)"),
+        }
+    }
+}
+
+/// Optional hooks injected into a live VNC session loop (OS clipboard & desktop name callback).
+#[derive(Default)]
+pub struct SessionHooks {
+    pub clipboard: Option<Arc<dyn ClipboardBackend>>,
+    pub on_desktop_name: Option<Box<dyn Fn(String) + Send>>,
+}
+
 /// Runs a connected session until the server closes it: the RFB loop of the module docs, without a
-/// quality channel or statistics — what a test that only drives input, resyncs and visibility asks
+/// command channel or statistics — what a test that only drives input, resyncs and visibility asks
 /// for. The app uses [`run_with`].
 ///
 /// Every frame goes to `sink`; `controls` carries what the tab asks for: input (R11, dropped when
@@ -739,21 +814,29 @@ pub async fn run(
     sink: Arc<dyn FrameSink>,
     controls: mpsc::Receiver<Control>,
 ) -> Result<(), VncError> {
-    let (changes, receiver) = mpsc::channel(1);
-    drop(changes);
-    run_with(connected, sink, controls, receiver, Arc::new(Stats::new())).await
+    let (commands, receiver) = mpsc::channel(1);
+    drop(commands);
+    run_with(
+        connected,
+        sink,
+        controls,
+        receiver,
+        Arc::new(Stats::new()),
+        SessionHooks::default(),
+    )
+    .await
 }
 
-/// [`run`] with what V6 adds: the quality the tab picks while the session runs (R9) and the
-/// measurements `vnc_stats` answers (R14).
+/// [`run`] with live commands (R9/R12/R13/R14b), statistics (R14), and hooks (clipboard, desktop name).
 pub async fn run_with(
     connected: Connected,
     sink: Arc<dyn FrameSink>,
     controls: mpsc::Receiver<Control>,
-    changes: mpsc::Receiver<quality::Mode>,
+    commands: mpsc::Receiver<SessionCommand>,
     stats: Arc<Stats>,
+    hooks: SessionHooks,
 ) -> Result<(), VncError> {
-    let result = run_inner(connected, sink, controls, changes, stats).await;
+    let result = run_inner(connected, sink, controls, commands, stats, hooks).await;
     if let Err(err) = &result {
         crate::diaglog::error(&format!("vnc: session loop failed ({})", log_code(err)));
     }
@@ -765,8 +848,9 @@ async fn run_inner(
     connected: Connected,
     sink: Arc<dyn FrameSink>,
     controls: mpsc::Receiver<Control>,
-    changes: mpsc::Receiver<quality::Mode>,
+    commands: mpsc::Receiver<SessionCommand>,
     stats: Arc<Stats>,
+    hooks: SessionHooks,
 ) -> Result<(), VncError> {
     let Connected {
         wire,
@@ -775,6 +859,7 @@ async fn run_inner(
         init,
         mode,
         view_only,
+        clipboard: clipboard_enabled,
         timings,
         ..
     } = connected;
@@ -783,6 +868,8 @@ async fn run_inner(
     // the tab closed it and the task was aborted. Declared before the loop so the stream (and so the
     // channel) is dropped first.
     let _tunnel = tunnel;
+    let clipboard = ClipboardState::new(clipboard_enabled, view_only);
+    stats.clipboard(clipboard.snapshot());
     let mut session = Loop {
         // R11: what queued input waits for, so waiting for the stream never borrows the wire the
         // reader owns.
@@ -812,6 +899,10 @@ async fn run_inner(
         started: Instant::now(),
         view_only,
         cursor: None,
+        clipboard,
+        clipboard_backend: hooks.clipboard,
+        on_desktop_name: hooks.on_desktop_name,
+        last_clipboard_poll: Instant::now(),
     };
     // P1: the tab is told the surface's size before any rectangle reaches it.
     let size = session.framebuffer.size_message(stamp(session.started));
@@ -826,8 +917,8 @@ async fn run_inner(
     session.request(false).await?;
     let mut controls = controls;
     let mut controls_open = true;
-    let mut changes = changes;
-    let mut changes_open = true;
+    let mut commands = commands;
+    let mut commands_open = true;
     let mut tick = tokio::time::interval(session.timings.tick);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -839,21 +930,22 @@ async fn run_inner(
             let pending_input = session.wire.input_pending();
             tokio::select! {
                 biased;
+                // R9/R12/R13/R14b: live session commands (e.g. view-only, clipboard toggle) take
+                // priority over queued tab input.
+                cmd = commands.recv(), if commands_open => match cmd {
+                    Some(cmd) => session.command(cmd).await?,
+                    None => commands_open = false,
+                },
                 control = controls.recv(), if controls_open => match control {
                     Some(control) => session.control(control).await?,
                     None => controls_open = false,
-                },
-                // R9: the tab picked another quality, applied at once.
-                change = changes.recv(), if changes_open => match change {
-                    Some(mode) => session.change(mode).await?,
-                    None => changes_open = false,
                 },
                 // R11: input the stream did not take goes out as soon as it can.
                 writable = session.wake.ready(), if pending_input => {
                     writable.map_err(rfb::io_error)?;
                     session.wire.flush_input_now()?;
                 }
-                // R9/R14: the deadlines (a fence probe, a lossless refresh of a quiet desktop).
+                // R9/R12/R14: the deadlines (fence probe, lossless refresh, clipboard poll).
                 _ = tick.tick() => session.timer().await?,
                 byte = session.wire.read_byte() => match byte {
                     Ok(byte) => break byte,
@@ -874,6 +966,7 @@ async fn run_inner(
             fence @ Message::Fence { flags, .. } => {
                 session.fence(flags, fence.fence_payload()).await?
             }
+            Message::CutText { length, extended } => session.cut_text(length, extended).await?,
             other => rfb::skip_body(&mut session.wire, other).await?,
         }
     }
@@ -918,6 +1011,14 @@ struct Loop<'a> {
     view_only: bool,
     /// The last cursor shape, sent again after a resync (the transport may have dropped it).
     cursor: Option<CursorShape>,
+    /// R12: clipboard state machine (Extended Clipboard + Latin-1, focus-gated).
+    clipboard: ClipboardState,
+    /// R12: OS clipboard backend (`AppClipboard` in production, fake or `None` in tests).
+    clipboard_backend: Option<Arc<dyn ClipboardBackend>>,
+    /// R13: callback invoked when a `DesktopName` (`-307`) rectangle updates the title.
+    on_desktop_name: Option<Box<dyn Fn(String) + Send>>,
+    /// R12: when the local clipboard was last polled while focused.
+    last_clipboard_poll: Instant,
 }
 
 impl Loop<'_> {
@@ -996,6 +1097,15 @@ impl Loop<'_> {
             self.lossy.cover(*rect);
         }
         self.input.confirm(outcome.input);
+        if let Some(name) = outcome.desktop_name
+            && let Some(cb) = &self.on_desktop_name
+        {
+            cb(name);
+        }
+        if let Some(available) = outcome.clipboard_available {
+            self.clipboard.set_available(available);
+            self.stats.clipboard(self.clipboard.snapshot());
+        }
         if let Some(layout) = outcome.layout {
             // R10: a refused resize leaves the picture as it is; the server's status is logged as
             // the number it is (no server text, §9).
@@ -1161,6 +1271,14 @@ impl Loop<'_> {
                 self.refresh_losslessly().await?;
             }
         }
+        // R12 & §9: poll local clipboard ONLY while focused, enabled, and not view-only.
+        if self.clipboard.can_send_local()
+            && now.saturating_duration_since(self.last_clipboard_poll)
+                >= self.timings.clipboard_poll
+        {
+            self.last_clipboard_poll = now;
+            self.poll_local_clipboard().await?;
+        }
         Ok(())
     }
 
@@ -1232,8 +1350,16 @@ impl Loop<'_> {
             Control::Visibility { visible, .. } => self.visibility(visible).await?,
             // P6: the transport dropped frames; the shadow framebuffer has every pixel.
             Control::Resync => self.resync().await?,
-            // Acks, the clipboard focus and the Path A stall belong to RDP's session.
-            Control::Ack { .. } | Control::ClipboardFocus { .. } | Control::Stalled => {}
+            // R12 & §9: pane focus gates clipboard read/write in both directions.
+            Control::ClipboardFocus { focused } => {
+                let should_poll = self.clipboard.set_focus(focused, Instant::now());
+                if should_poll {
+                    self.last_clipboard_poll = Instant::now();
+                    self.poll_local_clipboard().await?;
+                }
+            }
+            // Acks and the Path A stall belong to RDP's session.
+            Control::Ack { .. } | Control::Stalled => {}
         }
         Ok(())
     }
@@ -1320,6 +1446,135 @@ impl Loop<'_> {
         self.mode = mode;
         self.send_encodings().await?;
         crate::diaglog::info(&format!("vnc: quality {}", mode.token()));
+        Ok(())
+    }
+
+    /// Handles a live [`SessionCommand`] from Tauri commands without reconnecting.
+    async fn command(&mut self, cmd: SessionCommand) -> Result<(), VncError> {
+        match cmd {
+            SessionCommand::Quality(mode) => self.change(mode).await?,
+            SessionCommand::ViewOnly(view_only) => {
+                self.view_only = view_only;
+                self.clipboard.set_view_only(view_only);
+                self.stats.clipboard(self.clipboard.snapshot());
+                if self.clipboard.can_send_local() {
+                    self.last_clipboard_poll = Instant::now();
+                    self.poll_local_clipboard().await?;
+                }
+            }
+            SessionCommand::Clipboard(enabled) => {
+                self.clipboard.set_enabled(enabled);
+                self.stats.clipboard(self.clipboard.snapshot());
+                if self.clipboard.can_send_local() {
+                    self.last_clipboard_poll = Instant::now();
+                    self.poll_local_clipboard().await?;
+                }
+            }
+            SessionCommand::Refresh => {
+                self.request(false).await?;
+                if !self.continuous.enabled {
+                    self.outstanding = self.outstanding.max(1);
+                }
+            }
+            SessionCommand::Screenshot(reply) => {
+                let (width, height) = (self.framebuffer.width(), self.framebuffer.height());
+                let shot = if width > 0 && height > 0 {
+                    Some(Screenshot {
+                        width,
+                        height,
+                        bgra: self.framebuffer.pixels_mut().to_vec(),
+                    })
+                } else {
+                    None
+                };
+                let _ = reply.send(shot);
+            }
+        }
+        Ok(())
+    }
+
+    /// R12 & §9: handles an incoming `ServerCutText` (classic Latin-1 or Extended Clipboard).
+    async fn cut_text(&mut self, length: u32, extended: bool) -> Result<(), VncError> {
+        let mut payload = vec![0u8; usize::try_from(length).unwrap_or(0)];
+        self.wire
+            .read_into(&mut payload)
+            .await
+            .map_err(rfb::io_error)?;
+        let action = self
+            .clipboard
+            .handle_server_cut_text(extended, &payload, Instant::now())?;
+        self.stats.clipboard(self.clipboard.snapshot());
+        match action {
+            ServerCutAction::None => {}
+            ServerCutAction::Send(bytes) => {
+                self.wire.write(&bytes).await.map_err(rfb::io_error)?;
+            }
+            ServerCutAction::ApplyLocal(text) => {
+                if let Some(backend) = self.clipboard_backend.clone() {
+                    let ok = tokio::task::spawn_blocking(move || backend.write_text(&text))
+                        .await
+                        .unwrap_or(false);
+                    if !ok {
+                        crate::diaglog::warn("vnc: clipboard write failed");
+                    }
+                }
+            }
+            ServerCutAction::ServeLocalText => {
+                let msg = if let Some(backend) = self.clipboard_backend.clone() {
+                    let text = tokio::task::spawn_blocking(move || backend.read_text())
+                        .await
+                        .ok()
+                        .flatten();
+                    text.as_deref()
+                        .and_then(clipboard::client_provide_text_message)
+                        .unwrap_or_else(clipboard::client_provide_empty_message)
+                } else {
+                    clipboard::client_provide_empty_message()
+                };
+                self.wire.write(&msg).await.map_err(rfb::io_error)?;
+            }
+            ServerCutAction::Peek => {
+                let has_text = if self.clipboard.can_send_local() {
+                    if let Some(backend) = self.clipboard_backend.clone() {
+                        tokio::task::spawn_blocking(move || backend.read_text())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|t| !t.is_empty())
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                self.wire
+                    .write(&clipboard::client_notify_text_message(has_text))
+                    .await
+                    .map_err(rfb::io_error)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// R12 & §9: reads the local OS clipboard (never called while unfocused/disabled/view-only)
+    /// and notifies/sends to the server if it changed and is not an echo.
+    async fn poll_local_clipboard(&mut self) -> Result<(), VncError> {
+        if !self.clipboard.can_send_local() {
+            return Ok(());
+        }
+        let Some(backend) = self.clipboard_backend.clone() else {
+            return Ok(());
+        };
+        let text = tokio::task::spawn_blocking(move || backend.read_text())
+            .await
+            .ok()
+            .flatten();
+        if let Some(text) = text
+            && let Some(msg) = self.clipboard.on_local_text(&text, Instant::now())
+        {
+            self.stats.clipboard(self.clipboard.snapshot());
+            self.wire.write(&msg).await.map_err(rfb::io_error)?;
+        }
         Ok(())
     }
 }
@@ -1410,10 +1665,7 @@ fn is_close(error: &VncError) -> bool {
 /// An id as a log line may carry it: the webview chooses it, so control characters never reach the
 /// diagnostic log.
 pub fn log_id(id: &str) -> String {
-    id.chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect()
+    id.chars().filter(|c| !c.is_control()).take(64).collect()
 }
 
 /// The manager's slots: a session is either still connecting (and can be cancelled) or live (and can
@@ -1445,17 +1697,19 @@ enum Slot {
 impl Slot {
     fn generation(&self) -> u64 {
         match self {
-            Self::Connecting { generation, .. } | Self::Live(Live { generation, .. }) => *generation,
+            Self::Connecting { generation, .. } | Self::Live(Live { generation, .. }) => {
+                *generation
+            }
         }
     }
 }
 
-/// A running session: its task, how its quality can change (R9) and what the HUD shows (R14).
+/// A running session: its task, live command channel (R9/R12/R13/R14b) and what the HUD shows (R14).
 struct Live {
     generation: u64,
     task: tokio::task::AbortHandle,
-    /// R9: the channel `vnc_set_quality` reaches the running loop with.
-    quality: mpsc::Sender<quality::Mode>,
+    /// Live commands sent to the running loop (quality, view-only, clipboard, refresh, screenshot).
+    commands: mpsc::Sender<SessionCommand>,
     /// R14: the measurements `vnc_stats` answers.
     stats: Arc<Stats>,
 }
@@ -1469,13 +1723,7 @@ impl VncManager {
         }
         let generation = self.claims.fetch_add(1, Ordering::Relaxed);
         let (cancel, cancelled) = oneshot::channel();
-        slots.insert(
-            id.to_string(),
-            Slot::Connecting {
-                generation,
-                cancel,
-            },
-        );
+        slots.insert(id.to_string(), Slot::Connecting { generation, cancel });
         Ok(Attempt {
             generation,
             cancel: cancelled,
@@ -1491,7 +1739,7 @@ impl VncManager {
         id: &str,
         generation: u64,
         task: tokio::task::AbortHandle,
-        quality: mpsc::Sender<quality::Mode>,
+        commands: mpsc::Sender<SessionCommand>,
         stats: Arc<Stats>,
     ) -> bool {
         let mut slots = self.lock();
@@ -1503,7 +1751,7 @@ impl VncManager {
                 let live = Live {
                     generation,
                     task,
-                    quality,
+                    commands,
                     stats,
                 };
                 slots.insert(id.to_string(), Slot::Live(live));
@@ -1513,13 +1761,40 @@ impl VncManager {
         }
     }
 
+    /// Sends one [`SessionCommand`] to a live session without blocking.
+    fn send_command(&self, id: &str, cmd: SessionCommand) -> bool {
+        match self.lock().get(id) {
+            Some(Slot::Live(live)) => live.commands.try_send(cmd).is_ok(),
+            _ => false,
+        }
+    }
+
     /// R9: asks the live session of `id` for another quality. False when it is not live, or the
     /// session is not taking requests yet (its queue is bounded and never waited on here).
     pub fn set_quality(&self, id: &str, mode: quality::Mode) -> bool {
-        match self.lock().get(id) {
-            Some(Slot::Live(live)) => live.quality.try_send(mode).is_ok(),
-            _ => false,
-        }
+        self.send_command(id, SessionCommand::Quality(mode))
+    }
+
+    /// R13: toggles view-only mode on a live session without reconnecting.
+    pub fn set_view_only(&self, id: &str, view_only: bool) -> bool {
+        self.send_command(id, SessionCommand::ViewOnly(view_only))
+    }
+
+    /// R12: toggles clipboard sharing on a live session without reconnecting.
+    pub fn set_clipboard(&self, id: &str, enabled: bool) -> bool {
+        self.send_command(id, SessionCommand::Clipboard(enabled))
+    }
+
+    /// R14b: asks the live session to send a non-incremental `FramebufferUpdateRequest`.
+    pub fn refresh(&self, id: &str) -> bool {
+        self.send_command(id, SessionCommand::Refresh)
+    }
+
+    /// R14b: requests a shadow framebuffer snapshot from the live session.
+    pub fn screenshot(&self, id: &str) -> Option<oneshot::Receiver<Option<Screenshot>>> {
+        let (tx, rx) = oneshot::channel();
+        self.send_command(id, SessionCommand::Screenshot(tx))
+            .then_some(rx)
     }
 
     /// R14: what the live session of `id` reports for the status HUD; `None` when it is not live.

@@ -16,23 +16,25 @@ use crate::rdp::frames;
 use crate::rdp::input::{Button, Control, InputEvent};
 use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, Next};
 
+use super::VncError;
 use super::decode;
 use super::des;
 use super::fb::{FbError, Framebuffer};
 use super::hextile;
 use super::quality;
 use super::rfb::{self, Version};
-use super::stats;
 use super::session::{self, VncConnectRequest, VncManager, VncQuality, VncSecurity, VncTarget};
+use super::stats;
 use super::tight::{self, TightState};
 use super::zrle;
-use super::VncError;
 
 /// How long a test may take before it counts as hung (a session that waits forever fails here).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// R5a's SSH tunnel tests: a mock SSH server whose `direct-tcpip` channel carries RFB.
 mod tunnel;
+/// V9 backend tests (T24a): clipboard, DesktopName, live view-only, refresh, screenshot.
+mod v9;
 
 // ---------------------------------------------------------------- DES and VNC Authentication
 
@@ -112,7 +114,10 @@ fn vnc_authentication_uses_exactly_eight_password_bytes() {
         des::vnc_auth_response("p", &challenge),
         des::vnc_auth_response("p\0\0\0\0\0\0\0", &challenge)
     );
-    assert_eq!(des::vnc_auth_response("", &challenge), des::vnc_auth_response("\0\0\0\0\0\0\0\0", &challenge));
+    assert_eq!(
+        des::vnc_auth_response("", &challenge),
+        des::vnc_auth_response("\0\0\0\0\0\0\0\0", &challenge)
+    );
 }
 
 // ---------------------------------------------------------------- the private-peer rule (§9, R5b)
@@ -189,14 +194,18 @@ fn pixel(x: u16, y: u16) -> [u8; 4] {
 
 /// Writes one pixel through the same accessor the update reader uses.
 fn put(fb: &mut Framebuffer, x: u16, y: u16, value: [u8; 4]) {
-    fb.row_mut(y, x, 1).expect("pixel inside").copy_from_slice(&value);
+    fb.row_mut(y, x, 1)
+        .expect("pixel inside")
+        .copy_from_slice(&value);
 }
 
 /// The pixel at (`x`, `y`).
 fn at(fb: &Framebuffer, x: u16, y: u16) -> [u8; 4] {
     let stride = fb.stride();
     let start = usize::from(y) * stride + usize::from(x) * 4;
-    fb.pixels()[start..start + 4].try_into().expect("four bytes")
+    fb.pixels()[start..start + 4]
+        .try_into()
+        .expect("four bytes")
 }
 
 /// A `width` × `height` framebuffer whose every pixel names its own position.
@@ -213,7 +222,12 @@ fn filled(width: u16, height: u16) -> Framebuffer {
 #[test]
 fn raw_rectangles_write_the_shadow_and_mark_damage() {
     let mut fb = Framebuffer::new(8, 6).expect("framebuffer");
-    let rect = frames::Rect { x: 2, y: 1, width: 3, height: 2 };
+    let rect = frames::Rect {
+        x: 2,
+        y: 1,
+        width: 3,
+        height: 2,
+    };
     fb.damage(rect);
     for y in 1..3u16 {
         for x in 2..5u16 {
@@ -226,9 +240,15 @@ fn raw_rectangles_write_the_shadow_and_mark_damage() {
     let message = fb.damage_message(7).expect("a message");
     assert_eq!(frames::surface_of(&message), Some(0));
     // The fourth byte is the pixel format's padding, not an alpha: it is sent opaque (BGRX).
-    assert_eq!(rectangles(&message), vec![(rect, vec![
-        1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255,
-    ])]);
+    assert_eq!(
+        rectangles(&message),
+        vec![(
+            rect,
+            vec![
+                1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255,
+            ]
+        )]
+    );
     // The damage was taken: a second message has nothing left to send.
     assert!(fb.damage_message(8).is_none());
 }
@@ -237,7 +257,12 @@ fn raw_rectangles_write_the_shadow_and_mark_damage() {
 /// overlap (a scroll up, down, left and right).
 #[test]
 fn copy_rect_is_overlap_safe_in_all_four_directions() {
-    let source = frames::Rect { x: 2, y: 2, width: 4, height: 4 };
+    let source = frames::Rect {
+        x: 2,
+        y: 2,
+        width: 4,
+        height: 4,
+    };
     let expected: Vec<[u8; 4]> = (2..6u16)
         .flat_map(|y| (2..6u16).map(move |x| pixel(x, y)))
         .collect();
@@ -262,15 +287,57 @@ fn copy_rect_is_overlap_safe_in_all_four_directions() {
 #[test]
 fn rectangles_outside_the_framebuffer_are_refused() {
     let mut fb = Framebuffer::new(16, 12).expect("framebuffer");
-    let outside = frames::Rect { x: 14, y: 0, width: 4, height: 2 };
+    let outside = frames::Rect {
+        x: 14,
+        y: 0,
+        width: 4,
+        height: 2,
+    };
     assert_eq!(fb.check(outside), Err(FbError::OutOfBounds));
-    assert_eq!(fb.check(frames::Rect { x: 0, y: 11, width: 1, height: 2 }), Err(FbError::OutOfBounds));
-    assert_eq!(fb.check(frames::Rect { x: 0, y: 0, width: 0, height: 2 }), Err(FbError::OutOfBounds));
     assert_eq!(
-        fb.copy_rect(frames::Rect { x: 15, y: 0, width: 2, height: 1 }, 0, 0),
+        fb.check(frames::Rect {
+            x: 0,
+            y: 11,
+            width: 1,
+            height: 2
+        }),
         Err(FbError::OutOfBounds)
     );
-    assert_eq!(fb.copy_rect(frames::Rect { x: 0, y: 0, width: 2, height: 1 }, 15, 0), Err(FbError::OutOfBounds));
+    assert_eq!(
+        fb.check(frames::Rect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 2
+        }),
+        Err(FbError::OutOfBounds)
+    );
+    assert_eq!(
+        fb.copy_rect(
+            frames::Rect {
+                x: 15,
+                y: 0,
+                width: 2,
+                height: 1
+            },
+            0,
+            0
+        ),
+        Err(FbError::OutOfBounds)
+    );
+    assert_eq!(
+        fb.copy_rect(
+            frames::Rect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1
+            },
+            15,
+            0
+        ),
+        Err(FbError::OutOfBounds)
+    );
 }
 
 #[test]
@@ -292,7 +359,15 @@ fn resizing_clears_the_picture_and_marks_everything() {
     assert_eq!(at(&fb, 0, 0), [0, 0, 0, 0]);
     let message = fb.damage_message(1).expect("a message");
     assert_eq!(rectangles(&message).len(), 1);
-    assert_eq!(rectangles(&message)[0].0, frames::Rect { x: 0, y: 0, width: 4, height: 3 });
+    assert_eq!(
+        rectangles(&message)[0].0,
+        frames::Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 3
+        }
+    );
     assert_eq!(fb.resize(8193, 1).err(), Some(FbError::TooLarge));
 }
 
@@ -302,25 +377,62 @@ fn resizing_clears_the_picture_and_marks_everything() {
 fn damage_is_coalesced_and_bounded() {
     let mut fb = Framebuffer::new(256, 256).expect("framebuffer");
     for index in 0..200u16 {
-        fb.damage(frames::Rect { x: index, y: index, width: 1, height: 1 });
+        fb.damage(frames::Rect {
+            x: index,
+            y: index,
+            width: 1,
+            height: 1,
+        });
     }
     let message = fb.damage_message(2).expect("a message");
     let rects: Vec<frames::Rect> = rectangles(&message).into_iter().map(|(r, _)| r).collect();
-    assert!(rects.len() <= frames::MAX_LEGACY_RECTS, "bounded count: {}", rects.len());
+    assert!(
+        rects.len() <= frames::MAX_LEGACY_RECTS,
+        "bounded count: {}",
+        rects.len()
+    );
     assert_eq!(
         frames::bounding_box(&rects),
-        Some(frames::Rect { x: 0, y: 0, width: 200, height: 200 }),
+        Some(frames::Rect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200
+        }),
         "everything that changed is covered"
     );
     // Nearby rectangles merge into one; a far one stays separate.
     let mut fb = Framebuffer::new(64, 64).expect("framebuffer");
-    fb.damage(frames::Rect { x: 0, y: 0, width: 2, height: 2 });
-    fb.damage(frames::Rect { x: 2, y: 0, width: 2, height: 2 });
-    fb.damage(frames::Rect { x: 40, y: 40, width: 2, height: 2 });
+    fb.damage(frames::Rect {
+        x: 0,
+        y: 0,
+        width: 2,
+        height: 2,
+    });
+    fb.damage(frames::Rect {
+        x: 2,
+        y: 0,
+        width: 2,
+        height: 2,
+    });
+    fb.damage(frames::Rect {
+        x: 40,
+        y: 40,
+        width: 2,
+        height: 2,
+    });
     let message = fb.damage_message(3).expect("a message");
     let rects = rectangles(&message);
     assert_eq!(rects.len(), 2);
-    assert_eq!(rects[0].0, frames::Rect { x: 0, y: 0, width: 4, height: 2 });
+    assert_eq!(
+        rects[0].0,
+        frames::Rect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 2
+        }
+    );
     for (rect, pixels) in rects {
         assert_eq!(pixels.len(), rect.area() as usize * 4);
     }
@@ -416,8 +528,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Mock<S> {
             .map(|chunk| i32::from_be_bytes(chunk.try_into().expect("four bytes")))
             .collect();
         assert!(encodings.contains(&rfb::ENCODING_RAW), "Raw: {encodings:?}");
-        assert!(encodings.contains(&rfb::ENCODING_COPY_RECT), "CopyRect: {encodings:?}");
-        assert!(encodings.contains(&rfb::ENCODING_DESKTOP_SIZE), "DesktopSize: {encodings:?}");
+        assert!(
+            encodings.contains(&rfb::ENCODING_COPY_RECT),
+            "CopyRect: {encodings:?}"
+        );
+        assert!(
+            encodings.contains(&rfb::ENCODING_DESKTOP_SIZE),
+            "DesktopSize: {encodings:?}"
+        );
         encodings
     }
 
@@ -524,8 +642,8 @@ fn drain(queue: &Arc<FrameQueue>) -> Vec<Vec<u8>> {
     frames
 }
 
-/// The quality channel a live slot holds: the test drops the receiver, so nothing is sent.
-fn quality_channel() -> mpsc::Sender<quality::Mode> {
+/// The command channel a live slot holds: the test drops the receiver, so nothing is sent.
+fn quality_channel() -> mpsc::Sender<session::SessionCommand> {
     let (sender, receiver) = mpsc::channel(1);
     drop(receiver);
     sender
@@ -540,6 +658,7 @@ fn target(port: u16) -> VncTarget {
         shared_session: true,
         quality: VncQuality::Auto,
         view_only: false,
+        clipboard: true,
     }
 }
 
@@ -578,7 +697,9 @@ async fn connect(request: &VncConnectRequest) -> Result<session::Connected, VncE
 
 /// Binds a mock server on loopback and answers with its port and the listening socket.
 async fn listening() -> (TcpListener, u16) {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
     let port = listener.local_addr().expect("address").port();
     (listener, port)
 }
@@ -594,7 +715,8 @@ async fn run_session_with(
     password: Option<&str>,
 ) -> (Result<(), VncError>, Vec<Vec<u8>>) {
     let mut request = request(port);
-    request.password = password.map(|password| crate::rdp::native::Password::from(password.to_string()));
+    request.password =
+        password.map(|password| crate::rdp::native::Password::from(password.to_string()));
     match connect(&request).await {
         Ok(connected) => {
             let queue = FrameQueue::new(FRAME_BUDGET);
@@ -603,9 +725,10 @@ async fn run_session_with(
             // session must take as "no requests" rather than spin.
             let (controls, receiver) = mpsc::channel(8);
             drop(controls);
-            let result = tokio::time::timeout(TEST_TIMEOUT, session::run(connected, sink, receiver))
-                .await
-                .expect("the session ends");
+            let result =
+                tokio::time::timeout(TEST_TIMEOUT, session::run(connected, sink, receiver))
+                    .await
+                    .expect("the session ends");
             (result, drain(&queue))
         }
         Err(error) => (Err(error), Vec::new()),
@@ -644,12 +767,28 @@ async fn none_security_delivers_size_and_rectangles() {
     assert_eq!(size_of(&frames[0]), (8, 4));
     let first = rectangles(&frames[1]);
     assert_eq!(first.len(), 1);
-    assert_eq!(first[0].0, frames::Rect { x: 1, y: 0, width: 2, height: 1 });
+    assert_eq!(
+        first[0].0,
+        frames::Rect {
+            x: 1,
+            y: 0,
+            width: 2,
+            height: 1
+        }
+    );
     // The padding byte is not an alpha: it is sent opaque (BGRX).
     assert_eq!(first[0].1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
     let copied = rectangles(&frames[2]);
     assert_eq!(copied.len(), 1);
-    assert_eq!(copied[0].0, frames::Rect { x: 4, y: 3, width: 2, height: 1 });
+    assert_eq!(
+        copied[0].0,
+        frames::Rect {
+            x: 4,
+            y: 3,
+            width: 2,
+            height: 1
+        }
+    );
     assert_eq!(copied[0].1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
 }
 
@@ -659,8 +798,8 @@ async fn none_security_delivers_size_and_rectangles() {
 async fn vnc_authentication_answers_the_challenge() {
     let (listener, port) = listening().await;
     let challenge = [
-        0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD,
-        0xEE, 0xFF,
+        0x00u8, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE,
+        0xFF,
     ];
     let server = tokio::spawn(async move {
         let mut mock = Mock::accept(&listener).await;
@@ -765,7 +904,12 @@ async fn an_empty_security_list_is_a_refusal() {
     });
     let (result, _frames) = run_session(port).await;
     server.await.expect("the server finishes");
-    assert_eq!(result, Err(VncError::Protocol { stage: "security".to_string() }));
+    assert_eq!(
+        result,
+        Err(VncError::Protocol {
+            stage: "security".to_string()
+        })
+    );
 }
 
 /// A server that offers only VNC Authentication and a client without a password stops before
@@ -832,7 +976,12 @@ async fn an_unknown_protocol_version_is_refused() {
     });
     let (result, _frames) = run_session(port).await;
     server.await.expect("the server finishes");
-    assert_eq!(result, Err(VncError::Protocol { stage: "version".to_string() }));
+    assert_eq!(
+        result,
+        Err(VncError::Protocol {
+            stage: "version".to_string()
+        })
+    );
 }
 
 /// R7: the next incremental request goes out as soon as an update starts, so the server is never
@@ -855,14 +1004,18 @@ async fn the_next_request_goes_out_before_the_rectangles_arrive() {
         assert!(incremental);
         assert_eq!((w, h), (4, 4));
         // Now the rectangle, which the client is still reading.
-        mock.send(&raw_rect(0, 0, &[[1, 1, 1, 0], [2, 2, 2, 0]])).await;
+        mock.send(&raw_rect(0, 0, &[[1, 1, 1, 0], [2, 2, 2, 0]]))
+            .await;
         // The client has one request outstanding (the one above) and asks for nothing more until
         // the next update starts: the server closes the session here.
     });
     let (result, frames) = run_session(port).await;
     server.await.expect("the server finishes");
     assert_eq!(result, Ok(()));
-    assert_eq!(rectangles(&frames[1])[0].1, vec![1, 1, 1, 255, 2, 2, 2, 255]);
+    assert_eq!(
+        rectangles(&frames[1])[0].1,
+        vec![1, 1, 1, 255, 2, 2, 2, 255]
+    );
 }
 
 /// A rectangle outside the framebuffer ends the session before a byte of it is read (§9).
@@ -885,7 +1038,12 @@ async fn a_rectangle_outside_the_framebuffer_ends_the_session() {
     });
     let (result, frames) = run_session(port).await;
     server.await.expect("the server finishes");
-    assert_eq!(result, Err(VncError::Protocol { stage: "rect".to_string() }));
+    assert_eq!(
+        result,
+        Err(VncError::Protocol {
+            stage: "rect".to_string()
+        })
+    );
     // Only the initial size reached the tab: the refused rectangle drew nothing.
     assert_eq!(frames.len(), 1);
 }
@@ -906,7 +1064,12 @@ async fn an_oversized_framebuffer_is_refused() {
     });
     let (result, frames) = run_session(port).await;
     server.await.expect("the server finishes");
-    assert_eq!(result, Err(VncError::Protocol { stage: "serverInit".to_string() }));
+    assert_eq!(
+        result,
+        Err(VncError::Protocol {
+            stage: "serverInit".to_string()
+        })
+    );
     assert!(frames.is_empty());
 }
 
@@ -931,7 +1094,12 @@ async fn the_desktop_name_is_bounded() {
     });
     let (result, _frames) = run_session(port).await;
     server.await.expect("the server finishes");
-    assert_eq!(result, Err(VncError::Protocol { stage: "serverInit".to_string() }));
+    assert_eq!(
+        result,
+        Err(VncError::Protocol {
+            stage: "serverInit".to_string()
+        })
+    );
 }
 
 /// `DesktopSize` resizes the picture: the tab is told the new size and gets it whole (§9, R10).
@@ -973,7 +1141,15 @@ async fn desktop_size_resizes_the_framebuffer() {
     assert_eq!(size_of(&frames[1]), (6, 3));
     let whole = rectangles(&frames[2]);
     assert_eq!(whole.len(), 1);
-    assert_eq!(whole[0].0, frames::Rect { x: 0, y: 0, width: 6, height: 3 });
+    assert_eq!(
+        whole[0].0,
+        frames::Rect {
+            x: 0,
+            y: 0,
+            width: 6,
+            height: 3
+        }
+    );
 }
 
 /// P6: while the tab is behind, the transport asks for a resync; the shadow framebuffer already
@@ -1006,7 +1182,10 @@ async fn a_resync_sends_the_whole_shadow_framebuffer() {
     let queue = FrameQueue::new(FRAME_BUDGET);
     let sink: Arc<dyn FrameSink> = queue.clone();
     let (controls, receiver) = mpsc::channel(8);
-    controls.send(Control::Resync).await.expect("ask for a resync");
+    controls
+        .send(Control::Resync)
+        .await
+        .expect("ask for a resync");
     let result = tokio::time::timeout(TEST_TIMEOUT, session::run(connected, sink, receiver))
         .await
         .expect("the session ends");
@@ -1015,9 +1194,15 @@ async fn a_resync_sends_the_whole_shadow_framebuffer() {
     let frames = drain(&queue);
     assert!(frames.iter().any(|message| {
         message[0] == frames::KIND_RECTS
-            && rectangles(message)
-                .iter()
-                .any(|(rect, _)| *rect == frames::Rect { x: 0, y: 0, width: 4, height: 2 })
+            && rectangles(message).iter().any(|(rect, _)| {
+                *rect
+                    == frames::Rect {
+                        x: 0,
+                        y: 0,
+                        width: 4,
+                        height: 2,
+                    }
+            })
     }));
 }
 
@@ -1074,7 +1259,10 @@ async fn other_server_messages_are_skipped_safely() {
     let (result, frames) = run_session(port).await;
     server.await.expect("the server finishes");
     assert_eq!(result, Ok(()));
-    assert_eq!(rectangles(&frames[1])[0].1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    assert_eq!(
+        rectangles(&frames[1])[0].1,
+        vec![1, 2, 3, 255, 4, 5, 6, 255]
+    );
 }
 
 /// `security: "tls"` never falls back to clear text: a server that offers only `None` and VNC
@@ -1086,27 +1274,35 @@ async fn a_session_that_demands_encryption_refuses_clear_text() {
         let mut mock = Mock::accept(&listener).await;
         mock.send(b"RFB 003.008\n").await;
         assert_eq!(mock.read(12).await, b"RFB 003.008\n");
-        mock.send(&[2, rfb::SECURITY_NONE, rfb::SECURITY_VNC_AUTH]).await;
+        mock.send(&[2, rfb::SECURITY_NONE, rfb::SECURITY_VNC_AUTH])
+            .await;
         // Nothing is chosen: the connection ends instead of going clear.
         assert_eq!(mock.read_until_close().await, Vec::<u8>::new());
     });
     let mut request = request(port);
     request.target.security = VncSecurity::Tls;
     request.password = Some(crate::rdp::native::Password::from("password".to_string()));
-    assert_eq!(connect(&request).await.err(), Some(VncError::EncryptionRequired));
+    assert_eq!(
+        connect(&request).await.err(),
+        Some(VncError::EncryptionRequired)
+    );
     server.await.expect("the server finishes");
 }
 
 /// A port with nothing listening is an unreachable host, typed like RDP's.
 #[tokio::test]
 async fn a_refused_connection_is_unreachable() {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind");
     let port = listener.local_addr().expect("address").port();
     drop(listener);
     let result = connect(&request(port)).await;
     assert_eq!(
         result.err(),
-        Some(VncError::Unreachable { reason: "refused".to_string() })
+        Some(VncError::Unreachable {
+            reason: "refused".to_string()
+        })
     );
 }
 
@@ -1135,9 +1331,7 @@ async fn the_handshake_reports_what_the_server_announced() {
         mock.send(&init).await;
     });
     let mut request = request(port);
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     let connected = connect(&request).await.expect("connected");
     assert_eq!(connected.version(), Version::V3_8);
     assert_eq!(connected.security(), rfb::Security::VncAuth);
@@ -1211,7 +1405,10 @@ fn the_target_reads_the_sessions_fields() {
         ("\"ssh-tunnel\"", VncSecurity::SshTunnel),
         ("\"none\"", VncSecurity::None),
     ] {
-        assert_eq!(serde_json::from_str::<VncSecurity>(text).expect("a security"), expected);
+        assert_eq!(
+            serde_json::from_str::<VncSecurity>(text).expect("a security"),
+            expected
+        );
     }
     let v6: VncTarget = serde_json::from_str(r#"{"host":"::1","port":5902}"#).expect("a target");
     assert_eq!(v6.address(), "[::1]:5902");
@@ -1220,9 +1417,11 @@ fn the_target_reads_the_sessions_fields() {
     // A target that cannot be used is refused before anything is dialled.
     let blank: VncTarget = serde_json::from_str(r#"{"host":"  "}"#).expect("a target");
     assert!(blank.validate().is_err());
-    let violin: VncTarget = serde_json::from_str("{\"host\":\"desk.example\",\"port\":0}").expect("a target");
+    let violin: VncTarget =
+        serde_json::from_str("{\"host\":\"desk.example\",\"port\":0}").expect("a target");
     assert!(violin.validate().is_err());
-    let control: VncTarget = serde_json::from_str(r#"{"host":"desk\u0000.example"}"#).expect("a target");
+    let control: VncTarget =
+        serde_json::from_str(r#"{"host":"desk\u0000.example"}"#).expect("a target");
     assert!(control.validate().is_err());
 }
 
@@ -1241,7 +1440,6 @@ fn protocol_versions_round_trip() {
     assert_eq!(Version::V3_7.answer(), b"RFB 003.007\n");
     assert_eq!(Version::V3_3.answer(), b"RFB 003.003\n");
 }
-
 
 // ---------------------------------------------------------------- Tight (V3, encoding 7)
 
@@ -1273,7 +1471,12 @@ const JPEG_8X8: [u8; 287] = [
 ];
 
 fn rect(x: u16, y: u16, width: u16, height: u16) -> frames::Rect {
-    frames::Rect { x, y, width, height }
+    frames::Rect {
+        x,
+        y,
+        width,
+        height,
+    }
 }
 
 /// A TPIXEL (R, G, B) as the shadow framebuffer holds it: BGRX, opaque.
@@ -1334,7 +1537,11 @@ impl Deflater {
         self.0
             .compress_vec(data, &mut out, flate2::FlushCompress::Sync)
             .expect("compress");
-        assert_eq!((self.0.total_in() - before) as usize, data.len(), "all input taken");
+        assert_eq!(
+            (self.0.total_in() - before) as usize,
+            data.len(),
+            "all input taken"
+        );
         out
     }
 }
@@ -1364,7 +1571,9 @@ fn untouched(framebuffer: &Framebuffer) -> bool {
 }
 
 fn tight_error(stage: &str) -> Result<usize, VncError> {
-    Err(VncError::Protocol { stage: stage.to_string() })
+    Err(VncError::Protocol {
+        stage: stage.to_string(),
+    })
 }
 
 /// Fill (0x8_): one TPIXEL (R, G, B) paints the whole rectangle, and nothing outside it.
@@ -1393,7 +1602,11 @@ async fn tight_basic_copy_under_twelve_bytes_is_raw() {
         let mut bytes = prefix.clone();
         bytes.extend_from_slice(&data);
         let area = rect(1, 1, 3, 1);
-        assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0), "{prefix:?}");
+        assert_eq!(
+            decode_tight(&mut fb, &mut state, area, &bytes).await,
+            Ok(0),
+            "{prefix:?}"
+        );
         assert_eq!(
             area_pixels(&fb, area),
             pixels.iter().copied().map(bgrx).collect::<Vec<_>>(),
@@ -1414,7 +1627,10 @@ async fn tight_basic_copy_is_zlib_compressed_from_twelve_bytes() {
     let mut state = TightState::new();
     let area = rect(1, 1, 4, 2);
     assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
-    assert_eq!(area_pixels(&fb, area), pixels.into_iter().map(bgrx).collect::<Vec<_>>());
+    assert_eq!(
+        area_pixels(&fb, area),
+        pixels.into_iter().map(bgrx).collect::<Vec<_>>()
+    );
 }
 
 /// Palette with two colours: one bit per pixel, most significant bit first, each row padded to a
@@ -1452,7 +1668,10 @@ async fn tight_indexed_palette_maps_each_byte() {
     let mut state = TightState::new();
     let area = rect(0, 0, 4, 4);
     assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
-    let expected: Vec<[u8; 4]> = indices.iter().map(|i| bgrx(colours[usize::from(*i)])).collect();
+    let expected: Vec<[u8; 4]> = indices
+        .iter()
+        .map(|i| bgrx(colours[usize::from(*i)]))
+        .collect();
     assert_eq!(area_pixels(&fb, area), expected);
 
     // Three raw indices (under 12 bytes), the last one past the three colours.
@@ -1489,8 +1708,9 @@ async fn tight_gradient_filter_reverses_the_prediction() {
     for y in 0..height as isize {
         for x in 0..width as isize {
             for c in 0..3 {
-                let predicted =
-                    (sample(x - 1, y, c) + sample(x, y - 1, c) - sample(x - 1, y - 1, c)).clamp(0, 255);
+                let predicted = (sample(x - 1, y, c) + sample(x, y - 1, c)
+                    - sample(x - 1, y - 1, c))
+                .clamp(0, 255);
                 data.push((sample(x, y, c) - predicted).rem_euclid(256) as u8);
             }
         }
@@ -1502,7 +1722,10 @@ async fn tight_gradient_filter_reverses_the_prediction() {
     let mut state = TightState::new();
     let area = rect(2, 1, 3, 2);
     assert_eq!(decode_tight(&mut fb, &mut state, area, &bytes).await, Ok(0));
-    assert_eq!(area_pixels(&fb, area), pixels.into_iter().map(bgrx).collect::<Vec<_>>());
+    assert_eq!(
+        area_pixels(&fb, area),
+        pixels.into_iter().map(bgrx).collect::<Vec<_>>()
+    );
 }
 
 /// The four zlib streams live for the whole session (P4): a second rectangle continues the first
@@ -1516,7 +1739,9 @@ async fn tight_zlib_streams_persist_until_reset() {
     let mut state = TightState::new();
     let area = rect(0, 0, 4, 1);
     let expect = |data: &[u8]| -> Vec<[u8; 4]> {
-        data.chunks_exact(3).map(|rgb| bgrx([rgb[0], rgb[1], rgb[2]])).collect()
+        data.chunks_exact(3)
+            .map(|rgb| bgrx([rgb[0], rgb[1], rgb[2]]))
+            .collect()
     };
 
     let mut server = Deflater::new();
@@ -1621,13 +1846,26 @@ async fn tight_compact_lengths_take_one_two_or_three_bytes() {
     let result = tokio::time::timeout(TIGHT_TIMEOUT, tight::read_compact_length(&mut reader, 127))
         .await
         .expect("not hung");
-    assert_eq!(result, Err(VncError::Protocol { stage: "tightLength".to_string() }));
+    assert_eq!(
+        result,
+        Err(VncError::Protocol {
+            stage: "tightLength".to_string()
+        })
+    );
     // A length cut short by the end of the stream is a closed connection.
     let mut reader: &[u8] = &[0x80];
-    let result = tokio::time::timeout(TIGHT_TIMEOUT, tight::read_compact_length(&mut reader, usize::MAX))
-        .await
-        .expect("not hung");
-    assert_eq!(result, Err(VncError::Connection { reason: "closed".to_string() }));
+    let result = tokio::time::timeout(
+        TIGHT_TIMEOUT,
+        tight::read_compact_length(&mut reader, usize::MAX),
+    )
+    .await
+    .expect("not hung");
+    assert_eq!(
+        result,
+        Err(VncError::Connection {
+            reason: "closed".to_string()
+        })
+    );
 }
 
 /// A compressed length past what the rectangle can need (its decompressed size plus a small margin,
@@ -1675,7 +1913,12 @@ async fn tight_decompressed_size_must_match_the_rectangle() {
 /// an unknown filter id).
 #[tokio::test]
 async fn tight_unknown_control_bytes_and_filters_are_refused() {
-    for bytes in [vec![0xA0u8, 0, 0, 0], vec![0xB0, 0, 0, 0], vec![0xF0, 0, 0, 0], vec![0x40, 0x03, 0, 0, 0]] {
+    for bytes in [
+        vec![0xA0u8, 0, 0, 0],
+        vec![0xB0, 0, 0, 0],
+        vec![0xF0, 0, 0, 0],
+        vec![0x40, 0x03, 0, 0, 0],
+    ] {
         let mut fb = Framebuffer::new(4, 4).expect("framebuffer");
         let result = decode_tight(&mut fb, &mut TightState::new(), rect(0, 0, 1, 1), &bytes).await;
         assert_eq!(result, tight_error("tight"), "{bytes:02x?}");
@@ -1712,6 +1955,8 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
             rfb::ENCODING_DESKTOP_SIZE,
             // R10: the screen layout the pane may change.
             rfb::ENCODING_EXTENDED_DESKTOP_SIZE,
+            // R13: DesktopName (-307).
+            rfb::ENCODING_DESKTOP_NAME,
             // R9's Tight hints: JPEG level 9, fine-grained 95, subsampling 1X, compression 1.
             -32 + 9,
             rfb::ENCODING_FINE_GRAINED_QUALITY_0 + 95,
@@ -1730,16 +1975,40 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
             -257,
             -261,
             -316,
+            // R12 (V9): Extended Clipboard and ClipboardAvailability.
+            rfb::ENCODING_EXTENDED_CLIPBOARD,
+            rfb::ENCODING_CLIPBOARD_AVAILABILITY,
         ]
     );
     for (level, jpeg, fine, subsampling, compression) in [
-        (quality::Level::High, Some(9), 95, rfb::ENCODING_SUBSAMPLING_1X, 1),
-        (quality::Level::Medium, Some(7), 80, rfb::ENCODING_SUBSAMPLING_2X, 6),
-        (quality::Level::Low, Some(4), 30, rfb::ENCODING_SUBSAMPLING_4X, 7),
+        (
+            quality::Level::High,
+            Some(9),
+            95,
+            rfb::ENCODING_SUBSAMPLING_1X,
+            1,
+        ),
+        (
+            quality::Level::Medium,
+            Some(7),
+            80,
+            rfb::ENCODING_SUBSAMPLING_2X,
+            6,
+        ),
+        (
+            quality::Level::Low,
+            Some(4),
+            30,
+            rfb::ENCODING_SUBSAMPLING_4X,
+            7,
+        ),
     ] {
         let encodings = decode(&rfb::set_encodings(&level.encodings()));
         let jpeg = jpeg.expect("a JPEG level");
-        assert!(encodings.contains(&(-32 + jpeg)), "{level:?}: {encodings:?}");
+        assert!(
+            encodings.contains(&(-32 + jpeg)),
+            "{level:?}: {encodings:?}"
+        );
         assert!(
             encodings.contains(&(rfb::ENCODING_FINE_GRAINED_QUALITY_0 + fine)),
             "{level:?}: {encodings:?}"
@@ -1754,13 +2023,15 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
     let lossless = decode(&rfb::set_encodings(&quality::Level::Lossless.encodings()));
     let is_jpeg_hint = |encoding: &i32| {
         (-32..=-23).contains(encoding)
-            || (rfb::ENCODING_FINE_GRAINED_QUALITY_0
-                ..=rfb::ENCODING_FINE_GRAINED_QUALITY_0 + 100)
+            || (rfb::ENCODING_FINE_GRAINED_QUALITY_0..=rfb::ENCODING_FINE_GRAINED_QUALITY_0 + 100)
                 .contains(encoding)
             || (rfb::ENCODING_SUBSAMPLING_1X..=-763).contains(encoding)
     };
     assert!(!lossless.iter().any(is_jpeg_hint), "{lossless:?}");
-    assert!(lossless.contains(&rfb::ENCODING_TIGHT), "still Tight: {lossless:?}");
+    assert!(
+        lossless.contains(&rfb::ENCODING_TIGHT),
+        "still Tight: {lossless:?}"
+    );
     // Levels past their range are clamped to the last pseudo-encoding of it.
     let clamped = decode(&rfb::set_encodings(&rfb::Encodings {
         fine: 200,
@@ -1780,7 +2051,10 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
         ("\"low\"", VncQuality::Low),
         ("\"satellite\"", VncQuality::Auto),
     ] {
-        assert_eq!(serde_json::from_str::<VncQuality>(text).expect("a quality"), expected);
+        assert_eq!(
+            serde_json::from_str::<VncQuality>(text).expect("a quality"),
+            expected
+        );
     }
     // R9's four levels are what the target's three fixed choices and the menu's four names reach.
     for (quality, expected) in [
@@ -1819,7 +2093,11 @@ async fn a_tight_update_reaches_the_tab_as_rectangles() {
             mock.expect_pixel_format().await;
             let encodings = mock.expect_encodings().await;
             let position = |encoding: i32| encodings.iter().position(|e| *e == encoding);
-            assert_eq!(position(rfb::ENCODING_TIGHT), Some(0), "Tight first: {encodings:?}");
+            assert_eq!(
+                position(rfb::ENCODING_TIGHT),
+                Some(0),
+                "Tight first: {encodings:?}"
+            );
             assert!(position(rfb::ENCODING_COPY_RECT) < position(rfb::ENCODING_RAW));
             assert!(!mock.expect_request().await.0);
 
@@ -1991,7 +2269,11 @@ async fn continuous_updates_replace_the_request_pipeline() {
             let mut update = update_header(1);
             update.extend_from_slice(&raw_rect(0, 2, &[[7, 8, 9, 0]]));
             mock.send(&update).await;
-            assert_eq!(mock.finish().await, Vec::<u8>::new(), "no request while continuous");
+            assert_eq!(
+                mock.finish().await,
+                Vec::<u8>::new(),
+                "no request while continuous"
+            );
         });
         let outcome = run_session(port).await;
         server.await.expect("the server finishes");
@@ -2006,7 +2288,12 @@ async fn continuous_updates_replace_the_request_pipeline() {
     let resized = rectangles(&frames[4]);
     assert_eq!(
         resized[0].0,
-        frames::Rect { x: 0, y: 0, width: 6, height: 3 },
+        frames::Rect {
+            x: 0,
+            y: 0,
+            width: 6,
+            height: 3
+        },
         "the resized picture is sent whole"
     );
     assert_eq!(rectangles(&frames[5])[0].1, vec![7, 8, 9, 255]);
@@ -2029,7 +2316,11 @@ async fn without_continuous_updates_the_request_pipeline_stays() {
                 assert!(incremental, "update {value}");
                 assert_eq!((x, y, w, h), (0, 0, 4, 2));
             }
-            assert_eq!(mock.finish().await, Vec::<u8>::new(), "nothing else is sent");
+            assert_eq!(
+                mock.finish().await,
+                Vec::<u8>::new(),
+                "nothing else is sent"
+            );
         });
         let outcome = run_session(port).await;
         server.await.expect("the server finishes");
@@ -2054,7 +2345,11 @@ async fn continuous_updates_wait_for_a_server_fence() {
                 mock.send(&update).await;
                 assert!(mock.expect_request().await.0, "update {value}");
             }
-            assert_eq!(mock.finish().await, Vec::<u8>::new(), "never enabled without a fence");
+            assert_eq!(
+                mock.finish().await,
+                Vec::<u8>::new(),
+                "never enabled without a fence"
+            );
         });
         let outcome = run_session(port).await;
         server.await.expect("the server finishes");
@@ -2080,8 +2375,15 @@ async fn a_fence_request_is_echoed_with_request_cleared() {
             let (answered, echoed) = mock.expect_fence().await;
             assert_eq!(answered, FENCE_BLOCK_BEFORE | FENCE_BLOCK_AFTER);
             assert_eq!(echoed, payload);
-            mock.send(&server_fence(FENCE_REQUEST | FENCE_BLOCK_BEFORE, &[9, 8, 7])).await;
-            assert_eq!(mock.expect_fence().await, (FENCE_BLOCK_BEFORE, vec![9, 8, 7]));
+            mock.send(&server_fence(
+                FENCE_REQUEST | FENCE_BLOCK_BEFORE,
+                &[9, 8, 7],
+            ))
+            .await;
+            assert_eq!(
+                mock.expect_fence().await,
+                (FENCE_BLOCK_BEFORE, vec![9, 8, 7])
+            );
             // A reply-shaped fence gets no answer: the next thing the client sends is the
             // request of the update that follows.
             mock.send(&server_fence(FENCE_BLOCK_BEFORE, &[1])).await;
@@ -2107,14 +2409,23 @@ async fn a_fence_payload_over_64_bytes_ends_the_session() {
         let server = tokio::spawn(async move {
             let (mut mock, _) = Mock::open(&listener, 4, 2).await;
             mock.send(&server_fence(FENCE_REQUEST, &[0u8; 65])).await;
-            assert_eq!(mock.finish().await, Vec::<u8>::new(), "no reply to a refused fence");
+            assert_eq!(
+                mock.finish().await,
+                Vec::<u8>::new(),
+                "no reply to a refused fence"
+            );
         });
         let outcome = run_session(port).await;
         server.await.expect("the server finishes");
         outcome
     })
     .await;
-    assert_eq!(result, Err(VncError::Protocol { stage: "fence".to_string() }));
+    assert_eq!(
+        result,
+        Err(VncError::Protocol {
+            stage: "fence".to_string()
+        })
+    );
     assert_eq!(frames.len(), 1, "only the initial size");
 }
 
@@ -2142,7 +2453,11 @@ fn cursor_of(message: &[u8]) -> (u16, u16, u16, u16, Vec<u8>) {
     let at = frames::HEADER_LEN;
     let (width, height) = (field(at), field(at + 2));
     let rgba = message[at + 8..].to_vec();
-    assert_eq!(rgba.len(), usize::from(width) * usize::from(height) * 4, "pixel bytes");
+    assert_eq!(
+        rgba.len(),
+        usize::from(width) * usize::from(height) * 4,
+        "pixel bytes"
+    );
     (width, height, field(at + 4), field(at + 6), rgba)
 }
 
@@ -2182,7 +2497,11 @@ async fn cursor_with_alpha_reaches_the_tab_as_straight_rgba() {
     rect.extend_from_slice(&[10, 20, 30, 255, 100, 50, 0, 128, 0, 0, 0, 0]);
     let (result, frames) = cursor_session(vec![rect]).await;
     assert_eq!(result, Ok(()));
-    assert_eq!(frames.len(), 2, "the size, then the cursor (a cursor damages no pixel)");
+    assert_eq!(
+        frames.len(),
+        2,
+        "the size, then the cursor (a cursor damages no pixel)"
+    );
     let message = &frames[1];
     let rgba = [10u8, 20, 30, 255, 199, 100, 0, 128, 0, 0, 0, 0];
     let mut expected = vec![CURSOR_KIND, 0, 0, 0, 0];
@@ -2284,7 +2603,9 @@ async fn a_cursor_past_256_is_refused() {
         .await;
         assert_eq!(
             result,
-            Err(VncError::Protocol { stage: "cursor".to_string() }),
+            Err(VncError::Protocol {
+                stage: "cursor".to_string()
+            }),
             "encoding {encoding}"
         );
         assert!(frames.iter().all(|message| message[0] != CURSOR_KIND));
@@ -2319,7 +2640,10 @@ async fn a_resync_sends_the_cursor_again() {
         let (controls, receiver) = mpsc::channel(8);
         let running = tokio::spawn(session::run(connected, sink, receiver));
         resynced.await.expect("the cursor arrived");
-        controls.send(Control::Resync).await.expect("ask for a resync");
+        controls
+            .send(Control::Resync)
+            .await
+            .expect("ask for a resync");
         let result = running.await.expect("the session task");
         server.await.expect("the server finishes");
         (result, drain(&queue))
@@ -2410,7 +2734,10 @@ impl Mock<TcpStream> {
     /// Confirms `rects` (see [`pseudo_update`]) and takes the request the update starts.
     async fn confirm(&mut self, rects: &[(i32, u16, &[u8])]) {
         self.send(&pseudo_update(rects)).await;
-        assert!(self.expect_request().await.0, "the update's pipelined request");
+        assert!(
+            self.expect_request().await.0,
+            "the update's pipelined request"
+        );
     }
 
     /// The next client message is a non-incremental request: the resync the test sent after its
@@ -2449,7 +2776,10 @@ where
         let running = tokio::spawn(session::run(connected, sink, receiver));
         readied.await.expect("the mock is ready");
         for control in controls {
-            sender.send(control).await.expect("the session takes the control");
+            sender
+                .send(control)
+                .await
+                .expect("the session takes the control");
         }
         let result = running.await.expect("the session task");
         server.await.expect("the server finishes");
@@ -2464,7 +2794,10 @@ where
 async fn pointer_moves_go_out_at_once() {
     let controls = vec![
         Control::Input(vec![InputEvent::Move { x: 1, y: 2 }]),
-        Control::Input(vec![InputEvent::Move { x: 3, y: 1 }, InputEvent::Move { x: 6, y: 3 }]),
+        Control::Input(vec![
+            InputEvent::Move { x: 3, y: 1 },
+            InputEvent::Move { x: 6, y: 3 },
+        ]),
         Control::Input(vec![InputEvent::Move { x: 900, y: 900 }]),
     ];
     let (result, _) = input_session(false, controls, |mut mock, ready| async move {
@@ -2538,7 +2871,11 @@ async fn extended_mouse_buttons_add_back_and_forward() {
         ready.send(()).expect("the test waits");
         assert_eq!(mock.read(7).await, vec![5, 0x80, 0, 1, 0, 1, 0x01], "back");
         assert_eq!(mock.read(6).await, pointer(0, 1, 1));
-        assert_eq!(mock.read(7).await, vec![5, 0x80, 0, 1, 0, 1, 0x02], "forward");
+        assert_eq!(
+            mock.read(7).await,
+            vec![5, 0x80, 0, 1, 0, 1, 0x02],
+            "forward"
+        );
         assert_eq!(mock.read(6).await, pointer(0, 1, 1));
         assert_eq!(mock.finish().await, Vec::<u8>::new());
     })
@@ -2588,21 +2925,25 @@ async fn qemu_extended_key_events_carry_the_xt_scancode() {
         });
         events.push(key(0x45, false, released));
     }
-    let (result, _) = input_session(false, vec![Control::Input(events)], |mut mock, ready| async move {
-        mock.confirm(&[(-258, 0, &[])]).await;
-        ready.send(()).expect("the test waits");
-        for expected in [
-            qemu_key(true, 0xff53, 0xcd),
-            qemu_key(false, 0xff53, 0xcd),
-            qemu_key(true, 0x61, 0x1e),
-            qemu_key(false, 0x61, 0x1e),
-            qemu_key(true, 0xff13, 0xc6),
-            qemu_key(false, 0xff13, 0xc6),
-        ] {
-            assert_eq!(mock.read(12).await, expected);
-        }
-        assert_eq!(mock.finish().await, Vec::<u8>::new());
-    })
+    let (result, _) = input_session(
+        false,
+        vec![Control::Input(events)],
+        |mut mock, ready| async move {
+            mock.confirm(&[(-258, 0, &[])]).await;
+            ready.send(()).expect("the test waits");
+            for expected in [
+                qemu_key(true, 0xff53, 0xcd),
+                qemu_key(false, 0xff53, 0xcd),
+                qemu_key(true, 0x61, 0x1e),
+                qemu_key(false, 0x61, 0x1e),
+                qemu_key(true, 0xff13, 0xc6),
+                qemu_key(false, 0xff13, 0xc6),
+            ] {
+                assert_eq!(mock.read(12).await, expected);
+            }
+            assert_eq!(mock.finish().await, Vec::<u8>::new());
+        },
+    )
     .await;
     assert_eq!(result, Ok(()));
 }
@@ -2655,7 +2996,12 @@ async fn keysyms_are_the_fallback() {
     for (unit, released) in [(0xe9, false), (0xe9, true), (0x20ac, false), (0x20ac, true)] {
         events.push(InputEvent::Unicode { unit, released });
     }
-    for (unit, released) in [(0xd83d, false), (0xde00, false), (0xd83d, true), (0xde00, true)] {
+    for (unit, released) in [
+        (0xd83d, false),
+        (0xde00, false),
+        (0xd83d, true),
+        (0xde00, true),
+    ] {
         events.push(InputEvent::Unicode { unit, released });
     }
     events.push(InputEvent::Sync { locks: 4 });
@@ -2703,7 +3049,11 @@ async fn pointer_motion_change_sends_relative_moves() {
     let (result, _) = input_session(false, controls, |mut mock, ready| async move {
         mock.confirm(&[(-257, 0, &[])]).await;
         ready.send(()).expect("the test waits");
-        assert_eq!(mock.read(6).await, pointer(0, 0x7fff, 0x7fff), "nothing to move by yet");
+        assert_eq!(
+            mock.read(6).await,
+            pointer(0, 0x7fff, 0x7fff),
+            "nothing to move by yet"
+        );
         assert_eq!(mock.read(6).await, pointer(0, 0x8001, 0x7ffe));
         assert_eq!(mock.read(6).await, pointer(1, 0x7fff, 0x7fff));
         assert_eq!(mock.finish().await, Vec::<u8>::new());
@@ -2732,8 +3082,14 @@ async fn view_only_drops_every_input_event() {
         button(Button::Left, 1, 1, true),
         wheel(120, false),
         wheel(120, true),
-        InputEvent::Unicode { unit: 0x41, released: false },
-        InputEvent::Unicode { unit: 0x41, released: true },
+        InputEvent::Unicode {
+            unit: 0x41,
+            released: false,
+        },
+        InputEvent::Unicode {
+            unit: 0x41,
+            released: true,
+        },
         InputEvent::Sync { locks: 4 },
     ];
     events.extend(press_and_release(0x1e, false));
@@ -2741,7 +3097,8 @@ async fn view_only_drops_every_input_event() {
     let controls = vec![Control::Input(events), Control::Resync];
     let (result, _) = input_session(true, controls, |mut mock, ready| async move {
         // Even with every input extension confirmed.
-        mock.confirm(&[(-258, 0, &[]), (-261, 0, &[0]), (-316, 0, &[])]).await;
+        mock.confirm(&[(-258, 0, &[]), (-261, 0, &[0]), (-316, 0, &[])])
+            .await;
         ready.send(()).expect("the test waits");
         mock.expect_resync().await;
         assert_eq!(mock.finish().await, Vec::<u8>::new());
@@ -2760,7 +3117,11 @@ async fn a_resize_request_is_ignored() {
     ];
     let (result, frames) = input_session(false, controls, |mut mock, ready| async move {
         ready.send(()).expect("the test waits");
-        assert_eq!(mock.read(6).await, pointer(0, 1, 1), "the next bytes are the move");
+        assert_eq!(
+            mock.read(6).await,
+            pointer(0, 1, 1),
+            "the next bytes are the move"
+        );
         assert_eq!(mock.finish().await, Vec::<u8>::new());
     })
     .await;
@@ -2798,19 +3159,38 @@ fn moves_are_coalesced_only_under_back_pressure() {
     let click = |mask: u8| Out::Message(pointer(mask, 9, 0));
 
     let mut outbox = Outbox::default();
-    let mut socket = FullSocket { taken: Vec::new(), room: usize::MAX };
+    let mut socket = FullSocket {
+        taken: Vec::new(),
+        room: usize::MAX,
+    };
     for x in 1..=3 {
         outbox.push(movement(x)).expect("queued");
         outbox.flush(|bytes| socket.write(bytes)).expect("written");
     }
-    assert_eq!(socket.taken, [pointer(0, 1, 0), pointer(0, 2, 0), pointer(0, 3, 0)].concat());
+    assert_eq!(
+        socket.taken,
+        [pointer(0, 1, 0), pointer(0, 2, 0), pointer(0, 3, 0)].concat()
+    );
     assert!(outbox.is_empty());
 
     // The socket takes four bytes of the first move, then blocks.
-    let mut socket = FullSocket { taken: Vec::new(), room: 4 };
-    for out in [movement(1), movement(2), movement(3), click(1), click(0), movement(4), movement(5)] {
+    let mut socket = FullSocket {
+        taken: Vec::new(),
+        room: 4,
+    };
+    for out in [
+        movement(1),
+        movement(2),
+        movement(3),
+        click(1),
+        click(0),
+        movement(4),
+        movement(5),
+    ] {
         outbox.push(out).expect("queued");
-        outbox.flush(|bytes| socket.write(bytes)).expect("no error while blocked");
+        outbox
+            .flush(|bytes| socket.write(bytes))
+            .expect("no error while blocked");
     }
     assert!(!outbox.is_empty(), "input waits for the socket");
     assert_eq!(socket.taken, pointer(0, 1, 0)[..4].to_vec());
@@ -2819,21 +3199,33 @@ fn moves_are_coalesced_only_under_back_pressure() {
     assert!(outbox.is_empty());
     assert_eq!(
         socket.taken,
-        [pointer(0, 1, 0), pointer(0, 3, 0), pointer(1, 9, 0), pointer(0, 9, 0), pointer(0, 5, 0)]
-            .concat(),
+        [
+            pointer(0, 1, 0),
+            pointer(0, 3, 0),
+            pointer(1, 9, 0),
+            pointer(0, 9, 0),
+            pointer(0, 5, 0)
+        ]
+        .concat(),
         "the started move whole, the last queued move before the clicks, then the last move"
     );
 
     // A server that stops reading cannot make the backlog grow without bound: behind the bytes
     // already committed to a write, at most MAX_QUEUED_INPUT messages wait.
-    let mut socket = FullSocket { taken: Vec::new(), room: 0 };
+    let mut socket = FullSocket {
+        taken: Vec::new(),
+        room: 0,
+    };
     outbox.push(click(1)).expect("queued");
     outbox.flush(|bytes| socket.write(bytes)).expect("blocked");
     for _ in 0..MAX_QUEUED_INPUT {
         outbox.push(click(1)).expect("queued");
     }
     assert!(outbox.push(click(0)).is_err(), "past the bound");
-    assert!(outbox.push(movement(1)).is_err(), "a move behind a click is no exception");
+    assert!(
+        outbox.push(movement(1)).is_err(),
+        "a move behind a click is no exception"
+    );
 }
 
 /// R14b: each Send keys action presses its keys in order and releases them in reverse; these are
@@ -2845,13 +3237,18 @@ fn send_keys_press_in_order_and_release_in_reverse() {
     let encode = |keys: SendKeys, qemu: bool| -> Vec<u8> {
         let mut input = VncInput::new();
         if qemu {
-            input.confirm(ServerInput { qemu_keys: true, ..ServerInput::default() });
+            input.confirm(ServerInput {
+                qemu_keys: true,
+                ..ServerInput::default()
+            });
         }
         let mut out = Vec::new();
         for event in keys.events() {
             input.encode(event, (8, 4), &mut out);
         }
-        out.iter().flat_map(|message| message.bytes().to_vec()).collect()
+        out.iter()
+            .flat_map(|message| message.bytes().to_vec())
+            .collect()
     };
     let sequence = |keysyms: &[u32]| -> Vec<u8> {
         let presses = keysyms.iter().map(|keysym| key_event(true, *keysym));
@@ -2869,7 +3266,10 @@ fn send_keys_press_in_order_and_release_in_reverse() {
     ];
     for number in 1..=12u8 {
         // XK_F1 is 0xffbe, and F1–F12 are consecutive.
-        cases.push((SendKeys::CtrlAltF(number), vec![CONTROL_L, ALT_L, 0xffbd + u32::from(number)]));
+        cases.push((
+            SendKeys::CtrlAltF(number),
+            vec![CONTROL_L, ALT_L, 0xffbd + u32::from(number)],
+        ));
     }
     for (keys, keysyms) in cases {
         assert_eq!(encode(keys, false), sequence(&keysyms), "{keys:?}");
@@ -2894,20 +3294,24 @@ fn send_keys_press_in_order_and_release_in_reverse() {
 #[tokio::test]
 async fn send_ctrl_alt_del_reaches_the_server() {
     let events = super::input::SendKeys::CtrlAltDel.events();
-    let (result, _) = input_session(false, vec![Control::Input(events)], |mut mock, ready| async move {
-        ready.send(()).expect("the test waits");
-        for expected in [
-            key_event(true, 0xffe3),
-            key_event(true, 0xffe9),
-            key_event(true, 0xffff),
-            key_event(false, 0xffff),
-            key_event(false, 0xffe9),
-            key_event(false, 0xffe3),
-        ] {
-            assert_eq!(mock.read(8).await, expected);
-        }
-        assert_eq!(mock.finish().await, Vec::<u8>::new());
-    })
+    let (result, _) = input_session(
+        false,
+        vec![Control::Input(events)],
+        |mut mock, ready| async move {
+            ready.send(()).expect("the test waits");
+            for expected in [
+                key_event(true, 0xffe3),
+                key_event(true, 0xffe9),
+                key_event(true, 0xffff),
+                key_event(false, 0xffff),
+                key_event(false, 0xffe9),
+                key_event(false, 0xffe3),
+            ] {
+                assert_eq!(mock.read(8).await, expected);
+            }
+            assert_eq!(mock.finish().await, Vec::<u8>::new());
+        },
+    )
     .await;
     assert_eq!(result, Ok(()));
 }
@@ -4196,7 +4600,11 @@ fn the_controller_drops_and_rises_with_r9s_hysteresis() {
     for window in 1..=3u32 {
         measure(&mut controller, 5_000_000, 10);
         let expected = (window == 3).then_some(quality::Level::High);
-        assert_eq!(controller.advance(Duration::from_secs(2)), expected, "window {window}");
+        assert_eq!(
+            controller.advance(Duration::from_secs(2)),
+            expected,
+            "window {window}"
+        );
     }
     assert_eq!(controller.level(), quality::Level::High);
 
@@ -4271,29 +4679,59 @@ fn an_idle_desktop_never_lowers_the_level() {
 fn lossy_areas_are_tracked_until_a_lossless_rectangle_covers_them() {
     let mut lossy = quality::Lossy::default();
     assert!(lossy.is_empty());
-    let area = frames::Rect { x: 0, y: 0, width: 8, height: 4 };
+    let area = frames::Rect {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 4,
+    };
     lossy.add(area);
     lossy.add(area);
     assert_eq!(lossy.count(), 1, "the same area twice is one");
-    lossy.add(frames::Rect { x: 2, y: 1, width: 2, height: 2 });
+    lossy.add(frames::Rect {
+        x: 2,
+        y: 1,
+        width: 2,
+        height: 2,
+    });
     assert_eq!(lossy.count(), 1, "a box inside a tracked one adds nothing");
 
     // A partial cover leaves it tracked; a whole one stops it being lossy.
-    lossy.cover(frames::Rect { x: 0, y: 0, width: 4, height: 2 });
+    lossy.cover(frames::Rect {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 2,
+    });
     assert_eq!(lossy.count(), 1, "half a box is not covered");
-    lossy.cover(frames::Rect { x: 0, y: 0, width: 8, height: 4 });
+    lossy.cover(frames::Rect {
+        x: 0,
+        y: 0,
+        width: 8,
+        height: 4,
+    });
     assert!(lossy.is_empty(), "the lossless rectangle covered it");
     assert!(lossy.take().is_empty());
 
     // Past MAX_TRACKED the boxes collapse into their bounding box.
     for y in 0..20u16 {
-        lossy.add(frames::Rect { x: 0, y, width: 4, height: 1 });
+        lossy.add(frames::Rect {
+            x: 0,
+            y,
+            width: 4,
+            height: 1,
+        });
     }
     assert!(lossy.count() <= quality::MAX_TRACKED, "{}", lossy.count());
     let tracked = lossy.take();
     assert!(!tracked.is_empty());
     assert!(
-        tracked.iter().any(|rect| rect.contains(&frames::Rect { x: 0, y: 19, width: 4, height: 1 })),
+        tracked.iter().any(|rect| rect.contains(&frames::Rect {
+            x: 0,
+            y: 19,
+            width: 4,
+            height: 1
+        })),
         "{tracked:?}"
     );
     assert!(lossy.is_empty(), "take empties the tracker");
@@ -4324,7 +4762,11 @@ fn server_bound_needs_a_fast_round_trip_and_five_seconds_of_slow_updates() {
     }
     // An update that came back quickly resets the count.
     assert!(!bound.observe(fast, slow_update, Duration::from_secs(3)));
-    assert!(!bound.observe(fast, Some(Duration::from_millis(10)), Duration::from_secs(1)));
+    assert!(!bound.observe(
+        fast,
+        Some(Duration::from_millis(10)),
+        Duration::from_secs(1)
+    ));
     assert!(
         !bound.observe(fast, slow_update, Duration::from_secs(3)),
         "the previous three seconds were reset by the fast update"
@@ -4355,11 +4797,20 @@ fn the_stats_view_omits_what_was_not_measured() {
     assert_eq!(json["quality"], "auto");
     assert_eq!(json["level"], "medium");
     assert_eq!(json["serverBound"], false);
-    for absent in ["encoding", "throughputBps", "roundTripMs", "decodeMs", "requestToUpdateMs"] {
+    for absent in [
+        "encoding",
+        "throughputBps",
+        "roundTripMs",
+        "decodeMs",
+        "requestToUpdateMs",
+    ] {
         assert!(json.get(absent).is_none(), "{absent} in {json}");
     }
 
-    stats.quality(quality::Mode::Manual(quality::Level::Low), quality::Level::Low);
+    stats.quality(
+        quality::Mode::Manual(quality::Level::Low),
+        quality::Level::Low,
+    );
     stats.encoding("tightJpeg");
     stats.throughput(Some(1_500_000.0));
     stats.round_trip(Duration::from_millis(12));
@@ -4386,18 +4837,24 @@ fn the_stats_view_omits_what_was_not_measured() {
 /// What a V6 session test may drive while the mock runs: the quality (R9), the tab's controls
 /// (R10's resize, R14's visibility) and what the HUD would show (R14).
 struct V6 {
-    quality: mpsc::Sender<quality::Mode>,
+    quality: mpsc::Sender<session::SessionCommand>,
     controls: mpsc::Sender<Control>,
     stats: Arc<stats::Stats>,
 }
 
 impl V6 {
     async fn set_quality(&self, mode: quality::Mode) {
-        self.quality.send(mode).await.expect("the session takes the quality");
+        self.quality
+            .send(session::SessionCommand::Quality(mode))
+            .await
+            .expect("the session takes the quality");
     }
 
     async fn control(&self, control: Control) {
-        self.controls.send(control).await.expect("the session takes the control");
+        self.controls
+            .send(control)
+            .await
+            .expect("the session takes the control");
     }
 }
 
@@ -4433,7 +4890,14 @@ where
             .with_timings(timings);
         let queue = FrameQueue::new(FRAME_BUDGET);
         let sink: Arc<dyn FrameSink> = queue.clone();
-        let running = tokio::spawn(session::run_with(connected, sink, receiver, changes, stats.clone()));
+        let running = tokio::spawn(session::run_with(
+            connected,
+            sink,
+            receiver,
+            changes,
+            stats.clone(),
+            session::SessionHooks::default(),
+        ));
         let result = running.await.expect("the session task");
         server.await.expect("the server finishes");
         (result, drain(&queue), stats)
@@ -4449,6 +4913,7 @@ fn short_timings() -> session::Timings {
         fence_probe: Duration::from_secs(60),
         server_bound: Duration::from_secs(5),
         tick: Duration::from_millis(10),
+        ..session::Timings::default()
     }
 }
 
@@ -4510,10 +4975,13 @@ async fn a_quality_change_sends_new_encodings_mid_session() {
         assert!(ctx.stats.view().request_to_update_ms.is_some());
 
         // R9's lossless level: no JPEG pseudo-encoding at all.
-        ctx.set_quality(quality::Mode::Manual(quality::Level::Lossless)).await;
+        ctx.set_quality(quality::Mode::Manual(quality::Level::Lossless))
+            .await;
         let encodings = mock.expect_encodings().await;
         assert!(
-            !encodings.iter().any(|encoding| (-32..=-23).contains(encoding)),
+            !encodings
+                .iter()
+                .any(|encoding| (-32..=-23).contains(encoding)),
             "{encodings:?}"
         );
         assert!(encodings.contains(&rfb::ENCODING_TIGHT), "{encodings:?}");
@@ -4524,7 +4992,9 @@ async fn a_quality_change_sends_new_encodings_mid_session() {
         ctx.set_quality(quality::Mode::Auto).await;
         let encodings = mock.expect_encodings().await;
         assert!(
-            encodings.iter().any(|encoding| (-32..=-23).contains(encoding)),
+            encodings
+                .iter()
+                .any(|encoding| (-32..=-23).contains(encoding)),
             "{encodings:?}"
         );
         assert_eq!(ctx.stats.view().quality, "auto");
@@ -4540,32 +5010,44 @@ async fn a_quality_change_sends_new_encodings_mid_session() {
 /// JPEG pseudo-encodings left out, then restores its own — and only that box, not the whole screen.
 #[tokio::test]
 async fn a_quiet_desktop_with_a_jpeg_is_refreshed_losslessly() {
-    let (result, _frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, _ctx| async move {
-        // A JPEG 8 × 8 fills the whole framebuffer, so the tracked box is the whole desktop.
-        let mut update = update_header(1);
-        update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
-        update.extend_from_slice(&tight_jpeg_body());
-        mock.send(&update).await;
-        assert!(mock.expect_request().await.0, "the update's pipelined request");
+    let (result, _frames, _stats) =
+        v6_session(short_timings(), 8, 8, |mut mock, _ctx| async move {
+            // A JPEG 8 × 8 fills the whole framebuffer, so the tracked box is the whole desktop.
+            let mut update = update_header(1);
+            update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
+            update.extend_from_slice(&tight_jpeg_body());
+            mock.send(&update).await;
+            assert!(
+                mock.expect_request().await.0,
+                "the update's pipelined request"
+            );
 
-        // R9: a second after the desktop goes quiet, the lossless encodings, the request for the
-        // lossy box only, and the session's own encodings again.
-        let lossless = mock.expect_encodings().await;
-        assert!(
-            !lossless.iter().any(|encoding| (-32..=-23).contains(encoding)),
-            "{lossless:?}"
-        );
-        let (incremental, x, y, w, h) = mock.expect_request().await;
-        assert!(!incremental, "the refresh is not incremental");
-        assert_eq!((x, y, w, h), (0, 0, 8, 8), "the lossy box, not the whole screen");
-        let restored = mock.expect_encodings().await;
-        assert!(
-            restored.iter().any(|encoding| (-32..=-23).contains(encoding)),
-            "JPEG is back: {restored:?}"
-        );
-        assert_eq!(mock.finish().await, Vec::<u8>::new());
-    })
-    .await;
+            // R9: a second after the desktop goes quiet, the lossless encodings, the request for the
+            // lossy box only, and the session's own encodings again.
+            let lossless = mock.expect_encodings().await;
+            assert!(
+                !lossless
+                    .iter()
+                    .any(|encoding| (-32..=-23).contains(encoding)),
+                "{lossless:?}"
+            );
+            let (incremental, x, y, w, h) = mock.expect_request().await;
+            assert!(!incremental, "the refresh is not incremental");
+            assert_eq!(
+                (x, y, w, h),
+                (0, 0, 8, 8),
+                "the lossy box, not the whole screen"
+            );
+            let restored = mock.expect_encodings().await;
+            assert!(
+                restored
+                    .iter()
+                    .any(|encoding| (-32..=-23).contains(encoding)),
+                "JPEG is back: {restored:?}"
+            );
+            assert_eq!(mock.finish().await, Vec::<u8>::new());
+        })
+        .await;
     assert_eq!(result, Ok(()));
 }
 
@@ -4578,10 +5060,14 @@ async fn input_cancels_a_pending_lossless_refresh() {
         update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
         update.extend_from_slice(&tight_jpeg_body());
         mock.send(&update).await;
-        assert!(mock.expect_request().await.0, "the update's pipelined request");
+        assert!(
+            mock.expect_request().await.0,
+            "the update's pipelined request"
+        );
         // The user types: the pending refresh is cancelled, so no encodings and no request follow
         // while the desktop stays quiet. The next message the server sees is the session's move.
-        ctx.control(Control::Input(vec![InputEvent::Move { x: 1, y: 2 }])).await;
+        ctx.control(Control::Input(vec![InputEvent::Move { x: 1, y: 2 }]))
+            .await;
         assert_eq!(mock.read(6).await, pointer(0, 1, 2));
         assert_eq!(mock.finish().await, Vec::<u8>::new(), "no lossless refresh");
     })
@@ -4594,43 +5080,51 @@ async fn input_cancels_a_pending_lossless_refresh() {
 /// on.
 #[tokio::test]
 async fn a_lossless_refresh_stops_continuous_updates_first() {
-    let (result, _frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, _ctx| async move {
-        mock.send(&server_fence(FENCE_REQUEST, &[])).await;
-        assert_eq!(mock.expect_fence().await, (0, Vec::new()));
-        mock.send(&END_OF_CONTINUOUS_UPDATES).await;
-        let mut update = update_header(1);
-        update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
-        update.extend_from_slice(&tight_jpeg_body());
-        mock.send(&update).await;
-        assert!(mock.expect_request().await.0, "the first update's request");
-        assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
+    let (result, _frames, _stats) =
+        v6_session(short_timings(), 8, 8, |mut mock, _ctx| async move {
+            mock.send(&server_fence(FENCE_REQUEST, &[])).await;
+            assert_eq!(mock.expect_fence().await, (0, Vec::new()));
+            mock.send(&END_OF_CONTINUOUS_UPDATES).await;
+            let mut update = update_header(1);
+            update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
+            update.extend_from_slice(&tight_jpeg_body());
+            mock.send(&update).await;
+            assert!(mock.expect_request().await.0, "the first update's request");
+            assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
 
-        // The desktop is now quiet with a JPEG on it (R9): continuous updates off for the whole
-        // framebuffer, then the lossless encodings, the box asked for again, and the session's own
-        // encodings restored.
-        assert_eq!(mock.expect_enable().await, (false, 0, 0, 8, 8));
-        let lossless = mock.expect_encodings().await;
-        assert!(
-            !lossless.iter().any(|encoding| (-32..=-23).contains(encoding)),
-            "{lossless:?}"
-        );
-        let (incremental, x, y, w, h) = mock.expect_request().await;
-        assert!(!incremental);
-        assert_eq!((x, y, w, h), (0, 0, 8, 8));
-        let restored = mock.expect_encodings().await;
-        assert!(
-            restored.iter().any(|encoding| (-32..=-23).contains(encoding)),
-            "{restored:?}"
-        );
-        // The update that answers the refresh turns continuous updates back on.
-        let mut update = update_header(1);
-        update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0]]));
-        mock.send(&update).await;
-        assert!(mock.expect_request().await.0, "the pipeline while they were off");
-        assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
-        assert_eq!(mock.finish().await, Vec::<u8>::new());
-    })
-    .await;
+            // The desktop is now quiet with a JPEG on it (R9): continuous updates off for the whole
+            // framebuffer, then the lossless encodings, the box asked for again, and the session's own
+            // encodings restored.
+            assert_eq!(mock.expect_enable().await, (false, 0, 0, 8, 8));
+            let lossless = mock.expect_encodings().await;
+            assert!(
+                !lossless
+                    .iter()
+                    .any(|encoding| (-32..=-23).contains(encoding)),
+                "{lossless:?}"
+            );
+            let (incremental, x, y, w, h) = mock.expect_request().await;
+            assert!(!incremental);
+            assert_eq!((x, y, w, h), (0, 0, 8, 8));
+            let restored = mock.expect_encodings().await;
+            assert!(
+                restored
+                    .iter()
+                    .any(|encoding| (-32..=-23).contains(encoding)),
+                "{restored:?}"
+            );
+            // The update that answers the refresh turns continuous updates back on.
+            let mut update = update_header(1);
+            update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0]]));
+            mock.send(&update).await;
+            assert!(
+                mock.expect_request().await.0,
+                "the pipeline while they were off"
+            );
+            assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
+            assert_eq!(mock.finish().await, Vec::<u8>::new());
+        })
+        .await;
     assert_eq!(result, Ok(()));
 }
 
@@ -4648,8 +5142,10 @@ async fn extended_desktop_size_resizes_and_a_resize_request_asks_for_a_new_size(
         assert!(!incremental, "the resized picture is asked for whole");
         assert_eq!((x, y, w, h), (0, 0, 6, 3));
         // R10: the pane's size, as one screen that keeps the server's id.
-        ctx.control(Control::Resize(crate::rdp::input::desktop_request(1024, 768, 100)))
-            .await;
+        ctx.control(Control::Resize(crate::rdp::input::desktop_request(
+            1024, 768, 100,
+        )))
+        .await;
         let (width, height, count, screens) = mock.expect_set_desktop_size().await;
         assert_eq!((width, height, count), (1024, 768, 1));
         assert_eq!(screens, vec![(7, 0, 0, 1024, 768)]);
@@ -4671,8 +5167,10 @@ async fn a_refused_or_unsupported_resize_changes_nothing() {
         mock.send(&update).await;
         assert!(mock.expect_request().await.0, "the update's request");
         // Reason 1 with a status is the server refusing: nothing is resized.
-        ctx.control(Control::Resize(crate::rdp::input::desktop_request(1024, 768, 100)))
-            .await;
+        ctx.control(Control::Resize(crate::rdp::input::desktop_request(
+            1024, 768, 100,
+        )))
+        .await;
         let (width, height, count, _screens) = mock.expect_set_desktop_size().await;
         assert_eq!((width, height, count), (1024, 768, 1));
         assert_eq!(mock.finish().await, Vec::<u8>::new());
@@ -4732,7 +5230,10 @@ async fn a_hidden_tab_asks_for_nothing_and_is_asked_for_whole_when_shown() {
         })
         .await
         .expect("the pipeline resumes");
-        assert!(requests.iter().all(|incremental| *incremental), "{requests:?}");
+        assert!(
+            requests.iter().all(|incremental| *incremental),
+            "{requests:?}"
+        );
         assert_eq!(mock.finish().await, Vec::<u8>::new());
     })
     .await;
@@ -4776,7 +5277,10 @@ async fn a_hidden_tab_disables_continuous_updates() {
         let mut update = update_header(1);
         update.extend_from_slice(&raw_rect(0, 0, &[[4, 5, 6, 0]]));
         mock.send(&update).await;
-        assert!(mock.expect_request().await.0, "the pipeline while they were off");
+        assert!(
+            mock.expect_request().await.0,
+            "the pipeline while they were off"
+        );
         assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
         assert_eq!(mock.finish().await, Vec::<u8>::new());
     })
@@ -4795,12 +5299,22 @@ async fn the_manager_answers_stats_and_quality_only_for_a_live_session() {
     let task = tokio::spawn(async {});
     let (quality, mut changes) = mpsc::channel(8);
     let stats = Arc::new(stats::Stats::new());
-    assert!(manager.publish("tab", attempt.generation, task.abort_handle(), quality, stats.clone()));
+    assert!(manager.publish(
+        "tab",
+        attempt.generation,
+        task.abort_handle(),
+        quality,
+        stats.clone()
+    ));
     assert!(manager.stats("tab").is_some());
     assert!(manager.set_quality("tab", quality::Mode::Manual(quality::Level::High)));
-    assert_eq!(
-        changes.recv().await,
-        Some(quality::Mode::Manual(quality::Level::High)),
+    assert!(
+        matches!(
+            changes.recv().await,
+            Some(session::SessionCommand::Quality(quality::Mode::Manual(
+                quality::Level::High
+            )))
+        ),
         "the session's loop is told"
     );
     assert!(manager.close("tab"));
@@ -4883,7 +5397,10 @@ fn auto_uses_cleartext_only_on_a_private_peer() {
     // R5: an explicit `none` clears the way to a public peer.
     let mut explicit = context(VncSecurity::None);
     explicit.cleartext_allowed = true;
-    assert_eq!(security::choose(&[2], explicit), Ok(security::Choice::VncAuth));
+    assert_eq!(
+        security::choose(&[2], explicit),
+        Ok(security::Choice::VncAuth)
+    );
 }
 
 /// R5/R5b: through R5a's SSH tunnel the SSH leg is judged, not the VNC host, so clear text RFB is
@@ -4899,10 +5416,7 @@ fn a_tunnel_permits_cleartext_to_a_host_that_is_not_private() {
         security::choose(&[1, 2], tunnel),
         Ok(security::Choice::VncAuth)
     );
-    assert_eq!(
-        security::choose(&[1], tunnel),
-        Ok(security::Choice::None)
-    );
+    assert_eq!(security::choose(&[1], tunnel), Ok(security::Choice::None));
     // R6: a server that wants a password and none is there still asks the tab for one.
     let mut without_password = tunnel;
     without_password.has_password = false;
@@ -4924,10 +5438,7 @@ fn a_tunnel_permits_cleartext_to_a_host_that_is_not_private() {
     // R5's downgrade rule applies inside the tunnel too.
     let mut pinned = tunnel;
     pinned.pinned = true;
-    assert_eq!(
-        security::choose(&[1, 2], pinned),
-        Err(VncError::Downgrade)
-    );
+    assert_eq!(security::choose(&[1, 2], pinned), Err(VncError::Downgrade));
 }
 
 /// R5's downgrade rule: a host that has a pin and now offers no encryption at all is refused, in
@@ -5009,10 +5520,7 @@ fn an_unencrypted_rsa_aes_type_counts_as_cleartext() {
     // Pinned, they are still no encryption: the downgrade refusal applies.
     let mut pinned = context(VncSecurity::Auto);
     pinned.pinned = true;
-    assert_eq!(
-        security::choose(&[6, 1], pinned),
-        Err(VncError::Downgrade)
-    );
+    assert_eq!(security::choose(&[6, 1], pinned), Err(VncError::Downgrade));
 }
 
 /// R5: `tls` and `vencrypt` never fall back to clear text, whatever the server offers instead.
@@ -5155,13 +5663,13 @@ fn vencrypt_never_picks_the_clear_text_or_anonymous_subtypes() {
         ),
         vencrypt::Plan::NoUsableSubtype
     );
-    assert_eq!(
-        vencrypt::plan(&[], both),
-        vencrypt::Plan::NoUsableSubtype
-    );
+    assert_eq!(vencrypt::plan(&[], both), vencrypt::Plan::NoUsableSubtype);
     // One X.509 sub-type among them is enough to use the server.
     assert_eq!(
-        vencrypt::plan(&[vencrypt::SUBTYPE_TLS_VNC, vencrypt::SUBTYPE_X509_VNC], both),
+        vencrypt::plan(
+            &[vencrypt::SUBTYPE_TLS_VNC, vencrypt::SUBTYPE_X509_VNC],
+            both
+        ),
         vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_VNC)
     );
     // The refusal names what the server did offer (R6).
@@ -5213,7 +5721,10 @@ fn pin(fingerprint: &str) -> known_hosts::KnownHost {
 fn the_pin_decides_between_a_known_a_new_and_a_changed_certificate() {
     let (der, _, fingerprint) = certificate("vnc-test.local");
     let shown = presented(&der);
-    assert_eq!(known_hosts::verify(Some(&pin(&fingerprint)), &shown), Ok(()));
+    assert_eq!(
+        known_hosts::verify(Some(&pin(&fingerprint)), &shown),
+        Ok(())
+    );
     // The pin is compared in one shape, however it was written.
     let lowercase = fingerprint.to_ascii_lowercase().replace(':', "");
     assert_eq!(known_hosts::verify(Some(&pin(&lowercase)), &shown), Ok(()));
@@ -5262,7 +5773,12 @@ fn the_vnc_pin_store_remembers_forgets_and_never_fails_open() {
     assert_eq!(listed[0].1.first_seen, 7);
     assert!(other.forget("host:5901").expect("forgotten"));
     assert!(!other.forget("host:5901").expect("nothing left to forget"));
-    assert!(known_hosts::KnownHosts::load(&path).expect("empty").list().is_empty());
+    assert!(
+        known_hosts::KnownHosts::load(&path)
+            .expect("empty")
+            .list()
+            .is_empty()
+    );
     // R6b: another key never overwrites a pin.
     other
         .remember("host:5901", "AA:BB", "CN=host", 7)
@@ -5278,7 +5794,9 @@ fn server_config(certificate: Vec<u8>, key: Vec<u8>) -> tokio_rustls::rustls::Se
     tokio_rustls::rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(
-            vec![tokio_rustls::rustls::pki_types::CertificateDer::from(certificate)],
+            vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                certificate,
+            )],
             tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
                 tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(key),
             ),
@@ -5323,7 +5841,10 @@ async fn upgrade_vencrypt(
     assert_eq!(chosen, expected, "the client's sub-type");
     let config = server_config(certificate.0.to_vec(), certificate.1.to_vec());
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let tls = acceptor.accept(mock.stream).await.expect("the TLS handshake");
+    let tls = acceptor
+        .accept(mock.stream)
+        .await
+        .expect("the TLS handshake");
     Mock::over(tls)
 }
 
@@ -5354,8 +5875,7 @@ async fn vencrypt_x509_vnc_authenticates_inside_tls_after_the_pin_matched() {
         let (der, key) = (der.clone(), key.clone());
         async move {
             let plain = accept_vencrypt(&listener, &[vencrypt::SUBTYPE_X509_VNC]).await;
-            let mut mock =
-                upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_VNC, (&der, &key)).await;
+            let mut mock = upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_VNC, (&der, &key)).await;
             mock.send(&challenge).await;
             assert_eq!(
                 mock.read(16).await,
@@ -5374,9 +5894,7 @@ async fn vencrypt_x509_vnc_authenticates_inside_tls_after_the_pin_matched() {
     let (_dir, store) = pin_store();
     trust(&store, &format!("127.0.0.1:{port}"), &fingerprint);
     let mut request = request(port);
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     let connected = connect_with(&request, &store).await.expect("connected");
     assert_eq!(
         connected.security(),
@@ -5431,9 +5949,7 @@ async fn vencrypt_refuses_an_unknown_certificate_before_any_credential() {
     let (_dir, store) = pin_store();
     let mut request = request(port);
     request.target.username = Some("user".to_string());
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     match connect_with(&request, &store).await.err() {
         Some(VncError::UnknownHost {
             fingerprint: shown,
@@ -5459,8 +5975,7 @@ async fn vencrypt_refuses_a_changed_certificate() {
         let (der, key) = (der.clone(), key.clone());
         async move {
             let plain = accept_vencrypt(&listener, &[vencrypt::SUBTYPE_X509_VNC]).await;
-            let mut mock =
-                upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_VNC, (&der, &key)).await;
+            let mut mock = upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_VNC, (&der, &key)).await;
             assert_eq!(
                 mock.read_until_close().await,
                 Vec::<u8>::new(),
@@ -5471,9 +5986,7 @@ async fn vencrypt_refuses_a_changed_certificate() {
     let (_dir, store) = pin_store();
     trust(&store, &format!("127.0.0.1:{port}"), &other);
     let mut request = request(port);
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     assert_eq!(
         connect_with(&request, &store).await.err(),
         Some(VncError::CertificateChanged {
@@ -5521,9 +6034,7 @@ async fn vencrypt_x509_plain_sends_the_user_name_and_password_inside_tls() {
     trust(&store, &format!("127.0.0.1:{port}"), &fingerprint);
     let mut request = request(port);
     request.target.username = Some("admin".to_string());
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     let connected = connect_with(&request, &store).await.expect("connected");
     assert_eq!(
         connected.security(),
@@ -5558,9 +6069,7 @@ async fn vencrypt_refuses_a_server_that_offers_only_anonymous_tls() {
     });
     let (_dir, store) = pin_store();
     let mut request = request(port);
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     assert_eq!(
         connect_with(&request, &store).await.err(),
         Some(VncError::UnsupportedSecurity {
@@ -5577,14 +6086,16 @@ async fn a_pinned_host_that_loses_its_certificate_is_a_downgrade() {
     let (listener, port) = listening().await;
     let server = tokio::spawn(async move {
         let mut mock = accept_vencrypt(&listener, &[vencrypt::SUBTYPE_TLS_VNC]).await;
-        assert_eq!(mock.read_until_close().await, Vec::<u8>::new(), "nothing chosen");
+        assert_eq!(
+            mock.read_until_close().await,
+            Vec::<u8>::new(),
+            "nothing chosen"
+        );
     });
     let (_dir, store) = pin_store();
     trust(&store, &format!("127.0.0.1:{port}"), "AA:BB");
     let mut request = request(port);
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     assert_eq!(
         connect_with(&request, &store).await.err(),
         Some(VncError::Downgrade)
@@ -5601,15 +6112,18 @@ async fn a_pinned_host_that_offers_only_clear_text_is_refused_as_a_downgrade() {
         let mut mock = Mock::accept(&listener).await;
         mock.send(b"RFB 003.008\n").await;
         assert_eq!(mock.read(12).await, b"RFB 003.008\n");
-        mock.send(&[2, rfb::SECURITY_NONE, rfb::SECURITY_VNC_AUTH]).await;
-        assert_eq!(mock.read_until_close().await, Vec::<u8>::new(), "nothing chosen");
+        mock.send(&[2, rfb::SECURITY_NONE, rfb::SECURITY_VNC_AUTH])
+            .await;
+        assert_eq!(
+            mock.read_until_close().await,
+            Vec::<u8>::new(),
+            "nothing chosen"
+        );
     });
     let (_dir, store) = pin_store();
     trust(&store, &format!("127.0.0.1:{port}"), "AA:BB");
     let mut request = request(port);
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     assert_eq!(
         connect_with(&request, &store).await.err(),
         Some(VncError::Downgrade)
@@ -5638,10 +6152,7 @@ async fn an_unreadable_pin_store_refuses_the_connection() {
 /// session as a protocol failure instead of being spoken to with the wrong shape.
 #[tokio::test]
 async fn vencrypt_refuses_a_version_this_client_does_not_speak() {
-    for (answer, name) in [
-        (vec![0u8, 1], "0.1"),
-        (vec![0u8, 2, 1], "a refused 0.2"),
-    ] {
+    for (answer, name) in [(vec![0u8, 1], "0.1"), (vec![0u8, 2, 1], "a refused 0.2")] {
         let (listener, port) = listening().await;
         let server = tokio::spawn(async move {
             let mut mock = Mock::accept(&listener).await;
@@ -5654,9 +6165,7 @@ async fn vencrypt_refuses_a_version_this_client_does_not_speak() {
             assert_eq!(mock.read_until_close().await, Vec::<u8>::new());
         });
         let mut request = request(port);
-        request.password = Some(crate::rdp::native::Password::from(
-            "password".to_string(),
-        ));
+        request.password = Some(crate::rdp::native::Password::from("password".to_string()));
         let (_dir, store) = pin_store();
         assert_eq!(
             connect_with(&request, &store).await.err(),
@@ -5684,9 +6193,7 @@ async fn a_vencrypt_tls_handshake_that_fails_is_typed() {
     let (_dir, store) = pin_store();
     trust(&store, &format!("127.0.0.1:{port}"), &fingerprint);
     let mut request = request(port);
-    request.password = Some(crate::rdp::native::Password::from(
-        "password".to_string(),
-    ));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
     match connect_with(&request, &store).await {
         Err(VncError::Tls { reason }) => assert_eq!(reason, "closed"),
         Err(other) => panic!("expected a TLS failure, got {other:?}"),

@@ -109,6 +109,7 @@
 //! typed error, or `{ id, kind: "videoClosed" }` when the tab's video socket closed while the session
 //! was alive. A session the user closed with `vnc_close` emits nothing.
 
+pub mod clipboard;
 pub mod cursor;
 pub mod decode;
 pub mod des;
@@ -140,15 +141,18 @@ use crate::rdp::session::CertificateInfo;
 use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, VideoServer};
 use crate::secrets::SharedSecrets;
 use fb::FbError;
-use session::{Attempt, VncConnectRequest, VncConnected, VncEvent, VncManager};
+use session::{Attempt, SessionHooks, VncConnectRequest, VncConnected, VncEvent, VncManager};
 use stats::StatsView;
 
 /// The tab's requests that may wait for the session loop; past it the socket stops reading, so the
 /// tab's own send buffer holds them (as RDP).
 const CONTROL_QUEUE: usize = 64;
 
-/// The quality changes that may wait for the session loop (R9): the tab sends one per menu click.
-const QUALITY_QUEUE: usize = 8;
+/// Live session commands (quality, view-only, clipboard, refresh, screenshot) queued for the loop.
+const COMMAND_QUEUE: usize = 16;
+
+/// Maximum wait for the live loop to answer a screenshot snapshot request.
+const SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Every way a VNC session can fail, typed so the UI translates it. `reason`, `stage` and `feature`
 /// hold fixed codes from this module; the only server text that travels is the security failure
@@ -263,6 +267,9 @@ pub enum VncError {
     /// The tab was closed while connecting.
     #[error("The connection was cancelled.")]
     Cancelled,
+    /// R14b: saving or copying a screenshot failed; `reason` is `encode`, `write` or `clipboard`.
+    #[error("The screenshot could not be saved ({reason}).")]
+    Screenshot { reason: String },
 }
 
 impl From<FbError> for VncError {
@@ -394,34 +401,48 @@ pub async fn vnc_connect(
         }
     };
     let warning = connected.storage_warning();
+    let desktop_name = connected.desktop_name().to_string();
     // P1: the session's own loopback socket, opened by this window's tab with the ticket.
-    let (video, ticket) = match crate::rdp::transport::bind(crate::rdp::transport::app_origins()).await
-    {
-        Ok(bound) => bound,
-        Err(_) => {
-            manager.take(&id, generation);
-            crate::diaglog::error(&format!("vnc: session {log_id} has no video socket"));
-            return Err(VncError::Protocol {
-                stage: "transport".to_string(),
-            });
-        }
-    };
+    let (video, ticket) =
+        match crate::rdp::transport::bind(crate::rdp::transport::app_origins()).await {
+            Ok(bound) => bound,
+            Err(_) => {
+                manager.take(&id, generation);
+                crate::diaglog::error(&format!("vnc: session {log_id} has no video socket"));
+                return Err(VncError::Protocol {
+                    stage: "transport".to_string(),
+                });
+            }
+        };
     let label = window.label().to_string();
     let task_app = app.clone();
     let task_id = id.clone();
     let task_log_id = log_id.clone();
     let queue = FrameQueue::new(FRAME_BUDGET);
-    // R9/R14: `vnc_set_quality` reaches the running loop through this channel, and the loop records
-    // what `vnc_stats` answers.
-    let (quality, changes) = tokio::sync::mpsc::channel(QUALITY_QUEUE);
+    // R9/R12/R13/R14b: live commands reach the running loop through this channel, and the loop
+    // records what `vnc_stats` answers.
+    let (commands, command_rx) = tokio::sync::mpsc::channel(COMMAND_QUEUE);
     let stats = Arc::new(stats::Stats::new());
     let session_stats = stats.clone();
+    let name_app = app.clone();
+    let name_label = label.clone();
+    let name_id = id.clone();
+    let hooks = SessionHooks {
+        clipboard: Some(Arc::new(clipboard::AppClipboard::new(app.clone()))),
+        on_desktop_name: Some(Box::new(move |name| {
+            let event = VncEvent::DesktopName {
+                id: name_id.clone(),
+                name,
+            };
+            let _ = name_app.emit_to(name_label.as_str(), session::SESSION_EVENT, &event);
+        })),
+    };
     let task = tokio::spawn(async move {
         let releasing = task_app.clone();
         let release_id = task_id.clone();
         supervise(
             move |sink, controls| {
-                session::run_with(connected, sink, controls, changes, session_stats)
+                session::run_with(connected, sink, controls, command_rx, session_stats, hooks)
             },
             video,
             queue,
@@ -442,13 +463,14 @@ pub async fn vnc_connect(
         )
         .await;
     });
-    if !manager.publish(&id, generation, task.abort_handle(), quality, stats) {
+    if !manager.publish(&id, generation, task.abort_handle(), commands, stats) {
         task.abort();
         return Err(VncError::Cancelled);
     }
     crate::diaglog::info(&format!("vnc: session {log_id} connected to {address}"));
     Ok(VncConnected {
         id,
+        desktop_name,
         storage_warning: warning,
         video: ticket,
     })
@@ -476,7 +498,9 @@ pub fn vnc_set_quality(
     let log_id = session::log_id(&id);
     let mode = parse_quality(&quality).ok_or_else(|| {
         // S21: the refused value itself is not logged (it comes from the webview).
-        crate::diaglog::error(&format!("vnc: session {log_id} was asked for an unknown quality"));
+        crate::diaglog::error(&format!(
+            "vnc: session {log_id} was asked for an unknown quality"
+        ));
         VncError::InvalidField {
             field: "quality".to_string(),
             reason: "unknown".to_string(),
@@ -484,10 +508,7 @@ pub fn vnc_set_quality(
     })?;
     let applied = manager.set_quality(&id, mode);
     if applied {
-        crate::diaglog::info(&format!(
-            "vnc: session {log_id} quality {}",
-            mode.token()
-        ));
+        crate::diaglog::info(&format!("vnc: session {log_id} quality {}", mode.token()));
     } else {
         crate::diaglog::warn(&format!(
             "vnc: session {log_id} has no live session to change the quality of"
@@ -512,6 +533,157 @@ fn parse_quality(text: &str) -> Option<quality::Mode> {
 #[tauri::command]
 pub fn vnc_stats(manager: State<'_, VncManager>, id: String) -> Option<StatsView> {
     manager.stats(&id).map(|stats| stats.view())
+}
+
+/// R13: toggles view-only mode on a live session without reconnecting. When `true`, all input is
+/// dropped and clipboard sharing stops in both directions.
+#[tauri::command]
+pub fn vnc_set_view_only(id: String, view_only: bool, manager: State<'_, VncManager>) -> bool {
+    let applied = manager.set_view_only(&id, view_only);
+    if applied {
+        crate::diaglog::info(&format!(
+            "vnc: session {} view-only={view_only}",
+            session::log_id(&id)
+        ));
+    }
+    applied
+}
+
+/// R12: toggles clipboard sharing on a live session without reconnecting.
+#[tauri::command]
+pub fn vnc_set_clipboard(id: String, enabled: bool, manager: State<'_, VncManager>) -> bool {
+    let applied = manager.set_clipboard(&id, enabled);
+    if applied {
+        crate::diaglog::info(&format!(
+            "vnc: session {} clipboard={enabled}",
+            session::log_id(&id)
+        ));
+    }
+    applied
+}
+
+/// R14b: asks the live session to send a non-incremental `FramebufferUpdateRequest` for the full
+/// desktop.
+#[tauri::command]
+pub fn vnc_refresh(id: String, manager: State<'_, VncManager>) -> bool {
+    manager.refresh(&id)
+}
+
+/// Converts BGRA pixels (with arbitrary padding byte) into opaque RGBA (`A = 255`).
+pub(crate) fn bgra_to_opaque_rgba(bgra: &[u8]) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(bgra.len());
+    for pixel in bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 0xff]);
+    }
+    rgba
+}
+
+/// Encodes a BGRA shadow framebuffer snapshot as a PNG byte vector (R14b).
+pub(crate) fn encode_png(width: u16, height: u16, bgra: &[u8]) -> Result<Vec<u8>, VncError> {
+    let expected = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| VncError::Screenshot {
+            reason: "encode".to_string(),
+        })?;
+    if width == 0 || height == 0 || bgra.len() != expected {
+        return Err(VncError::Screenshot {
+            reason: "encode".to_string(),
+        });
+    }
+    let rgba = bgra_to_opaque_rgba(bgra);
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, u32::from(width), u32::from(height));
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|_| VncError::Screenshot {
+            reason: "encode".to_string(),
+        })?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|_| VncError::Screenshot {
+                reason: "encode".to_string(),
+            })?;
+    }
+    Ok(out)
+}
+
+/// R14b: writes a PNG screenshot of the live shadow framebuffer directly to `path`. Returns
+/// `Ok(false)` when the session is not live or its framebuffer is empty.
+#[tauri::command]
+pub async fn vnc_screenshot_to_file(
+    id: String,
+    path: String,
+    manager: State<'_, VncManager>,
+) -> Result<bool, VncError> {
+    let Some(rx) = manager.screenshot(&id) else {
+        return Ok(false);
+    };
+    let shot = match tokio::time::timeout(SCREENSHOT_TIMEOUT, rx).await {
+        Ok(Ok(Some(shot))) => shot,
+        _ => return Ok(false),
+    };
+    let log_id = session::log_id(&id);
+    let result = tokio::task::spawn_blocking(move || -> Result<(), VncError> {
+        let png_bytes = encode_png(shot.width, shot.height, &shot.bgra)?;
+        std::fs::write(&path, &png_bytes).map_err(|_| VncError::Screenshot {
+            reason: "write".to_string(),
+        })
+    })
+    .await
+    .map_err(|_| VncError::Screenshot {
+        reason: "write".to_string(),
+    })?;
+    if let Err(err) = result {
+        crate::diaglog::error(&format!(
+            "vnc: session {log_id} screenshot failed ({})",
+            session::log_code(&err)
+        ));
+        return Err(err);
+    }
+    Ok(true)
+}
+
+/// R14b: copies the live shadow framebuffer as an RGBA image to the OS clipboard. Returns
+/// `Ok(false)` when the session is not live or its framebuffer is empty.
+#[tauri::command]
+pub async fn vnc_screenshot_to_clipboard(
+    app: AppHandle,
+    id: String,
+    manager: State<'_, VncManager>,
+) -> Result<bool, VncError> {
+    let Some(rx) = manager.screenshot(&id) else {
+        return Ok(false);
+    };
+    let shot = match tokio::time::timeout(SCREENSHOT_TIMEOUT, rx).await {
+        Ok(Ok(Some(shot))) => shot,
+        _ => return Ok(false),
+    };
+    let log_id = session::log_id(&id);
+    let result = tokio::task::spawn_blocking(move || -> Result<(), VncError> {
+        use tauri_plugin_clipboard_manager::ClipboardExt as _;
+        let rgba = bgra_to_opaque_rgba(&shot.bgra);
+        let image =
+            tauri::image::Image::new_owned(rgba, u32::from(shot.width), u32::from(shot.height));
+        app.clipboard()
+            .write_image(&image)
+            .map_err(|_| VncError::Screenshot {
+                reason: "clipboard".to_string(),
+            })
+    })
+    .await
+    .map_err(|_| VncError::Screenshot {
+        reason: "clipboard".to_string(),
+    })?;
+    if let Err(err) = result {
+        crate::diaglog::error(&format!(
+            "vnc: session {log_id} screenshot clipboard failed ({})",
+            session::log_code(&err)
+        ));
+        return Err(err);
+    }
+    Ok(true)
 }
 
 /// A pinned host as Settings → Known VNC hosts lists it (R5, R6a).
@@ -613,12 +785,7 @@ fn trust_host(
         return Ok(false);
     }
     store
-        .remember(
-            address,
-            fingerprint,
-            subject,
-            known_hosts::now_unix(),
-        )
+        .remember(address, fingerprint, subject, known_hosts::now_unix())
         .map_err(|_| VncError::KnownHosts {
             reason: "unwritable".to_string(),
         })?;
