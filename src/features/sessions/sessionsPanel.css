@@ -1,0 +1,69 @@
+/* The saved sessions split in two: terminals and remote desktops, each under a foldable heading. */
+.sessions-sections {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sessions-sections.drop-target--over {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+.sessions-section {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Only the last list reaches the bottom of the panel, where a dropped session goes to the root. */
+.sessions-section:last-child {
+  flex: 1 0 auto;
+}
+
+.sessions-section .tree--sessions {
+  flex: none;
+  min-height: 0;
+}
+
+.sessions-section:last-child .tree--sessions {
+  flex: 1 0 auto;
+  min-height: 32px;
+}
+
+.sessions-section__heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 4px 6px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 0.75em;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-align: start;
+  cursor: pointer;
+}
+
+.sessions-section__heading:hover,
+.sessions-section__heading:focus-visible {
+  outline: none;
+  color: var(--text);
+}
+
+.sessions-section__label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sessions-section__count {
+  font-variant-numeric: tabular-nums;
+}

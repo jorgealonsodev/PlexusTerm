@@ -21,6 +21,8 @@ export const sessions: Messages<typeof en> = {
     saveError: "无法保存会话：{error}",
     noMatches: "无匹配项。",
     empty: "尚无已保存的会话。",
+    sectionTerminals: "终端",
+    sectionRemote: "远程桌面",
     hint: "双击会话即可连接。",
     newSessionHere: "在此新建会话",
     newSubfolder: "新建子文件夹",

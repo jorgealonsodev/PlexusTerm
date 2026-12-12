@@ -22,6 +22,8 @@ export const sessions: Messages<typeof en> = {
     saveError: "Sitzungen konnten nicht gespeichert werden: {error}",
     noMatches: "Keine Treffer.",
     empty: "Noch keine gespeicherten Sitzungen.",
+    sectionTerminals: "Terminals",
+    sectionRemote: "Remotedesktops",
     hint: "Doppelklicke auf eine Sitzung, um dich zu verbinden.",
     newSessionHere: "Neue Sitzung hier",
     newSubfolder: "Neuer Unterordner",

@@ -19,6 +19,8 @@ export const sessions = {
     saveError: "Could not save sessions: {error}",
     noMatches: "No matches.",
     empty: "No saved sessions yet.",
+    sectionTerminals: "Terminals",
+    sectionRemote: "Remote desktops",
     hint: "Double-click a session to connect.",
     newSessionHere: "New session here",
     newSubfolder: "New subfolder",

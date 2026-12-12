@@ -4,7 +4,7 @@ import { startPointerDrag } from "../drop/pathDrag";
 import { loadFoldedSessionFolders, saveFoldedSessionFolders } from "../sidebar/uiMemory";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useId, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   buildTree,
   isLocalSession,
@@ -32,6 +32,7 @@ import { t, useT } from "../../i18n/i18n";
 import { HelpTip } from "../sidebar/HelpTip";
 import { writeText } from "../terminal/clipboard";
 import { rdpAddress } from "./types";
+import "./sessionsPanel.css";
 
 interface SessionsPanelProps {
   library: SessionLibrary;
@@ -65,9 +66,41 @@ export function sessionFolderAt(x: number, y: number): Element | null {
   return hit?.closest("[data-session-folder]") ?? null;
 }
 
+/** The panel's two lists: terminal sessions (SSH, serial, Telnet, Mosh, local) and remote desktops (RDP, VNC). */
+const SECTION = { TERMINAL: "terminal", REMOTE: "remote" } as const;
+type Section = (typeof SECTION)[keyof typeof SECTION];
+
+const sectionOf = (s: LibrarySession): Section =>
+  isRdpSession(s) || isVncSession(s) ? SECTION.REMOTE : SECTION.TERMINAL;
+
+/**
+ * Keys of the folded set, remembered across restarts with the folded folders: a terminal folder keeps
+ * its bare path (as before the sections existed); NUL never appears in a folder path.
+ */
+const foldKey = (section: Section, path: string) => (section === SECTION.TERMINAL ? path : `\u0000${section}/${path}`);
+const sectionFoldKey = (section: Section) => `\u0000section/${section}`;
+
+/**
+ * The folder tree of one section: its sessions, and the folders holding them. Folders with no session
+ * of any kind stay in the terminal section, so they can still be used.
+ */
+function sectionTree(library: SessionLibrary, filter: string, section: Section): TreeNode[] {
+  const own = buildTree({ ...library, sessions: library.sessions.filter((s) => sectionOf(s) === section) }, filter);
+  const holdsSessions = (path: string) =>
+    library.sessions.some((s) => s.folder === path || s.folder.startsWith(`${path}/`));
+  const prune = (nodes: TreeNode[]): TreeNode[] =>
+    nodes.flatMap((node): TreeNode[] => {
+      if (node.kind === "session") return [node];
+      const children = prune(node.children);
+      const keep = children.length > 0 || (section === SECTION.TERMINAL && !holdsSessions(node.path));
+      return keep ? [{ ...node, children }] : [];
+    });
+  return prune(own);
+}
+
 type Menu =
   | { kind: "session"; session: LibrarySession; x: number; y: number }
-  | { kind: "folder"; path: string; x: number; y: number };
+  | { kind: "folder"; section: Section; path: string; x: number; y: number };
 
 /** Every session inside a folder, subfolders included, in tree order. */
 function sessionsUnder(node: TreeNode): LibrarySession[] {
@@ -126,7 +159,14 @@ export function SessionsPanel(props: SessionsPanelProps) {
   const [filter, setFilter] = useState("");
   // Folders stay folded as they were left, across restarts.
   const [collapsed, setCollapsed] = useState<Set<string>>(loadFoldedSessionFolders);
-  const tree = useMemo(() => buildTree(library, filter), [library, filter]);
+  const trees = useMemo(
+    () => ({
+      [SECTION.TERMINAL]: sectionTree(library, filter, SECTION.TERMINAL),
+      [SECTION.REMOTE]: sectionTree(library, filter, SECTION.REMOTE),
+    }),
+    [library, filter],
+  );
+  const sectionIds = useId();
   const editable = status.state === "ready";
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
   const [menu, setMenu] = useState<Menu | null>(null);
@@ -135,7 +175,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
   const [exportNote, setExportNote] = useState<{ error: boolean; text: string } | null>(null);
   const openMenu = (
     e: ReactMouseEvent,
-    target: { kind: "session"; session: LibrarySession } | { kind: "folder"; path: string },
+    target: { kind: "session"; session: LibrarySession } | { kind: "folder"; section: Section; path: string },
   ) => {
     e.preventDefault();
     e.stopPropagation();
@@ -181,7 +221,8 @@ export function SessionsPanel(props: SessionsPanelProps) {
         { label: t("common.delete"), onSelect: () => props.onDelete(session), danger: true },
       ];
     }
-    const folder = findFolder(tree, m.path);
+    // "Connect all" opens what the folder shows in the section its menu was opened from.
+    const folder = findFolder(trees[m.section], m.path);
     const inside = folder ? sessionsUnder(folder) : [];
     const connectAll = {
       label: t("sessions.menu.connectAll", { count: inside.length }),
@@ -272,19 +313,20 @@ export function SessionsPanel(props: SessionsPanelProps) {
       return next;
     });
 
-  const renderNode = (node: TreeNode, depth: number) => {
+  const renderNode = (node: TreeNode, depth: number, section: Section) => {
     const indent = { paddingLeft: 8 + depth * 14 };
     if (node.kind === "folder") {
+      const key = foldKey(section, node.path);
       // While filtering, every matching folder is shown expanded.
-      const open = filter.trim() !== "" || !collapsed.has(node.path);
+      const open = filter.trim() !== "" || !collapsed.has(key);
       return (
         // Dropping a session anywhere on a folder (its row or the sessions in it) moves it there.
         <li key={`f:${node.path}`} data-session-folder={node.path}>
           <div
             className="tree-row tree-row--folder"
             style={indent}
-            onClick={() => toggle(node.path)}
-            onContextMenu={(e) => openMenu(e, { kind: "folder", path: node.path })}
+            onClick={() => toggle(key)}
+            onContextMenu={(e) => openMenu(e, { kind: "folder", section, path: node.path })}
           >
             <span className="tree-row__chevron">{open ? "▾" : "▸"}</span>
             {open ? (
@@ -301,7 +343,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
               </span>
             )}
           </div>
-          {open && <ul>{node.children.map((child) => renderNode(child, depth + 1))}</ul>}
+          {open && <ul>{node.children.map((child) => renderNode(child, depth + 1, section))}</ul>}
         </li>
       );
     }
@@ -380,12 +422,39 @@ export function SessionsPanel(props: SessionsPanelProps) {
           {exportNote.text}
         </p>
       )}
-      {status.state === "ready" && tree.length === 0 && (
+      {status.state === "ready" && trees.terminal.length === 0 && trees.remote.length === 0 && (
         <p className="sidebar__note">{filter ? t("sessions.panel.noMatches") : t("sessions.panel.empty")}</p>
       )}
-      <ul className="tree tree--sessions" data-session-folder="">
-        {tree.map((node) => renderNode(node, 0))}
-      </ul>
+      {/* A session dropped outside every folder, headings included, goes to the root. */}
+      <div className="sessions-sections" data-session-folder="">
+        {([SECTION.TERMINAL, SECTION.REMOTE] as const).map((section) => {
+          const nodes = trees[section];
+          if (nodes.length === 0) return null;
+          const open = !collapsed.has(sectionFoldKey(section));
+          const labelId = `${sectionIds}-${section}`;
+          return (
+            <section key={section} className="sessions-section" aria-labelledby={labelId}>
+              <button
+                type="button"
+                className="sessions-section__heading"
+                aria-expanded={open}
+                onClick={() => toggle(sectionFoldKey(section))}
+              >
+                <span className="tree-row__chevron" aria-hidden="true">{open ? "▾" : "▸"}</span>
+                <span id={labelId} className="sessions-section__label">
+                  {section === SECTION.TERMINAL ? t("sessions.panel.sectionTerminals") : t("sessions.panel.sectionRemote")}
+                </span>
+                <span className="sessions-section__count">{nodes.flatMap(sessionsUnder).length}</span>
+              </button>
+              {open && (
+                <ul className="tree tree--sessions" data-session-folder="">
+                  {nodes.map((node) => renderNode(node, 0, section))}
+                </ul>
+              )}
+            </section>
+          );
+        })}
+      </div>
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems(menu)} onClose={() => setMenu(null)} />}
       {importMenu && (
         <ContextMenu

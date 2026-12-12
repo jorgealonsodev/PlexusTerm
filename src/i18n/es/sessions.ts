@@ -21,6 +21,8 @@ export const sessions: Messages<typeof en> = {
     saveError: "No se pudieron guardar las sesiones: {error}",
     noMatches: "Sin coincidencias.",
     empty: "Aún no hay sesiones guardadas.",
+    sectionTerminals: "Terminales",
+    sectionRemote: "Escritorios remotos",
     hint: "Haz doble clic en una sesión para conectarte.",
     newSessionHere: "Nueva sesión aquí",
     newSubfolder: "Nueva subcarpeta",

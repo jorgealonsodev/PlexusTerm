@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { emptyLibrary, libraryReducer, type SavedSession } from "./library";
+import { emptyLibrary, libraryReducer, type LibrarySession, type SavedSession } from "./library";
 import { SessionsPanel } from "./SessionsPanel";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
@@ -351,6 +351,126 @@ describe("SessionsPanel", () => {
       fireEvent.pointerDown(screen.getByTitle("u@10.0.0.2:22"), { button: 0, clientX: 10, clientY: 10 });
       fireEvent.pointerUp(window, { clientX: 11, clientY: 10 });
       expect(props.onMove).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("terminal and remote desktop sections", () => {
+    const rdp: LibrarySession = {
+      kind: "rdp",
+      id: "r1",
+      name: "build box",
+      folder: "Prod",
+      host: "10.0.0.7",
+      port: 3389,
+      username: "admin",
+      domain: "",
+      adminSession: false,
+      resolution: "fit",
+      mode: "embedded",
+      performance: "auto",
+      clipboard: true,
+      audio: false,
+      allowNonNla: false,
+    };
+    const vnc: LibrarySession = {
+      kind: "vnc",
+      id: "v1",
+      name: "vm",
+      folder: "",
+      host: "10.0.0.5",
+      port: 5901,
+      mode: "embedded",
+      security: "auto",
+      quality: "auto",
+      viewOnly: false,
+      sharedSession: true,
+      clipboard: true,
+      scaling: "remote",
+    };
+    const shell: LibrarySession = { kind: "local", id: "l1", name: "shell", folder: "" };
+    const mixed = libraryReducer(
+      [rdp, vnc, shell].reduce((lib, session) => libraryReducer(lib, { type: "saveSession", session }), library),
+      { type: "addFolder", path: "Empty" },
+    );
+    const section = (name: string) => screen.getByRole("region", { name });
+    const rowsOf = (region: HTMLElement) =>
+      [...region.querySelectorAll(".tree-row__label")].map((label) => label.textContent);
+
+    afterEach(() => localStorage.clear());
+
+    it("puts terminal sessions under Terminals and RDP/VNC under Remote desktops, a mixed folder in both", () => {
+      renderPanel({ library: mixed });
+      const terminals = section("Terminals");
+      const remote = section("Remote desktops");
+      expect(rowsOf(terminals)).toEqual(["Empty", "Prod", "web", "shell"]);
+      expect(rowsOf(remote)).toEqual(["Prod", "build box", "vm"]);
+      expect(terminals.querySelector(".sessions-section__count")?.textContent).toBe("2");
+      expect(remote.querySelector(".sessions-section__count")?.textContent).toBe("2");
+      expect(within(terminals).getByText("Terminals")).toBeTruthy();
+    });
+
+    it("hides a section without sessions, and both when the library is empty", () => {
+      renderPanel();
+      expect(section("Terminals")).toBeTruthy();
+      expect(screen.queryByRole("region", { name: "Remote desktops" })).toBeNull();
+      cleanup();
+      renderPanel({ library: libraryReducer(emptyLibrary, { type: "saveSession", session: rdp }) });
+      expect(rowsOf(section("Remote desktops"))).toEqual(["Prod", "build box"]);
+      expect(screen.queryByRole("region", { name: "Terminals" })).toBeNull();
+      cleanup();
+      renderPanel({ library: emptyLibrary });
+      expect(screen.queryByRole("region")).toBeNull();
+      expect(screen.getByText("No saved sessions yet.")).toBeTruthy();
+    });
+
+    it("filters both sections with the search box", () => {
+      renderPanel({ library: mixed });
+      const search = screen.getByPlaceholderText("Search sessions");
+      fireEvent.change(search, { target: { value: "10.0.0" } });
+      expect(rowsOf(section("Terminals"))).toEqual(["Prod", "web"]);
+      expect(rowsOf(section("Remote desktops"))).toEqual(["Prod", "build box", "vm"]);
+      fireEvent.change(search, { target: { value: "build" } });
+      expect(screen.queryByRole("region", { name: "Terminals" })).toBeNull();
+      expect(rowsOf(section("Remote desktops"))).toEqual(["Prod", "build box"]);
+      fireEvent.change(search, { target: { value: "nomatch" } });
+      expect(screen.queryByRole("region")).toBeNull();
+      expect(screen.getByText("No matches.")).toBeTruthy();
+    });
+
+    it("folds a section from its heading, and keeps it folded the next time it opens", () => {
+      renderPanel({ library: mixed });
+      const heading = within(section("Terminals")).getByRole("button", { name: /Terminals/ });
+      expect(heading.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(heading);
+      expect(heading.getAttribute("aria-expanded")).toBe("false");
+      expect(screen.queryByText("web")).toBeNull();
+      expect(screen.getByText("build box")).toBeTruthy();
+      cleanup();
+      renderPanel({ library: mixed });
+      expect(screen.queryByText("web")).toBeNull();
+      fireEvent.click(within(section("Terminals")).getByRole("button", { name: /Terminals/ }));
+      expect(screen.getByText("web")).toBeTruthy();
+    });
+
+    it("folds a mixed folder in one section only, and connects only that section's sessions in it", () => {
+      const props = renderPanel({ library: mixed });
+      fireEvent.click(within(section("Terminals")).getByText("Prod"));
+      expect(screen.queryByText("web")).toBeNull();
+      expect(screen.getByText("build box")).toBeTruthy();
+      fireEvent.contextMenu(within(section("Remote desktops")).getByText("Prod"), { clientX: 5, clientY: 5 });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Connect all (1)" }));
+      expect(props.onOpen).toHaveBeenCalledTimes(1);
+      expect(props.onOpen).toHaveBeenCalledWith(expect.objectContaining({ id: "r1" }));
+    });
+
+    it("moves a remote desktop into a folder shown in the Terminals section", () => {
+      const props = renderPanel({ library: mixed });
+      const target = within(section("Terminals")).getByText("Empty").closest("li");
+      document.elementFromPoint = () => target;
+      fireEvent.pointerDown(screen.getByText("vm"), { button: 0, clientX: 10, clientY: 10 });
+      fireEvent.pointerMove(window, { clientX: 10, clientY: 40 });
+      fireEvent.pointerUp(window, { clientX: 10, clientY: 40 });
+      expect(props.onMove).toHaveBeenCalledWith(expect.objectContaining({ id: "v1" }), "Empty");
     });
   });
 

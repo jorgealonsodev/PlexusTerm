@@ -22,6 +22,8 @@ export const sessions: Messages<typeof en> = {
     saveError: "Impossible d'enregistrer les sessions : {error}",
     noMatches: "Aucun résultat.",
     empty: "Aucune session enregistrée pour l'instant.",
+    sectionTerminals: "Terminaux",
+    sectionRemote: "Bureaux à distance",
     hint: "Double-cliquez sur une session pour vous connecter.",
     newSessionHere: "Nouvelle session ici",
     newSubfolder: "Nouveau sous-dossier",

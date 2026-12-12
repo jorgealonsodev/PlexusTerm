@@ -21,6 +21,8 @@ export const sessions: Messages<typeof en> = {
     saveError: "세션을 저장할 수 없습니다: {error}",
     noMatches: "일치하는 항목이 없습니다.",
     empty: "저장된 세션이 아직 없습니다.",
+    sectionTerminals: "터미널",
+    sectionRemote: "원격 데스크톱",
     hint: "세션을 두 번 클릭하면 연결됩니다.",
     newSessionHere: "여기에 새 세션",
     newSubfolder: "새 하위 폴더",

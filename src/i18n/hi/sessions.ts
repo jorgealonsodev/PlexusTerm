@@ -21,6 +21,8 @@ export const sessions: Messages<typeof en> = {
     saveError: "सेशन सहेजे नहीं जा सके: {error}",
     noMatches: "कोई मिलान नहीं।",
     empty: "अभी तक कोई सहेजा गया सेशन नहीं है।",
+    sectionTerminals: "टर्मिनल",
+    sectionRemote: "रिमोट डेस्कटॉप",
     hint: "कनेक्ट करने के लिए किसी सेशन पर डबल-क्लिक करें।",
     newSessionHere: "यहाँ नया सेशन",
     newSubfolder: "नया सबफ़ोल्डर",

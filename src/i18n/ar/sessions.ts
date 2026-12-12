@@ -21,6 +21,8 @@ export const sessions: Messages<typeof en> = {
     saveError: "تعذّر حفظ الجلسات: {error}",
     noMatches: "لا توجد نتائج مطابقة.",
     empty: "لا توجد جلسات محفوظة بعد.",
+    sectionTerminals: "الطرفيات",
+    sectionRemote: "سطوح المكتب البعيدة",
     hint: "انقر نقرًا مزدوجًا على جلسة للاتصال.",
     newSessionHere: "جلسة جديدة هنا",
     newSubfolder: "مجلد فرعي جديد",

@@ -22,6 +22,8 @@ export const sessions: Messages<typeof en> = {
     saveError: "セッションを保存できませんでした: {error}",
     noMatches: "一致するものはありません。",
     empty: "保存済みセッションはまだありません。",
+    sectionTerminals: "ターミナル",
+    sectionRemote: "リモートデスクトップ",
     hint: "セッションをダブルクリックすると接続します。",
     newSessionHere: "ここに新しいセッション",
     newSubfolder: "新しいサブフォルダー",
