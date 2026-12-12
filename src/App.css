@@ -917,6 +917,23 @@ textarea::placeholder {
   justify-content: flex-end;
 }
 
+/* A row whose fields do not fit side by side puts the next one underneath instead of overflowing the
+   dialog. A select sizes itself to its longest option, so its field shares the row and shrinks. */
+.form-row {
+  flex-wrap: wrap;
+}
+
+.form-row > .field:has(> select) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.form-row > .field > select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .field {
   display: flex;
   flex-direction: column;
