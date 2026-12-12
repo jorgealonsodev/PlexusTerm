@@ -2347,7 +2347,8 @@ body.is-moving-tab {
   color: var(--icon-light, var(--text));
 }
 
-.sftp-row__rename {
+.sftp-row__rename,
+.inline-rename {
   flex: 1;
   min-width: 0;
   margin: 0;
@@ -2358,6 +2359,7 @@ body.is-moving-tab {
   color: var(--text);
   font: inherit;
   line-height: inherit;
+  outline: none;
 }
 
 /* The Changes list: the folder a changed file is in, after its name. */

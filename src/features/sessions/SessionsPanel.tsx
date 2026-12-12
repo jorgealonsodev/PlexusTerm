@@ -7,6 +7,7 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { useEffect, useId, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { usePlatform } from "../platform/usePlatform";
 import type { SessionKind } from "./sessionForm";
+import { InlineRename, useHoverF2 } from "../common/InlineRename";
 import {
   buildTree,
   isLocalSession,
@@ -15,6 +16,8 @@ import {
   isSerialSession,
   isSshSession,
   isVncSession,
+  normalizeFolder,
+  renameFolder,
   sshCommandOf,
   isTelnetSession,
   type LibrarySession,
@@ -50,11 +53,10 @@ interface SessionsPanelProps {
    * created (null when cancelled), so the panel can remember which section it was made for.
    */
   onNewFolder: (parent: string) => Promise<string | null> | void;
-  /**
-   * Asks for a folder's new name and renames it; resolves to the new path once renamed
-   * (null when cancelled or rejected), so the panel can carry over its folded and section keys.
-   */
-  onRenameFolder?: (path: string) => Promise<string | null> | void;
+  /** Renames a folder in place (or moves it when `nextName` contains `/`). */
+  onRenameFolder?: (oldPath: string, nextName: string) => void;
+  /** Renames a saved session in place. */
+  onRenameSession?: (session: LibrarySession, nextName: string) => void;
   onDeleteFolder: (path: string) => void;
   /** Saves the sessions confirmed in the import preview. */
   onImport: (sessions: LibrarySession[]) => void;
@@ -247,6 +249,12 @@ export function SessionsPanel(props: SessionsPanelProps) {
   const [importMenu, setImportMenu] = useState<{ x: number; y: number } | null>(null);
   /** The result of the last export, shown under the search box. */
   const [exportNote, setExportNote] = useState<{ error: boolean; text: string } | null>(null);
+  type RenameTarget =
+    | { kind: "folder"; section: Section; path: string }
+    | { kind: "session"; id: string };
+  const [renaming, setRenaming] = useState<RenameTarget | null>(null);
+  const [hovered, setHovered] = useState<RenameTarget | null>(null);
+  useHoverF2(hovered, (target) => setRenaming(target), editable && renaming === null);
   const openMenu = (
     e: ReactMouseEvent,
     target:
@@ -277,10 +285,17 @@ export function SessionsPanel(props: SessionsPanelProps) {
     });
   };
 
-  /** Renames `oldPath` and carries over its folded and section keys. */
-  const renameFolderPath = async (oldPath: string) => {
-    const newPath = await props.onRenameFolder?.(oldPath);
-    if (!newPath || newPath === oldPath) return;
+  /** Renames `oldPath` to `nextName` and carries over its folded and section keys. */
+  const commitFolderRename = (oldPath: string, nextName: string) => {
+    setRenaming(null);
+    const cleaned = normalizeFolder(nextName);
+    if (!cleaned) return;
+    const slash = oldPath.lastIndexOf("/");
+    const parent = slash === -1 ? "" : oldPath.slice(0, slash);
+    const newPath = cleaned.includes("/") ? cleaned : parent ? `${parent}/${cleaned}` : cleaned;
+    if (newPath === oldPath) return;
+    if (renameFolder(library, oldPath, nextName) === library) return;
+    props.onRenameFolder?.(oldPath, nextName);
     const rewrite = (path: string) =>
       path === oldPath ? newPath : path.startsWith(`${oldPath}/`) ? `${newPath}${path.slice(oldPath.length)}` : path;
     const remoteFoldPrefix = `\u0000${SECTION.REMOTE}/`;
@@ -362,6 +377,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
         connect,
         ...native,
         ...copy,
+        { label: t("common.rename"), onSelect: () => setRenaming({ kind: "session", id: session.id }) },
         { label: t("sessions.menu.edit"), onSelect: () => props.onEdit(session) },
         { label: t("sessions.menu.duplicate"), onSelect: () => props.onDuplicate(session) },
         { separator: true },
@@ -385,7 +401,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
       { label: t("sessions.menu.newFolderHere"), onSelect: () => void createFolder(m.path, m.section) },
       connectAll,
       { separator: true },
-      { label: t("sessions.menu.renameFolder"), onSelect: () => void renameFolderPath(m.path) },
+      { label: t("sessions.menu.renameFolder"), onSelect: () => setRenaming({ kind: "folder", section: m.section, path: m.path }) },
       { label: t("sessions.menu.deleteFolder"), onSelect: () => props.onDeleteFolder(m.path), danger: true },
     ];
   };
@@ -467,13 +483,28 @@ export function SessionsPanel(props: SessionsPanelProps) {
       const key = foldKey(section, node.path);
       // While filtering, every matching folder is shown expanded.
       const open = filter.trim() !== "" || !collapsed.has(key);
+      const isRenamingFolder = renaming?.kind === "folder" && renaming.section === section && renaming.path === node.path;
       return (
         // Dropping a session anywhere on a folder (its row or the sessions in it) moves it there.
         <li key={`f:${node.path}`} data-session-folder={node.path}>
           <div
             className="tree-row tree-row--folder"
             style={indent}
+            tabIndex={0}
             onClick={() => toggle(key)}
+            onMouseEnter={() => setHovered({ kind: "folder", section, path: node.path })}
+            onMouseLeave={() =>
+              setHovered((prev) =>
+                prev?.kind === "folder" && prev.section === section && prev.path === node.path ? null : prev,
+              )
+            }
+            onKeyDown={(e) => {
+              if (editable && e.key === "F2" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+                e.preventDefault();
+                e.stopPropagation();
+                setRenaming({ kind: "folder", section, path: node.path });
+              }
+            }}
             onContextMenu={(e) => openMenu(e, { kind: "folder", section, path: node.path })}
           >
             <span className="tree-row__chevron">{open ? "▾" : "▸"}</span>
@@ -482,7 +513,16 @@ export function SessionsPanel(props: SessionsPanelProps) {
             ) : (
               <Folder size={15} className="tree-row__icon" data-kind="folder" />
             )}
-            <span className="tree-row__label" dir="auto">{node.name}</span>
+            {isRenamingFolder ? (
+              <InlineRename
+                value={node.name}
+                ariaLabel={t("sessions.menu.renameFolder")}
+                onCommit={(next) => commitFolderRename(node.path, next)}
+                onCancel={() => setRenaming(null)}
+              />
+            ) : (
+              <span className="tree-row__label" dir="auto">{node.name}</span>
+            )}
             {editable && (
               <span className="tree-row__actions" onClick={(e) => e.stopPropagation()}>
                 <button title={t("sessions.panel.newSessionHere")} onClick={(e) => openBelow(e, { kind: "newSession", folder: node.path })}>
@@ -498,6 +538,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
       );
     }
     const { session } = node;
+    const isRenamingSession = renaming?.kind === "session" && renaming.id === session.id;
     return (
       <li key={`s:${session.id}`}>
         <div
@@ -506,6 +547,10 @@ export function SessionsPanel(props: SessionsPanelProps) {
           tabIndex={0}
           title={sessionTooltip(session, props.library)}
           onDoubleClick={() => props.onOpen(session)}
+          onMouseEnter={() => setHovered({ kind: "session", id: session.id })}
+          onMouseLeave={() =>
+            setHovered((prev) => (prev?.kind === "session" && prev.id === session.id ? null : prev))
+          }
           onPointerDown={(e) => {
             if (!editable || (e.target as Element).closest(".tree-row__actions")) return;
             startPointerDrag(e, session.name, sessionFolderAt, (target) => {
@@ -513,11 +558,31 @@ export function SessionsPanel(props: SessionsPanelProps) {
               if (folder != null && folder !== session.folder) props.onMove(session, folder);
             });
           }}
-          onKeyDown={(e) => e.key === "Enter" && props.onOpen(session)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              props.onOpen(session);
+            } else if (editable && e.key === "F2" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+              e.preventDefault();
+              e.stopPropagation();
+              setRenaming({ kind: "session", id: session.id });
+            }
+          }}
           onContextMenu={(e) => openMenu(e, { kind: "session", session })}
         >
           <SessionIcon session={session} />
-          <span className="tree-row__label" dir="auto">{session.name}</span>
+          {isRenamingSession ? (
+            <InlineRename
+              value={session.name}
+              ariaLabel={t("common.rename")}
+              onCommit={(next) => {
+                setRenaming(null);
+                props.onRenameSession?.(session, next);
+              }}
+              onCancel={() => setRenaming(null)}
+            />
+          ) : (
+            <span className="tree-row__label" dir="auto">{session.name}</span>
+          )}
           {editable && (
             <span className="tree-row__actions">
               <button title={t("common.edit")} onClick={() => props.onEdit(session)}>✎</button>

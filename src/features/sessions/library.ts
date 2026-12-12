@@ -157,6 +157,7 @@ export type LibraryAction =
   | { type: "saveSession"; session: LibrarySession }
   /** Saves several sessions with a single write (e.g. an import). */
   | { type: "saveSessions"; sessions: LibrarySession[] }
+  | { type: "renameSession"; id: string; name: string }
   | { type: "deleteSession"; id: string }
   /** Copies a session next to it, named "<name> (copy)"; saved passwords are not copied. */
   | { type: "duplicateSession"; id: string; newId: string }
@@ -223,6 +224,21 @@ export function renameFolder(library: SessionLibrary, oldPath: string, newNameOr
     sessions: library.sessions.map((s) =>
       isInside(s.folder, from) ? { ...s, folder: rewriteFolderPath(s.folder, from, to) } : s,
     ),
+  };
+}
+
+/**
+ * Renames a saved session in place by id. Blank names, unchanged names, and unknown ids return
+ * `library` unchanged.
+ */
+export function renameSession(library: SessionLibrary, id: string, newName: string): SessionLibrary {
+  const trimmed = newName.trim();
+  if (!trimmed) return library;
+  const target = library.sessions.find((s) => s.id === id);
+  if (!target || target.name === trimmed) return library;
+  return {
+    ...library,
+    sessions: library.sessions.map((s) => (s.id === id ? { ...s, name: trimmed } : s)),
   };
 }
 
@@ -364,6 +380,8 @@ export function libraryReducer(lib: SessionLibrary, action: LibraryAction): Sess
         (acc, session) => libraryReducer(acc, { type: "saveSession", session }),
         lib,
       );
+    case "renameSession":
+      return renameSession(lib, action.id, action.name);
     case "deleteSession":
       return { ...lib, sessions: removeSessions(lib.sessions, (s) => s.id === action.id) };
     case "addFolder": {

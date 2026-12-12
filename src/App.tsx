@@ -72,7 +72,6 @@ import {
   isVncSession,
   jumpUsers,
   normalizeFolder,
-  renameFolder,
   resolveChain,
   toTarget,
   type LibraryAction,
@@ -2045,24 +2044,9 @@ function AppContent() {
     return path;
   };
 
-  /** Asks for a new name and renames `oldPath`; resolves to the new path, or null when cancelled/unchanged. */
-  const renameSessionFolder = async (oldPath: string): Promise<string | null> => {
-    const slash = oldPath.lastIndexOf("/");
-    const parent = slash === -1 ? "" : oldPath.slice(0, slash);
-    const currentName = slash === -1 ? oldPath : oldPath.slice(slash + 1);
-    const name = await dialogs.prompt({
-      message: t("sessions.menu.renameFolderPrompt"),
-      defaultValue: currentName,
-      confirmLabel: t("common.rename"),
-    });
-    if (!name?.trim()) return null;
-    const cleaned = normalizeFolder(name);
-    if (!cleaned) return null;
-    const nextPath = cleaned.includes("/") ? cleaned : parent ? `${parent}/${cleaned}` : cleaned;
-    if (nextPath === oldPath) return null;
-    if (renameFolder(sessions.library, oldPath, nextPath) === sessions.library) return null;
-    sessions.renameFolder(oldPath, nextPath);
-    return nextPath;
+  /** Renames `oldPath` to `nextName` directly without a prompt modal. */
+  const renameSessionFolder = (oldPath: string, nextName: string) => {
+    sessions.renameFolder(oldPath, nextName);
   };
 
   const { updateWith: updateSettingsWith } = terminalSettings;
@@ -3479,6 +3463,7 @@ function AppContent() {
                 }
                 onNewFolder={newFolder}
                 onRenameFolder={renameSessionFolder}
+                onRenameSession={(session, name) => sessions.renameSession(session.id, name)}
                 onImport={(imported) => sessions.dispatch({ type: "saveSessions", sessions: imported })}
                 onMove={(session, folder) => void moveSession(session, folder)}
                 onDuplicate={(session) =>

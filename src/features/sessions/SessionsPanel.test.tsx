@@ -35,6 +35,7 @@ function renderControlled(overrides: Partial<Parameters<typeof SessionsPanel>[0]
     onDelete: vi.fn(),
     onNewFolder: vi.fn(),
     onRenameFolder: vi.fn(),
+    onRenameSession: vi.fn(),
     onDeleteFolder: vi.fn(),
     onImport: vi.fn(),
     onDuplicate: vi.fn(),
@@ -56,6 +57,7 @@ function renderPanel(overrides: Partial<Parameters<typeof SessionsPanel>[0]> = {
     onDelete: vi.fn(),
     onNewFolder: vi.fn(),
     onRenameFolder: vi.fn(),
+    onRenameSession: vi.fn(),
     onDeleteFolder: vi.fn(),
     onImport: vi.fn(),
     onDuplicate: vi.fn(),
@@ -159,12 +161,13 @@ describe("SessionsPanel", () => {
     expect(screen.getByRole("menuitem", { name: "Edit…" }).hasAttribute("aria-keyshortcuts")).toBe(false);
   });
 
-  it("opens a session menu on right click: connect, edit, duplicate, delete", () => {
+  it("opens a session menu on right click: connect, rename, edit, duplicate, delete", () => {
     const props = renderPanel();
     fireEvent.contextMenu(screen.getByText("web"), { clientX: 5, clientY: 5 });
     expect(screen.getAllByRole("menuitem").map((i) => i.getAttribute("aria-label") ?? i.textContent)).toEqual([
       "Connect",
       "Copy SSH command",
+      "Rename",
       "Edit…",
       "Duplicate",
       "Delete",
@@ -180,6 +183,36 @@ describe("SessionsPanel", () => {
     fireEvent.contextMenu(screen.getByText("web"), { clientX: 5, clientY: 5 });
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
     expect(props.onDelete).toHaveBeenCalledWith(expect.objectContaining({ id: "1" }));
+  });
+
+  it("renames a saved session inline via right-click, focused F2, and hover+F2 without a modal", () => {
+    const props = renderPanel();
+    // Right-click -> Rename enters inline rename mode.
+    fireEvent.contextMenu(screen.getByText("web"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const input = screen.getByRole("textbox", { name: "Rename" }) as HTMLInputElement;
+    expect(input.value).toBe("web");
+    fireEvent.change(input, { target: { value: "web-2" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(props.onRenameSession).toHaveBeenCalledWith(expect.objectContaining({ id: "1" }), "web-2");
+
+    // Focused F2 on the session row enters inline rename mode.
+    const row = screen.getByTitle("u@10.0.0.1:22");
+    row.focus();
+    fireEvent.keyDown(row, { key: "F2" });
+    const focusedInput = screen.getByRole("textbox", { name: "Rename" });
+    fireEvent.change(focusedInput, { target: { value: "web-3" } });
+    fireEvent.keyDown(focusedInput, { key: "Enter" });
+    expect(props.onRenameSession).toHaveBeenLastCalledWith(expect.objectContaining({ id: "1" }), "web-3");
+
+    // Hover + F2 enters inline rename mode even when the row is not focused.
+    fireEvent.mouseEnter(row);
+    fireEvent.keyDown(window, { key: "F2" });
+    const hoveredInput = screen.getByRole("textbox", { name: "Rename" });
+    fireEvent.change(hoveredInput, { target: { value: "web-4" } });
+    fireEvent.keyDown(hoveredInput, { key: "Enter" });
+    expect(props.onRenameSession).toHaveBeenLastCalledWith(expect.objectContaining({ id: "1" }), "web-4");
   });
 
   it("opens a folder menu on right click: new session submenu, new folder, connect all, rename, delete", () => {
@@ -205,10 +238,34 @@ describe("SessionsPanel", () => {
     expect(props.onOpen).toHaveBeenCalledWith(expect.objectContaining({ id: "1" }));
     fireEvent.contextMenu(screen.getByText("Prod"), { clientX: 5, clientY: 5 });
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename folder" }));
-    expect(props.onRenameFolder).toHaveBeenCalledWith("Prod");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const folderInput = screen.getByRole("textbox", { name: "Rename folder" }) as HTMLInputElement;
+    expect(folderInput.value).toBe("Prod");
+    fireEvent.change(folderInput, { target: { value: "Clients" } });
+    fireEvent.keyDown(folderInput, { key: "Enter" });
+    expect(props.onRenameFolder).toHaveBeenCalledWith("Prod", "Clients");
     fireEvent.contextMenu(screen.getByText("Prod"), { clientX: 5, clientY: 5 });
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete folder" }));
     expect(props.onDeleteFolder).toHaveBeenCalledWith("Prod");
+  });
+
+  it("renames a folder inline via focused F2 and hover+F2 without a modal", () => {
+    const props = renderPanel();
+    const folderRow = screen.getByText("Prod").closest(".tree-row--folder") as HTMLElement;
+    folderRow.focus();
+    fireEvent.keyDown(folderRow, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const focusedInput = screen.getByRole("textbox", { name: "Rename folder" });
+    fireEvent.change(focusedInput, { target: { value: "Stage" } });
+    fireEvent.keyDown(focusedInput, { key: "Enter" });
+    expect(props.onRenameFolder).toHaveBeenCalledWith("Prod", "Stage");
+
+    fireEvent.mouseEnter(folderRow);
+    fireEvent.keyDown(window, { key: "F2" });
+    const hoveredInput = screen.getByRole("textbox", { name: "Rename folder" });
+    fireEvent.change(hoveredInput, { target: { value: "QA" } });
+    fireEvent.keyDown(hoveredInput, { key: "Enter" });
+    expect(props.onRenameFolder).toHaveBeenLastCalledWith("Prod", "QA");
   });
 
   it("offers only Connect and copying in the session menu while the library cannot be edited", () => {

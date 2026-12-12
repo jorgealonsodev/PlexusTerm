@@ -75,14 +75,60 @@ describe("App: the Sessions panel's New session menu", () => {
     expect((screen.getByLabelText("Folder") as HTMLInputElement).value).toBe("Lab");
   });
 
-  it("renames a folder from its right-click menu with the prompt prefilled with its leaf name", async () => {
+  it("renames a folder inline from its right-click menu without opening a modal", async () => {
     await mount();
     fireEvent.contextMenu(screen.getByText("Lab"), { clientX: 5, clientY: 5 });
     fireEvent.click(screen.getByRole("menuitem", { name: "Rename folder" }));
-    const input = await screen.findByDisplayValue("Lab");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const input = await screen.findByRole("textbox", { name: "Rename folder" });
+    expect((input as HTMLInputElement).value).toBe("Lab");
     fireEvent.change(input, { target: { value: "Etic" } });
-    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    fireEvent.keyDown(input, { key: "Enter" });
     await waitFor(() => expect(lastSaved()?.folders).toEqual(["Etic"]));
     expect(screen.getByText("Etic")).toBeTruthy();
+  });
+
+  it("renames a folder inline on hover+F2 without opening a modal", async () => {
+    await mount();
+    const folderRow = screen.getByText("Lab").closest(".tree-row--folder") as HTMLElement;
+    fireEvent.mouseEnter(folderRow);
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const input = await screen.findByRole("textbox", { name: "Rename folder" });
+    fireEvent.change(input, { target: { value: "Clients" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(lastSaved()?.folders).toEqual(["Clients"]));
+    expect(screen.getByText("Clients")).toBeTruthy();
+  });
+
+  it("renames a saved session inline via right-click and hover+F2 without opening a modal", async () => {
+    await mount();
+    // Create a session first so we can rename it in place.
+    fireEvent.click(screen.getByRole("button", { name: "New session" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "VNC" }));
+    fireEvent.change(screen.getByLabelText("Remote host"), { target: { value: "10.0.0.5:1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(lastSaved()?.sessions?.length).toBe(1));
+    const initialName = lastSaved().sessions[0].name as string;
+
+    fireEvent.contextMenu(screen.getByText(initialName), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const input = await screen.findByRole("textbox", { name: "Rename" });
+    fireEvent.change(input, { target: { value: "Jump VNC" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(lastSaved()?.sessions?.[0]?.name).toBe("Jump VNC"));
+    expect(screen.getByText("Jump VNC")).toBeTruthy();
+
+    // Hover + F2 renames it again.
+    const sessionRow = screen.getByText("Jump VNC").closest(".tree-row") as HTMLElement;
+    fireEvent.mouseEnter(sessionRow);
+    fireEvent.keyDown(window, { key: "F2" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const input2 = await screen.findByRole("textbox", { name: "Rename" });
+    fireEvent.change(input2, { target: { value: "Main VNC" } });
+    fireEvent.keyDown(input2, { key: "Enter" });
+    await waitFor(() => expect(lastSaved()?.sessions?.[0]?.name).toBe("Main VNC"));
+    expect(screen.getByText("Main VNC")).toBeTruthy();
   });
 });

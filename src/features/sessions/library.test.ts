@@ -6,6 +6,7 @@ import {
   normalizeFolder,
   parseLibrary,
   renameFolder,
+  renameSession,
   serializeLibrary,
   toTarget,
   isSshSession,
@@ -163,6 +164,19 @@ describe("libraryReducer", () => {
     expect(renameFolder(lib, "Etic", "Etic/Child")).toBe(lib);
     expect(renameFolder(lib, "Missing", "Renamed")).toBe(lib);
     expect(renameFolder(lib, "Etic", "Other")).toBe(lib);
+  });
+
+  it("renames a saved session by id, trimming whitespace and ignoring blank, unchanged, or missing ids", () => {
+    const lib = save(save(emptyLibrary, session({ id: "1", name: "web" })), session({ id: "2", name: "db" }));
+    const renamed = renameSession(lib, "1", "  web-prod  ");
+    expect(renamed.sessions.map((s) => [s.id, s.name])).toEqual([
+      ["1", "web-prod"],
+      ["2", "db"],
+    ]);
+    expect(libraryReducer(lib, { type: "renameSession", id: "1", name: "  web-prod  " })).toEqual(renamed);
+    expect(renameSession(lib, "1", "   ")).toBe(lib);
+    expect(renameSession(lib, "1", "web")).toBe(lib);
+    expect(renameSession(lib, "missing", "new")).toBe(lib);
   });
 });
 
