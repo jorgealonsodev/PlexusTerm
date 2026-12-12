@@ -588,6 +588,7 @@ async fn desktop_name_update_emits_and_oversized_name_closes_session() {
         bad.extend_from_slice(&rfb::ENCODING_DESKTOP_NAME.to_be_bytes());
         bad.extend_from_slice(&1025u32.to_be_bytes());
         mock.send(&bad).await;
+        let _ = mock.read_until_close().await;
     });
 
     let connected = connect(&request(port)).await.expect("connected");

@@ -1010,13 +1010,18 @@ async fn the_saved_password_is_used_only_for_its_endpoint() {
 #[test]
 fn launch_dir_prefers_the_runtime_dir_on_linux() {
     let data = PathBuf::from("/home/a/.local/share/dev.plexusterm.app");
+    let runtime = if cfg!(windows) {
+        r"C:\run\user\1000"
+    } else {
+        "/run/user/1000"
+    };
     assert_eq!(
         launch_dir_in(
             ClientOs::Linux,
-            Some(OsString::from("/run/user/1000")),
+            Some(OsString::from(runtime)),
             Some(data.clone())
         ),
-        Some(PathBuf::from("/run/user/1000/plexusterm-rdp"))
+        Some(PathBuf::from(runtime).join("plexusterm-rdp"))
     );
     assert_eq!(
         launch_dir_in(
@@ -1034,7 +1039,7 @@ fn launch_dir_prefers_the_runtime_dir_on_linux() {
         assert_eq!(
             launch_dir_in(
                 os,
-                Some(OsString::from("/run/user/1000")),
+                Some(OsString::from(runtime)),
                 Some(data.clone())
             ),
             Some(data.join("rdp-launch"))
@@ -11632,8 +11637,10 @@ mod files_transfer {
             files::collect_local(&["".to_string()]),
             Err(FileFailure::NotLocal)
         );
+        let missing_dir = folder();
+        let missing = missing_dir.path().join("does-not-exist-hopefully");
         assert_eq!(
-            files::collect_local(&["/does/not/exist/hopefully".to_string()]),
+            files::collect_local(&[missing.to_str().expect("a path").to_string()]),
             Err(FileFailure::Missing)
         );
         #[cfg(unix)]
