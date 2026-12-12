@@ -70,7 +70,7 @@ use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::rdp::frames::Rect;
-use crate::rdp::input::{Control, InputEvent};
+use crate::rdp::input::{Control, DesktopRequest};
 use crate::rdp::native::Password;
 use crate::rdp::transport::{FrameSink, Ticket};
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
@@ -78,8 +78,11 @@ use crate::vnc::VncError;
 use crate::vnc::cursor::CursorShape;
 use crate::vnc::decode::Decoders;
 use crate::vnc::fb::{FbError, Framebuffer};
+use crate::vnc::fb;
 use crate::vnc::input::VncInput;
+use crate::vnc::quality;
 use crate::vnc::rfb::{self, Message, Wire};
+use crate::vnc::stats::{ServerBound, Stats};
 #[cfg(test)]
 use crate::vnc::rfb::{Security, Version};
 
@@ -125,12 +128,12 @@ pub enum VncSecurity {
     None,
 }
 
-/// The picture a session asks for (R9), as `VncTarget["quality"]` spells it. Until V6's quality
-/// controller adapts the levels while a session runs, each choice is one fixed pair of Tight levels
-/// ([`VncQuality::levels`]). A value this version does not know (a newer one wrote it) reads as
-/// `auto`, so an old build still connects.
+/// The picture a session asks for (R9), as `VncTarget["quality"]` spells it: the adaptive default
+/// or one fixed level ([`quality::Mode`]). A value this version does not know (a newer one wrote it)
+/// reads as `auto`, so an old build still connects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VncQuality {
+    /// Measure the throughput and pick a level ([`quality::Controller`]).
     #[default]
     Auto,
     /// A fast local network: bandwidth is cheap, so the best JPEG and the least server CPU.
@@ -145,31 +148,25 @@ impl<'de> Deserialize<'de> for VncQuality {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         Ok(match text.as_str() {
-            "lan" => Self::Lan,
-            "broadband" => Self::Broadband,
+            "lan" | "high" => Self::Lan,
+            "broadband" | "medium" => Self::Broadband,
             "low" => Self::Low,
+            // `lossless` and everything else the target does not spell: the adaptive default, which
+            // can still reach the lossless level from the tab's Quality menu.
             _ => Self::Auto,
         })
     }
 }
 
 impl VncQuality {
-    /// The Tight JPEG quality and zlib compression levels of each choice:
-    ///
-    /// | quality     | JPEG | compression | why                                                  |
-    /// |-------------|------|-------------|------------------------------------------------------|
-    /// | `auto`      | 8    | 2           | TigerVNC's own defaults: a sharp picture, cheap CPU  |
-    /// | `lan`       | 9    | 1           | bandwidth is plentiful; spend it on the picture      |
-    /// | `broadband` | 6    | 5           | about half the bytes of `auto`, still readable text  |
-    /// | `low`       | 3    | 9           | the fewest bytes the server can produce              |
-    pub fn levels(self) -> rfb::QualityLevels {
-        let (jpeg, compression) = match self {
-            Self::Auto => (8, 2),
-            Self::Lan => (9, 1),
-            Self::Broadband => (6, 5),
-            Self::Low => (3, 9),
-        };
-        rfb::QualityLevels { jpeg, compression }
+    /// The quality mode each target choice means (R9's levels, [`quality::Mode`]).
+    pub fn mode(self) -> quality::Mode {
+        match self {
+            Self::Auto => quality::Mode::Auto,
+            Self::Lan => quality::Mode::Manual(quality::Level::High),
+            Self::Broadband => quality::Mode::Manual(quality::Level::Medium),
+            Self::Low => quality::Mode::Manual(quality::Level::Low),
+        }
     }
 }
 
@@ -188,7 +185,8 @@ pub struct VncTarget {
     /// R13: the ClientInit shared flag.
     #[serde(default = "shared_by_default")]
     pub shared_session: bool,
-    /// R9: the Tight levels the session asks for ([`VncQuality::levels`]).
+    /// R9: the quality the session asks for ([`VncQuality::mode`]); it can change at any time with
+    /// `vnc_set_quality`.
     #[serde(default)]
     pub quality: VncQuality,
     /// R13: no input is sent (the session drops every event the tab sends), and the picture is the
@@ -269,7 +267,10 @@ pub struct Connected {
     #[cfg(test)]
     security: Security,
     init: rfb::ServerInit,
-    quality: VncQuality,
+    /// R9: the quality the session starts with (`auto`, or one level).
+    mode: quality::Mode,
+    /// R9/R14: the deadlines the session runs on; a test shortens them.
+    timings: Timings,
     /// R13: the tab's input is dropped.
     view_only: bool,
     storage_warning: Option<String>,
@@ -309,6 +310,14 @@ impl Connected {
     /// The keyring failure after a successful login, if any (never the password).
     pub fn storage_warning(&self) -> Option<String> {
         self.storage_warning.clone()
+    }
+
+    /// Runs the session on `timings` instead of the defaults: a test shortens R9's one second of
+    /// quiet and R14's five seconds of slow updates rather than waiting for them.
+    #[cfg(test)]
+    pub fn with_timings(mut self, timings: Timings) -> Self {
+        self.timings = timings;
+        self
     }
 }
 
@@ -409,7 +418,8 @@ async fn connect_inner(
         #[cfg(test)]
         security: handshake.security,
         init: handshake.init,
-        quality: target.quality,
+        mode: target.quality.mode(),
+        timings: Timings::default(),
         view_only: target.view_only,
         storage_warning,
     })
@@ -530,59 +540,131 @@ pub fn log_code(err: &VncError) -> String {
     }
 }
 
-/// Runs a connected session until the server closes it: the RFB loop of the module docs.
+/// How long a fence probe waits for its reply before another one may go out.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// The timer's period: the latest a deadline of [`Timings`] may be noticed.
+const TICK: Duration = Duration::from_millis(250);
+
+/// The timings a session runs on: R9's lossless refresh and fence probes, and R14's server-bound
+/// detection. A test shortens them (see [`Connected::with_timings`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Timings {
+    /// R9: how long the desktop must be quiet before the area received as JPEG is asked for again
+    /// losslessly.
+    pub lossless_idle: Duration,
+    /// R9: how often the round trip is measured with a fence, once the server confirmed `Fence`.
+    pub fence_probe: Duration,
+    /// R14: how long "a fast round trip, slow updates" must hold before the session says the server
+    /// is the bottleneck.
+    pub server_bound: Duration,
+    /// How often the session looks at its deadlines.
+    pub tick: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self {
+            lossless_idle: Duration::from_secs(1),
+            fence_probe: Duration::from_secs(2),
+            server_bound: Duration::from_secs(5),
+            tick: TICK,
+        }
+    }
+}
+
+/// Runs a connected session until the server closes it: the RFB loop of the module docs, without a
+/// quality channel or statistics — what a test that only drives input, resyncs and visibility asks
+/// for. The app uses [`run_with`].
 ///
 /// Every frame goes to `sink`; `controls` carries what the tab asks for: input (R11, dropped when
-/// the session is view-only), a resync (P6), and resize requests, which are ignored.
+/// the session is view-only), a resync (P6), a resize request (R10) and the pane's visibility (R14).
+#[cfg(test)]
 pub async fn run(
     connected: Connected,
     sink: Arc<dyn FrameSink>,
     controls: mpsc::Receiver<Control>,
 ) -> Result<(), VncError> {
-    let result = run_inner(connected, sink, controls).await;
+    let (changes, receiver) = mpsc::channel(1);
+    drop(changes);
+    run_with(connected, sink, controls, receiver, Arc::new(Stats::new())).await
+}
+
+/// [`run`] with what V6 adds: the quality the tab picks while the session runs (R9) and the
+/// measurements `vnc_stats` answers (R14).
+pub async fn run_with(
+    connected: Connected,
+    sink: Arc<dyn FrameSink>,
+    controls: mpsc::Receiver<Control>,
+    changes: mpsc::Receiver<quality::Mode>,
+    stats: Arc<Stats>,
+) -> Result<(), VncError> {
+    let result = run_inner(connected, sink, controls, changes, stats).await;
     if let Err(err) = &result {
         crate::diaglog::error(&format!("vnc: session loop failed ({})", log_code(err)));
     }
     result
 }
 
-/// [`run`], which writes the session's own failure to the diagnostic log (S21).
+/// [`run_with`], which writes the session's own failure to the diagnostic log (S21).
 async fn run_inner(
     connected: Connected,
     sink: Arc<dyn FrameSink>,
     controls: mpsc::Receiver<Control>,
+    changes: mpsc::Receiver<quality::Mode>,
+    stats: Arc<Stats>,
 ) -> Result<(), VncError> {
     let Connected {
-        mut wire,
+        wire,
         init,
-        quality,
+        mode,
         view_only,
+        timings,
         ..
     } = connected;
-    let mut input = VncInput::new();
-    let mut framebuffer = Framebuffer::new(init.width, init.height).map_err(VncError::from)?;
-    // P4/P2: the decoders of the whole session (Tight's four zlib streams, ZRLE's one, and the pool
-    // JPEG rectangles are decoded on).
-    let mut decoders = Decoders::new();
-    let started = Instant::now();
+    let mut session = Loop {
+        wire,
+        framebuffer: Framebuffer::new(init.width, init.height).map_err(VncError::from)?,
+        // P4/P2: the decoders of the whole session (Tight's four zlib streams, ZRLE's one, and the
+        // pool JPEG rectangles are decoded on).
+        decoders: Decoders::new(),
+        input: VncInput::new(),
+        sink: &sink,
+        stats: stats.clone(),
+        mode,
+        controller: quality::Controller::new(),
+        lossy: quality::Lossy::default(),
+        continuous: Continuous::default(),
+        layout: None,
+        outstanding: 1,
+        paused: false,
+        bound: ServerBound::new(timings.server_bound),
+        rtt: None,
+        request_to_update: None,
+        last_bound_sample: Instant::now(),
+        last_advance: Instant::now(),
+        timers: Timers::new(&timings),
+        timings,
+        started: Instant::now(),
+        view_only,
+        cursor: None,
+    };
     // P1: the tab is told the surface's size before any rectangle reaches it.
-    sink.send(framebuffer.size_message(stamp(started)));
-    wire.write(&rfb::set_pixel_format())
+    let size = session.framebuffer.size_message(stamp(session.started));
+    session.sink.send(size);
+    session
+        .wire
+        .write(&rfb::set_pixel_format())
         .await
         .map_err(rfb::io_error)?;
-    wire.write(&rfb::set_encodings(quality.levels()))
-        .await
-        .map_err(rfb::io_error)?;
+    session.send_encodings().await?;
     // The first request is for the whole desktop.
-    let mut outstanding: u8 = 1;
-    wire.write(&rfb::update_request(false, whole(&framebuffer)?))
-        .await
-        .map_err(rfb::io_error)?;
+    session.request(false).await?;
     let mut controls = controls;
     let mut controls_open = true;
-    let mut continuous = Continuous::default();
-    // The last cursor shape, sent again after a resync (the transport may have dropped it).
-    let mut cursor: Option<CursorShape> = None;
+    let mut changes = changes;
+    let mut changes_open = true;
+    let mut tick = tokio::time::interval(session.timings.tick);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // Wait for the server, answering the tab meanwhile. Only one byte is abandoned at most when
         // the tab speaks first, so no message is ever lost (R7).
@@ -590,30 +672,22 @@ async fn run_inner(
             tokio::select! {
                 biased;
                 control = controls.recv(), if controls_open => match control {
-                    Some(Control::Input(events)) => {
-                        if !view_only {
-                            send_input(&mut wire, &mut input, &events, &framebuffer)?;
-                        }
-                    }
-                    // V4: no client-driven resize without ExtendedDesktopSize (R10, V6).
-                    Some(Control::Resize(_)) => {}
-                    Some(control) => {
-                        let local = Local {
-                            continuous: continuous.enabled,
-                            cursor: cursor.as_ref(),
-                            started,
-                        };
-                        serve_local(control, &mut wire, &mut framebuffer, &sink, &mut outstanding, local)
-                            .await?;
-                    }
+                    Some(control) => session.control(control).await?,
                     None => controls_open = false,
                 },
+                // R9: the tab picked another quality, applied at once.
+                change = changes.recv(), if changes_open => match change {
+                    Some(mode) => session.change(mode).await?,
+                    None => changes_open = false,
+                },
                 // R11: input the socket did not take goes out as soon as it can.
-                writable = wire.writable(), if wire.input_pending() => {
+                writable = session.wire.writable(), if session.wire.input_pending() => {
                     writable.map_err(rfb::io_error)?;
-                    wire.flush_input_now()?;
+                    session.wire.flush_input_now()?;
                 }
-                byte = wire.read_byte() => match byte {
+                // R9/R14: the deadlines (a fence probe, a lossless refresh of a quiet desktop).
+                _ = tick.tick() => session.timer().await?,
+                byte = session.wire.read_byte() => match byte {
                     Ok(byte) => break byte,
                     // The server ended the session: a clean end, not a failure.
                     Err(err) => {
@@ -626,79 +700,487 @@ async fn run_inner(
                 },
             }
         };
-        match rfb::read_message(&mut wire, kind).await? {
-            Message::Update { rectangles } => {
-                // R7: without continuous updates, the next request goes out as soon as the update
-                // starts, before its rectangles are decoded, so the server is never waiting for the
-                // client. With them, the server needs no request at all.
-                outstanding = outstanding.saturating_sub(1);
-                if !continuous.enabled && outstanding < MAX_IN_FLIGHT {
-                    wire.write(&rfb::update_request(true, whole(&framebuffer)?))
-                        .await
-                        .map_err(rfb::io_error)?;
-                    outstanding += 1;
-                }
-                let outcome =
-                    rfb::read_update(&mut wire, rectangles, &mut framebuffer, &mut decoders)
-                        .await?;
-                input.confirm(outcome.input);
-                if outcome.resized {
-                    sink.send(framebuffer.size_message(stamp(started)));
-                    framebuffer.damage_all();
-                    if continuous.enabled {
-                        // The server keeps pushing; it only needs the new area (R7).
-                        wire.write(&rfb::enable_continuous_updates(true, whole(&framebuffer)?))
-                            .await
-                            .map_err(rfb::io_error)?;
-                    } else {
-                        // The new size has to be asked for whole: what arrives incrementally is
-                        // damage inside a picture the tab never drew.
-                        wire.write(&rfb::update_request(false, whole(&framebuffer)?))
-                            .await
-                            .map_err(rfb::io_error)?;
-                        outstanding = 1;
-                    }
-                }
-                if let Some(shape) = outcome.cursor {
-                    sink.send(shape.message(stamp(started)));
-                    cursor = Some(shape);
-                }
-                if let Some(message) = framebuffer.damage_message(stamp(started)) {
-                    sink.send(message);
-                }
-                continuous.updated = true;
-                continuous.enable_when_ready(&mut wire, &framebuffer).await?;
-            }
-            Message::EndOfContinuousUpdates => {
-                if continuous.enabled {
-                    // The server stopped pushing: back to the request pipeline, for good.
-                    continuous.enabled = false;
-                    continuous.ended = true;
-                    wire.write(&rfb::update_request(true, whole(&framebuffer)?))
-                        .await
-                        .map_err(rfb::io_error)?;
-                    outstanding = 1;
-                } else {
-                    continuous.supported = true;
-                    continuous.enable_when_ready(&mut wire, &framebuffer).await?;
-                }
-            }
+        match rfb::read_message(&mut session.wire, kind).await? {
+            Message::Update { rectangles } => session.update(rectangles).await?,
+            Message::EndOfContinuousUpdates => session.end_of_continuous_updates().await?,
             fence @ Message::Fence { flags, .. } => {
-                continuous.fence = true;
-                // BlockBefore holds by construction: every earlier message was handled before this
-                // one was read. BlockAfter holds too: the reply is written before the next read.
-                if flags & rfb::FENCE_REQUEST != 0 {
-                    wire.write(&rfb::fence(
-                        rfb::fence_reply_flags(flags),
-                        fence.fence_payload(),
-                    ))
+                session.fence(flags, fence.fence_payload()).await?
+            }
+            other => rfb::skip_body(&mut session.wire, other).await?,
+        }
+    }
+}
+
+/// What the loop carries from one message to the next.
+struct Loop<'a> {
+    wire: Wire,
+    framebuffer: Framebuffer,
+    decoders: Decoders,
+    input: VncInput,
+    sink: &'a Arc<dyn FrameSink>,
+    /// R14: what `vnc_stats` answers.
+    stats: Arc<Stats>,
+    /// R9: the quality the tab chose, and the controller that picks a level while it is `auto`.
+    mode: quality::Mode,
+    controller: quality::Controller,
+    /// R9: the area the server painted with JPEG, refreshed losslessly once the desktop is quiet.
+    lossy: quality::Lossy,
+    /// R7's Continuous Updates state.
+    continuous: Continuous,
+    /// R10: the screen layout, once the server announced `ExtendedDesktopSize`.
+    layout: Option<rfb::Layout>,
+    /// R7: the requests outstanding (never more than [`MAX_IN_FLIGHT`]).
+    outstanding: u8,
+    /// R14: the tab is hidden, so nothing is asked of the server.
+    paused: bool,
+    /// R14: whether the server is the bottleneck.
+    bound: ServerBound,
+    /// The last measured round trip (R9's fence) and request-to-update time (R14).
+    rtt: Option<Duration>,
+    request_to_update: Option<Duration>,
+    last_bound_sample: Instant,
+    /// When the controller last looked at its window (R9).
+    last_advance: Instant,
+    timers: Timers,
+    timings: Timings,
+    started: Instant,
+    view_only: bool,
+    /// The last cursor shape, sent again after a resync (the transport may have dropped it).
+    cursor: Option<CursorShape>,
+}
+
+impl Loop<'_> {
+    /// The whole framebuffer as the rectangle a request names; an empty framebuffer cannot happen
+    /// ([`Framebuffer::new`] refuses zero sides).
+    fn whole(&self) -> Result<Rect, VncError> {
+        whole(&self.framebuffer)
+    }
+
+    /// Sends the encodings the session's quality asks for, and records it for the HUD (R9, R14).
+    async fn send_encodings(&mut self) -> Result<(), VncError> {
+        let encodings = self.mode.encodings(&self.controller);
+        self.wire
+            .write(&rfb::set_encodings(&encodings))
+            .await
+            .map_err(rfb::io_error)?;
+        self.stats
+            .quality(self.mode, self.mode.level(&self.controller));
+        Ok(())
+    }
+
+    /// One `FramebufferUpdateRequest` for the whole framebuffer, stamped for R14's
+    /// request-to-update measurement.
+    async fn request(&mut self, incremental: bool) -> Result<(), VncError> {
+        let whole = self.whole()?;
+        self.wire
+            .write(&rfb::update_request(incremental, whole))
+            .await
+            .map_err(rfb::io_error)?;
+        self.timers.requested = Some(Instant::now());
+        Ok(())
+    }
+
+    /// One `FramebufferUpdate`: its rectangles, then the tab's frame and the follow-ups (R7, R9,
+    /// R14).
+    async fn update(&mut self, rectangles: u16) -> Result<(), VncError> {
+        // R7: without continuous updates, the next request goes out as soon as the update starts,
+        // before its rectangles are decoded, so the server is never waiting for the client. With
+        // them, the server needs no request at all; a hidden tab asks for nothing (R14).
+        self.outstanding = self.outstanding.saturating_sub(1);
+        let wants_more = !self.continuous.enabled && !self.paused;
+        if wants_more && self.outstanding < MAX_IN_FLIGHT {
+            self.request(true).await?;
+            self.outstanding += 1;
+        }
+        let before = self.wire.bytes_read();
+        let at = Instant::now();
+        let outcome = rfb::read_update(
+            &mut self.wire,
+            rectangles,
+            &mut self.framebuffer,
+            &mut self.decoders,
+        )
+        .await?;
+        let elapsed = at.elapsed();
+        let bytes = self.wire.bytes_read().saturating_sub(before);
+        // R14: what the HUD shows of this update.
+        if let Some(requested) = self.timers.requested.take() {
+            let answered = requested.elapsed();
+            self.request_to_update = Some(answered);
+            self.stats.request_to_update(answered);
+        }
+        self.stats.decode(elapsed);
+        if let Some(token) = outcome.encoding {
+            self.stats.encoding(token);
+        }
+        // R9: an update is measured only while it is read, so an idle desktop never lowers the
+        // level; and only the throughput of a real picture is worth smoothing.
+        self.controller.measure(bytes, elapsed);
+        self.stats.throughput(self.controller.throughput());
+        // R9: what the server painted lossily, and what it has already covered losslessly.
+        for rect in &outcome.lossy {
+            self.lossy.add(*rect);
+        }
+        for rect in &outcome.lossless {
+            self.lossy.cover(*rect);
+        }
+        self.input.confirm(outcome.input);
+        if let Some(layout) = outcome.layout {
+            // R10: a refused resize leaves the picture as it is; the server's status is logged as
+            // the number it is (no server text, §9).
+            if !layout.accepted() {
+                crate::diaglog::warn(&format!(
+                    "vnc: desktop resize refused ({} status={})",
+                    layout.reason_code(),
+                    layout.status
+                ));
+            }
+            self.layout = Some(layout);
+        }
+        if outcome.resized {
+            self.resized().await?;
+        }
+        if let Some(shape) = outcome.cursor {
+            self.sink.send(shape.message(stamp(self.started)));
+            self.cursor = Some(shape);
+        }
+        if let Some(message) = self.framebuffer.damage_message(stamp(self.started)) {
+            self.sink.send(message);
+        }
+        // R9: the desktop changed, so a lossless refresh is not due yet.
+        self.timers.changed();
+        self.continuous.updated = true;
+        self.continuous
+            .enable_when_ready(&mut self.wire, &self.framebuffer)
+            .await?;
+        self.observe_bound();
+        self.advance_quality().await
+    }
+
+    /// R10/R7: the desktop changed size: the tab is told, the whole new picture is sent, and the
+    /// request pipeline restarts at the new size.
+    async fn resized(&mut self) -> Result<(), VncError> {
+        let size = self.framebuffer.size_message(stamp(self.started));
+        self.sink.send(size);
+        self.framebuffer.damage_all();
+        if self.continuous.enabled {
+            // The server keeps pushing; it only needs the new area (R7).
+            let whole = self.whole()?;
+            self.wire
+                .write(&rfb::enable_continuous_updates(true, whole))
+                .await
+                .map_err(rfb::io_error)?;
+        } else {
+            // The new size has to be asked for whole: what arrives incrementally is damage inside a
+            // picture the tab never drew.
+            self.request(false).await?;
+            self.outstanding = 1;
+        }
+        Ok(())
+    }
+
+    /// R14: one sample of "a fast round trip, slow updates" that, held long enough, says the server
+    /// is the bottleneck.
+    fn observe_bound(&mut self) {
+        let elapsed = self.last_bound_sample.elapsed();
+        self.last_bound_sample = Instant::now();
+        let bound = self
+            .bound
+            .observe(self.rtt, self.request_to_update, elapsed);
+        self.stats.server_bound(bound);
+    }
+
+    /// R9: in `auto`, the level changes when the controller says so, and the new encodings go out at
+    /// once — no synchronisation is needed, because every rectangle names its encoding (R7).
+    async fn advance_quality(&mut self) -> Result<(), VncError> {
+        if self.mode != quality::Mode::Auto {
+            self.last_advance = Instant::now();
+            return Ok(());
+        }
+        let elapsed = self.last_advance.elapsed();
+        self.last_advance = Instant::now();
+        let Some(level) = self.controller.advance(elapsed) else {
+            return Ok(());
+        };
+        self.send_encodings().await?;
+        crate::diaglog::info(&format!("vnc: quality level {} (auto)", level.token()));
+        Ok(())
+    }
+
+    /// The server stopped, or confirmed, Continuous Updates (R7).
+    async fn end_of_continuous_updates(&mut self) -> Result<(), VncError> {
+        if self.continuous.enabled {
+            // The server stopped pushing: back to the request pipeline, for good.
+            self.continuous.enabled = false;
+            self.continuous.ended = true;
+            if !self.paused {
+                self.request(true).await?;
+                self.outstanding = 1;
+            }
+        } else {
+            self.continuous.supported = true;
+            self.continuous
+                .enable_when_ready(&mut self.wire, &self.framebuffer)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// R7/R9: one server fence. A request is answered with its payload echoed; the answer to the
+    /// session's own probe is the round trip the HUD shows.
+    async fn fence(&mut self, flags: u32, payload: &[u8]) -> Result<(), VncError> {
+        self.continuous.fence = true;
+        // BlockBefore holds by construction: every earlier message was handled before this one was
+        // read. BlockAfter holds too: the reply is written before the next read.
+        if flags & rfb::FENCE_REQUEST != 0 {
+            self.wire
+                .write(&rfb::fence(rfb::fence_reply_flags(flags), payload))
+                .await
+                .map_err(rfb::io_error)?;
+        } else if let Some((sent, token)) = self.timers.probe {
+            // A reply echoes the payload and clears Request: ours is the token it carried.
+            if payload == token.to_be_bytes() {
+                self.timers.probe = None;
+                let elapsed = sent.elapsed();
+                self.rtt = Some(elapsed);
+                self.stats.round_trip(elapsed);
+            }
+        }
+        self.continuous
+            .enable_when_ready(&mut self.wire, &self.framebuffer)
+            .await?;
+        Ok(())
+    }
+
+    /// R9/R14: the deadlines of a quiet session.
+    async fn timer(&mut self) -> Result<(), VncError> {
+        let now = Instant::now();
+        // R9: a fence probe, once the server confirmed Fence, measures the round trip.
+        if self.continuous.fence {
+            let due = self.timers.next_probe.is_none_or(|due| now >= due);
+            let waiting = self
+                .timers
+                .probe
+                .is_some_and(|(sent, _)| now.duration_since(sent) < PROBE_TIMEOUT);
+            if due && !waiting {
+                let token = self.timers.probes.wrapping_add(1);
+                self.timers.probes = token;
+                self.timers.probe = Some((now, token));
+                self.timers.next_probe = Some(now + self.timings.fence_probe);
+                self.wire
+                    .write(&rfb::fence(rfb::FENCE_REQUEST, &token.to_be_bytes()))
                     .await
                     .map_err(rfb::io_error)?;
-                }
-                continuous.enable_when_ready(&mut wire, &framebuffer).await?;
             }
-            other => rfb::skip_body(&mut wire, other).await?,
         }
+        // R9: the desktop went quiet with JPEG on it: ask for that area again, losslessly.
+        let quiet = self
+            .timers
+            .quiet
+            .is_some_and(|quiet| now.duration_since(quiet) >= self.timings.lossless_idle);
+        if quiet {
+            self.timers.quiet = None;
+            if !self.paused && !self.lossy.is_empty() {
+                self.refresh_losslessly().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// R9's lossless refresh: the areas the server painted with JPEG are asked for again with the
+    /// JPEG pseudo-encodings left out, then the session's own encodings are restored. Only the lossy
+    /// bounding boxes are asked for; a server that already covered them losslessly has them removed
+    /// from the tracker before this runs.
+    async fn refresh_losslessly(&mut self) -> Result<(), VncError> {
+        let areas = self.lossy.take();
+        if areas.is_empty() {
+            return Ok(());
+        }
+        // A request means nothing to a server that is pushing (R7), so continuous updates go off
+        // for the whole framebuffer first; the update that answers the refresh turns them back on
+        // ([`Continuous::enable_when_ready`]).
+        if self.continuous.enabled {
+            let whole = self.whole()?;
+            self.wire
+                .write(&rfb::enable_continuous_updates(false, whole))
+                .await
+                .map_err(rfb::io_error)?;
+            self.continuous.enabled = false;
+        }
+        self.wire
+            .write(&rfb::set_encodings(&quality::Level::Lossless.encodings()))
+            .await
+            .map_err(rfb::io_error)?;
+        let (width, height) = (self.framebuffer.width(), self.framebuffer.height());
+        let mut asked = 0u8;
+        for area in areas
+            .iter()
+            .filter(|area| !area.is_empty() && area.within(width, height))
+        {
+            self.wire
+                .write(&rfb::update_request(false, *area))
+                .await
+                .map_err(rfb::io_error)?;
+            asked = asked.saturating_add(1);
+        }
+        self.send_encodings().await?;
+        self.outstanding = MAX_IN_FLIGHT;
+        crate::diaglog::info(&format!(
+            "vnc: asked for {asked} lossy area(s) again losslessly"
+        ));
+        Ok(())
+    }
+
+    /// What the tab asked for while the server was quiet.
+    async fn control(&mut self, control: Control) -> Result<(), VncError> {
+        match control {
+            Control::Input(events) => {
+                if !self.view_only {
+                    let desktop = (self.framebuffer.width(), self.framebuffer.height());
+                    let mut out = Vec::new();
+                    for event in events {
+                        self.input.encode(event, desktop, &mut out);
+                        for message in out.drain(..) {
+                            self.wire.send_input(message)?;
+                        }
+                    }
+                }
+                // R9: any input cancels a pending lossless refresh.
+                self.timers.cancel_refresh();
+            }
+            // R10: the pane's size becomes the desktop's, once the server announced
+            // ExtendedDesktopSize.
+            Control::Resize(request) => self.resize(request).await?,
+            // R14: a hidden tab asks for nothing; shown again, it is given a whole picture.
+            Control::Visibility { visible, .. } => self.visibility(visible).await?,
+            // P6: the transport dropped frames; the shadow framebuffer has every pixel.
+            Control::Resync => self.resync().await?,
+            // Acks, the clipboard focus and the Path A stall belong to RDP's session.
+            Control::Ack { .. } | Control::ClipboardFocus { .. } | Control::Stalled => {}
+        }
+        Ok(())
+    }
+
+    /// R10: **Remote** scaling: the pane's size is requested with `SetDesktopSize`. A server that
+    /// never announced `ExtendedDesktopSize` cannot be resized, and the request is ignored as it was
+    /// in V4.
+    async fn resize(&mut self, request: DesktopRequest) -> Result<(), VncError> {
+        let Some(layout) = self.layout.clone() else {
+            return Ok(());
+        };
+        let side = |value: u32| {
+            u16::try_from(value.clamp(1, u32::from(fb::MAX_SIDE))).unwrap_or(fb::MAX_SIDE)
+        };
+        let (width, height) = (side(request.width), side(request.height));
+        // One screen covering the whole framebuffer, keeping the server's own first screen id and
+        // flags so it recognises the layout it already has (rfbproto's Screen Model).
+        let first = layout.first();
+        let screen = rfb::Screen {
+            id: first.map_or(0, |screen| screen.id),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            flags: first.map_or(0, |screen| screen.flags),
+        };
+        self.wire
+            .write(&rfb::set_desktop_size(width, height, &[screen]))
+            .await
+            .map_err(rfb::io_error)?;
+        crate::diaglog::info(&format!("vnc: asked for a {width}x{height} desktop"));
+        Ok(())
+    }
+
+    /// R14: a hidden tab stops asking for updates — continuous updates are disabled for the whole
+    /// framebuffer, and the request pipeline sends nothing more. Shown again, the screen is asked
+    /// for whole, non-incrementally.
+    async fn visibility(&mut self, visible: bool) -> Result<(), VncError> {
+        if self.paused == !visible {
+            return Ok(());
+        }
+        self.paused = !visible;
+        if self.paused {
+            if self.continuous.enabled {
+                let whole = self.whole()?;
+                self.wire
+                    .write(&rfb::enable_continuous_updates(false, whole))
+                    .await
+                    .map_err(rfb::io_error)?;
+                // Off, not ended: the next update after showing the tab enables them again.
+                self.continuous.enabled = false;
+            }
+            return Ok(());
+        }
+        self.timers.cancel_refresh();
+        self.request(false).await?;
+        self.outstanding = 1;
+        Ok(())
+    }
+
+    /// P6: the transport dropped frames the tab was too slow to take. The shadow framebuffer holds
+    /// every pixel, so it is sent whole, with the last cursor shape; without continuous updates the
+    /// server is also asked for a whole picture once (R7).
+    async fn resync(&mut self) -> Result<(), VncError> {
+        self.framebuffer.damage_all();
+        if let Some(message) = self.framebuffer.damage_message(stamp(self.started)) {
+            self.sink.send(message);
+        }
+        if let Some(shape) = self.cursor.as_ref() {
+            self.sink.send(shape.message(stamp(self.started)));
+        }
+        if self.continuous.enabled {
+            return Ok(());
+        }
+        self.request(false).await?;
+        self.outstanding = 1;
+        Ok(())
+    }
+
+    /// R9: the tab picked a quality; it is applied at once, with no reconnect.
+    async fn change(&mut self, mode: quality::Mode) -> Result<(), VncError> {
+        // The controller keeps measuring while a manual level is on, so going back to `auto` resumes
+        // where the link says it should.
+        self.mode = mode;
+        self.send_encodings().await?;
+        crate::diaglog::info(&format!("vnc: quality {}", mode.token()));
+        Ok(())
+    }
+}
+
+/// The deadlines a session keeps (R9's quiet desktop and fence probe, R14's request).
+#[derive(Debug, Clone, Copy)]
+struct Timers {
+    /// When the desktop last changed; a quiet one has its lossy area refreshed (R9).
+    quiet: Option<Instant>,
+    /// The fence probe waiting for its reply, with the token it carries.
+    probe: Option<(Instant, u32)>,
+    /// When the next probe is due.
+    next_probe: Option<Instant>,
+    /// The last token a probe carried.
+    probes: u32,
+    /// When the request outstanding went out (R14's request-to-update).
+    requested: Option<Instant>,
+}
+
+impl Timers {
+    fn new(timings: &Timings) -> Self {
+        Self {
+            quiet: None,
+            probe: None,
+            next_probe: Some(Instant::now() + timings.fence_probe),
+            probes: 0,
+            requested: None,
+        }
+    }
+
+    /// An update arrived: a lossless refresh is a second away again (R9).
+    fn changed(&mut self) {
+        self.quiet = Some(Instant::now());
+    }
+
+    /// Input arrived: a pending lossless refresh is cancelled (R9).
+    fn cancel_refresh(&mut self) {
+        self.quiet = None;
     }
 }
 
@@ -734,70 +1216,6 @@ impl Continuous {
         self.enabled = true;
         Ok(())
     }
-}
-
-/// Encodes the tab's `events` and writes each one as soon as it is encoded (R11); what the socket
-/// does not take waits in the wire's outbox.
-fn send_input(
-    wire: &mut Wire,
-    input: &mut VncInput,
-    events: &[InputEvent],
-    framebuffer: &Framebuffer,
-) -> Result<(), VncError> {
-    let desktop = (framebuffer.width(), framebuffer.height());
-    let mut out = Vec::new();
-    for event in events {
-        input.encode(*event, desktop, &mut out);
-        for message in out.drain(..) {
-            wire.send_input(message)?;
-        }
-    }
-    Ok(())
-}
-
-/// What [`serve_local`] needs of the session's state.
-struct Local<'a> {
-    /// Continuous updates are on: the server needs no request.
-    continuous: bool,
-    /// The last cursor shape, sent again with a resync.
-    cursor: Option<&'a CursorShape>,
-    started: Instant,
-}
-
-/// Handles what the tab asks for while the server is quiet.
-///
-/// A resync (P6: the transport dropped frames the tab was too slow to take) sends the whole shadow
-/// framebuffer in one message — every pixel is already here, so nothing is asked of the server — and
-/// the last cursor shape, which may have been dropped too. Without continuous updates it also asks
-/// the server for a whole picture once, in case the client's copy is behind; with them the server
-/// keeps pushing and no request goes out (R7). Input and resize requests are handled by the loop
-/// itself; visibility and acks belong to the slices that implement them and are ignored here.
-async fn serve_local(
-    control: Control,
-    wire: &mut Wire,
-    framebuffer: &mut Framebuffer,
-    sink: &Arc<dyn FrameSink>,
-    outstanding: &mut u8,
-    local: Local<'_>,
-) -> Result<(), VncError> {
-    if !matches!(control, Control::Resync) {
-        return Ok(());
-    }
-    framebuffer.damage_all();
-    if let Some(message) = framebuffer.damage_message(stamp(local.started)) {
-        sink.send(message);
-    }
-    if let Some(shape) = local.cursor {
-        sink.send(shape.message(stamp(local.started)));
-    }
-    if local.continuous {
-        return Ok(());
-    }
-    wire.write(&rfb::update_request(false, whole(framebuffer)?))
-        .await
-        .map_err(rfb::io_error)?;
-    *outstanding = 1;
-    Ok(())
 }
 
 /// The whole framebuffer as the rectangle a request names; an empty framebuffer cannot happen
@@ -855,10 +1273,14 @@ impl Slot {
     }
 }
 
-/// A running session: its task.
+/// A running session: its task, how its quality can change (R9) and what the HUD shows (R14).
 struct Live {
     generation: u64,
     task: tokio::task::AbortHandle,
+    /// R9: the channel `vnc_set_quality` reaches the running loop with.
+    quality: mpsc::Sender<quality::Mode>,
+    /// R14: the measurements `vnc_stats` answers.
+    stats: Arc<Stats>,
 }
 
 impl VncManager {
@@ -883,19 +1305,51 @@ impl VncManager {
         })
     }
 
-    /// Turns `generation`'s connecting slot into a live one. False when the tab was closed meanwhile,
-    /// or the slot already belongs to a newer attempt: the caller then drops the session.
-    pub fn publish(&self, id: &str, generation: u64, task: tokio::task::AbortHandle) -> bool {
+    /// Turns `generation`'s connecting slot into a live one; `quality` is how `vnc_set_quality`
+    /// reaches the running loop (R9) and `stats` what `vnc_stats` answers (R14). False when the tab
+    /// was closed meanwhile, or the slot already belongs to a newer attempt: the caller then drops
+    /// the session.
+    pub fn publish(
+        &self,
+        id: &str,
+        generation: u64,
+        task: tokio::task::AbortHandle,
+        quality: mpsc::Sender<quality::Mode>,
+        stats: Arc<Stats>,
+    ) -> bool {
         let mut slots = self.lock();
         match slots.get(id) {
             Some(Slot::Connecting {
                 generation: claimed,
                 ..
             }) if *claimed == generation => {
-                slots.insert(id.to_string(), Slot::Live(Live { generation, task }));
+                let live = Live {
+                    generation,
+                    task,
+                    quality,
+                    stats,
+                };
+                slots.insert(id.to_string(), Slot::Live(live));
                 true
             }
             _ => false,
+        }
+    }
+
+    /// R9: asks the live session of `id` for another quality. False when it is not live, or the
+    /// session is not taking requests yet (its queue is bounded and never waited on here).
+    pub fn set_quality(&self, id: &str, mode: quality::Mode) -> bool {
+        match self.lock().get(id) {
+            Some(Slot::Live(live)) => live.quality.try_send(mode).is_ok(),
+            _ => false,
+        }
+    }
+
+    /// R14: what the live session of `id` reports for the status HUD; `None` when it is not live.
+    pub fn stats(&self, id: &str) -> Option<Arc<Stats>> {
+        match self.lock().get(id) {
+            Some(Slot::Live(live)) => Some(live.stats.clone()),
+            _ => None,
         }
     }
 

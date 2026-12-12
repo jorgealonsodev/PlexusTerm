@@ -20,7 +20,9 @@ use super::decode;
 use super::des;
 use super::fb::{FbError, Framebuffer};
 use super::hextile;
+use super::quality;
 use super::rfb::{self, Version};
+use super::stats;
 use super::session::{self, VncConnectRequest, VncManager, VncQuality, VncSecurity, VncTarget};
 use super::tight::{self, TightState};
 use super::zrle;
@@ -496,6 +498,13 @@ fn drain(queue: &Arc<FrameQueue>) -> Vec<Vec<u8>> {
         }
     }
     frames
+}
+
+/// The quality channel a live slot holds: the test drops the receiver, so nothing is sent.
+fn quality_channel() -> mpsc::Sender<quality::Mode> {
+    let (sender, receiver) = mpsc::channel(1);
+    drop(receiver);
+    sender
 }
 
 fn target(port: u16) -> VncTarget {
@@ -1090,14 +1099,26 @@ async fn the_manager_claims_one_slot_per_session() {
     let attempt = manager.begin("vnc-1").expect("a claim");
     assert_eq!(manager.begin("vnc-1").err(), Some(VncError::AlreadyOpen));
     let task = tokio::spawn(async {});
-    assert!(manager.publish("vnc-1", attempt.generation, task.abort_handle()));
+    assert!(manager.publish(
+        "vnc-1",
+        attempt.generation,
+        task.abort_handle(),
+        quality_channel(),
+        Arc::new(stats::Stats::new()),
+    ));
     assert_eq!(manager.live(), vec!["vnc-1".to_string()]);
     // An attempt that failed after the tab reconnected must not remove the newer session.
     assert!(!manager.take("vnc-1", attempt.generation + 1));
     assert!(manager.take("vnc-1", attempt.generation));
     assert!(manager.live().is_empty());
     let attempt = manager.begin("vnc-2").expect("a claim");
-    assert!(!manager.publish("vnc-2", attempt.generation + 1, task.abort_handle()));
+    assert!(!manager.publish(
+        "vnc-2",
+        attempt.generation + 1,
+        task.abort_handle(),
+        quality_channel(),
+        Arc::new(stats::Stats::new()),
+    ));
     assert!(manager.close("vnc-2"));
     assert!(!manager.close("vnc-2"));
 }
@@ -1606,8 +1627,10 @@ async fn tight_unknown_control_bytes_and_filters_are_refused() {
     }
 }
 
-/// `SetEncodings` puts Tight first, then ZRLE and Hextile, before CopyRect and Raw (R9), and
-/// carries the JPEG quality and compression pseudo-encodings of the session's quality.
+/// `SetEncodings` puts Tight first, then ZRLE and Hextile, before CopyRect and Raw (R9), names
+/// ExtendedDesktopSize (R10), and carries the Tight hints of the session's quality: the JPEG quality
+/// level, the fine-grained quality, the subsampling level and the compression level. The lossless
+/// level sends none of the three JPEG pseudo-encodings, which is what turns JPEG off (R9).
 #[test]
 fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
     let decode = |message: &[u8]| -> Vec<i32> {
@@ -1619,7 +1642,8 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
             .map(|chunk| i32::from_be_bytes(chunk.try_into().expect("four bytes")))
             .collect()
     };
-    let encodings = decode(&rfb::set_encodings(VncQuality::Auto.levels()));
+    let quality = quality::Level::High;
+    let encodings = decode(&rfb::set_encodings(&quality.encodings()));
     assert_eq!(
         encodings,
         vec![
@@ -1630,8 +1654,13 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
             rfb::ENCODING_COPY_RECT,
             rfb::ENCODING_RAW,
             rfb::ENCODING_DESKTOP_SIZE,
-            -32 + 8,
-            -256 + 2,
+            // R10: the screen layout the pane may change.
+            rfb::ENCODING_EXTENDED_DESKTOP_SIZE,
+            // R9's Tight hints: JPEG level 9, fine-grained 95, subsampling 1X, compression 1.
+            -32 + 9,
+            rfb::ENCODING_FINE_GRAINED_QUALITY_0 + 95,
+            rfb::ENCODING_SUBSAMPLING_1X,
+            -256 + 1,
             // R8: Cursor With Alpha, then Cursor, then XCursor.
             -314,
             -239,
@@ -1647,20 +1676,47 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
             -316,
         ]
     );
-    for (quality, jpeg, compression) in [
-        (VncQuality::Auto, 8, 2),
-        (VncQuality::Lan, 9, 1),
-        (VncQuality::Broadband, 6, 5),
-        (VncQuality::Low, 3, 9),
+    for (level, jpeg, fine, subsampling, compression) in [
+        (quality::Level::High, Some(9), 95, rfb::ENCODING_SUBSAMPLING_1X, 1),
+        (quality::Level::Medium, Some(7), 80, rfb::ENCODING_SUBSAMPLING_2X, 6),
+        (quality::Level::Low, Some(4), 30, rfb::ENCODING_SUBSAMPLING_4X, 7),
     ] {
-        let encodings = decode(&rfb::set_encodings(quality.levels()));
-        assert!(encodings.contains(&(-32 + jpeg)), "{quality:?}: {encodings:?}");
-        assert!(encodings.contains(&(-256 + compression)), "{quality:?}: {encodings:?}");
+        let encodings = decode(&rfb::set_encodings(&level.encodings()));
+        let jpeg = jpeg.expect("a JPEG level");
+        assert!(encodings.contains(&(-32 + jpeg)), "{level:?}: {encodings:?}");
+        assert!(
+            encodings.contains(&(rfb::ENCODING_FINE_GRAINED_QUALITY_0 + fine)),
+            "{level:?}: {encodings:?}"
+        );
+        assert!(encodings.contains(&subsampling), "{level:?}: {encodings:?}");
+        assert!(
+            encodings.contains(&(-256 + compression)),
+            "{level:?}: {encodings:?}"
+        );
     }
-    // Levels past 9 are clamped to the last pseudo-encoding of each range.
-    let clamped = decode(&rfb::set_encodings(rfb::QualityLevels { jpeg: 200, compression: 12 }));
-    assert!(clamped.contains(&-23) && clamped.contains(&-247), "{clamped:?}");
-    // The session model's spellings read, and an unknown one falls back to auto.
+    // R9's lossless level: no JPEG quality level, no fine-grained quality and no subsampling.
+    let lossless = decode(&rfb::set_encodings(&quality::Level::Lossless.encodings()));
+    let is_jpeg_hint = |encoding: &i32| {
+        (-32..=-23).contains(encoding)
+            || (rfb::ENCODING_FINE_GRAINED_QUALITY_0
+                ..=rfb::ENCODING_FINE_GRAINED_QUALITY_0 + 100)
+                .contains(encoding)
+            || (rfb::ENCODING_SUBSAMPLING_1X..=-763).contains(encoding)
+    };
+    assert!(!lossless.iter().any(is_jpeg_hint), "{lossless:?}");
+    assert!(lossless.contains(&rfb::ENCODING_TIGHT), "still Tight: {lossless:?}");
+    // Levels past their range are clamped to the last pseudo-encoding of it.
+    let clamped = decode(&rfb::set_encodings(&rfb::Encodings {
+        fine: 200,
+        subsampling: rfb::Subsampling::X1,
+        jpeg: Some(200),
+        compression: 12,
+    }));
+    assert!(
+        clamped.contains(&-23) && clamped.contains(&-412) && clamped.contains(&-247),
+        "{clamped:?}"
+    );
+    // The session model's spellings read, and an unknown one falls back to auto (R1).
     for (text, expected) in [
         ("\"auto\"", VncQuality::Auto),
         ("\"lan\"", VncQuality::Lan),
@@ -1670,6 +1726,22 @@ fn set_encodings_prefers_tight_and_carries_the_quality_levels() {
     ] {
         assert_eq!(serde_json::from_str::<VncQuality>(text).expect("a quality"), expected);
     }
+    // R9's four levels are what the target's three fixed choices and the menu's four names reach.
+    for (quality, expected) in [
+        (VncQuality::Auto, quality::Mode::Auto),
+        (VncQuality::Lan, quality::Mode::Manual(quality::Level::High)),
+        (
+            VncQuality::Broadband,
+            quality::Mode::Manual(quality::Level::Medium),
+        ),
+        (VncQuality::Low, quality::Mode::Manual(quality::Level::Low)),
+    ] {
+        assert_eq!(quality.mode(), expected, "{quality:?}");
+    }
+    assert_eq!(
+        quality::Mode::parse("lossless"),
+        quality::Mode::Manual(quality::Level::Lossless)
+    );
 }
 
 /// A session against the mock: SetEncodings asks for Tight first, and Tight rectangles (a fill and
@@ -4038,4 +4110,635 @@ async fn a_failed_zrle_decode_is_logged_with_its_code() {
         "no entry: {text}"
     );
     assert!(text.contains("stage=zrleZlib"), "no code: {text}");
+}
+
+// ---------------------------------------------------------------- quality controller (R9, V6)
+
+/// A measurement repeated `times`, each over one second, so the EWMA settles on it.
+fn measure(controller: &mut quality::Controller, bytes: u64, times: u32) {
+    for _ in 0..times {
+        controller.measure(bytes, Duration::from_secs(1));
+    }
+}
+
+/// R9: the adaptive controller starts at the middle level, rises one step after three windows 20 %
+/// above the next level's floor, and never switches before its six seconds are up. A window below a
+/// level's floor drops one step, but only after two of them.
+#[test]
+fn the_controller_drops_and_rises_with_r9s_hysteresis() {
+    // Medium → High: three fast windows (6 s) 20 % above the LAN threshold.
+    let mut controller = quality::Controller::new();
+    assert_eq!(controller.level(), quality::Level::Medium);
+    for window in 1..=3u32 {
+        measure(&mut controller, 5_000_000, 10);
+        let expected = (window == 3).then_some(quality::Level::High);
+        assert_eq!(controller.advance(Duration::from_secs(2)), expected, "window {window}");
+    }
+    assert_eq!(controller.level(), quality::Level::High);
+
+    // High → Medium: two slow windows, but not before six seconds since the last switch.
+    for window in 1..=3u32 {
+        measure(&mut controller, 100_000, 20);
+        // The first two windows are the rule's two; only the third brings the six seconds.
+        let expected = (window == 3).then_some(quality::Level::Medium);
+        assert_eq!(
+            controller.advance(Duration::from_secs(2)),
+            expected,
+            "window {window} from High"
+        );
+    }
+    assert_eq!(controller.level(), quality::Level::Medium);
+
+    // Medium → Low: the same rule at the lower threshold.
+    for window in 1..=3u32 {
+        // 20 KB/s is under the middle level's floor (R9's 256 kbit/s), and over the 10 KB an update
+        // must be for its time to be measured at all.
+        measure(&mut controller, 20_000, 20);
+        let expected = (window == 3).then_some(quality::Level::Low);
+        assert_eq!(
+            controller.advance(Duration::from_secs(2)),
+            expected,
+            "window {window} from Medium"
+        );
+    }
+    // Low is the bottom of the ladder: nothing is below it.
+    for _ in 0..6 {
+        measure(&mut controller, 20_000, 20);
+        assert_eq!(controller.advance(Duration::from_secs(2)), None);
+    }
+    assert_eq!(controller.level(), quality::Level::Low);
+}
+
+/// R9: an idle window is not a slow one, and an update under 10 KB is not measured at all: neither
+/// ever lowers the level.
+#[test]
+fn an_idle_desktop_never_lowers_the_level() {
+    let mut controller = quality::Controller::new();
+    for _ in 0..4 {
+        assert_eq!(controller.advance(Duration::from_secs(2)), None);
+    }
+    assert_eq!(controller.level(), quality::Level::Medium);
+    assert_eq!(controller.throughput(), None, "nothing was measured");
+
+    // A small update (a cursor move, a keystroke's echo) is under R9's 10 KB: its time says nothing
+    // about the link.
+    measure(&mut controller, 1_000, 20);
+    assert_eq!(controller.throughput(), None);
+    for _ in 0..4 {
+        assert_eq!(controller.advance(Duration::from_secs(2)), None);
+    }
+    assert_eq!(controller.level(), quality::Level::Medium);
+
+    // A big update is measured and smoothed: 40 KB in 100 ms is 400 KB/s, between the two
+    // thresholds, so the middle level stands.
+    controller.measure(40_000, Duration::from_millis(100));
+    let rate = controller.throughput().expect("a measured rate");
+    assert!((rate - 400_000.0).abs() < 1.0, "{rate}");
+    for _ in 0..3 {
+        assert_eq!(controller.advance(Duration::from_secs(2)), None);
+    }
+    assert_eq!(controller.level(), quality::Level::Medium);
+}
+
+/// R9: the boxes received as JPEG are tracked (a box inside one adds nothing), and a rectangle that
+/// covered one losslessly stops it being tracked. Past the limit they collapse into their bounding
+/// box, so a server that keeps painting small JPEGs costs no more memory than the framebuffer.
+#[test]
+fn lossy_areas_are_tracked_until_a_lossless_rectangle_covers_them() {
+    let mut lossy = quality::Lossy::default();
+    assert!(lossy.is_empty());
+    let area = frames::Rect { x: 0, y: 0, width: 8, height: 4 };
+    lossy.add(area);
+    lossy.add(area);
+    assert_eq!(lossy.count(), 1, "the same area twice is one");
+    lossy.add(frames::Rect { x: 2, y: 1, width: 2, height: 2 });
+    assert_eq!(lossy.count(), 1, "a box inside a tracked one adds nothing");
+
+    // A partial cover leaves it tracked; a whole one stops it being lossy.
+    lossy.cover(frames::Rect { x: 0, y: 0, width: 4, height: 2 });
+    assert_eq!(lossy.count(), 1, "half a box is not covered");
+    lossy.cover(frames::Rect { x: 0, y: 0, width: 8, height: 4 });
+    assert!(lossy.is_empty(), "the lossless rectangle covered it");
+    assert!(lossy.take().is_empty());
+
+    // Past MAX_TRACKED the boxes collapse into their bounding box.
+    for y in 0..20u16 {
+        lossy.add(frames::Rect { x: 0, y, width: 4, height: 1 });
+    }
+    assert!(lossy.count() <= quality::MAX_TRACKED, "{}", lossy.count());
+    let tracked = lossy.take();
+    assert!(!tracked.is_empty());
+    assert!(
+        tracked.iter().any(|rect| rect.contains(&frames::Rect { x: 0, y: 19, width: 4, height: 1 })),
+        "{tracked:?}"
+    );
+    assert!(lossy.is_empty(), "take empties the tracker");
+}
+
+/// R14: "Server-bound" needs a fast round trip and slow updates, held for five seconds; a fast
+/// update, a slow network or a missing measurement starts the count again.
+#[test]
+fn server_bound_needs_a_fast_round_trip_and_five_seconds_of_slow_updates() {
+    let fast = Some(Duration::from_millis(5));
+    let slow_update = Some(Duration::from_millis(400));
+    let mut bound = stats::ServerBound::new(Duration::from_secs(5));
+    assert!(!bound.observe(fast, slow_update, Duration::from_secs(2)));
+    assert!(!bound.observe(fast, slow_update, Duration::from_secs(2)));
+    assert!(
+        bound.observe(fast, slow_update, Duration::from_secs(1)),
+        "five seconds of a fast round trip and slow updates"
+    );
+
+    // A slow round trip is the network, not the server.
+    let mut bound = stats::ServerBound::new(Duration::from_secs(5));
+    for _ in 0..6 {
+        assert!(!bound.observe(
+            Some(Duration::from_millis(80)),
+            slow_update,
+            Duration::from_secs(1)
+        ));
+    }
+    // An update that came back quickly resets the count.
+    assert!(!bound.observe(fast, slow_update, Duration::from_secs(3)));
+    assert!(!bound.observe(fast, Some(Duration::from_millis(10)), Duration::from_secs(1)));
+    assert!(
+        !bound.observe(fast, slow_update, Duration::from_secs(3)),
+        "the previous three seconds were reset by the fast update"
+    );
+    // A measurement that is missing (no fence, no request) never claims the server is bound.
+    let mut bound = stats::ServerBound::new(Duration::from_secs(5));
+    for _ in 0..6 {
+        assert!(!bound.observe(None, slow_update, Duration::from_secs(1)));
+        assert!(!bound.observe(fast, None, Duration::from_secs(1)));
+    }
+}
+
+/// R14: `vnc_stats` omits what was never measured (never a zero), always names the quality mode and
+/// the level in force, and carries the values once they are measured.
+#[test]
+fn the_stats_view_omits_what_was_not_measured() {
+    let stats = stats::Stats::new();
+    let view = stats.view();
+    assert_eq!(view.quality, "auto");
+    assert_eq!(view.level, "medium");
+    assert_eq!(view.encoding, None);
+    assert_eq!(view.throughput_bps, None);
+    assert_eq!(view.round_trip_ms, None);
+    assert_eq!(view.decode_ms, None);
+    assert_eq!(view.request_to_update_ms, None);
+    assert!(!view.server_bound);
+    let json = serde_json::to_value(view).expect("a view");
+    assert_eq!(json["quality"], "auto");
+    assert_eq!(json["level"], "medium");
+    assert_eq!(json["serverBound"], false);
+    for absent in ["encoding", "throughputBps", "roundTripMs", "decodeMs", "requestToUpdateMs"] {
+        assert!(json.get(absent).is_none(), "{absent} in {json}");
+    }
+
+    stats.quality(quality::Mode::Manual(quality::Level::Low), quality::Level::Low);
+    stats.encoding("tightJpeg");
+    stats.throughput(Some(1_500_000.0));
+    stats.round_trip(Duration::from_millis(12));
+    stats.decode(Duration::from_millis(4));
+    stats.request_to_update(Duration::from_millis(300));
+    stats.server_bound(true);
+    let view = stats.view();
+    assert_eq!(view.quality, "low");
+    assert_eq!(view.level, "low");
+    assert_eq!(view.encoding, Some("tightJpeg"));
+    assert_eq!(view.throughput_bps, Some(1_500_000.0));
+    assert_eq!(view.round_trip_ms, Some(12.0));
+    assert_eq!(view.request_to_update_ms, Some(300.0));
+    assert!(view.server_bound);
+    // The decode time is smoothed: the first sample stands, a later one moves it a fifth of the way.
+    stats.decode(Duration::from_millis(9));
+    let smoothed = stats.view().decode_ms.expect("a smoothed decode");
+    assert!((smoothed - 5.0).abs() < 0.2, "{smoothed}");
+}
+
+// ---------------------------------------------------------------- quality, lossless refresh,
+// R10 scaling and R14 hidden tabs (V6)
+
+/// What a V6 session test may drive while the mock runs: the quality (R9), the tab's controls
+/// (R10's resize, R14's visibility) and what the HUD would show (R14).
+struct V6 {
+    quality: mpsc::Sender<quality::Mode>,
+    controls: mpsc::Sender<Control>,
+    stats: Arc<stats::Stats>,
+}
+
+impl V6 {
+    async fn set_quality(&self, mode: quality::Mode) {
+        self.quality.send(mode).await.expect("the session takes the quality");
+    }
+
+    async fn control(&self, control: Control) {
+        self.controls.send(control).await.expect("the session takes the control");
+    }
+}
+
+/// Runs a `width` × `height` session on `timings`, with `run_with`'s quality channel and statistics,
+/// while `script` drives the mock. Answers the session's result, its frames and its statistics.
+async fn v6_session<S, F>(
+    timings: session::Timings,
+    width: u16,
+    height: u16,
+    script: S,
+) -> (Result<(), VncError>, Vec<Vec<u8>>, Arc<stats::Stats>)
+where
+    S: FnOnce(Mock, V6) -> F + Send + 'static,
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    bounded(async move {
+        let (listener, port) = listening().await;
+        let (quality, changes) = mpsc::channel(8);
+        let (controls, receiver) = mpsc::channel(64);
+        let stats = Arc::new(stats::Stats::new());
+        let ctx = V6 {
+            quality,
+            controls,
+            stats: stats.clone(),
+        };
+        let server = tokio::spawn(async move {
+            let (mock, _) = Mock::open(&listener, width, height).await;
+            script(mock, ctx).await;
+        });
+        let connected = session::connect(&request(port), None)
+            .await
+            .expect("connected")
+            .with_timings(timings);
+        let queue = FrameQueue::new(FRAME_BUDGET);
+        let sink: Arc<dyn FrameSink> = queue.clone();
+        let running = tokio::spawn(session::run_with(connected, sink, receiver, changes, stats.clone()));
+        let result = running.await.expect("the session task");
+        server.await.expect("the server finishes");
+        (result, drain(&queue), stats)
+    })
+    .await
+}
+
+/// The timings of a V6 test: R9's quiet second and R14's five seconds shortened, and the fence probe
+/// far enough away that it never interferes with what the test reads.
+fn short_timings() -> session::Timings {
+    session::Timings {
+        lossless_idle: Duration::from_millis(60),
+        fence_probe: Duration::from_secs(60),
+        server_bound: Duration::from_secs(5),
+        tick: Duration::from_millis(10),
+    }
+}
+
+impl Mock {
+    /// One `SetDesktopSize` (client message 251, R10): the size, the screen count and the screens as
+    /// (id, x, y, width, height).
+    async fn expect_set_desktop_size(&mut self) -> (u16, u16, u8, Vec<(u32, u16, u16, u16, u16)>) {
+        let head = self.read(8).await;
+        assert_eq!(head[0], 251, "SetDesktopSize, got {head:?}");
+        assert_eq!(&head[1..2], &[0], "padding");
+        assert_eq!(head[7], 0, "padding");
+        let width = u16::from_be_bytes([head[2], head[3]]);
+        let height = u16::from_be_bytes([head[4], head[5]]);
+        let count = head[6];
+        let mut screens = Vec::new();
+        for _ in 0..count {
+            let body = self.read(16).await;
+            let field = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
+            screens.push((
+                u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+                field(4),
+                field(6),
+                field(8),
+                field(10),
+            ));
+        }
+        (width, height, count, screens)
+    }
+}
+
+/// An `ExtendedDesktopSize` rectangle (R10): the reason in x, the status in y, the new framebuffer
+/// size and one screen covering it.
+fn extended_desktop_size(reason: u16, status: u16, width: u16, height: u16, id: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for value in [reason, status, width, height] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&rfb::ENCODING_EXTENDED_DESKTOP_SIZE.to_be_bytes());
+    bytes.extend_from_slice(&[1, 0, 0, 0]);
+    bytes.extend_from_slice(&id.to_be_bytes());
+    for value in [0u16, 0, width, height] {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    bytes.extend_from_slice(&0u32.to_be_bytes());
+    bytes
+}
+
+/// R9: the **Quality** menu reaches the running session — a new `SetEncodings` goes out at once, the
+/// HUD follows, and going back to `auto` restores the adaptive level's encodings.
+#[tokio::test]
+async fn a_quality_change_sends_new_encodings_mid_session() {
+    let (result, frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, ctx| async move {
+        // An update first, so the HUD has an encoding to show (R14).
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[9, 9, 9, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the pipelined request");
+        assert_eq!(ctx.stats.view().encoding, Some("raw"));
+        assert!(ctx.stats.view().request_to_update_ms.is_some());
+
+        // R9's lossless level: no JPEG pseudo-encoding at all.
+        ctx.set_quality(quality::Mode::Manual(quality::Level::Lossless)).await;
+        let encodings = mock.expect_encodings().await;
+        assert!(
+            !encodings.iter().any(|encoding| (-32..=-23).contains(encoding)),
+            "{encodings:?}"
+        );
+        assert!(encodings.contains(&rfb::ENCODING_TIGHT), "{encodings:?}");
+        assert_eq!(ctx.stats.view().quality, "lossless");
+        assert_eq!(ctx.stats.view().level, "lossless");
+
+        // Back to the adaptive default: the middle level's encodings, JPEG included.
+        ctx.set_quality(quality::Mode::Auto).await;
+        let encodings = mock.expect_encodings().await;
+        assert!(
+            encodings.iter().any(|encoding| (-32..=-23).contains(encoding)),
+            "{encodings:?}"
+        );
+        assert_eq!(ctx.stats.view().quality, "auto");
+        assert_eq!(ctx.stats.view().level, "medium");
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(size_of(&frames[0]), (8, 8));
+}
+
+/// R9: the desktop goes quiet with a JPEG on screen, so the client asks for that box again with the
+/// JPEG pseudo-encodings left out, then restores its own — and only that box, not the whole screen.
+#[tokio::test]
+async fn a_quiet_desktop_with_a_jpeg_is_refreshed_losslessly() {
+    let (result, _frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, _ctx| async move {
+        // A JPEG 8 × 8 fills the whole framebuffer, so the tracked box is the whole desktop.
+        let mut update = update_header(1);
+        update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
+        update.extend_from_slice(&tight_jpeg_body());
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the update's pipelined request");
+
+        // R9: a second after the desktop goes quiet, the lossless encodings, the request for the
+        // lossy box only, and the session's own encodings again.
+        let lossless = mock.expect_encodings().await;
+        assert!(
+            !lossless.iter().any(|encoding| (-32..=-23).contains(encoding)),
+            "{lossless:?}"
+        );
+        let (incremental, x, y, w, h) = mock.expect_request().await;
+        assert!(!incremental, "the refresh is not incremental");
+        assert_eq!((x, y, w, h), (0, 0, 8, 8), "the lossy box, not the whole screen");
+        let restored = mock.expect_encodings().await;
+        assert!(
+            restored.iter().any(|encoding| (-32..=-23).contains(encoding)),
+            "JPEG is back: {restored:?}"
+        );
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R9: any input cancels a pending lossless refresh, so a session the user is working in never
+/// spends a round trip on one.
+#[tokio::test]
+async fn input_cancels_a_pending_lossless_refresh() {
+    let (result, _frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, ctx| async move {
+        let mut update = update_header(1);
+        update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
+        update.extend_from_slice(&tight_jpeg_body());
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the update's pipelined request");
+        // The user types: the pending refresh is cancelled, so no encodings and no request follow
+        // while the desktop stays quiet. The next message the server sees is the session's move.
+        ctx.control(Control::Input(vec![InputEvent::Move { x: 1, y: 2 }])).await;
+        assert_eq!(mock.read(6).await, pointer(0, 1, 2));
+        assert_eq!(mock.finish().await, Vec::<u8>::new(), "no lossless refresh");
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R9 with Continuous Updates (R7): the refresh stops the server pushing first — a request for an
+/// area means nothing while it is pushing — and the update that answers the refresh turns them back
+/// on.
+#[tokio::test]
+async fn a_lossless_refresh_stops_continuous_updates_first() {
+    let (result, _frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, _ctx| async move {
+        mock.send(&server_fence(FENCE_REQUEST, &[])).await;
+        assert_eq!(mock.expect_fence().await, (0, Vec::new()));
+        mock.send(&END_OF_CONTINUOUS_UPDATES).await;
+        let mut update = update_header(1);
+        update.extend_from_slice(&rect_header(0, 0, 8, 8, rfb::ENCODING_TIGHT));
+        update.extend_from_slice(&tight_jpeg_body());
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the first update's request");
+        assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
+
+        // The desktop is now quiet with a JPEG on it (R9): continuous updates off for the whole
+        // framebuffer, then the lossless encodings, the box asked for again, and the session's own
+        // encodings restored.
+        assert_eq!(mock.expect_enable().await, (false, 0, 0, 8, 8));
+        let lossless = mock.expect_encodings().await;
+        assert!(
+            !lossless.iter().any(|encoding| (-32..=-23).contains(encoding)),
+            "{lossless:?}"
+        );
+        let (incremental, x, y, w, h) = mock.expect_request().await;
+        assert!(!incremental);
+        assert_eq!((x, y, w, h), (0, 0, 8, 8));
+        let restored = mock.expect_encodings().await;
+        assert!(
+            restored.iter().any(|encoding| (-32..=-23).contains(encoding)),
+            "{restored:?}"
+        );
+        // The update that answers the refresh turns continuous updates back on.
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the pipeline while they were off");
+        assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R10: an `ExtendedDesktopSize` rectangle resizes the desktop, and a resize request becomes
+/// `SetDesktopSize` — one screen covering the new size, with the server's own screen id.
+#[tokio::test]
+async fn extended_desktop_size_resizes_and_a_resize_request_asks_for_a_new_size() {
+    let (result, frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, ctx| async move {
+        let mut update = update_header(1);
+        update.extend_from_slice(&extended_desktop_size(0, 0, 6, 3, 7));
+        mock.send(&update).await;
+        // R7's pipeline, then R10's whole picture at the new size.
+        assert!(mock.expect_request().await.0, "the update's request");
+        let (incremental, x, y, w, h) = mock.expect_request().await;
+        assert!(!incremental, "the resized picture is asked for whole");
+        assert_eq!((x, y, w, h), (0, 0, 6, 3));
+        // R10: the pane's size, as one screen that keeps the server's id.
+        ctx.control(Control::Resize(crate::rdp::input::desktop_request(1024, 768, 100)))
+            .await;
+        let (width, height, count, screens) = mock.expect_set_desktop_size().await;
+        assert_eq!((width, height, count), (1024, 768, 1));
+        assert_eq!(screens, vec![(7, 0, 0, 1024, 768)]);
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(size_of(&frames[0]), (8, 8));
+    assert_eq!(size_of(&frames[1]), (6, 3), "the tab learns the new size");
+}
+
+/// R10: a server that refuses the layout keeps the picture it had, and a resize request to a server
+/// that never announced `ExtendedDesktopSize` sends nothing at all (V4's behaviour).
+#[tokio::test]
+async fn a_refused_or_unsupported_resize_changes_nothing() {
+    let (result, frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, ctx| async move {
+        let mut update = update_header(1);
+        update.extend_from_slice(&extended_desktop_size(1, 2, 6, 3, 7));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the update's request");
+        // Reason 1 with a status is the server refusing: nothing is resized.
+        ctx.control(Control::Resize(crate::rdp::input::desktop_request(1024, 768, 100)))
+            .await;
+        let (width, height, count, _screens) = mock.expect_set_desktop_size().await;
+        assert_eq!((width, height, count), (1024, 768, 1));
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+    assert_eq!(frames.len(), 1, "the refused layout resized nothing");
+    assert_eq!(size_of(&frames[0]), (8, 8));
+}
+
+/// R14: a hidden tab asks for nothing more; shown again, it asks for the whole screen
+/// non-incrementally and the pipeline resumes.
+#[tokio::test]
+async fn a_hidden_tab_asks_for_nothing_and_is_asked_for_whole_when_shown() {
+    let (result, _frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, ctx| async move {
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the update's request");
+        // Hidden. A move confirms the visibility reached the session (the controls are handled in
+        // order), so what follows is a hidden tab for certain.
+        ctx.control(Control::Visibility {
+            visible: false,
+            document_hidden: false,
+        })
+        .await;
+        ctx.control(Control::Input(vec![InputEvent::Move { x: 5, y: 5 }]))
+            .await;
+        assert_eq!(mock.read(6).await, pointer(0, 5, 5));
+        // The update the server sends while the tab is hidden asks for nothing: the session is
+        // silent, and the next bytes are the request that showing the tab sends.
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(1, 0, &[[4, 5, 6, 0]]));
+        mock.send(&update).await;
+        ctx.control(Control::Visibility {
+            visible: true,
+            document_hidden: false,
+        })
+        .await;
+        let (incremental, x, y, w, h) = mock.expect_request().await;
+        assert!(!incremental, "shown again, the screen is asked for whole");
+        assert_eq!((x, y, w, h), (0, 0, 8, 8));
+        // And the pipeline is back: the next update has its request out before its rectangles are
+        // read, as R7 asks.
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(2, 0, &[[7, 8, 9, 0]]));
+        mock.send(&update).await;
+        let requests = tokio::time::timeout(Duration::from_millis(500), async {
+            let mut requests = Vec::new();
+            loop {
+                let (incremental, ..) = mock.expect_request().await;
+                requests.push(incremental);
+                if requests.len() == 2 {
+                    return requests;
+                }
+            }
+        })
+        .await
+        .expect("the pipeline resumes");
+        assert!(requests.iter().all(|incremental| *incremental), "{requests:?}");
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R14 with Continuous Updates (R7): a hidden tab disables them for the whole framebuffer, a shown
+/// one asks for the whole screen, and the update that answers it enables them again.
+#[tokio::test]
+async fn a_hidden_tab_disables_continuous_updates() {
+    let (result, _frames, _stats) = v6_session(short_timings(), 8, 8, |mut mock, ctx| async move {
+        mock.send(&server_fence(FENCE_REQUEST, &[])).await;
+        assert_eq!(mock.expect_fence().await, (0, Vec::new()));
+        mock.send(&END_OF_CONTINUOUS_UPDATES).await;
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the first update's request");
+        assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
+
+        ctx.control(Control::Visibility {
+            visible: false,
+            document_hidden: false,
+        })
+        .await;
+        assert_eq!(
+            mock.expect_enable().await,
+            (false, 0, 0, 8, 8),
+            "a hidden tab stops the server pushing"
+        );
+        ctx.control(Control::Visibility {
+            visible: true,
+            document_hidden: false,
+        })
+        .await;
+        let (incremental, x, y, w, h) = mock.expect_request().await;
+        assert!(!incremental);
+        assert_eq!((x, y, w, h), (0, 0, 8, 8));
+        // The update that answers it turns continuous updates back on; while they were off, the
+        // pipeline asked for the next update as it started (R7).
+        let mut update = update_header(1);
+        update.extend_from_slice(&raw_rect(0, 0, &[[4, 5, 6, 0]]));
+        mock.send(&update).await;
+        assert!(mock.expect_request().await.0, "the pipeline while they were off");
+        assert_eq!(mock.expect_enable().await, (true, 0, 0, 8, 8));
+        assert_eq!(mock.finish().await, Vec::<u8>::new());
+    })
+    .await;
+    assert_eq!(result, Ok(()));
+}
+
+/// R14: the manager answers the HUD only for a live session, and takes a quality change only then.
+#[tokio::test]
+async fn the_manager_answers_stats_and_quality_only_for_a_live_session() {
+    let manager = VncManager::default();
+    assert!(manager.stats("tab").is_none());
+    assert!(!manager.set_quality("tab", quality::Mode::Auto));
+
+    let attempt = manager.begin("tab").expect("a claim");
+    let task = tokio::spawn(async {});
+    let (quality, mut changes) = mpsc::channel(8);
+    let stats = Arc::new(stats::Stats::new());
+    assert!(manager.publish("tab", attempt.generation, task.abort_handle(), quality, stats.clone()));
+    assert!(manager.stats("tab").is_some());
+    assert!(manager.set_quality("tab", quality::Mode::Manual(quality::Level::High)));
+    assert_eq!(
+        changes.recv().await,
+        Some(quality::Mode::Manual(quality::Level::High)),
+        "the session's loop is told"
+    );
+    assert!(manager.close("tab"));
+    assert!(manager.stats("tab").is_none());
 }

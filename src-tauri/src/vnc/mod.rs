@@ -5,7 +5,7 @@
 //!
 //! [`session::connect`] dials the server with `TCP_NODELAY`, refuses clear text to a non-private peer
 //! (§9, [`rfb::cleartext_allowed`]), runs the version and security handshake and authenticates with
-//! `None` or VNC Authentication ([`des`]), then [`session::run`] drives the update loop: `Raw`,
+//! `None` or VNC Authentication ([`des`]), then [`session::run_with`] drives the update loop: `Raw`,
 //! `CopyRect` and Tight ([`tight`]: fill, JPEG through the pure-Rust `zune-jpeg`, and zlib on four
 //! persistent streams) rectangles are applied to a CPU shadow framebuffer ([`fb`]) in the server's
 //! order, and the damage is sent to the tab as the RDP frame messages ([`crate::rdp::frames`]) with
@@ -19,8 +19,7 @@
 //! events, in the same binary framing RDP uses, become `PointerEvent`s (wheel as buttons 4–7,
 //! ExtendedMouseButtons, QEMU relative movement), QEMU Extended Key Events with the XT scancode or,
 //! without them, `KeyEvent`s with US-layout keysyms ([`keysym`]); QEMU LED State keeps Caps Lock
-//! and Num Lock in step. A view-only session drops all of it, and resize requests are ignored until
-//! ExtendedDesktopSize (V6).
+//! and Num Lock in step. A view-only session drops all of it; resize requests land in V6.
 //!
 //! V5 adds the other two encodings and decodes JPEG off the reader (P2): `SetEncodings` names `ZRLE`
 //! (16, [`zrle`]) and `Hextile` (5, [`hextile`]) after Tight and before `CopyRect` and `Raw`, and
@@ -29,6 +28,19 @@
 //! decoded on ([`decode::DecodePool`]). The rectangles that carry stream state stay on the reader,
 //! in the server's order; a JPEG is applied in that order too, before the next rectangle that
 //! writes pixels.
+//!
+//! V6 makes the picture follow the link and the pane (R9, R10, R14). [`quality`] holds R9's four
+//! levels — `lossless` (Tight without JPEG), `high`, `medium` and `low`, each a set of Tight
+//! hints: the JPEG quality level, the fine-grained quality, the chrominance subsampling and the
+//! compression level — and the adaptive [`quality::Controller`], which measures the throughput of
+//! the updates as they are read and steps a level at a time with R9's hysteresis. A level can change
+//! at any time, with no reconnect, through `vnc_set_quality`. A desktop that goes quiet with JPEG on
+//! it is asked for again losslessly, box by box, and any input cancels that. [`rfb`] also speaks
+//! `ExtendedDesktopSize` and `SetDesktopSize` (R10): the server's layout resizes the shadow
+//! framebuffer, and the tab's resize request becomes one screen covering the pane's size. A hidden
+//! tab asks for nothing — continuous updates off, no requests — and shown again it is given the whole
+//! screen (R14). [`stats`] collects what `vnc_stats` answers for the HUD (encoding, quality, level,
+//! throughput, round trip, decode time, request-to-update time and R14's "Server-bound").
 //!
 //! # Transport (P1)
 //!
@@ -44,6 +56,13 @@
 //!   The tab then opens `ws://127.0.0.1:<port>/<token>`. A failure is a typed [`VncError`]; no error
 //!   carries a password or a challenge.
 //! - `vnc_close(id)`: closes or cancels it; dropping the socket is the disconnect.
+//! - `vnc_set_quality(id, quality)` → `bool`: applies another quality to the live session at once
+//!   (R9): `auto`, `lossless`, `high`, `medium` or `low`. False when it is not live; an unknown
+//!   quality is a typed [`VncError::InvalidField`].
+//! - `vnc_stats(id)` → `{ encoding?, quality, level, throughputBps?, roundTripMs?, decodeMs?,
+//!   requestToUpdateMs?, serverBound } | null`: what the live session measured for the status HUD
+//!   (R14, [`stats`]). `null` when it is not live; a value that was not measured yet is absent,
+//!   never zero. Nothing in it names a host, a user or a byte of the picture.
 //!
 //! # Event `vnc-session`
 //!
@@ -59,8 +78,10 @@ pub mod fb;
 pub mod hextile;
 pub mod input;
 pub mod keysym;
+pub mod quality;
 pub mod rfb;
 pub mod session;
+pub mod stats;
 pub mod tight;
 pub mod zrle;
 
@@ -76,10 +97,14 @@ use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, VideoServer};
 use crate::secrets::SharedSecrets;
 use fb::FbError;
 use session::{Attempt, VncConnectRequest, VncConnected, VncEvent, VncManager};
+use stats::StatsView;
 
 /// The tab's requests that may wait for the session loop; past it the socket stops reading, so the
 /// tab's own send buffer holds them (as RDP).
 const CONTROL_QUEUE: usize = 64;
+
+/// The quality changes that may wait for the session loop (R9): the tab sends one per menu click.
+const QUALITY_QUEUE: usize = 8;
 
 /// Every way a VNC session can fail, typed so the UI translates it. `reason`, `stage` and `feature`
 /// hold fixed codes from this module; the only server text that travels is the security failure
@@ -272,11 +297,18 @@ pub async fn vnc_connect(
     let task_id = id.clone();
     let task_log_id = log_id.clone();
     let queue = FrameQueue::new(FRAME_BUDGET);
+    // R9/R14: `vnc_set_quality` reaches the running loop through this channel, and the loop records
+    // what `vnc_stats` answers.
+    let (quality, changes) = tokio::sync::mpsc::channel(QUALITY_QUEUE);
+    let stats = Arc::new(stats::Stats::new());
+    let session_stats = stats.clone();
     let task = tokio::spawn(async move {
         let releasing = task_app.clone();
         let release_id = task_id.clone();
         supervise(
-            move |sink, controls| session::run(connected, sink, controls),
+            move |sink, controls| {
+                session::run_with(connected, sink, controls, changes, session_stats)
+            },
             video,
             queue,
             task_id.clone(),
@@ -296,7 +328,7 @@ pub async fn vnc_connect(
         )
         .await;
     });
-    if !manager.publish(&id, generation, task.abort_handle()) {
+    if !manager.publish(&id, generation, task.abort_handle(), quality, stats) {
         task.abort();
         return Err(VncError::Cancelled);
     }
@@ -316,4 +348,54 @@ pub fn vnc_close(id: String, manager: State<'_, VncManager>) -> bool {
         crate::diaglog::info(&format!("vnc: session {} closed", session::log_id(&id)));
     }
     closed
+}
+
+/// R9: applies another quality to the live session of `id` at once, with no reconnect. `quality` is
+/// `auto`, `lossless`, `high`, `medium` or `low` (R9's **Quality** menu). False when there is no
+/// live session (or it is not taking requests); an unknown quality is an [`VncError::InvalidField`].
+#[tauri::command]
+pub fn vnc_set_quality(
+    id: String,
+    quality: String,
+    manager: State<'_, VncManager>,
+) -> Result<bool, VncError> {
+    let log_id = session::log_id(&id);
+    let mode = parse_quality(&quality).ok_or_else(|| {
+        // S21: the refused value itself is not logged (it comes from the webview).
+        crate::diaglog::error(&format!("vnc: session {log_id} was asked for an unknown quality"));
+        VncError::InvalidField {
+            field: "quality".to_string(),
+            reason: "unknown".to_string(),
+        }
+    })?;
+    let applied = manager.set_quality(&id, mode);
+    if applied {
+        crate::diaglog::info(&format!(
+            "vnc: session {log_id} quality {}",
+            mode.token()
+        ));
+    } else {
+        crate::diaglog::warn(&format!(
+            "vnc: session {log_id} has no live session to change the quality of"
+        ));
+    }
+    Ok(applied)
+}
+
+/// The quality a token names: R9's four levels, or `auto` for the adaptive controller. The target's
+/// older spellings (`lan`, `broadband`) are accepted, as [`session::VncQuality`] accepts them.
+fn parse_quality(text: &str) -> Option<quality::Mode> {
+    let text = text.trim();
+    if text == "auto" {
+        return Some(quality::Mode::Auto);
+    }
+    let known = quality::Level::parse(text).is_some() || matches!(text, "lan" | "broadband");
+    known.then(|| quality::Mode::parse(text))
+}
+
+/// R14: what the live session of `id` measured for the status HUD, or `None` when it is not live.
+/// Every value that was not measured yet is absent, never zero.
+#[tauri::command]
+pub fn vnc_stats(manager: State<'_, VncManager>, id: String) -> Option<StatsView> {
+    manager.stats(&id).map(|stats| stats.view())
 }

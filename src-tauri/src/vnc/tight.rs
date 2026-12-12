@@ -162,7 +162,8 @@ enum Filter {
 /// Reads one Tight rectangle body (everything after the rectangle header) and writes its pixels to
 /// `framebuffer`. `rect` must already be inside the framebuffer; it is checked again here, so a
 /// caller cannot get it wrong. Damage is the caller's to mark, except for a JPEG, which the pool
-/// marks when it applies it.
+/// marks when it applies it. Answers whether the rectangle was a JPEG: only a JPEG loses anything,
+/// which is what R9's lossless refresh tracks.
 ///
 /// A JPEG is queued on `pool` (P2) instead of being decoded here: the reader goes on with the next
 /// rectangles while a worker decodes it, and every rectangle that writes pixels applies the queued
@@ -174,7 +175,7 @@ pub async fn read_rect<R: AsyncRead + Unpin>(
     framebuffer: &mut Framebuffer,
     rect: Rect,
     pool: &mut super::decode::DecodePool,
-) -> Result<(), VncError> {
+) -> Result<bool, VncError> {
     framebuffer.check(rect).map_err(|_| error("rect"))?;
     let control = read_u8(reader).await?;
     state.reset(control);
@@ -188,12 +189,13 @@ pub async fn read_rect<R: AsyncRead + Unpin>(
             let mut rgb = [0u8; TPIXEL];
             reader.read_exact(&mut rgb).await.map_err(io_error)?;
             fill(framebuffer, rect, rgb);
-            Ok(())
+            Ok(false)
         }
         0x9 => {
             let length = read_compact_length(reader, length_cap(pixels.saturating_mul(4))).await?;
             let jpeg = read_exact(reader, length).await?;
-            pool.dispatch(rect, jpeg, framebuffer).await
+            pool.dispatch(rect, jpeg, framebuffer).await?;
+            Ok(true)
         }
         basic if basic & 0x8 == 0 => {
             let stream = usize::from(basic & 0x3);
@@ -218,7 +220,8 @@ pub async fn read_rect<R: AsyncRead + Unpin>(
                 inflate(state.stream(stream), &compressed, &mut data)?;
                 data
             };
-            apply_filter(framebuffer, rect, &filter, &data)
+            apply_filter(framebuffer, rect, &filter, &data)?;
+            Ok(false)
         }
         _ => Err(error("tight")),
     }

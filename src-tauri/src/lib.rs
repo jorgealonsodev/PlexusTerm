@@ -1595,6 +1595,8 @@ pub fn run() {
             rdp::rdp_remove_openh264,
             vnc::vnc_connect,
             vnc::vnc_close,
+            vnc::vnc_set_quality,
+            vnc::vnc_stats,
             sftp_home,
             sftp_list,
             sftp_read_text,

@@ -10,15 +10,16 @@
 //!   anywhere (P1).
 //! - `SetEncodings`, in order of preference: `Tight` (7, [`super::tight`]), `ZRLE` (16,
 //!   [`super::zrle`]), `Hextile` (5, [`super::hextile`]), `CopyRect` (1), `Raw` (0), the
-//!   `DesktopSize` pseudo-encoding (−223), then the Tight JPEG quality (−32..=−23) and
-//!   compression level (−256..=−247) pseudo-encodings of the session's quality
-//!   ([`super::session::VncQuality::levels`]). Tight leads so a server never falls back to `Raw`
-//!   while it can compress; `CopyRect` stays ahead of `Raw` as in V2. Then the cursor
-//!   pseudo-encodings in R8's order, Cursor With Alpha (−314), Cursor (−239) and XCursor (−240)
-//!   ([`super::cursor`]), and R7's Continuous Updates (−313) and Fence (−312). Then R11's input
-//!   extensions (V4, [`super::input`]): QEMU Extended Key Event (−258), QEMU Pointer Motion Change
-//!   (−257), QEMU LED State (−261) and ExtendedMouseButtons (−316), after every earlier entry, as
-//!   R9 orders them. ZRLE comes later.
+//!   `DesktopSize` pseudo-encoding (−223) and `ExtendedDesktopSize` (−308, R10), then the Tight
+//!   hints of the session's quality ([`Encodings`], [`super::quality`]): the JPEG quality level
+//!   (−32..=−23), the fine-grained quality (−512..=−412) and the subsampling level (−768..=−766),
+//!   all three only while JPEG is on, and the compression level (−256..=−247). Tight leads so a
+//!   server never falls back to `Raw` while it can compress; `CopyRect` stays ahead of `Raw` as in
+//!   V2. Then the cursor pseudo-encodings in R8's order, Cursor With Alpha (−314), Cursor (−239)
+//!   and XCursor (−240) ([`super::cursor`]), and R7's Continuous Updates (−313) and Fence (−312).
+//!   Then R11's input extensions (V4, [`super::input`]): QEMU Extended Key Event (−258), QEMU
+//!   Pointer Motion Change (−257), QEMU LED State (−261) and ExtendedMouseButtons (−316), after
+//!   every earlier entry, as R9 orders them.
 //! - `PointerEvent` (5), `KeyEvent` (4) and QEMU Extended Key Event (255/0), from the tab's input
 //!   ([`super::input`]). They go through the [`Wire`]'s input outbox: written at once without
 //!   waiting, and queued (moves coalesced) only while the socket does not take them. Every other
@@ -29,6 +30,9 @@
 //! - `FramebufferUpdateRequest`, non-incremental first (the whole desktop) and incremental from then
 //!   on. The next one goes out as soon as an update **starts** (R7), so the server is never waiting
 //!   for the client while the client decodes.
+//! - `SetDesktopSize` (251, R10), only once the server has announced `ExtendedDesktopSize`: the
+//!   pane's size as one screen covering the whole framebuffer, keeping the first screen's id and
+//!   flags so the server recognises its own layout.
 //!
 //! # Server messages
 //!
@@ -36,7 +40,8 @@
 //! through the session's decoders, [`super::decode`]: Tight's four persistent zlib streams and its
 //! JPEGs on the pool, ZRLE's one, and Hextile; cursor
 //! rectangles become the update's cursor shape, [`super::cursor`]; the input extensions' pseudo-rectangles
-//! become the update's [`super::input::ServerInput`]), `EndOfContinuousUpdates` (150),
+//! become the update's [`super::input::ServerInput`]; an `ExtendedDesktopSize` pseudo-rectangle
+//! becomes the update's [`Layout`], R10), `EndOfContinuousUpdates` (150),
 //! `Fence` (248, a payload of at most [`MAX_FENCE_PAYLOAD`] bytes), and `SetColourMapEntries`, `Bell` and `ServerCutText`, which are skipped safely: their bodies are
 //! read (or discarded in bounded chunks) so the stream stays in step, and their length is checked
 //! before anything is allocated (§9).
@@ -86,6 +91,19 @@ pub const ENCODING_RAW: i32 = 0;
 pub const ENCODING_COPY_RECT: i32 = 1;
 /// Pseudo-encoding −223: the server resized the framebuffer.
 pub const ENCODING_DESKTOP_SIZE: i32 = -223;
+/// Pseudo-encoding −308: the server's screen layout, which the client may change with
+/// `SetDesktopSize` (R10).
+pub const ENCODING_EXTENDED_DESKTOP_SIZE: i32 = -308;
+/// Pseudo-encoding −512: the fine-grained JPEG quality level 0; −412 is quality 100 (R9).
+pub const ENCODING_FINE_GRAINED_QUALITY_0: i32 = -512;
+/// Pseudo-encoding −768: no chrominance subsampling (R9's 1X).
+pub const ENCODING_SUBSAMPLING_1X: i32 = -768;
+/// Pseudo-encoding −767: 4X chrominance subsampling (R9).
+pub const ENCODING_SUBSAMPLING_4X: i32 = -767;
+/// Pseudo-encoding −766: 2X chrominance subsampling (R9).
+pub const ENCODING_SUBSAMPLING_2X: i32 = -766;
+/// Client message 251: change the desktop's size and screen layout (R10).
+pub const MESSAGE_SET_DESKTOP_SIZE: u8 = 251;
 /// Encoding 7: Tight (fill, JPEG and zlib rectangles on four persistent streams), [`super::tight`].
 pub const ENCODING_TIGHT: i32 = 7;
 /// Encoding 5: Hextile, 16 × 16 tiles of a background with RRE subrectangles, [`super::hextile`].
@@ -131,12 +149,41 @@ pub const FENCE_BLOCK_AFTER: u32 = 0x0000_0002;
 pub const FENCE_REQUEST: u32 = 0x8000_0000;
 /// The largest fence payload rfbproto allows; a server sending more ends the session (§9).
 pub const MAX_FENCE_PAYLOAD: usize = 64;
-/// The Tight levels a session asks for (both 0..=9; larger values are clamped to 9).
+/// How much chrominance a JPEG rectangle may lose (rfbproto's subsampling pseudo-encodings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Subsampling {
+    /// Every pixel's chrominance is sent (4:4:4): the sharpest text.
+    #[default]
+    X1,
+    /// Every other pixel's (4:2:2), which R9's broadband level uses.
+    X2,
+    /// Every fourth pixel's (4:2:0), which R9's slow-link level uses.
+    X4,
+}
+
+impl Subsampling {
+    /// The pseudo-encoding that asks for it.
+    pub fn pseudo_encoding(self) -> i32 {
+        match self {
+            Self::X1 => ENCODING_SUBSAMPLING_1X,
+            Self::X2 => ENCODING_SUBSAMPLING_2X,
+            Self::X4 => ENCODING_SUBSAMPLING_4X,
+        }
+    }
+}
+
+/// The Tight hints a session asks for ([`super::quality::Level::encodings`], R9). Levels are
+/// clamped to their pseudo-encoding range, so a level past 9 asks for 9.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QualityLevels {
-    /// The JPEG quality level: 0 is the smallest picture, 9 the best.
-    pub jpeg: u8,
-    /// The zlib compression level: 0 is the least server CPU, 9 the fewest bytes.
+pub struct Encodings {
+    /// The fine-grained JPEG quality, 0..=100 (sent as −512 + quality).
+    pub fine: u8,
+    /// The chrominance subsampling of a JPEG rectangle.
+    pub subsampling: Subsampling,
+    /// The JPEG quality level, 0..=9; `None` turns JPEG off, which is what makes the lossless
+    /// refresh of R9 lossless (Tight only sends JPEG when the pseudo-encoding is announced).
+    pub jpeg: Option<u8>,
+    /// The compression level: 0 is the least server CPU, 9 the fewest bytes.
     pub compression: u8,
 }
 
@@ -309,6 +356,9 @@ pub struct Wire {
     stream: TcpStream,
     /// The tab's input that the socket did not take yet (R11's back-pressure).
     input: Outbox,
+    /// The bytes read from the server so far, so the session can measure the throughput of an
+    /// update (R9: bytes ÷ the time the socket took).
+    read: std::sync::atomic::AtomicU64,
 }
 
 impl Wire {
@@ -316,7 +366,13 @@ impl Wire {
         Self {
             stream,
             input: Outbox::default(),
+            read: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The bytes read from the server so far (R9's throughput measurement).
+    pub fn bytes_read(&self) -> u64 {
+        self.read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Queues one input message and writes what waits without blocking (R11): with a socket that
@@ -357,13 +413,20 @@ impl Wire {
         Ok(())
     }
 
-    /// The stream itself, for a decoder that reads a body whose length it learns as it goes (Tight).
-    pub fn reader(&mut self) -> &mut TcpStream {
-        &mut self.stream
+    /// The stream itself, wrapped so every byte a decoder reads is counted: a decoder reads a body
+    /// whose length it learns as it goes (Tight, ZRLE, Hextile, a cursor shape), and the session's
+    /// throughput measurement (R9) needs those bytes too.
+    pub fn reader(&mut self) -> Reader<'_> {
+        Reader {
+            stream: &mut self.stream,
+            read: &self.read,
+        }
     }
 
     pub async fn read_into(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
-        self.stream.read_exact(buf).await.map(|_| ())
+        self.stream.read_exact(buf).await?;
+        self.count(buf.len());
+        Ok(())
     }
 
     /// One byte, on its own: the only read a session may abandon when the tab speaks first (or the
@@ -375,11 +438,24 @@ impl Wire {
             self.stream.readable().await?;
             match self.stream.try_read(&mut byte) {
                 Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                Ok(_) => return Ok(byte[0]),
+                Ok(_) => {
+                    self.count(1);
+                    return Ok(byte[0]);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Adds `bytes` to the read counter, saturating at its end rather than wrapping.
+    fn count(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let _ = self.read.fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |total| Some(total.saturating_add(bytes)),
+        );
     }
 
     /// Writes one whole message, after any input still queued.
@@ -430,6 +506,33 @@ pub fn io_error(err: std::io::Error) -> VncError {
     };
     VncError::Connection {
         reason: reason.to_string(),
+    }
+}
+
+/// The server's stream as a decoder reads it, counting every byte for R9's throughput measurement.
+pub struct Reader<'a> {
+    stream: &'a mut TcpStream,
+    read: &'a std::sync::atomic::AtomicU64,
+}
+
+impl tokio::io::AsyncRead for Reader<'_> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let polled = std::pin::Pin::new(&mut *this.stream).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &polled {
+            let read = u64::try_from(buf.filled().len().saturating_sub(before)).unwrap_or(u64::MAX);
+            let _ = this.read.fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |total| Some(total.saturating_add(read)),
+            );
+        }
+        polled
     }
 }
 
@@ -610,21 +713,31 @@ pub fn set_pixel_format() -> [u8; 20] {
     message
 }
 
-/// The `SetEncodings` message: `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw` and `DesktopSize`, in
-/// that order (R9), then the JPEG quality and compression level pseudo-encodings of `levels` (each
-/// clamped to 0..=9), the cursor pseudo-encodings in R8's order (Cursor With Alpha, Cursor, XCursor),
-/// R7's Continuous Updates and Fence, and R11's input extensions (QEMU Extended Key Event, QEMU
-/// Pointer Motion Change, QEMU LED State, ExtendedMouseButtons).
-pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
-    let encodings = [
+/// The `SetEncodings` message: `Tight`, `ZRLE`, `Hextile`, `CopyRect`, `Raw`, `DesktopSize` and
+/// `ExtendedDesktopSize`, in that order (R9, R10), then the Tight hints of `encodings` (the JPEG
+/// quality level, the fine-grained quality and the subsampling level only while JPEG is on, and the
+/// compression level), the cursor pseudo-encodings in R8's order (Cursor With Alpha, Cursor,
+/// XCursor), R7's Continuous Updates and Fence, and R11's input extensions (QEMU Extended Key Event,
+/// QEMU Pointer Motion Change, QEMU LED State, ExtendedMouseButtons).
+pub fn set_encodings(encodings: &Encodings) -> Vec<u8> {
+    let mut list = vec![
         ENCODING_TIGHT,
         ENCODING_ZRLE,
         ENCODING_HEXTILE,
         ENCODING_COPY_RECT,
         ENCODING_RAW,
         ENCODING_DESKTOP_SIZE,
-        ENCODING_JPEG_QUALITY_0 + i32::from(levels.jpeg.min(9)),
-        ENCODING_COMPRESS_LEVEL_0 + i32::from(levels.compression.min(9)),
+        ENCODING_EXTENDED_DESKTOP_SIZE,
+    ];
+    // R9: leaving the JPEG pseudo-encodings out is what turns JPEG off, so a lossless request lists
+    // none of them.
+    if let Some(jpeg) = encodings.jpeg {
+        list.push(ENCODING_JPEG_QUALITY_0 + i32::from(jpeg.min(9)));
+        list.push(ENCODING_FINE_GRAINED_QUALITY_0 + i32::from(encodings.fine.min(100)));
+        list.push(encodings.subsampling.pseudo_encoding());
+    }
+    list.extend_from_slice(&[
+        ENCODING_COMPRESS_LEVEL_0 + i32::from(encodings.compression.min(9)),
         ENCODING_CURSOR_WITH_ALPHA,
         ENCODING_CURSOR,
         ENCODING_XCURSOR,
@@ -634,14 +747,125 @@ pub fn set_encodings(levels: QualityLevels) -> Vec<u8> {
         ENCODING_QEMU_POINTER_MOTION_CHANGE,
         ENCODING_QEMU_LED_STATE,
         ENCODING_EXTENDED_MOUSE_BUTTONS,
-    ];
-    let mut message = Vec::with_capacity(4 + encodings.len() * 4);
+    ]);
+    let mut message = Vec::with_capacity(4 + list.len() * 4);
     message.push(2); // SetEncodings
     message.push(0); // padding
-    let count = u16::try_from(encodings.len()).expect("seventeen encodings");
+    let count = u16::try_from(list.len()).expect("at most twenty-one encodings");
     message.extend_from_slice(&count.to_be_bytes());
-    for encoding in encodings {
+    for encoding in list {
         message.extend_from_slice(&encoding.to_be_bytes());
+    }
+    message
+}
+
+/// One screen of a server's layout (`ExtendedDesktopSize`'s `SCREEN`, R10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Screen {
+    pub id: u32,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    /// Unused by the protocol today; kept and echoed back unchanged (rfbproto).
+    pub flags: u32,
+}
+
+/// The bytes of one `SCREEN` structure.
+pub const SCREEN_LEN: usize = 16;
+/// The most screens a layout may name: the count is one byte (rfbproto, §9's bounds).
+pub const MAX_SCREENS: usize = 255;
+/// `ExtendedDesktopSize` reason: the layout changed on the server, or a non-incremental request was
+/// answered.
+pub const REASON_SERVER: u16 = 0;
+/// `ExtendedDesktopSize` reason: the client asked for this layout.
+pub const REASON_CLIENT: u16 = 1;
+/// `ExtendedDesktopSize` reason: another client asked for it.
+pub const REASON_OTHER_CLIENT: u16 = 2;
+
+/// The screen layout an `ExtendedDesktopSize` rectangle announced (R10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// Why the layout changed ([`REASON_SERVER`], [`REASON_CLIENT`], [`REASON_OTHER_CLIENT`]).
+    pub reason: u16,
+    /// `0` when the change happened; anything else is the server's refusal (rfbproto's status).
+    pub status: u16,
+    /// The screens of the layout; a server may send none, which leaves the single-framebuffer
+    /// model untouched.
+    pub screens: Vec<Screen>,
+}
+
+impl Layout {
+    /// Whether the layout the server announced is the one it has now, so the framebuffer resizes.
+    /// A refusal (a status other than 0) leaves the picture alone.
+    pub fn accepted(&self) -> bool {
+        self.status == 0
+    }
+
+    /// The screen a client-initiated `SetDesktopSize` keeps: the first one's id and flags, so the
+    /// server recognises the layout it already has.
+    pub fn first(&self) -> Option<Screen> {
+        self.screens.first().copied()
+    }
+
+    /// Why the layout changed, as a log line may carry it (code only, §9).
+    pub fn reason_code(&self) -> &'static str {
+        match self.reason {
+            REASON_CLIENT => "client",
+            REASON_OTHER_CLIENT => "otherClient",
+            REASON_SERVER => "server",
+            _ => "unknown",
+        }
+    }
+}
+
+/// Reads the body of an `ExtendedDesktopSize` pseudo-rectangle (`number-of-screens`, three padding
+/// bytes and the screens); `rect`'s position carries the reason and the status. Bounded by
+/// [`MAX_SCREENS`] before a screen is read (§9).
+pub async fn read_layout(wire: &mut Wire, rect: Rect) -> Result<Layout, VncError> {
+    let mut head = [0u8; 4];
+    wire.read_into(&mut head).await.map_err(io_error)?;
+    let count = usize::from(head[0]);
+    if count > MAX_SCREENS {
+        return Err(protocol("extendedDesktopSize"));
+    }
+    let mut screens = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut body = [0u8; SCREEN_LEN];
+        wire.read_into(&mut body).await.map_err(io_error)?;
+        let field = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
+        screens.push(Screen {
+            id: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+            x: field(4),
+            y: field(6),
+            width: field(8),
+            height: field(10),
+            flags: u32::from_be_bytes([body[12], body[13], body[14], body[15]]),
+        });
+    }
+    Ok(Layout {
+        reason: rect.x,
+        status: rect.y,
+        screens,
+    })
+}
+
+/// One `SetDesktopSize` (client message 251, R10): the framebuffer's new size and its screens.
+/// Only a server that announced `ExtendedDesktopSize` may receive it.
+pub fn set_desktop_size(width: u16, height: u16, screens: &[Screen]) -> Vec<u8> {
+    let count = u8::try_from(screens.len().min(MAX_SCREENS)).unwrap_or(0);
+    let mut message = Vec::with_capacity(8 + usize::from(count) * SCREEN_LEN);
+    message.extend_from_slice(&[MESSAGE_SET_DESKTOP_SIZE, 0]);
+    message.extend_from_slice(&width.to_be_bytes());
+    message.extend_from_slice(&height.to_be_bytes());
+    message.extend_from_slice(&[count, 0]);
+    for screen in screens.iter().take(usize::from(count)) {
+        message.extend_from_slice(&screen.id.to_be_bytes());
+        message.extend_from_slice(&screen.x.to_be_bytes());
+        message.extend_from_slice(&screen.y.to_be_bytes());
+        message.extend_from_slice(&screen.width.to_be_bytes());
+        message.extend_from_slice(&screen.height.to_be_bytes());
+        message.extend_from_slice(&screen.flags.to_be_bytes());
     }
     message
 }
@@ -804,14 +1028,36 @@ pub async fn skip_body(wire: &mut Wire, message: Message) -> Result<(), VncError
 /// What one `FramebufferUpdate` changed besides the pixels.
 #[derive(Debug, Default)]
 pub struct UpdateOutcome {
-    /// A `DesktopSize` rectangle resized the framebuffer (the caller then sends the new size).
+    /// A `DesktopSize` or `ExtendedDesktopSize` rectangle resized the framebuffer (the caller then
+    /// sends the new size).
     pub resized: bool,
+    /// The screen layout an `ExtendedDesktopSize` rectangle announced (R10).
+    pub layout: Option<Layout>,
+    /// The encoding of the last rectangle that painted pixels, as the HUD names it (R14).
+    pub encoding: Option<&'static str>,
+    /// The rectangles a lossy encoding painted: JPEG (R9's lossless refresh) and `CopyRect`, which
+    /// copies pixels that may already be lossy.
+    pub lossy: Vec<Rect>,
+    /// The rectangles painted losslessly, which stop being tracked as lossy.
+    pub lossless: Vec<Rect>,
     /// The last cursor shape the update carried, if any (R8): earlier ones in the same update were
     /// replaced before the tab could show them.
     pub cursor: Option<super::cursor::CursorShape>,
     /// The input extensions the update confirmed, and the pointer mode and lock states it reported
     /// (R11).
     pub input: ServerInput,
+}
+
+impl UpdateOutcome {
+    /// Records the rectangle that painted last, and whether it may have lost something (R9, R14).
+    fn painted(&mut self, rect: Rect, encoding: &'static str, lossy: bool) {
+        self.encoding = Some(encoding);
+        if lossy {
+            self.lossy.push(rect);
+        } else {
+            self.lossless.push(rect);
+        }
+    }
 }
 
 /// Reads the rectangles of a `FramebufferUpdate` and applies them to `framebuffer` in the order they
@@ -847,6 +1093,7 @@ pub async fn read_update(
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
                 read_pixels(wire, framebuffer, rect).await?;
                 framebuffer.damage(rect);
+                outcome.painted(rect, "raw", false);
             }
             ENCODING_COPY_RECT => {
                 decoders.pool.apply_pending(framebuffer).await?;
@@ -861,11 +1108,14 @@ pub async fn read_update(
                     .copy_rect(source, x, y)
                     .map_err(|_| protocol("rect"))?;
                 framebuffer.damage(rect);
+                // R9: a copy of pixels that may be lossy is lossy too.
+                outcome.painted(rect, "copyRect", true);
             }
             ENCODING_TIGHT => {
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
-                super::tight::read_rect(
-                    wire.reader(),
+                let mut reader = wire.reader();
+                let jpeg = super::tight::read_rect(
+                    &mut reader,
                     &mut decoders.tight,
                     framebuffer,
                     rect,
@@ -873,19 +1123,28 @@ pub async fn read_update(
                 )
                 .await?;
                 framebuffer.damage(rect);
+                // R9: only a JPEG rectangle lost anything, and only it is refreshed losslessly.
+                if jpeg {
+                    outcome.painted(rect, "tightJpeg", true);
+                } else {
+                    outcome.painted(rect, "tight", false);
+                }
             }
             ENCODING_ZRLE => {
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
                 decoders.pool.apply_pending(framebuffer).await?;
-                super::zrle::read_rect(wire.reader(), &mut decoders.zrle, framebuffer, rect)
-                    .await?;
+                let mut reader = wire.reader();
+                super::zrle::read_rect(&mut reader, &mut decoders.zrle, framebuffer, rect).await?;
                 framebuffer.damage(rect);
+                outcome.painted(rect, "zrle", false);
             }
             ENCODING_HEXTILE => {
                 framebuffer.check(rect).map_err(|_| protocol("rect"))?;
                 decoders.pool.apply_pending(framebuffer).await?;
-                super::hextile::read_rect(wire.reader(), framebuffer, rect).await?;
+                let mut reader = wire.reader();
+                super::hextile::read_rect(&mut reader, framebuffer, rect).await?;
                 framebuffer.damage(rect);
+                outcome.painted(rect, "hextile", false);
             }
             ENCODING_DESKTOP_SIZE => {
                 // The rectangle names the whole new framebuffer, anchored at its origin. A JPEG the
@@ -896,6 +1155,21 @@ pub async fn read_update(
                 }
                 framebuffer.resize(width, height).map_err(|_| protocol("rect"))?;
                 outcome.resized = true;
+            }
+            // R10: the server's screen layout. The rectangle's position carries why it changed and
+            // whether the server accepted it (rfbproto's reason and status).
+            ENCODING_EXTENDED_DESKTOP_SIZE => {
+                decoders.pool.apply_pending(framebuffer).await?;
+                let layout = super::rfb::read_layout(wire, rect).await?;
+                // §9: the announced size is bounded before anything is sized by it.
+                if width == 0 || height == 0 {
+                    return Err(protocol("rect"));
+                }
+                if layout.accepted() {
+                    framebuffer.resize(width, height).map_err(|_| protocol("rect"))?;
+                    outcome.resized = true;
+                }
+                outcome.layout = Some(layout);
             }
             // R11: the input extensions' pseudo-rectangles. QEMU names the whole screen in them;
             // they are never checked against the framebuffer, and touch none of it.
@@ -908,8 +1182,9 @@ pub async fn read_update(
             // R8: the rectangle is the cursor's shape, its position the hot spot; it is never
             // checked against the framebuffer, and touches none of it.
             encoding if super::cursor::is_cursor_encoding(encoding) => {
+                let mut reader = wire.reader();
                 outcome.cursor =
-                    Some(super::cursor::read_cursor(wire.reader(), encoding, rect).await?);
+                    Some(super::cursor::read_cursor(&mut reader, encoding, rect).await?);
             }
             _ => return Err(protocol("encoding")),
         }
