@@ -1,12 +1,12 @@
 /**
- * Embedded VNC sessions (`docs/vnc-prd.md` V2–V4): the backend commands `vnc_connect` and
- * `vnc_close`, the `vnc-session` event, the typed errors they answer with, and the text the user is
- * told (always translated, never a raw backend string, except the server's own authentication
- * failure reason, which R6 shows verbatim).
+ * Embedded VNC sessions (`docs/vnc-prd.md` V2–V7): the backend commands `vnc_connect`, `vnc_close`,
+ * `vnc_trust_host`, `vnc_forget_host` and `vnc_known_hosts`, the `vnc-session` event, the typed
+ * errors they answer with, and the text the user is told (always translated, never a raw backend
+ * string, except the server's own authentication failure reason, which R6 shows verbatim).
  *
  * The shapes mirror `src-tauri/src/vnc/session.rs` (`VncConnectRequest`, `VncConnected`, `VncEvent`)
- * and `src-tauri/src/vnc/mod.rs` (`VncError`). The desktop's frames and the tab's input travel on the
- * session's loopback WebSocket, exactly as RDP's (`../rdp/frameTransport.ts`).
+ * and `src-tauri/src/vnc/mod.rs` (`VncError`, `KnownVncHost`). The desktop's frames and the tab's
+ * input travel on the session's loopback WebSocket, exactly as RDP's (`../rdp/frameTransport.ts`).
  */
 import { invoke } from "@tauri-apps/api/core";
 import type { VideoTicket } from "../rdp/frameTransport";
@@ -23,11 +23,23 @@ export const VNC_ERROR = {
   PASSWORD_REQUIRED: "passwordRequired",
   /** The server rejected the password; `reason` is its own text on RFB 3.8 (R6). */
   AUTH_FAILED: "authFailed",
-  /** `requested` names the server's first security type. */
+  /** `requested` names the server's first security type (RSA-AES included, R6). */
   UNSUPPORTED_SECURITY: "unsupportedSecurity",
+  /** The host is not pinned yet: the trust prompt shows the certificate and retries (R6a). */
+  UNKNOWN_HOST: "unknownHost",
+  /** A pinned host presented another key: refused until the pin is forgotten (R6b). */
+  CERTIFICATE_CHANGED: "certificateChanged",
+  /** The certificate the server presented could not be read, so it cannot be pinned. */
+  CERTIFICATE_UNREADABLE: "certificateUnreadable",
+  /** The pin store could not be read or written; `reason` is `unreadable` or `unwritable`. */
+  KNOWN_HOSTS: "knownHosts",
+  /** A host with a pin no longer offers encryption (R5): someone may be intercepting it. */
+  DOWNGRADE: "downgrade",
+  /** The TLS handshake failed (R5); `reason` is `handshake`, `closed` or `failed`. */
+  TLS: "tls",
   /** Clear text to a peer that is not private, and the session did not choose it (§9, R5b). */
   INSECURE_PEER: "insecurePeer",
-  /** The session asks for TLS, which arrives in V7. */
+  /** The session asks for encryption and the server offers none this client can use (§9). */
   ENCRYPTION_REQUIRED: "encryptionRequired",
   /** A setting this version does not implement; `feature` is a fixed code (`sshTunnel`). */
   UNAVAILABLE: "unavailable",
@@ -41,6 +53,15 @@ export const VNC_ERROR = {
   VIDEO: "video",
 } as const;
 
+/** The certificate as the first-use prompt shows it (R6a): `CertificateInfo` in vnc/mod.rs. */
+export interface VncCertificateInfo {
+  subject: string;
+  issuer: string;
+  notBefore: string;
+  notAfter: string;
+  selfSigned: boolean;
+}
+
 /** A tagged backend error; `kind` may be one a newer backend added. */
 export interface VncError {
   kind: string;
@@ -49,6 +70,25 @@ export interface VncError {
   requested?: string;
   feature?: string;
   stage?: string;
+  /** `unknownHost`: the `AA:BB:…` SPKI fingerprint of the certificate that was presented. */
+  fingerprint?: string;
+  /** `unknownHost`: what the certificate says, for R6a's prompt. */
+  certificate?: VncCertificateInfo;
+  /** `certificateChanged`: the pinned fingerprint and the one the server presented (R6b). */
+  old?: string;
+  new?: string;
+}
+
+/** A pinned host, as `vnc_known_hosts` lists it (`KnownVncHost` in vnc/mod.rs). */
+export interface KnownVncHost {
+  /** `host:port`, IPv6 in brackets: what {@link forgetVncHost} and {@link trustVncHost} take. */
+  address: string;
+  /** `AA:BB:…` over the certificate's SubjectPublicKeyInfo. */
+  spkiSha256: string;
+  /** The certificate's subject when it was trusted. */
+  subject: string;
+  /** Unix seconds. */
+  firstSeen: number;
 }
 
 /** What `vnc_connect` answers: the id `vnc_close` takes, a keyring warning, and the video ticket. */
@@ -122,6 +162,28 @@ export function closeVnc(id: string): Promise<boolean> {
   return invoke<boolean>("vnc_close", { id });
 }
 
+/**
+ * Stores the pin the user accepted in R6a's prompt (`address` is `host:port`, `fingerprint`
+ * `AA:BB:…` over the certificate's SubjectPublicKeyInfo); true when a new pin was written. A host
+ * already pinned to another key is refused with `certificateChanged` until it is forgotten (R6b).
+ */
+export function trustVncHost(address: string, fingerprint: string, subject: string): Promise<boolean> {
+  return invoke<boolean>("vnc_trust_host", { address, fingerprint, subject });
+}
+
+/**
+ * Forgets the pin of `address` (R6b): the next connection asks again (R6a), and R5's downgrade
+ * refusal stops applying to it. True when the host was pinned.
+ */
+export function forgetVncHost(address: string): Promise<boolean> {
+  return invoke<boolean>("vnc_forget_host", { address });
+}
+
+/** The pinned VNC hosts `vnc_known_hosts.json` holds, sorted by address (R5, R6a). */
+export function listKnownVncHosts(): Promise<KnownVncHost[]> {
+  return invoke<KnownVncHost[]>("vnc_known_hosts");
+}
+
 /** The io reasons the backend sends (`Unreachable.reason`); RDP's translated reasons are shared. */
 const REASONS = ["refused", "timeout", "dns", "unreachable", "closed", "failed"] as const;
 type Reason = (typeof REASONS)[number];
@@ -146,6 +208,18 @@ export function vncErrorText(err: unknown): string {
       return error.reason ? t("vnc.error.authFailedReason", { reason: error.reason }) : t("vnc.error.authFailed");
     case VNC_ERROR.UNSUPPORTED_SECURITY:
       return t("vnc.error.unsupportedSecurity", { name: error.requested ?? "?" });
+    case VNC_ERROR.UNKNOWN_HOST:
+      return t("vnc.error.unknownHost");
+    case VNC_ERROR.CERTIFICATE_CHANGED:
+      return t("vnc.error.certificateChanged", { old: error.old ?? "", new: error.new ?? "" });
+    case VNC_ERROR.CERTIFICATE_UNREADABLE:
+      return t("vnc.error.certificateUnreadable");
+    case VNC_ERROR.KNOWN_HOSTS:
+      return t("vnc.error.knownHosts");
+    case VNC_ERROR.DOWNGRADE:
+      return t("vnc.error.downgrade");
+    case VNC_ERROR.TLS:
+      return t("vnc.error.tls");
     case VNC_ERROR.INSECURE_PEER:
       return t("vnc.error.insecurePeer");
     case VNC_ERROR.ENCRYPTION_REQUIRED:

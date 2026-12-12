@@ -160,4 +160,49 @@ describe("a VNC pane's diagnostic log", () => {
     expect(entry.message).toContain("vnc: ");
     expect(entry.message).toContain("video socket");
   });
+
+  it("logs a changed certificate with its code, never its fingerprints", async () => {
+    backend(() => {
+      throw { kind: "certificateChanged", old: "AA:BB:CC", new: "DD:EE:FF" };
+    });
+    renderPane();
+    await waitFor(() => expect(diagnostic().length).toBeGreaterThan(0));
+    const [entry] = diagnostic();
+    expect(entry.level).toBe("error");
+    expect(entry.message).toContain("kind=certificateChanged");
+    expect(diagnostic().some(({ message }) => message.includes("AA:BB:CC"))).toBe(false);
+    expect(diagnostic().some(({ message }) => message.includes("DD:EE:FF"))).toBe(false);
+  });
+
+  it("logs a pin that could not be stored, code-only", async () => {
+    vi.mocked(invoke).mockImplementation(async (command: string) => {
+      if (command === "secret_exists") return false;
+      if (command === "vnc_connect") {
+        throw {
+          kind: "unknownHost",
+          fingerprint: "AA:BB:CC",
+          certificate: {
+            subject: "CN=box.example",
+            issuer: "CN=box.example",
+            notBefore: "2026-01-01",
+            notAfter: "2027-01-01",
+            selfSigned: true,
+          },
+        };
+      }
+      if (command === "vnc_trust_host") throw { kind: "knownHosts", reason: "unwritable" };
+      return null;
+    });
+    renderPane();
+    fireEvent.click(await screen.findByText("Trust and connect"));
+    await waitFor(() => expect(diagnostic().some(({ message }) => message.includes("kind=knownHosts"))).toBe(true));
+    const entry = diagnostic().find(({ message }) => message.includes("kind=knownHosts"));
+    expect(entry?.level).toBe("error");
+    expect(entry?.message).toContain("vnc: ");
+    expect(entry?.message).toContain("reason=unwritable");
+    // The fingerprint and the certificate's own fields stay out of the log.
+    expect(diagnostic().some(({ message }) => message.includes("AA:BB:CC"))).toBe(false);
+    expect(diagnostic().some(({ message }) => message.includes("CN=box.example"))).toBe(false);
+    expect(screen.getByText(/vnc_known_hosts\.json/)).toBeTruthy();
+  });
 });

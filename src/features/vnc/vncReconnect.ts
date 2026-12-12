@@ -9,7 +9,11 @@
  * `vnc_close` emits nothing), and a host that stopped answering during an attempt. Never retried:
  * a rejected or missing password, an unsupported security type, the clear-text refusal of a public
  * peer, a session that needs encryption, a protocol error, a session the server closed and one the
- * user ended.
+ * user ended. V7's security decisions are the user's too (R5, R6): an unpinned certificate, a
+ * changed one, an unreadable one, an unreadable pin store, a downgraded host and a failed TLS
+ * handshake all ask for a choice, so a retry would only answer it with the same refusal. Only a
+ * live session's own drop (`connection`) is retried; a `tls` failure ends the attempt it happened
+ * in.
  */
 import { RDP_RECONNECT_DELAYS_MS, RDP_RECONNECT_MAX_ATTEMPTS, reconnectDelayMs } from "../rdp/rdpReconnect";
 import { VNC_ERROR, VNC_SESSION_END, type VncError, type VncSessionEnd } from "./vncSession";

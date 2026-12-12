@@ -23,6 +23,15 @@ export const vnc = {
     authFailedReason: "The password is incorrect. The server said: {reason}",
     unsupportedSecurity:
       "This server asks for {name} authentication, which PlexusTerm does not support. Open it in the native client.",
+    unknownHost: "The certificate of this server is not known yet, so PlexusTerm did not connect.",
+    certificateChanged:
+      "The server's certificate key changed. Expected fingerprint: {old}. Received fingerprint: {new}. PlexusTerm did not connect.",
+    certificateUnreadable: "The server's certificate cannot be read, so it cannot be pinned and PlexusTerm did not connect.",
+    knownHosts:
+      "The list of known VNC hosts cannot be read or written. Fix or remove vnc_known_hosts.json in the PlexusTerm settings folder.",
+    downgrade:
+      "This server used to offer encryption and no longer does. Someone may be intercepting the connection, so PlexusTerm did not connect.",
+    tls: "The secure connection could not be established: the server's TLS settings may be too old, or the connection was cut.",
     insecurePeer:
       "This connection would not be encrypted, and the server is not on a private network, so PlexusTerm did not connect. Connect through an SSH session, or set the session's Security to No encryption if you trust every network in between.",
     encryptionRequired:
@@ -36,6 +45,29 @@ export const vnc = {
     cancelled: "The connection was cancelled.",
     video: "The connection that carries the remote desktop's picture could not be opened.",
     generic: "The VNC connection failed.",
+  },
+  /** R5, R6a–R6b: trusting a server's certificate, refusing a changed one and a downgrade. */
+  trust: {
+    title: "The certificate of {address} is not known yet",
+    body: "PlexusTerm remembers the certificate key of every VNC server it connects to. This is the first connection to this one: check the details before trusting it.",
+    subject: "Subject",
+    issuer: "Issuer",
+    validity: "Validity",
+    validityRange: "{from} to {to}",
+    fingerprint: "SHA-256 fingerprint of the public key",
+    selfSigned: "The certificate is self-signed, as the one a VNC server creates for itself.",
+    notSelfSigned: "The certificate is issued by another authority.",
+    trust: "Trust and connect",
+    changedTitle: "The certificate of {address} has changed",
+    changedBody:
+      "This server presented a different certificate key. Someone may be intercepting the connection, or the certificate was regenerated on purpose. PlexusTerm stores nothing until you choose.",
+    expected: "Expected fingerprint",
+    received: "Received fingerprint",
+    forgetAndTrust: "Forget old key and trust new",
+    downgradeTitle: "The server no longer offers encryption",
+    downgradeBody:
+      "The server {address} used to offer encryption and no longer does. Someone may be intercepting the connection. Forget its pin only if you reconfigured the server yourself.",
+    forgetPin: "Forget pin",
   },
   /** R14b: Send keys, from the tab menu and the palette. */
   sendKeys: {

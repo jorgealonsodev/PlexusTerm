@@ -50,6 +50,22 @@ describe("what is retried (R14)", () => {
     expect(isVncNetworkLoss({ kind: "video" })).toBe(false);
   });
 
+  it("never retries the certificate and encryption decisions of V7 (R5, R6)", () => {
+    // Trusting, forgetting and reconfiguring a server are the user's: a retry would answer the
+    // prompt with the same refusal.
+    expect(isVncNetworkLoss({ kind: "unknownHost", fingerprint: "AA:BB" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "certificateChanged", old: "AA", new: "BB" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "certificateUnreadable" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "knownHosts", reason: "unreadable" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "downgrade" })).toBe(false);
+    // A TLS handshake that failed ended the attempt; only a live session's own drop is retried.
+    expect(isVncNetworkLoss({ kind: "tls", reason: "handshake" })).toBe(false);
+    expect(isVncReconnectableEnd({ kind: VNC_SESSION_END.FAILED, id: "vnc:t", error: { kind: "downgrade" } })).toBe(false);
+    expect(
+      isVncReconnectableEnd({ kind: VNC_SESSION_END.FAILED, id: "vnc:t", error: { kind: "certificateChanged", old: "AA", new: "BB" } }),
+    ).toBe(false);
+  });
+
   it("retries a session that failed on the network, and no other end", () => {
     expect(isVncReconnectableEnd({ kind: VNC_SESSION_END.FAILED, id: "vnc:t", error: { kind: "connection", reason: "closed" } })).toBe(true);
     expect(isVncReconnectableEnd({ kind: VNC_SESSION_END.FAILED, id: "vnc:t", error: { kind: "authFailed" } })).toBe(false);

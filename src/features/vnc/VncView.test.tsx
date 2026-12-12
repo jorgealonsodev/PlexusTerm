@@ -643,6 +643,155 @@ describe("the Server-bound notice (R14)", () => {
   });
 });
 
+describe("certificates and refusals (R5, R6a, R6b)", () => {
+  const certificate = {
+    subject: "CN=box.example",
+    issuer: "CN=box.example",
+    notBefore: "2026-01-01",
+    notAfter: "2027-01-01",
+    selfSigned: true,
+  };
+  const unknownHost = (fingerprint: string, overrides: Record<string, string> = {}) => ({
+    kind: "unknownHost",
+    fingerprint,
+    certificate: { ...certificate, ...overrides },
+  });
+  const pinCalls = () =>
+    vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "vnc_trust_host" || cmd === "vnc_forget_host");
+
+  it("shows the first-use prompt and, trusted, stores the pin and connects again (R6a)", async () => {
+    let connects = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "vnc_trust_host") return true;
+      if (cmd !== "vnc_connect") return null;
+      connects += 1;
+      if (connects === 1) throw unknownHost("AA:BB:CC:DD");
+      return { id: "vnc:tab-1", video: TICKET };
+    });
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    expect(screen.getByText(/is not known yet/)).toBeTruthy();
+    expect(screen.getByText("AA:BB:CC:DD")).toBeTruthy();
+    expect(screen.getAllByText("CN=box.example")).toHaveLength(2);
+    expect(screen.getByText("2026-01-01 to 2027-01-01")).toBeTruthy();
+    expect(sockets.opened).toHaveLength(0);
+    fireEvent.click(screen.getByText("Trust and connect"));
+    await settle();
+    expect(pinCalls()).toEqual([
+      ["vnc_trust_host", { address: "10.0.0.5:5901", fingerprint: "AA:BB:CC:DD", subject: "CN=box.example" }],
+    ]);
+    expect(connects).toBe(2);
+    expect(sockets.opened).toHaveLength(1);
+  });
+
+  it("stores nothing when the first-use prompt is cancelled", async () => {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "vnc_connect") throw unknownHost("AA:BB:CC:DD");
+      return null;
+    });
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    fireEvent.click(screen.getByText("Cancel"));
+    await settle();
+    expect(pinCalls()).toEqual([]);
+    expect(screen.queryByText(/is not known yet/)).toBeNull();
+    expect(connectCalls()).toHaveLength(1);
+    expect(screen.getByText("Reconnect")).toBeTruthy();
+  });
+
+  it("warns before forgetting the old key, then forgets and pins the received one (R6b)", async () => {
+    let connects = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "vnc_forget_host" || cmd === "vnc_trust_host") return true;
+      if (cmd !== "vnc_connect") return null;
+      connects += 1;
+      if (connects === 1) throw { kind: "certificateChanged", old: "AA:BB", new: "CC:DD" };
+      // The attempt that learns the new certificate's own fields, after the old pin is gone.
+      if (connects === 2) throw unknownHost("CC:DD", { subject: "CN=new.example" });
+      return { id: "vnc:tab-1", video: TICKET };
+    });
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    expect(screen.getByText(/has changed/)).toBeTruthy();
+    expect(screen.getByText("AA:BB")).toBeTruthy();
+    expect(screen.getByText("CC:DD")).toBeTruthy();
+    // Nothing is forgotten or stored before the user chooses.
+    expect(pinCalls()).toEqual([]);
+    expect(sockets.opened).toHaveLength(0);
+    fireEvent.click(screen.getByText("Forget old key and trust new"));
+    await settle();
+    expect(pinCalls()).toEqual([
+      ["vnc_forget_host", { address: "10.0.0.5:5901" }],
+      ["vnc_trust_host", { address: "10.0.0.5:5901", fingerprint: "CC:DD", subject: "CN=new.example" }],
+    ]);
+    expect(connects).toBe(3);
+    expect(sockets.opened).toHaveLength(1);
+  });
+
+  it("pins nothing when the certificate changes again before the user's choice is applied", async () => {
+    let connects = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "vnc_forget_host" || cmd === "vnc_trust_host") return true;
+      if (cmd !== "vnc_connect") return null;
+      connects += 1;
+      if (connects === 1) throw { kind: "certificateChanged", old: "AA:BB", new: "CC:DD" };
+      throw unknownHost("EE:FF", { subject: "CN=third.example" });
+    });
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    fireEvent.click(screen.getByText("Forget old key and trust new"));
+    await settle();
+    expect(pinCalls()).toEqual([["vnc_forget_host", { address: "10.0.0.5:5901" }]]);
+    // The certificate that arrived is shown in full instead of being trusted unseen.
+    expect(screen.getByText("EE:FF")).toBeTruthy();
+    expect(screen.getByText("CN=third.example")).toBeTruthy();
+    expect(screen.getByText(/is not known yet/)).toBeTruthy();
+    expect(connects).toBe(2);
+  });
+
+  it("warns about a downgrade and forgets the pin only when asked (R5)", async () => {
+    let connects = 0;
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "vnc_forget_host") return true;
+      if (cmd !== "vnc_connect") return null;
+      connects += 1;
+      if (connects === 1) throw { kind: "downgrade" };
+      return { id: "vnc:tab-1", video: TICKET };
+    });
+    render(<VncView target={target} active tabKey="tab-1" />);
+    await settle();
+    expect(screen.getByText(/no longer offers encryption/)).toBeTruthy();
+    expect(screen.getByText(/intercepting/)).toBeTruthy();
+    expect(pinCalls()).toEqual([]);
+    fireEvent.click(screen.getByText("Forget pin"));
+    await settle();
+    expect(pinCalls()).toEqual([["vnc_forget_host", { address: "10.0.0.5:5901" }]]);
+    expect(connects).toBe(2);
+  });
+
+  it("explains every refusal in the user's language, naming what the server asked for", async () => {
+    const cases: [unknown, RegExp][] = [
+      [{ kind: "unsupportedSecurity", requested: "RSA-AES 256" }, /RSA-AES 256/],
+      [{ kind: "insecurePeer" }, /not be encrypted/],
+      [{ kind: "tls", reason: "handshake" }, /secure connection/],
+      [{ kind: "knownHosts", reason: "unwritable" }, /vnc_known_hosts\.json/],
+      [{ kind: "certificateUnreadable" }, /cannot be read/],
+    ];
+    for (const [error, expected] of cases) {
+      vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+        if (cmd === "vnc_connect") throw error;
+        return null;
+      });
+      const view = render(<VncView target={target} active tabKey="tab-1" />);
+      await settle();
+      expect(screen.getByText(expected)).toBeTruthy();
+      expect(screen.getByText("Reconnect")).toBeTruthy();
+      expect(screen.queryByText(/is not known yet/)).toBeNull();
+      view.unmount();
+    }
+  });
+});
+
 describe("reconnection on a lost network (R14)", () => {
   const loseConnection = (error: unknown = { kind: "connection", reason: "closed" }) => {
     act(() => {

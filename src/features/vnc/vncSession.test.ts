@@ -10,7 +10,10 @@ import type { VncTarget } from "../sessions/types";
 import {
   closeVnc,
   connectVnc,
+  forgetVncHost,
   isVncError,
+  listKnownVncHosts,
+  trustVncHost,
   VNC_ERROR,
   VNC_SESSION_END,
   VNC_SESSION_EVENT,
@@ -70,6 +73,31 @@ describe("vnc_connect and vnc_close", () => {
   });
 });
 
+describe("pinned hosts (R5, R6a, R6b)", () => {
+  it("trusts a host with the fingerprint and subject the prompt showed", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(trustVncHost("10.0.0.5:5901", "AA:BB:CC", "CN=box")).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith("vnc_trust_host", {
+      address: "10.0.0.5:5901",
+      fingerprint: "AA:BB:CC",
+      subject: "CN=box",
+    });
+  });
+
+  it("forgets a pin by address", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await expect(forgetVncHost("10.0.0.5:5901")).resolves.toBe(true);
+    expect(invoke).toHaveBeenCalledWith("vnc_forget_host", { address: "10.0.0.5:5901" });
+  });
+
+  it("lists the pinned hosts as the backend stores them", async () => {
+    const pinned = [{ address: "10.0.0.5:5901", spkiSha256: "AA:BB", subject: "CN=box", firstSeen: 1765000000 }];
+    vi.mocked(invoke).mockResolvedValueOnce(pinned);
+    await expect(listKnownVncHosts()).resolves.toEqual(pinned);
+    expect(invoke).toHaveBeenCalledWith("vnc_known_hosts");
+  });
+});
+
 describe("the vnc-session event", () => {
   it("is the backend's event name", () => {
     expect(VNC_SESSION_EVENT).toBe("vnc-session");
@@ -106,13 +134,19 @@ describe("errors", () => {
         "alreadyOpen",
         "authFailed",
         "cancelled",
+        "certificateChanged",
+        "certificateUnreadable",
         "connection",
+        "downgrade",
         "encryptionRequired",
         "insecurePeer",
         "invalidField",
+        "knownHosts",
         "passwordRequired",
         "protocol",
+        "tls",
         "unavailable",
+        "unknownHost",
         "unreachable",
         "unsupportedSecurity",
         "video",
@@ -133,10 +167,36 @@ describe("errors", () => {
     );
   });
 
-  it("names the authentication the server asks for", () => {
+  it("names the authentication the server asks for, RSA-AES included (R6)", () => {
     expect(vncErrorText({ kind: "unsupportedSecurity", requested: "Apple Remote Desktop" })).toBe(
       "This server asks for Apple Remote Desktop authentication, which PlexusTerm does not support. Open it in the native client.",
     );
+    const rsaAes = vncErrorText({ kind: "unsupportedSecurity", requested: "RSA-AES 256" });
+    expect(rsaAes).toContain("RSA-AES 256");
+    expect(rsaAes).toContain("does not support");
+  });
+
+  it("explains a certificate that is not pinned yet (R6a)", () => {
+    const text = vncErrorText({ kind: "unknownHost", fingerprint: "AA:BB" });
+    expect(text).toContain("not known");
+  });
+
+  it("shows both fingerprints of a changed certificate (R6b)", () => {
+    const text = vncErrorText({ kind: "certificateChanged", old: "AA:BB", new: "CC:DD" });
+    expect(text).toContain("AA:BB");
+    expect(text).toContain("CC:DD");
+  });
+
+  it("warns that a pinned host stopped offering encryption (R5)", () => {
+    const text = vncErrorText({ kind: "downgrade" });
+    expect(text).toContain("no longer");
+    expect(text).toContain("intercepting");
+  });
+
+  it("explains a TLS failure, an unreadable certificate and an unreadable pin store", () => {
+    expect(vncErrorText({ kind: "tls", reason: "handshake" })).toContain("secure connection");
+    expect(vncErrorText({ kind: "certificateUnreadable" })).toContain("cannot be read");
+    expect(vncErrorText({ kind: "knownHosts", reason: "unwritable" })).toContain("vnc_known_hosts.json");
   });
 
   it("tells the unreachable reason in words, and an unknown reason generically", () => {

@@ -18,7 +18,9 @@ import type { RdpTabStatus } from "../rdp/rdpSession";
 import {
   closeVnc,
   connectVnc,
+  forgetVncHost,
   isVncError,
+  trustVncHost,
   VNC_ERROR,
   VNC_MAX_PASSWORD_ATTEMPTS,
   VNC_SESSION_END,
@@ -28,8 +30,10 @@ import {
   vncErrorText,
   vncSessionEndOf,
   vncSessionId,
+  type VncCertificateInfo,
   type VncError,
 } from "./vncSession";
+import { VncCertificateChangedPrompt, VncDowngradePrompt, VncTrustPrompt } from "./VncTrustPrompt";
 import {
   CURSOR_VIEW,
   cssCursor,
@@ -68,6 +72,12 @@ type Phase =
   | { kind: "password"; rejected?: VncError }
   | { kind: "connecting" }
   | { kind: "connected"; warning?: string }
+  /** R6a: the host has no pin yet; the prompt shows the certificate before anything is trusted. */
+  | { kind: "trust"; fingerprint: string; certificate: VncCertificateInfo }
+  /** R6b: the pinned key changed; nothing is overwritten until the user forgets the old one. */
+  | { kind: "changed"; expected: string; received: string }
+  /** R5: a host with a pin stopped offering encryption. */
+  | { kind: "downgrade" }
   | { kind: "error"; error: VncError }
   /** Three rejected passwords (R6): the tab stops asking. */
   | { kind: "failed" }
@@ -105,20 +115,38 @@ const BUTTONS: readonly MouseButton[] = [
   MOUSE_BUTTON.FORWARD,
 ];
 
-/** What the tab's icon shows for a phase (R14a, as RDP's): the prompt is part of connecting. */
+/** What the tab's icon shows for a phase (R14a, as RDP's): the prompts are part of connecting. */
 function tabStateOf(phase: Phase["kind"]): "connecting" | "connected" | "failed" | "closed" {
   switch (phase) {
     case "password":
+    case "trust":
+    case "changed":
     case "connecting":
       return "connecting";
     case "connected":
       return "connected";
     case "error":
     case "failed":
+    case "downgrade":
       return "failed";
     default:
       return "closed";
   }
+}
+
+/**
+ * The phase an error asks for (R5, R6): a certificate to trust, one that changed, a downgraded host,
+ * or a plain sentence for everything else. Nothing is stored here: the prompts decide.
+ */
+function phaseForError(error: VncError): Phase {
+  if (error.kind === VNC_ERROR.UNKNOWN_HOST && error.fingerprint && error.certificate) {
+    return { kind: "trust", fingerprint: error.fingerprint, certificate: error.certificate };
+  }
+  if (error.kind === VNC_ERROR.CERTIFICATE_CHANGED) {
+    return { kind: "changed", expected: error.old ?? "", received: error.new ?? "" };
+  }
+  if (error.kind === VNC_ERROR.DOWNGRADE) return { kind: "downgrade" };
+  return { kind: "error", error };
 }
 
 interface VncViewProps {
@@ -173,13 +201,19 @@ interface VncViewProps {
  * not, and a connection the network took away is retried by itself with R12's schedule and the
  * credentials it was connected with.
  *
+ * V7 makes the security R5's and the trust decisions the user's (R5, R6a–R6b): an unpinned
+ * certificate is shown in full before anything is trusted, a changed key is refused with both
+ * fingerprints and Cancel as the default, and a host that stopped offering encryption is refused
+ * until its pin is forgotten (`VncTrustPrompt.tsx`). Each of those stops R14's retries, and every
+ * trust, forget and refusal failure is logged by code only.
+ *
  * The viewer carries V3's "Preview" label until V10 removes it.
  */
 export function VncView({ target, active, tabKey, sessionId, quality, scaling, hud = false, onStateChange }: VncViewProps) {
   const t = useT();
   const id = vncSessionId(tabKey);
-  /** What a log line names this session by: `host:port`, never a user name or a password (S21). */
-  const logAddress = vncAddress({ host: target.host, port: target.port }, true);
+  /** What a log line and the pin store name this session by: `host:port`, as the backend writes it. */
+  const logAddress = vncAddress({ host: target.host.trim(), port: target.port }, true);
   /** R9: the level the menu picked, or the one the session saved. */
   const wantedQuality = quality ?? vncQualityFromSaved(target.quality);
   /** R10: how the desktop is shown: the menu's choice, or the session's own setting. */
@@ -190,6 +224,8 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [waited, setWaited] = useState(0);
   const [hadSecret, setHadSecret] = useState(false);
+  /** A trust or forget is being applied: the prompt's buttons wait (R6). */
+  const [busy, setBusy] = useState(false);
   const attempts = useRef(0);
   const started = useRef(false);
   const mounted = useRef(true);
@@ -694,11 +730,11 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
         setPhase({ kind: "cancelled" });
         return { kind: "stale" };
       }
-      // A prompt the user answers (a password to type) is part of connecting, not a failure. R6's
-      // server sentence is shown in the tab: the log keeps the code only.
+      // A prompt the user answers (a password, a certificate) is part of connecting, not a failure.
+      // R6's server sentence is shown in the tab: the log keeps the code only.
       if (error.kind === VNC_ERROR.AUTH_FAILED) {
         diagWarn(DIAG_PROTOCOL.VNC, `the server rejected the login (${errorFacts(DIAG_PROTOCOL.VNC, error)})`);
-      } else if (error.kind !== VNC_ERROR.PASSWORD_REQUIRED) {
+      } else if (error.kind !== VNC_ERROR.PASSWORD_REQUIRED && error.kind !== VNC_ERROR.UNKNOWN_HOST) {
         diagConnectFailure(DIAG_PROTOCOL.VNC, logAddress, error);
       }
       if (error.kind === VNC_ERROR.PASSWORD_REQUIRED) {
@@ -711,9 +747,122 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
         setPhase(attempts.current >= VNC_MAX_PASSWORD_ATTEMPTS ? { kind: "failed" } : { kind: "password", rejected: error });
         return { kind: "failed", error };
       }
+      // R5, R6a–R6b: the certificate is trusted, changed or downgraded only by an explicit choice,
+      // and nothing is stored until it is made.
+      if (
+        error.kind === VNC_ERROR.UNKNOWN_HOST ||
+        error.kind === VNC_ERROR.CERTIFICATE_CHANGED ||
+        error.kind === VNC_ERROR.DOWNGRADE
+      ) {
+        setPhase(phaseForError(error));
+        return { kind: "failed", error };
+      }
       setPhase({ kind: "error", error });
       return { kind: "failed", error };
     }
+  };
+
+  /** The request fields a retry after a trust decision reuses: the password the session was opened with. */
+  const requestOfCredentials = () => ({
+    ...(credentials.current.useSaved && sessionId ? { sessionId } : {}),
+    ...(credentials.current.password ? { password: credentials.current.password } : {}),
+    ...(credentials.current.storage ? { storage: credentials.current.storage } : {}),
+  });
+
+  /** R6a: stores the pin the prompt showed and opens the session again; nothing is trusted unseen. */
+  const trustAndConnect = async (fingerprint: string, subject: string) => {
+    setBusy(true);
+    try {
+      await trustVncHost(logAddress, fingerprint, subject);
+    } catch (err) {
+      diagError(
+        DIAG_PROTOCOL.VNC,
+        `the pin of ${logAddress} could not be stored (${errorFacts(DIAG_PROTOCOL.VNC, err)})`,
+      );
+      if (mounted.current) setPhase(phaseForError(vncErrorOf(err) ?? { kind: "unknown" }));
+      return;
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+    if (mounted.current) void connect({ ...credentials.current });
+  };
+
+  /**
+   * R6b: forgets the old pin and pins the fingerprint the prompt showed, then connects again. The
+   * backend's changed-certificate error carries the two fingerprints only, so the new certificate's
+   * own fields come from one connection attempt made after the old pin is gone — and nothing is
+   * stored unless the fingerprint received then is exactly the one the user was shown.
+   */
+  const forgetAndTrustNew = async (received: string) => {
+    setBusy(true);
+    try {
+      try {
+        await forgetVncHost(logAddress);
+      } catch (err) {
+        diagError(
+          DIAG_PROTOCOL.VNC,
+          `the pin of ${logAddress} could not be forgotten (${errorFacts(DIAG_PROTOCOL.VNC, err)})`,
+        );
+        if (mounted.current) setPhase(phaseForError(vncErrorOf(err) ?? { kind: "unknown" }));
+        return;
+      }
+      let certificate: VncCertificateInfo;
+      try {
+        // This attempt is expected to be refused (R6a): it only learns what the server presents.
+        await connectVnc({ id, target, ...requestOfCredentials() });
+        // The server stopped presenting a certificate altogether: there is nothing to pin, and the
+        // session it opened in clear text is not one the user asked for.
+        await closeVnc(id).catch(() => false);
+        diagWarn(DIAG_PROTOCOL.VNC, `${logAddress} offered no certificate after its pin was forgotten`);
+        if (mounted.current) setPhase({ kind: "downgrade" });
+        return;
+      } catch (err) {
+        const fresh = vncErrorOf(err);
+        if (fresh?.kind !== VNC_ERROR.UNKNOWN_HOST || !fresh.fingerprint || !fresh.certificate) {
+          diagConnectFailure(DIAG_PROTOCOL.VNC, logAddress, fresh ?? { kind: "unknown" });
+          if (mounted.current) setPhase(phaseForError(fresh ?? { kind: "unknown" }));
+          return;
+        }
+        if (fresh.fingerprint !== received) {
+          // It changed again between the prompt and this attempt: show what arrived, pin nothing.
+          diagWarn(DIAG_PROTOCOL.VNC, `${logAddress} presented another certificate while its pin was replaced`);
+          if (mounted.current) setPhase({ kind: "trust", fingerprint: fresh.fingerprint, certificate: fresh.certificate });
+          return;
+        }
+        certificate = fresh.certificate;
+      }
+      try {
+        await trustVncHost(logAddress, received, certificate.subject);
+      } catch (err) {
+        diagError(
+          DIAG_PROTOCOL.VNC,
+          `the pin of ${logAddress} could not be stored (${errorFacts(DIAG_PROTOCOL.VNC, err)})`,
+        );
+        if (mounted.current) setPhase(phaseForError(vncErrorOf(err) ?? { kind: "unknown" }));
+        return;
+      }
+      if (mounted.current) void connect({ ...credentials.current });
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  /** R5's downgrade prompt: forgetting the pin is the only way the connection may proceed. */
+  const forgetPin = async () => {
+    setBusy(true);
+    try {
+      await forgetVncHost(logAddress);
+    } catch (err) {
+      diagError(
+        DIAG_PROTOCOL.VNC,
+        `the pin of ${logAddress} could not be forgotten (${errorFacts(DIAG_PROTOCOL.VNC, err)})`,
+      );
+      if (mounted.current) setPhase(phaseForError(vncErrorOf(err) ?? { kind: "unknown" }));
+      return;
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+    if (mounted.current) void connect({ ...credentials.current });
   };
 
   /** The first attempt of a sequence: the saved password when there is one, else none (R6). */
@@ -825,7 +974,8 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
       if (end.kind === VNC_SESSION_END.VIDEO_CLOSED && !video.current) return;
       closeVideo();
       resetCursor();
-      if (end.kind === VNC_SESSION_END.FAILED && end.error) setPhase({ kind: "error", error: end.error });
+      // R5, R6: a certificate that needs a decision is asked for, not just reported.
+      if (end.kind === VNC_SESSION_END.FAILED && end.error) setPhase(phaseForError(end.error));
       else if (end.kind === VNC_SESSION_END.VIDEO_CLOSED) setPhase({ kind: "videoClosed" });
       else setPhase({ kind: "closed" });
     })
@@ -861,9 +1011,14 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
     setPhase({ kind: "cancelled" });
   };
 
-  // Escape cancels a connection that is still being made.
+  // Escape cancels a connection that is still being made, or a prompt it waits on (R6).
   useEffect(() => {
-    if (phase.kind !== "connecting") return;
+    const waiting =
+      phase.kind === "connecting" ||
+      phase.kind === "trust" ||
+      phase.kind === "changed" ||
+      phase.kind === "downgrade";
+    if (!waiting) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") cancel();
     };
@@ -1177,6 +1332,29 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
           }}
           onCancel={cancel}
         />
+      )}
+      {phase.kind === "trust" && (
+        <VncTrustPrompt
+          address={logAddress}
+          certificate={phase.certificate}
+          fingerprint={phase.fingerprint}
+          busy={busy}
+          onTrust={() => void trustAndConnect(phase.fingerprint, phase.certificate.subject)}
+          onCancel={cancel}
+        />
+      )}
+      {phase.kind === "changed" && (
+        <VncCertificateChangedPrompt
+          address={logAddress}
+          expected={phase.expected}
+          received={phase.received}
+          busy={busy}
+          onForgetAndTrust={() => void forgetAndTrustNew(phase.received)}
+          onCancel={cancel}
+        />
+      )}
+      {phase.kind === "downgrade" && (
+        <VncDowngradePrompt address={logAddress} busy={busy} onForget={() => void forgetPin()} onCancel={cancel} />
       )}
     </div>
   );
