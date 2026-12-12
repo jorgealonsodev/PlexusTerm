@@ -50,6 +50,11 @@ interface SessionsPanelProps {
    * created (null when cancelled), so the panel can remember which section it was made for.
    */
   onNewFolder: (parent: string) => Promise<string | null> | void;
+  /**
+   * Asks for a folder's new name and renames it; resolves to the new path once renamed
+   * (null when cancelled or rejected), so the panel can carry over its folded and section keys.
+   */
+  onRenameFolder?: (path: string) => Promise<string | null> | void;
   onDeleteFolder: (path: string) => void;
   /** Saves the sessions confirmed in the import preview. */
   onImport: (sessions: LibrarySession[]) => void;
@@ -272,20 +277,49 @@ export function SessionsPanel(props: SessionsPanelProps) {
     });
   };
 
+  /** Renames `oldPath` and carries over its folded and section keys. */
+  const renameFolderPath = async (oldPath: string) => {
+    const newPath = await props.onRenameFolder?.(oldPath);
+    if (!newPath || newPath === oldPath) return;
+    const rewrite = (path: string) =>
+      path === oldPath ? newPath : path.startsWith(`${oldPath}/`) ? `${newPath}${path.slice(oldPath.length)}` : path;
+    const remoteFoldPrefix = `\u0000${SECTION.REMOTE}/`;
+    remember((keys) => {
+      const next = [...keys].map((key) => {
+        if (key.startsWith(REMOTE_FOLDER_PREFIX)) {
+          return `${REMOTE_FOLDER_PREFIX}${rewrite(key.slice(REMOTE_FOLDER_PREFIX.length))}`;
+        }
+        if (key.startsWith(remoteFoldPrefix)) {
+          return `${remoteFoldPrefix}${rewrite(key.slice(remoteFoldPrefix.length))}`;
+        }
+        if (!key.startsWith("\u0000")) {
+          return rewrite(key);
+        }
+        return key;
+      });
+      keys.clear();
+      next.forEach((k) => keys.add(k));
+    });
+  };
+
   const kindItem = (folder: string, kind: SessionKind): ContextMenuItem => ({
     label: kindLabel(kind),
     icon: <KindIcon kind={kind} />,
     onSelect: () => props.onNewSession(folder, kind),
   });
 
+  const newSessionItems = (folder: string): ContextMenuItem[] => {
+    const terminals = TERMINAL_KINDS.filter((kind) => offerMosh || kind !== "mosh");
+    return [
+      ...terminals.map((kind) => kindItem(folder, kind)),
+      { separator: true },
+      ...REMOTE_KINDS.map((kind) => kindItem(folder, kind)),
+    ];
+  };
+
   const menuItems = (m: Menu): ContextMenuItem[] => {
     if (m.kind === "newSession") {
-      const terminals = TERMINAL_KINDS.filter((kind) => offerMosh || kind !== "mosh");
-      return [
-        ...terminals.map((kind) => kindItem(m.folder, kind)),
-        { separator: true },
-        ...REMOTE_KINDS.map((kind) => kindItem(m.folder, kind)),
-      ];
+      return newSessionItems(m.folder);
     }
     if (m.kind === "newFolder") {
       return [
@@ -344,14 +378,14 @@ export function SessionsPanel(props: SessionsPanelProps) {
     };
     if (!editable) return [connectAll];
     return [
-      // Goes on to the session types, in the same place.
       {
         label: t("sessions.menu.newSessionHere"),
-        onSelect: () => setMenu({ kind: "newSession", folder: m.path, x: m.x, y: m.y }),
+        submenu: newSessionItems(m.path),
       },
       { label: t("sessions.menu.newFolderHere"), onSelect: () => void createFolder(m.path, m.section) },
       connectAll,
       { separator: true },
+      { label: t("sessions.menu.renameFolder"), onSelect: () => void renameFolderPath(m.path) },
       { label: t("sessions.menu.deleteFolder"), onSelect: () => props.onDeleteFolder(m.path), danger: true },
     ];
   };

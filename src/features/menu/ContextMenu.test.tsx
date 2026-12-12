@@ -89,4 +89,93 @@ describe("ContextMenu", () => {
     expect(item.firstElementChild).toBe(icon);
     expect(screen.getByRole("menuitem", { name: "Plain" }).querySelector(".context-menu__icon")).toBeNull();
   });
+
+  describe("cascading submenu", () => {
+    const setupSubmenu = (x = 10, y = 20) => {
+      const onClose = vi.fn();
+      const ssh = vi.fn();
+      const vnc = vi.fn();
+      const other = vi.fn();
+      render(
+        <ContextMenu
+          x={x}
+          y={y}
+          items={[
+            {
+              label: "New session here…",
+              submenu: [
+                { label: "SSH", onSelect: ssh },
+                { separator: true },
+                { label: "VNC", onSelect: vnc },
+              ],
+            },
+            { label: "Other", onSelect: other },
+          ]}
+          onClose={onClose}
+        />,
+      );
+      return { onClose, ssh, vnc, other };
+    };
+
+    it("keeps submenu closed on mount and opens it on hover, click, or focus", () => {
+      const { onClose, ssh } = setupSubmenu();
+      const trigger = screen.getByRole("menuitem", { name: "New session here…" });
+      expect(trigger.getAttribute("aria-haspopup")).toBe("menu");
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+      expect(screen.queryByRole("menuitem", { name: "SSH" })).toBeNull();
+
+      // Hover opens submenu, hovering sibling closes it.
+      fireEvent.mouseEnter(trigger);
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(screen.getByRole("menuitem", { name: "SSH" })).toBeTruthy();
+      fireEvent.mouseEnter(screen.getByRole("menuitem", { name: "Other" }));
+      expect(screen.queryByRole("menuitem", { name: "SSH" })).toBeNull();
+
+      // Click opens submenu without closing the root menu.
+      fireEvent.click(trigger);
+      expect(onClose).not.toHaveBeenCalled();
+      expect(screen.getByRole("menuitem", { name: "SSH" })).toBeTruthy();
+
+      // Selecting a submenu item runs its handler and closes the menu.
+      fireEvent.click(screen.getByRole("menuitem", { name: "SSH" }));
+      expect(ssh).toHaveBeenCalledTimes(1);
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("opens on ArrowRight and closes on ArrowLeft or Escape before closing the root menu", () => {
+      const { onClose } = setupSubmenu();
+      const trigger = screen.getByRole("menuitem", { name: "New session here…" });
+
+      fireEvent.keyDown(trigger, { key: "ArrowRight" });
+      const sshItem = screen.getByRole("menuitem", { name: "SSH" });
+      expect(document.activeElement).toBe(sshItem);
+
+      // ArrowLeft closes submenu and restores focus to trigger.
+      fireEvent.keyDown(sshItem, { key: "ArrowLeft" });
+      expect(screen.queryByRole("menuitem", { name: "SSH" })).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Focus after mount also opens submenu; Escape closes submenu first, then root menu.
+      fireEvent.focus(trigger);
+      expect(screen.getByRole("menuitem", { name: "SSH" })).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("menuitem", { name: "SSH" })).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the submenu within viewport bounds", () => {
+      setupSubmenu(5000, 5000);
+      fireEvent.mouseEnter(screen.getByRole("menuitem", { name: "New session here…" }));
+      const menus = screen.getAllByRole("menu");
+      expect(menus).toHaveLength(2);
+      const submenu = menus[1];
+      expect(Number.parseFloat(submenu.style.left)).toBeGreaterThanOrEqual(4);
+      expect(Number.parseFloat(submenu.style.left)).toBeLessThanOrEqual(window.innerWidth - 4);
+      expect(Number.parseFloat(submenu.style.top)).toBeGreaterThanOrEqual(4);
+      expect(Number.parseFloat(submenu.style.top)).toBeLessThanOrEqual(window.innerHeight - 4);
+    });
+  });
 });

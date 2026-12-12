@@ -40,6 +40,8 @@ export const sessions: Messages<typeof en> = {
     newFolder: "새 폴더…",
     terminalsFolder: "터미널 폴더",
     remoteFolder: "원격 데스크톱 폴더",
+    renameFolder: "폴더 이름 바꾸기",
+    renameFolderPrompt: "새 폴더 이름",
     deleteFolder: "폴더 삭제",
   },
   edit: {

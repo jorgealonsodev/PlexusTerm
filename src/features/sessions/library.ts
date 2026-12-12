@@ -161,6 +161,7 @@ export type LibraryAction =
   /** Copies a session next to it, named "<name> (copy)"; saved passwords are not copied. */
   | { type: "duplicateSession"; id: string; newId: string }
   | { type: "addFolder"; path: string }
+  | { type: "renameFolder"; oldPath: string; newNameOrPath: string }
   | { type: "deleteFolder"; path: string };
 
 export type TreeNode =
@@ -188,6 +189,41 @@ const isInside = (path: string, folder: string) => path === folder || path.start
 function addFolders(folders: string[], path: string): string[] {
   const missing = withAncestors(path).filter((p) => !folders.includes(p));
   return missing.length ? [...folders, ...missing] : folders;
+}
+
+const rewriteFolderPath = (folder: string, from: string, to: string): string =>
+  folder === from ? to : folder.startsWith(`${from}/`) ? `${to}${folder.slice(from.length)}` : folder;
+
+/**
+ * Renames a folder (and any nested subfolders + sessions inside it) from `oldPath` to
+ * `newNameOrPath`. A plain name without `/` renames in place under the same parent; a path with `/`
+ * moves it there. Blank names, no-ops, self-descendant moves, missing folders, and collisions with
+ * an existing folder return `library` unchanged.
+ */
+export function renameFolder(library: SessionLibrary, oldPath: string, newNameOrPath: string): SessionLibrary {
+  const from = normalizeFolder(oldPath);
+  const cleaned = normalizeFolder(newNameOrPath);
+  if (!from || !cleaned) return library;
+  const slash = from.lastIndexOf("/");
+  const parent = slash === -1 ? "" : from.slice(0, slash);
+  const to = cleaned.includes("/") ? cleaned : parent ? `${parent}/${cleaned}` : cleaned;
+  if (to === from || isInside(to, from)) return library;
+  const exists =
+    library.folders.some((f) => isInside(f, from)) ||
+    library.sessions.some((s) => isInside(s.folder, from));
+  if (!exists) return library;
+  const collides =
+    library.folders.some((f) => !isInside(f, from) && isInside(f, to)) ||
+    library.sessions.some((s) => !isInside(s.folder, from) && isInside(s.folder, to));
+  if (collides) return library;
+  const renamedFolders = library.folders.map((f) => rewriteFolderPath(f, from, to));
+  return {
+    ...library,
+    folders: addFolders(renamedFolders, to),
+    sessions: library.sessions.map((s) =>
+      isInside(s.folder, from) ? { ...s, folder: rewriteFolderPath(s.folder, from, to) } : s,
+    ),
+  };
 }
 
 /** Drops anything that is not part of the saved shape (e.g. a password). */
@@ -334,6 +370,8 @@ export function libraryReducer(lib: SessionLibrary, action: LibraryAction): Sess
       const path = normalizeFolder(action.path);
       return path ? { ...lib, folders: addFolders(lib.folders, path) } : lib;
     }
+    case "renameFolder":
+      return renameFolder(lib, action.oldPath, action.newNameOrPath);
     case "deleteFolder": {
       const path = normalizeFolder(action.path);
       if (!path) return lib;

@@ -38,6 +38,8 @@ export const sessions = {
     newFolder: "New folder…",
     terminalsFolder: "Terminals folder",
     remoteFolder: "Remote desktops folder",
+    renameFolder: "Rename folder",
+    renameFolderPrompt: "New folder name",
     deleteFolder: "Delete folder",
   },
   edit: {

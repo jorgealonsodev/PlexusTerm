@@ -41,6 +41,8 @@ export const sessions: Messages<typeof en> = {
     newFolder: "Nouveau dossier…",
     terminalsFolder: "Dossier de terminaux",
     remoteFolder: "Dossier de bureaux à distance",
+    renameFolder: "Renommer le dossier",
+    renameFolderPrompt: "Nouveau nom du dossier",
     deleteFolder: "Supprimer le dossier",
   },
   edit: {

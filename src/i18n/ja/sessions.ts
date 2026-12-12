@@ -41,6 +41,8 @@ export const sessions: Messages<typeof en> = {
     newFolder: "新しいフォルダー…",
     terminalsFolder: "ターミナル用フォルダー",
     remoteFolder: "リモートデスクトップ用フォルダー",
+    renameFolder: "フォルダー名を変更",
+    renameFolderPrompt: "新しいフォルダー名",
     deleteFolder: "フォルダーを削除",
   },
   edit: {

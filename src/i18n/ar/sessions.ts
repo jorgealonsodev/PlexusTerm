@@ -40,6 +40,8 @@ export const sessions: Messages<typeof en> = {
     newFolder: "مجلد جديد…",
     terminalsFolder: "مجلد طرفيات",
     remoteFolder: "مجلد سطوح مكتب بعيدة",
+    renameFolder: "إعادة تسمية المجلد",
+    renameFolderPrompt: "اسم المجلد الجديد",
     deleteFolder: "حذف المجلد",
   },
   edit: {

@@ -5,6 +5,7 @@ import {
   libraryReducer,
   normalizeFolder,
   parseLibrary,
+  renameFolder,
   serializeLibrary,
   toTarget,
   isSshSession,
@@ -125,6 +126,43 @@ describe("libraryReducer", () => {
     lib = libraryReducer(lib, { type: "deleteFolder", path: "A" });
     expect(lib.folders).toEqual(["AB"]);
     expect(lib.sessions.map((s) => s.id)).toEqual(["2"]);
+  });
+
+  it("renames a folder, its nested subfolders, and every session inside it without touching prefix-similar folders", () => {
+    let lib = save(emptyLibrary, session({ id: "1", folder: "Etic" }));
+    lib = save(lib, session({ id: "2", folder: "Etic/Sub" }));
+    lib = save(lib, session({ id: "3", folder: "EticExtra" }));
+    lib = libraryReducer(lib, { type: "addFolder", path: "Etic/Empty" });
+    const renamed = renameFolder(lib, "Etic", "Clients");
+    expect(renamed.folders).toEqual(["Clients", "Clients/Sub", "EticExtra", "Clients/Empty"]);
+    expect(renamed.sessions.map((s) => [s.id, s.folder])).toEqual([
+      ["1", "Clients"],
+      ["2", "Clients/Sub"],
+      ["3", "EticExtra"],
+    ]);
+    expect(libraryReducer(lib, { type: "renameFolder", oldPath: "Etic", newNameOrPath: "Clients" })).toEqual(renamed);
+  });
+
+  it("renames a nested folder in place when given a leaf name, or moves it when given a path", () => {
+    let lib = save(emptyLibrary, session({ id: "1", folder: "Prod/Etic/API" }));
+    const inPlace = renameFolder(lib, "Prod/Etic", "  Core  ");
+    expect(inPlace.folders).toEqual(["Prod", "Prod/Core", "Prod/Core/API"]);
+    expect(inPlace.sessions[0].folder).toBe("Prod/Core/API");
+
+    const moved = renameFolder(lib, "Prod/Etic", "Archive/Etic");
+    expect(moved.folders).toEqual(["Prod", "Archive/Etic", "Archive/Etic/API", "Archive"]);
+    expect(moved.sessions[0].folder).toBe("Archive/Etic/API");
+  });
+
+  it("rejects empty names, no-ops, self-descendant moves, missing folders, and duplicate collisions", () => {
+    let lib = save(emptyLibrary, session({ id: "1", folder: "Etic" }));
+    lib = libraryReducer(lib, { type: "addFolder", path: "Other" });
+    expect(renameFolder(lib, "Etic", "")).toBe(lib);
+    expect(renameFolder(lib, "Etic", "   /  ")).toBe(lib);
+    expect(renameFolder(lib, "Etic", "Etic")).toBe(lib);
+    expect(renameFolder(lib, "Etic", "Etic/Child")).toBe(lib);
+    expect(renameFolder(lib, "Missing", "Renamed")).toBe(lib);
+    expect(renameFolder(lib, "Etic", "Other")).toBe(lib);
   });
 });
 

@@ -40,6 +40,8 @@ export const sessions: Messages<typeof en> = {
     newFolder: "Nova pasta…",
     terminalsFolder: "Pasta de terminais",
     remoteFolder: "Pasta de áreas de trabalho remotas",
+    renameFolder: "Renomear pasta",
+    renameFolderPrompt: "Novo nome da pasta",
     deleteFolder: "Excluir pasta",
   },
   edit: {

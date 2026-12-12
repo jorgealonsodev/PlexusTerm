@@ -69,5 +69,12 @@ export function useSessionLibrary() {
     [status.state],
   );
 
-  return { library, status, saveError, dispatch, replace };
+  const renameFolder = useCallback(
+    (oldPath: string, newNameOrPath: string) => {
+      dispatch({ type: "renameFolder", oldPath, newNameOrPath });
+    },
+    [dispatch],
+  );
+
+  return { library, status, saveError, dispatch, replace, renameFolder };
 }

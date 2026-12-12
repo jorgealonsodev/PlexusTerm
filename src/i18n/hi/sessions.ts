@@ -40,6 +40,8 @@ export const sessions: Messages<typeof en> = {
     newFolder: "नया फ़ोल्डर…",
     terminalsFolder: "टर्मिनल फ़ोल्डर",
     remoteFolder: "रिमोट डेस्कटॉप फ़ोल्डर",
+    renameFolder: "फ़ोल्डर का नाम बदलें",
+    renameFolderPrompt: "नया फ़ोल्डर नाम",
     deleteFolder: "फ़ोल्डर हटाएँ",
   },
   edit: {

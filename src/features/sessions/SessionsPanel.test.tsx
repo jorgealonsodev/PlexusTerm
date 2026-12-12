@@ -34,6 +34,7 @@ function renderControlled(overrides: Partial<Parameters<typeof SessionsPanel>[0]
     onEdit: vi.fn(),
     onDelete: vi.fn(),
     onNewFolder: vi.fn(),
+    onRenameFolder: vi.fn(),
     onDeleteFolder: vi.fn(),
     onImport: vi.fn(),
     onDuplicate: vi.fn(),
@@ -54,6 +55,7 @@ function renderPanel(overrides: Partial<Parameters<typeof SessionsPanel>[0]> = {
     onEdit: vi.fn(),
     onDelete: vi.fn(),
     onNewFolder: vi.fn(),
+    onRenameFolder: vi.fn(),
     onDeleteFolder: vi.fn(),
     onImport: vi.fn(),
     onDuplicate: vi.fn(),
@@ -180,17 +182,19 @@ describe("SessionsPanel", () => {
     expect(props.onDelete).toHaveBeenCalledWith(expect.objectContaining({ id: "1" }));
   });
 
-  it("opens a folder menu on right click: new session, new folder, connect all, delete", () => {
+  it("opens a folder menu on right click: new session submenu, new folder, connect all, rename, delete", () => {
     const props = renderPanel();
     fireEvent.contextMenu(screen.getByText("Prod"), { clientX: 5, clientY: 5 });
     expect(screen.getAllByRole("menuitem").map((i) => i.getAttribute("aria-label") ?? i.textContent)).toEqual([
       "New session here…",
       "New folder here…",
       "Connect all (1)",
+      "Rename folder",
       "Delete folder",
     ]);
-    fireEvent.click(screen.getByRole("menuitem", { name: "New session here…" }));
-    // It goes on to the session types.
+    // Hovering "New session here…" opens the cascading submenu with session types.
+    fireEvent.mouseEnter(screen.getByRole("menuitem", { name: "New session here…" }));
+    expect(screen.getAllByRole("menu")).toHaveLength(2);
     fireEvent.click(screen.getByRole("menuitem", { name: "SSH" }));
     expect(props.onNewSession).toHaveBeenCalledWith("Prod", "ssh");
     fireEvent.contextMenu(screen.getByText("Prod"), { clientX: 5, clientY: 5 });
@@ -199,6 +203,9 @@ describe("SessionsPanel", () => {
     fireEvent.contextMenu(screen.getByText("Prod"), { clientX: 5, clientY: 5 });
     fireEvent.click(screen.getByRole("menuitem", { name: "Connect all (1)" }));
     expect(props.onOpen).toHaveBeenCalledWith(expect.objectContaining({ id: "1" }));
+    fireEvent.contextMenu(screen.getByText("Prod"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename folder" }));
+    expect(props.onRenameFolder).toHaveBeenCalledWith("Prod");
     fireEvent.contextMenu(screen.getByText("Prod"), { clientX: 5, clientY: 5 });
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete folder" }));
     expect(props.onDeleteFolder).toHaveBeenCalledWith("Prod");

@@ -41,6 +41,8 @@ export const sessions: Messages<typeof en> = {
     newFolder: "Neuer Ordner…",
     terminalsFolder: "Ordner für Terminals",
     remoteFolder: "Ordner für Remotedesktops",
+    renameFolder: "Ordner umbenennen",
+    renameFolderPrompt: "Neuer Ordnername",
     deleteFolder: "Ordner löschen",
   },
   edit: {

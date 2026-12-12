@@ -2991,9 +2991,20 @@ body.is-moving-tab {
 }
 
 .context-menu__item:hover,
-.context-menu__item:focus-visible {
+.context-menu__item:focus-visible,
+.context-menu__item--open {
   outline: none;
   background: var(--surface-2);
+}
+
+.context-menu--submenu {
+  z-index: 21;
+}
+
+.context-menu__chevron {
+  margin-inline-start: auto;
+  padding-inline-start: 16px;
+  color: var(--muted);
 }
 
 .context-menu__item:disabled {

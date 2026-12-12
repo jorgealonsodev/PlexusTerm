@@ -40,6 +40,8 @@ export const sessions: Messages<typeof en> = {
     newFolder: "新建文件夹…",
     terminalsFolder: "终端文件夹",
     remoteFolder: "远程桌面文件夹",
+    renameFolder: "重命名文件夹",
+    renameFolderPrompt: "新文件夹名称",
     deleteFolder: "删除文件夹",
   },
   edit: {

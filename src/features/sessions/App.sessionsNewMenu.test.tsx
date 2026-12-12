@@ -65,12 +65,24 @@ describe("App: the Sessions panel's New session menu", () => {
     expect(vi.mocked(invoke).mock.calls.some(([c]) => c === `${kind}_connect`)).toBe(false);
   });
 
-  it("opens the chosen type in the right-clicked folder", async () => {
+  it("opens the chosen type in the right-clicked folder from the cascading submenu", async () => {
     await mount();
     fireEvent.contextMenu(screen.getByText("Lab"), { clientX: 5, clientY: 5 });
-    fireEvent.click(screen.getByRole("menuitem", { name: "New session here…" }));
+    fireEvent.mouseEnter(screen.getByRole("menuitem", { name: "New session here…" }));
+    expect(screen.getAllByRole("menu")).toHaveLength(2);
     fireEvent.click(screen.getByRole("menuitem", { name: "VNC" }));
     expect((screen.getByLabelText("Session type") as HTMLSelectElement).value).toBe("vnc");
     expect((screen.getByLabelText("Folder") as HTMLInputElement).value).toBe("Lab");
+  });
+
+  it("renames a folder from its right-click menu with the prompt prefilled with its leaf name", async () => {
+    await mount();
+    fireEvent.contextMenu(screen.getByText("Lab"), { clientX: 5, clientY: 5 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Rename folder" }));
+    const input = await screen.findByDisplayValue("Lab");
+    fireEvent.change(input, { target: { value: "Etic" } });
+    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
+    await waitFor(() => expect(lastSaved()?.folders).toEqual(["Etic"]));
+    expect(screen.getByText("Etic")).toBeTruthy();
   });
 });
