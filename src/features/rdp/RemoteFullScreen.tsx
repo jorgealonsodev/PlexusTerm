@@ -6,10 +6,12 @@
  *   Escape while the keyboard is not captured, the window manager, the tab going away, the session
  *   ending or reconnecting. The window is never left stuck in full screen.
  * - {@link RemoteFullScreenButton} is the pane's small button that enters it.
- * - {@link RemoteFullScreenBar} is the connection bar: hidden until the pointer reaches the window's
- *   top edge, it slides down with the connection's address, Exit full screen, Ctrl+Alt+Del and
- *   Disconnect, and hides again a moment after the pointer leaves it. While it shows, the pointer is
- *   the bar's: nothing reaches the remote.
+ * - {@link RemoteFullScreenBar} is the connection bar: a small handle stays at the middle of the
+ *   window's top edge, and only when the pointer rests on it for {@link FULL_SCREEN_BAR_REVEAL_MS}
+ *   does the bar slide down with the connection's address, Exit full screen, Ctrl+Alt+Del and
+ *   Disconnect; it hides again a moment after the pointer leaves it. The rest of the top edge is the
+ *   remote's (a remote browser's tabs stay usable). While the bar shows, the pointer is the bar's:
+ *   nothing reaches the remote.
  *
  * The pane itself covers the window with CSS (`.rdp-pane--fullscreen`): nothing is remounted, so the
  * session's canvas, its keyboard capture and its socket stay as they are, and the pane's own resize
@@ -23,8 +25,8 @@ import type { KeyLike } from "./keyboardCapture";
 
 /** The keys of the full screen chord, with Ctrl and Alt (as mstsc's Ctrl+Alt+Break/Enter). */
 export const FULL_SCREEN_CODES: readonly string[] = ["Enter", "NumpadEnter"];
-/** How close to the window's top edge, in CSS pixels, the pointer brings the connection bar. */
-export const FULL_SCREEN_EDGE_PX = 4;
+/** How long the pointer rests on the top edge's handle before the connection bar shows. */
+export const FULL_SCREEN_BAR_REVEAL_MS = 1000;
 /** How long the connection bar stays after the pointer left it. */
 export const FULL_SCREEN_BAR_HIDE_MS = 1200;
 
@@ -172,9 +174,10 @@ export function RemoteFullScreenBar({ label, onExit, onDisconnect, onCtrlAltDel,
   const t = useT();
   const [open, setOpen] = useState(false);
   const openNow = useRef(false);
-  /** Whether the pointer (or the keyboard focus) is on the bar: it stays while it is. */
+  /** Whether the pointer (or the keyboard focus) is on the bar or its handle: it stays while it is. */
   const holding = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const reveal = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const onOpenChangeNow = useRef(onOpenChange);
   onOpenChangeNow.current = onOpenChange;
 
@@ -196,19 +199,21 @@ export function RemoteFullScreenBar({ label, onExit, onDisconnect, onCtrlAltDel,
     }, FULL_SCREEN_BAR_HIDE_MS);
   };
 
+  const cancelReveal = () => {
+    clearTimeout(reveal.current);
+    reveal.current = undefined;
+  };
+
+  // The pointer anywhere else (the top edge included) only hides an open bar: it never shows it.
   useEffect(() => {
-    const onMove = (event: MouseEvent) => {
-      if (event.clientY <= FULL_SCREEN_EDGE_PX) {
-        keep();
-        show(true);
-      } else if (!holding.current) {
-        hideSoon();
-      }
+    const onMove = () => {
+      if (!holding.current) hideSoon();
     };
     globalThis.addEventListener("mousemove", onMove);
     return () => {
       globalThis.removeEventListener("mousemove", onMove);
       clearTimeout(timer.current);
+      clearTimeout(reveal.current);
       // The pane is out of full screen: its pointer is the remote's again.
       if (openNow.current) onOpenChangeNow.current?.(false);
     };
@@ -224,11 +229,26 @@ export function RemoteFullScreenBar({ label, onExit, onDisconnect, onCtrlAltDel,
     holding.current = false;
     hideSoon();
   };
+  /** The pointer on the handle: the bar shows once it has rested there long enough. */
+  const enterHandle = () => {
+    hold();
+    if (openNow.current || reveal.current !== undefined) return;
+    reveal.current = setTimeout(() => {
+      reveal.current = undefined;
+      show(true);
+    }, FULL_SCREEN_BAR_REVEAL_MS);
+  };
+  const leaveHandle = () => {
+    cancelReveal();
+    letGo();
+  };
 
   return (
     <>
       {/* While the bar shows, this takes the pointer: nothing reaches the remote under it. */}
       {open && <div className="remote-fullscreen__shield" aria-hidden="true" />}
+      {/* The only way the pointer brings the bar: resting here, not anywhere on the top edge. */}
+      <div className="remote-fullscreen__handle" aria-hidden="true" onMouseEnter={enterHandle} onMouseLeave={leaveHandle} />
       <div
         className={open ? "remote-fullscreen__bar remote-fullscreen__bar--open" : "remote-fullscreen__bar"}
         role="toolbar"

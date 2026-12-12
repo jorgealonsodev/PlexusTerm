@@ -2,7 +2,8 @@
 /**
  * T27 (L95): a connected VNC pane goes full screen as an RDP one does (`RemoteFullScreen.tsx`):
  * its button or Ctrl+Alt+Enter (never sent to the remote), the window in full screen, the
- * connection bar at the top edge with Exit full screen and Disconnect, and the session's end
+ * connection bar shown only after the pointer rests on the top edge's handle for a second (the rest
+ * of the top edge is the remote's), with Exit full screen and Disconnect, and the session's end
  * leaving full screen.
  */
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -10,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import type { VncTarget } from "../sessions/types";
 import { VncView } from "./VncView";
+import { FULL_SCREEN_BAR_REVEAL_MS } from "../rdp/RemoteFullScreen";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
 const listeners = vi.hoisted(() => ({ handlers: [] as ((event: { payload: unknown }) => void)[] }));
@@ -75,6 +77,7 @@ function inputEvents(sent: ArrayBuffer[]): number[][] {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(
     () =>
       ({
@@ -94,11 +97,22 @@ afterEach(() => {
   sockets.opened.length = 0;
   listeners.handlers.length = 0;
   win.setFullscreen.mockClear();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.mocked(invoke).mockReset();
 });
 
-const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+const settle = () => act(() => vi.advanceTimersByTimeAsync(20));
+const handle = () => document.querySelector(".remote-fullscreen__handle") as HTMLElement | null;
+const bar = () => screen.queryByRole("toolbar", { name: "Connection bar" });
+
+/** Rests the pointer on the top edge's handle for `ms` (the reveal delay by default). */
+async function hoverHandle(ms = FULL_SCREEN_BAR_REVEAL_MS) {
+  const target = handle()!;
+  fireEvent.mouseEnter(target);
+  fireEvent.mouseMove(target, { clientX: 300, clientY: 0 });
+  await act(() => vi.advanceTimersByTimeAsync(ms));
+}
 const isFull = () => (document.querySelector(".rdp-pane") as HTMLElement).classList.contains("rdp-pane--fullscreen");
 const fullCalls = () => win.setFullscreen.mock.calls.map(([on]) => on);
 const CHORD = { code: "Enter", key: "Enter", ctrlKey: true, altKey: true };
@@ -118,9 +132,8 @@ describe("full screen of a VNC pane (T27)", () => {
     await settle();
     expect(isFull()).toBe(true);
     expect(fullCalls()).toEqual([true]);
-    fireEvent.mouseMove(window, { clientX: 300, clientY: 0 });
-    const bar = screen.getByRole("toolbar", { name: "Connection bar" });
-    expect(bar.textContent).toContain("10.0.0.5");
+    await hoverHandle();
+    expect(bar()?.textContent).toContain("10.0.0.5");
     fireEvent.click(screen.getByRole("button", { name: "Exit full screen" }));
     await settle();
     expect(isFull()).toBe(false);
@@ -146,7 +159,8 @@ describe("full screen of a VNC pane (T27)", () => {
     await settle();
     expect(isFull()).toBe(true);
     // A view-only session sends no keys: the bar offers no Ctrl+Alt+Del.
-    fireEvent.mouseMove(window, { clientX: 300, clientY: 0 });
+    await hoverHandle();
+    expect(bar()).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Ctrl+Alt+Del" })).toBeNull();
   });
 
@@ -154,13 +168,43 @@ describe("full screen of a VNC pane (T27)", () => {
     await connected();
     fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
     await settle();
-    fireEvent.mouseMove(window, { clientX: 300, clientY: 0 });
+    await hoverHandle();
     fireEvent.click(screen.getByRole("button", { name: "Disconnect" }));
     await settle();
     expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "vnc_close")).toEqual([["vnc_close", { id: "vnc:tab-1" }]]);
     expect(document.querySelector("[data-vnc-state]")?.getAttribute("data-vnc-state")).toBe("disconnected");
     expect(isFull()).toBe(false);
     expect(fullCalls()).toEqual([true, false]);
+  });
+
+  it("the top edge outside the handle never shows the bar, and the pointer there is the remote's", async () => {
+    const socket = await connected();
+    const keyboard = screen.getByLabelText("VNC desktop keyboard") as HTMLTextAreaElement;
+    const canvas = screen.getByLabelText("VNC remote desktop") as HTMLCanvasElement;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 100, 50));
+    act(() => keyboard.focus());
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    await settle();
+    expect(handle()).toBeTruthy();
+    fireEvent.mouseMove(window, { clientX: 10, clientY: 0 });
+    await act(() => vi.advanceTimersByTimeAsync(FULL_SCREEN_BAR_REVEAL_MS * 3));
+    expect(bar()).toBeNull();
+    expect(document.querySelector(".remote-fullscreen__shield")).toBeNull();
+    const before = inputEvents(socket.sent).length;
+    fireEvent.pointerDown(canvas, { button: 0, clientX: 10, clientY: 0 });
+    fireEvent.pointerUp(canvas, { button: 0, clientX: 10, clientY: 0 });
+    await settle();
+    expect(inputEvents(socket.sent).length).toBeGreaterThan(before);
+  });
+
+  it("the bar shows only after a second on the handle", async () => {
+    await connected();
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    await settle();
+    await hoverHandle(FULL_SCREEN_BAR_REVEAL_MS - 50);
+    expect(bar()).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(50));
+    expect(bar()).toBeTruthy();
   });
 
   it("leaves full screen when the session ends", async () => {

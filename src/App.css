@@ -1685,6 +1685,33 @@ textarea::placeholder {
   z-index: 4;
 }
 
+/* The handle at the top edge's middle: resting the pointer on it for a second shows the bar; the
+   rest of the top edge is the remote desktop's. */
+.remote-fullscreen__handle {
+  position: fixed;
+  top: 0;
+  left: 50%;
+  z-index: 4;
+  width: 64px;
+  height: 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  border-top: none;
+  border-radius: 0 0 999px 999px;
+  background: color-mix(in srgb, var(--surface) 55%, transparent);
+  opacity: 0.6;
+  transform: translateX(-50%);
+  transition:
+    opacity 160ms ease,
+    background-color 160ms ease,
+    border-color 160ms ease;
+}
+
+.remote-fullscreen__handle:hover {
+  border-color: var(--border);
+  background: color-mix(in srgb, var(--surface) 85%, transparent);
+  opacity: 1;
+}
+
 /* The connection bar: a compact pill that slides down from the top edge's middle. */
 .remote-fullscreen__bar {
   position: fixed;
@@ -1803,6 +1830,7 @@ textarea::placeholder {
 @media (prefers-reduced-motion: reduce) {
   .remote-fullscreen-button,
   .remote-fullscreen-button::after,
+  .remote-fullscreen__handle,
   .remote-fullscreen__bar,
   .remote-fullscreen__bar--open,
   .remote-fullscreen__action,
