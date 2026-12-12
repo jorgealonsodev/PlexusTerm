@@ -1,5 +1,6 @@
 import { useId } from "react";
 import { SquareTerminal } from "lucide-react";
+import freehandMarkUrl from "../../assets/freehand-mark.png";
 import { ANTIGRAVITY_MARKUP, ANTIGRAVITY_VIEWBOX } from "./antigravityMark";
 import { ROSE_LINES, ROSE_SHAPE, ROSE_VIEWBOX } from "./roseMark";
 
@@ -30,6 +31,7 @@ const NAMES: Record<string, string> = {
   cline: "Cline",
   kilo: "Kilo Code",
   "kiro-cli": "Kiro",
+  freehand: "FreeHand",
 };
 
 /** The name shown for a CLI's command: its product name when known, else the command. */
@@ -95,6 +97,12 @@ export function CliIcon({ cli, size = 14 }: { cli: string | null; size?: number 
           <path key={d} d={d} />
         ))}
       </svg>
+    );
+  }
+  if (cli === "freehand") {
+    // FreeHand's own mark: its script "f", as a PNG so its gradient survives.
+    return (
+      <img className="cli-icon cli-icon--freehand" alt={cliName(cli)} src={freehandMarkUrl} width={size} height={size} />
     );
   }
   if (cli === "opencode") {

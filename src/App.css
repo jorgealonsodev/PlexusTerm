@@ -4329,6 +4329,11 @@ body.is-dragging-path {
   color: var(--text);
 }
 
+/* FreeHand's mark is a PNG (its gradient is not worth tracing): keep its proportions. */
+.cli-icon--freehand {
+  object-fit: contain;
+}
+
 
 /* A root of a DEV mode workspace with several folders, as in VS Code: chevron, name and git dot. */
 .workspace-root__title {

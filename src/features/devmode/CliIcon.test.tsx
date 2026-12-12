@@ -13,6 +13,7 @@ describe("CliIcon (S13)", () => {
       ["agy", "Antigravity", "cli-icon--agy"],
       ["opencode", "OpenCode", "cli-icon--opencode"],
       ["pi", "pi", "cli-icon--pi"],
+      ["freehand", "FreeHand", "cli-icon--freehand"],
     ];
     for (const [cli, name, className] of cases) {
       const { unmount } = render(<CliIcon cli={cli} />);

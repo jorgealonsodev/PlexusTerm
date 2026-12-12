@@ -66,6 +66,9 @@ describe("more agents by default (S15)", () => {
     for (const cli of ["copilot", "cursor-agent", "gemini", "amp", "qwen", "droid", "kimi", "grok", "cline", "kilo", "kiro-cli"]) {
       expect(cliOfCommand(`${cli} --help`, commands), cli).toBe(cli);
     }
+    // FreeHand is PlexusTerm's own agent CLI, not one herdr knows.
+    expect(cliOfCommand("freehand", commands)).toBe("freehand");
+    expect(cliOfTitle("FreeHand — PlexusTerm", commands)).toBe("freehand");
     expect(cliOfTitle("GitHub Copilot", commands)).toBe("copilot");
     expect(cliOfTitle("Cursor Agent", commands)).toBe("cursor-agent");
     expect(cliOfTitle("Gemini - proj", commands)).toBe("gemini");

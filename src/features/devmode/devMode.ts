@@ -13,6 +13,7 @@ export const DEFAULT_DEV_COMMANDS: readonly string[] = [
   "codex",
   "agy",
   "opencode",
+  "freehand",
   "pi",
   "gentle-shell",
   "gemini",
