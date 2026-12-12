@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
@@ -326,14 +326,22 @@ fn damage_is_coalesced_and_bounded() {
 // ---------------------------------------------------------------- sessions against a mock server
 
 /// An in-process RFB server: the client side talks to it over loopback TCP exactly as it would to
-/// a real server.
-struct Mock {
-    stream: TcpStream,
+/// a real server. The stream is generic, so the same helpers drive a mock VeNCrypt server once its
+/// TLS session is up (R5).
+struct Mock<S = TcpStream> {
+    stream: S,
 }
 
-impl Mock {
+impl Mock<TcpStream> {
     async fn accept(listener: &TcpListener) -> Self {
         let (stream, _) = listener.accept().await.expect("a connection");
+        Self { stream }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Mock<S> {
+    /// The same helpers over another stream: `Mock::over(tls)`.
+    fn over(stream: S) -> Self {
         Self { stream }
     }
 
@@ -345,6 +353,19 @@ impl Mock {
         let mut bytes = vec![0u8; count];
         self.stream.read_exact(&mut bytes).await.expect("read");
         bytes
+    }
+
+    /// Everything the client writes before it ends the connection: empty when it refused the host
+    /// before sending a credential (R5, R6a), or the bytes it sent first.
+    async fn read_until_close(&mut self) -> Vec<u8> {
+        let mut written = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_secs(2), self.stream.read(&mut chunk)).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return written,
+                Ok(Ok(read)) => written.extend_from_slice(&chunk[..read]),
+            }
+        }
     }
 
     /// The server's `ServerInit`: size, pixel format and desktop name.
@@ -529,6 +550,20 @@ fn request(port: u16) -> VncConnectRequest {
     }
 }
 
+/// A fresh `vnc_known_hosts.json` (R5): a test never reads or writes the user's pins.
+fn pin_store() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("a temporary folder");
+    let path = dir.path().join(super::known_hosts::FILE);
+    (dir, path)
+}
+
+/// Connects `request` against a store with no pins at all: what a test that does not care about R5's
+/// pinning gets.
+async fn connect(request: &VncConnectRequest) -> Result<session::Connected, VncError> {
+    let (_dir, pins) = pin_store();
+    session::connect(request, None, &pins).await
+}
+
 /// Binds a mock server on loopback and answers with its port and the listening socket.
 async fn listening() -> (TcpListener, u16) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
@@ -548,7 +583,7 @@ async fn run_session_with(
 ) -> (Result<(), VncError>, Vec<Vec<u8>>) {
     let mut request = request(port);
     request.password = password.map(|password| crate::rdp::native::Password::from(password.to_string()));
-    match session::connect(&request, None).await {
+    match connect(&request).await {
         Ok(connected) => {
             let queue = FrameQueue::new(FRAME_BUDGET);
             let sink: Arc<dyn FrameSink> = queue.clone();
@@ -688,7 +723,7 @@ async fn an_unsupported_security_type_is_refused() {
         let mut mock = Mock::accept(&listener).await;
         mock.send(b"RFB 003.008\n").await;
         assert_eq!(mock.read(12).await, b"RFB 003.008\n");
-        mock.send(&[2, 19, 30]).await;
+        mock.send(&[2, 30, 16]).await;
         // The client closes without choosing.
         let mut rest = Vec::new();
         let _ = mock.stream.read_to_end(&mut rest).await;
@@ -697,7 +732,7 @@ async fn an_unsupported_security_type_is_refused() {
     let (result, frames) = run_session(port).await;
     server.await.expect("the server finishes");
     assert!(
-        matches!(&result, Err(VncError::UnsupportedSecurity { requested }) if requested == "VeNCrypt"),
+        matches!(&result, Err(VncError::UnsupportedSecurity { requested }) if requested == "Apple Remote Desktop"),
         "{result:?}"
     );
     assert!(frames.is_empty());
@@ -955,7 +990,7 @@ async fn a_resync_sends_the_whole_shadow_framebuffer() {
     });
     let mut request = request(port);
     request.target.shared_session = true;
-    let connected = session::connect(&request, None).await.expect("connected");
+    let connected = connect(&request).await.expect("connected");
     let queue = FrameQueue::new(FRAME_BUDGET);
     let sink: Arc<dyn FrameSink> = queue.clone();
     let (controls, receiver) = mpsc::channel(8);
@@ -1030,16 +1065,24 @@ async fn other_server_messages_are_skipped_safely() {
     assert_eq!(rectangles(&frames[1])[0].1, vec![1, 2, 3, 255, 4, 5, 6, 255]);
 }
 
-/// `security: "tls"` cannot be honoured yet: the connection is refused instead of falling back to
-/// clear text (R5, §9).
+/// `security: "tls"` never falls back to clear text: a server that offers only `None` and VNC
+/// Authentication is refused before anything is chosen (R5).
 #[tokio::test]
-async fn a_session_that_demands_encryption_is_refused_while_tls_is_unavailable() {
+async fn a_session_that_demands_encryption_refuses_clear_text() {
     let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[2, rfb::SECURITY_NONE, rfb::SECURITY_VNC_AUTH]).await;
+        // Nothing is chosen: the connection ends instead of going clear.
+        assert_eq!(mock.read_until_close().await, Vec::<u8>::new());
+    });
     let mut request = request(port);
     request.target.security = VncSecurity::Tls;
-    let result = session::connect(&request, None).await;
-    drop(listener);
-    assert_eq!(result.err(), Some(VncError::EncryptionRequired));
+    request.password = Some(crate::rdp::native::Password::from("password".to_string()));
+    assert_eq!(connect(&request).await.err(), Some(VncError::EncryptionRequired));
+    server.await.expect("the server finishes");
 }
 
 /// A port with nothing listening is an unreachable host, typed like RDP's.
@@ -1048,7 +1091,7 @@ async fn a_refused_connection_is_unreachable() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("bind");
     let port = listener.local_addr().expect("address").port();
     drop(listener);
-    let result = session::connect(&request(port), None).await;
+    let result = connect(&request(port)).await;
     assert_eq!(
         result.err(),
         Some(VncError::Unreachable { reason: "refused".to_string() })
@@ -1083,7 +1126,7 @@ async fn the_handshake_reports_what_the_server_announced() {
     request.password = Some(crate::rdp::native::Password::from(
         "password".to_string(),
     ));
-    let connected = session::connect(&request, None).await.expect("connected");
+    let connected = connect(&request).await.expect("connected");
     assert_eq!(connected.version(), Version::V3_8);
     assert_eq!(connected.security(), rfb::Security::VncAuth);
     assert_eq!(connected.name(), "mock desktop");
@@ -1152,6 +1195,7 @@ fn the_target_reads_the_sessions_fields() {
     for (text, expected) in [
         ("\"auto\"", VncSecurity::Auto),
         ("\"tls\"", VncSecurity::Tls),
+        ("\"vencrypt\"", VncSecurity::Vencrypt),
         ("\"ssh-tunnel\"", VncSecurity::SshTunnel),
         ("\"none\"", VncSecurity::None),
     ] {
@@ -1828,7 +1872,7 @@ async fn bounded<T>(test: impl std::future::Future<Output = T>) -> T {
         .expect("the test does not hang")
 }
 
-impl Mock {
+impl Mock<TcpStream> {
     /// The whole opening of a `None` session of `width` × `height`, up to the first
     /// (non-incremental) request; answers the encodings the client asked for.
     async fn open(listener: &TcpListener, width: u16, height: u16) -> (Self, Vec<i32>) {
@@ -2257,7 +2301,7 @@ async fn a_resync_sends_the_cursor_again() {
             assert_eq!((w, h), (4, 4));
             let _ = mock.finish().await;
         });
-        let connected = session::connect(&request(port), None).await.expect("connected");
+        let connected = connect(&request(port)).await.expect("connected");
         let queue = FrameQueue::new(FRAME_BUDGET);
         let sink: Arc<dyn FrameSink> = queue.clone();
         let (controls, receiver) = mpsc::channel(8);
@@ -2350,7 +2394,7 @@ fn pseudo_update(rects: &[(i32, u16, &[u8])]) -> Vec<u8> {
     update
 }
 
-impl Mock {
+impl Mock<TcpStream> {
     /// Confirms `rects` (see [`pseudo_update`]) and takes the request the update starts.
     async fn confirm(&mut self, rects: &[(i32, u16, &[u8])]) {
         self.send(&pseudo_update(rects)).await;
@@ -2386,7 +2430,7 @@ where
         });
         let mut request = request(port);
         request.target.view_only = view_only;
-        let connected = session::connect(&request, None).await.expect("connected");
+        let connected = connect(&request).await.expect("connected");
         let queue = FrameQueue::new(FRAME_BUDGET);
         let sink: Arc<dyn FrameSink> = queue.clone();
         let (sender, receiver) = mpsc::channel(64);
@@ -2872,7 +2916,7 @@ async fn a_failed_connection_is_logged_without_its_password() {
     let port = 1;
     let mut request = request(port);
     request.password = Some(crate::rdp::native::Password::from(LOG_SECRET.to_string()));
-    let result = session::connect(&request, None).await;
+    let result = connect(&request).await;
     assert_eq!(
         result.err(),
         Some(VncError::Unreachable {
@@ -2888,18 +2932,26 @@ async fn a_failed_connection_is_logged_without_its_password() {
     );
 }
 
-/// S21: a session refused before anything is sent (TLS, §9) is logged with its code.
+/// S21: a session refused before anything is sent (`tls` against a clear-text server, R5) is logged
+/// with its code.
 #[tokio::test]
 async fn a_refused_session_is_logged() {
     let captured = crate::diaglog::capture::start();
     let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[1, rfb::SECURITY_NONE]).await;
+        assert_eq!(mock.read_until_close().await, Vec::<u8>::new());
+    });
     let mut request = request(port);
     request.target.security = VncSecurity::Tls;
     assert_eq!(
-        session::connect(&request, None).await.err(),
+        connect(&request).await.err(),
         Some(VncError::EncryptionRequired)
     );
-    drop(listener);
+    server.await.expect("the server finishes");
     let text = captured.text();
     assert!(text.contains("ERROR vnc:"), "no entry was written: {text}");
     assert!(text.contains("encryptionRequired"), "no error code: {text}");
@@ -4363,7 +4415,7 @@ where
             let (mock, _) = Mock::open(&listener, width, height).await;
             script(mock, ctx).await;
         });
-        let connected = session::connect(&request(port), None)
+        let connected = connect(&request(port))
             .await
             .expect("connected")
             .with_timings(timings);
@@ -4388,7 +4440,7 @@ fn short_timings() -> session::Timings {
     }
 }
 
-impl Mock {
+impl Mock<TcpStream> {
     /// One `SetDesktopSize` (client message 251, R10): the size, the screen count and the screens as
     /// (id, x, y, width, height).
     async fn expect_set_desktop_size(&mut self) -> (u16, u16, u8, Vec<(u32, u16, u16, u16, u16)>) {
@@ -4741,4 +4793,846 @@ async fn the_manager_answers_stats_and_quality_only_for_a_live_session() {
     );
     assert!(manager.close("tab"));
     assert!(manager.stats("tab").is_none());
+}
+
+// ---------------------------------------------------------------- R5, R5b, R6: security and pinning
+
+use std::path::Path;
+
+use super::known_hosts;
+use super::security;
+use super::vencrypt;
+
+/// The facts [`security::choose`] is given for a private peer with a password and a 3.8 handshake:
+/// everything R5's decision may depend on, at its most permissive.
+fn context(setting: VncSecurity) -> security::Context {
+    security::Context {
+        setting,
+        pinned: false,
+        cleartext_allowed: true,
+        has_password: true,
+        vencrypt: true,
+    }
+}
+
+/// R5: with VeNCrypt offered, `auto` takes it, whatever else the server lists (VNC Authentication,
+/// `None`, RSA-AES or an unsupported type).
+#[test]
+fn auto_prefers_vencrypt_over_every_other_type() {
+    for offered in [
+        vec![2, 19],
+        vec![1, 2, 19],
+        vec![5, 19],
+        vec![19, 129],
+        vec![30, 19],
+    ] {
+        assert_eq!(
+            security::choose(&offered, context(VncSecurity::Auto)),
+            Ok(security::Choice::VenCrypt),
+            "{offered:?}"
+        );
+    }
+    // R5: a `tls` or `vencrypt` session takes it too, so encryption is what it gets.
+    for setting in [VncSecurity::Tls, VncSecurity::Vencrypt] {
+        assert_eq!(
+            security::choose(&[1, 2, 19], context(setting)),
+            Ok(security::Choice::VenCrypt),
+            "{setting:?}"
+        );
+    }
+}
+
+/// R5/R5b: without an encrypted type, `auto` uses VNC Authentication on a private peer — never `None`
+/// when a password is there — and refuses a public one as [`VncError::InsecurePeer`].
+#[test]
+fn auto_uses_cleartext_only_on_a_private_peer() {
+    assert_eq!(
+        security::choose(&[1, 2], context(VncSecurity::Auto)),
+        Ok(security::Choice::VncAuth)
+    );
+    assert_eq!(
+        security::choose(&[1], context(VncSecurity::Auto)),
+        Ok(security::Choice::None)
+    );
+    // R6: no password is what asks the tab for one, even when `None` is also offered.
+    let mut without_password = context(VncSecurity::Auto);
+    without_password.has_password = false;
+    assert_eq!(
+        security::choose(&[1, 2], without_password),
+        Err(VncError::PasswordRequired)
+    );
+    // R5b: a public peer is refused, and the clear text types it offered are not used.
+    let mut public = context(VncSecurity::Auto);
+    public.cleartext_allowed = false;
+    assert_eq!(
+        security::choose(&[1, 2], public),
+        Err(VncError::InsecurePeer)
+    );
+    // R5: an explicit `none` clears the way to a public peer.
+    let mut explicit = context(VncSecurity::None);
+    explicit.cleartext_allowed = true;
+    assert_eq!(security::choose(&[2], explicit), Ok(security::Choice::VncAuth));
+}
+
+/// R5's downgrade rule: a host that has a pin and now offers no encryption at all is refused, in
+/// every setting — never silently connected in clear text.
+#[test]
+fn a_pinned_host_that_offers_no_encryption_is_a_downgrade() {
+    for setting in [
+        VncSecurity::Auto,
+        VncSecurity::Tls,
+        VncSecurity::Vencrypt,
+        VncSecurity::None,
+    ] {
+        let mut pinned = context(setting);
+        pinned.pinned = true;
+        assert_eq!(
+            security::choose(&[1, 2], pinned),
+            Err(VncError::Downgrade),
+            "{setting:?}"
+        );
+        assert_eq!(
+            security::choose(&[2], pinned),
+            Err(VncError::Downgrade),
+            "{setting:?}"
+        );
+    }
+}
+
+/// R5, R6: RSA-AES is offered by the server and named in the refusal instead of being downgraded to
+/// clear text, in every setting; the two-step and 256-bit variants keep their own names.
+#[test]
+fn rsa_aes_is_refused_by_name() {
+    let cases = [
+        (vec![5, 1, 2], "RSA-AES"),
+        (vec![13], "RSA-AES (two-step)"),
+        (vec![129], "RSA-AES 256"),
+        (vec![133], "RSA-AES 256 (two-step)"),
+    ];
+    for (offered, name) in cases {
+        for setting in [VncSecurity::Auto, VncSecurity::Tls, VncSecurity::Vencrypt] {
+            assert_eq!(
+                security::choose(&offered, context(setting)),
+                Err(VncError::UnsupportedSecurity {
+                    requested: name.to_string()
+                }),
+                "{offered:?} {setting:?}"
+            );
+        }
+    }
+    // A pinned host that still offers an encrypted type is unsupported, not a downgrade.
+    let mut pinned = context(VncSecurity::Auto);
+    pinned.pinned = true;
+    assert_eq!(
+        security::choose(&[129], pinned),
+        Err(VncError::UnsupportedSecurity {
+            requested: "RSA-AES 256".to_string()
+        })
+    );
+}
+
+/// R5: the unencrypted RSA-AES variants (6, 130) count as no encryption, so they reach the clear-text
+/// rules and never the encrypted ones.
+#[test]
+fn an_unencrypted_rsa_aes_type_counts_as_cleartext() {
+    assert_eq!(
+        security::choose(&[6, 2], context(VncSecurity::Auto)),
+        Ok(security::Choice::VncAuth)
+    );
+    assert_eq!(
+        security::choose(&[6], context(VncSecurity::Auto)),
+        Err(VncError::UnsupportedSecurity {
+            requested: "RSA-AES (unencrypted)".to_string()
+        })
+    );
+    assert_eq!(
+        security::choose(&[130, 2], context(VncSecurity::Auto)),
+        Ok(security::Choice::VncAuth)
+    );
+    // Pinned, they are still no encryption: the downgrade refusal applies.
+    let mut pinned = context(VncSecurity::Auto);
+    pinned.pinned = true;
+    assert_eq!(
+        security::choose(&[6, 1], pinned),
+        Err(VncError::Downgrade)
+    );
+}
+
+/// R5: `tls` and `vencrypt` never fall back to clear text, whatever the server offers instead.
+#[test]
+fn tls_and_vencrypt_never_fall_back_to_cleartext() {
+    for setting in [VncSecurity::Tls, VncSecurity::Vencrypt] {
+        assert_eq!(
+            security::choose(&[1, 2], context(setting)),
+            Err(VncError::EncryptionRequired),
+            "{setting:?}"
+        );
+        assert_eq!(
+            security::choose(&[30], context(setting)),
+            Err(VncError::EncryptionRequired),
+            "{setting:?}"
+        );
+    }
+}
+
+/// R6: a type this client does not speak is refused by the name the tab shows, never connected
+/// blindly.
+#[test]
+fn an_unsupported_type_is_named_in_the_refusal() {
+    for (offered, name) in [
+        (vec![30], "Apple Remote Desktop"),
+        (vec![16], "Tight"),
+        (vec![20], "SASL"),
+        (vec![200], "type 200"),
+    ] {
+        assert_eq!(
+            security::choose(&offered, context(VncSecurity::Auto)),
+            Err(VncError::UnsupportedSecurity {
+                requested: name.to_string()
+            }),
+            "{offered:?}"
+        );
+    }
+}
+
+/// R5: VeNCrypt needs the security list only a 3.7 or 3.8 handshake has, so a 3.3 server that names
+/// it is refused by name rather than spoken to with a version exchange it does not expect.
+#[test]
+fn vencrypt_is_refused_when_the_handshake_cannot_carry_it() {
+    let mut legacy = context(VncSecurity::Auto);
+    legacy.vencrypt = false;
+    assert_eq!(
+        security::choose(&[19], legacy),
+        Err(VncError::UnsupportedSecurity {
+            requested: "VeNCrypt".to_string()
+        })
+    );
+}
+
+/// R5: the sub-type is the strongest one the server lists — `X509Plain` with a user name and a
+/// password, then `X509Vnc`, then `X509None`.
+#[test]
+fn vencrypt_picks_the_strongest_x509_subtype_the_server_lists() {
+    let both = vencrypt::Credentials {
+        username: Some("user"),
+        password: Some("password"),
+    };
+    let no_user = vencrypt::Credentials {
+        username: None,
+        password: Some("password"),
+    };
+    let neither = vencrypt::Credentials::default();
+    let all = [
+        vencrypt::SUBTYPE_X509_NONE,
+        vencrypt::SUBTYPE_X509_VNC,
+        vencrypt::SUBTYPE_X509_PLAIN,
+    ];
+    assert_eq!(
+        vencrypt::plan(&all, both),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_PLAIN)
+    );
+    assert_eq!(
+        vencrypt::plan(&all, no_user),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_VNC)
+    );
+    assert_eq!(
+        vencrypt::plan(&all, neither),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_NONE)
+    );
+    // What the server lists decides, never a fixed order of preference.
+    assert_eq!(
+        vencrypt::plan(
+            &[vencrypt::SUBTYPE_X509_PLAIN, vencrypt::SUBTYPE_X509_NONE],
+            both
+        ),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_PLAIN)
+    );
+    assert_eq!(
+        vencrypt::plan(&[vencrypt::SUBTYPE_X509_VNC], both),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_VNC)
+    );
+}
+
+/// R6: a sub-type that needs a password the session does not have asks the tab for one, unless
+/// `X509None` is available, which needs nothing.
+#[test]
+fn vencrypt_asks_for_a_password_rather_than_connecting_without_one() {
+    let none = vencrypt::Credentials {
+        username: Some("user"),
+        password: None,
+    };
+    assert_eq!(
+        vencrypt::plan(&[vencrypt::SUBTYPE_X509_VNC], none),
+        vencrypt::Plan::NeedsPassword(vencrypt::SUBTYPE_X509_VNC)
+    );
+    assert_eq!(
+        vencrypt::plan(&[vencrypt::SUBTYPE_X509_PLAIN], none),
+        vencrypt::Plan::NeedsPassword(vencrypt::SUBTYPE_X509_PLAIN)
+    );
+    assert_eq!(
+        vencrypt::plan(
+            &[vencrypt::SUBTYPE_X509_NONE, vencrypt::SUBTYPE_X509_VNC],
+            none
+        ),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_NONE)
+    );
+}
+
+/// R5: the clear-text `Plain` (256) and the anonymous-TLS sub-types (257, 258, 259) are never chosen,
+/// whatever the session has to give.
+#[test]
+fn vencrypt_never_picks_the_clear_text_or_anonymous_subtypes() {
+    let both = vencrypt::Credentials {
+        username: Some("user"),
+        password: Some("password"),
+    };
+    assert_eq!(
+        vencrypt::plan(
+            &[
+                vencrypt::SUBTYPE_PLAIN,
+                vencrypt::SUBTYPE_TLS_NONE,
+                vencrypt::SUBTYPE_TLS_VNC,
+                vencrypt::SUBTYPE_TLS_PLAIN,
+            ],
+            both
+        ),
+        vencrypt::Plan::NoUsableSubtype
+    );
+    assert_eq!(
+        vencrypt::plan(&[], both),
+        vencrypt::Plan::NoUsableSubtype
+    );
+    // One X.509 sub-type among them is enough to use the server.
+    assert_eq!(
+        vencrypt::plan(&[vencrypt::SUBTYPE_TLS_VNC, vencrypt::SUBTYPE_X509_VNC], both),
+        vencrypt::Plan::Use(vencrypt::SUBTYPE_X509_VNC)
+    );
+    // The refusal names what the server did offer (R6).
+    assert_eq!(
+        vencrypt::describe(&[vencrypt::SUBTYPE_TLS_VNC]),
+        "VeNCrypt TLS without a certificate"
+    );
+    assert_eq!(
+        vencrypt::describe(&[vencrypt::SUBTYPE_PLAIN]),
+        "VeNCrypt Plain without TLS"
+    );
+}
+
+/// A self-signed certificate for `host`, its private key and the SPKI fingerprint a pin stores (R5).
+fn certificate(host: &str) -> (Vec<u8>, Vec<u8>, String) {
+    let key = rcgen::KeyPair::generate().expect("a key");
+    let params = rcgen::CertificateParams::new(vec![host.to_string()]).expect("parameters");
+    let certificate = params.self_signed(&key).expect("a certificate");
+    let der = certificate.der().to_vec();
+    let fingerprint = fingerprint(&der);
+    (der, key.serialize_der(), fingerprint)
+}
+
+/// What the pin covers: SHA-256 over the DER SubjectPublicKeyInfo, `AA:BB:…`, exactly as the
+/// connection computes it.
+fn fingerprint(der: &[u8]) -> String {
+    presented(der).spki_sha256
+}
+
+/// The certificate as the pin check reads it.
+fn presented(der: &[u8]) -> crate::rdp::certificate::Presented {
+    use x509_cert::der::Decode as _;
+    let parsed = x509_cert::Certificate::from_der(der).expect("a certificate");
+    crate::rdp::certificate::presented(&parsed).expect("a readable certificate")
+}
+
+/// The pin of a fingerprint, as `vnc_known_hosts.json` stores it.
+fn pin(fingerprint: &str) -> known_hosts::KnownHost {
+    known_hosts::KnownHost {
+        spki_sha256: fingerprint.to_string(),
+        subject: "CN=pinned".to_string(),
+        first_seen: 1,
+    }
+}
+
+/// R5, R6a: a pinned key connects; a host with no pin is reported with its fingerprint and the
+/// certificate's own fields; a changed key is refused with both fingerprints.
+#[test]
+fn the_pin_decides_between_a_known_a_new_and_a_changed_certificate() {
+    let (der, _, fingerprint) = certificate("vnc-test.local");
+    let shown = presented(&der);
+    assert_eq!(known_hosts::verify(Some(&pin(&fingerprint)), &shown), Ok(()));
+    // The pin is compared in one shape, however it was written.
+    let lowercase = fingerprint.to_ascii_lowercase().replace(':', "");
+    assert_eq!(known_hosts::verify(Some(&pin(&lowercase)), &shown), Ok(()));
+    // First use: what R6a's prompt is built from.
+    match known_hosts::verify(None, &shown) {
+        Err(VncError::UnknownHost {
+            fingerprint: shown_fingerprint,
+            certificate,
+        }) => {
+            assert_eq!(shown_fingerprint, fingerprint);
+            assert_eq!(certificate.subject, shown.subject);
+            assert_eq!(certificate.issuer, shown.issuer);
+            assert!(certificate.self_signed, "a self-signed certificate");
+            assert!(!certificate.not_after.is_empty());
+        }
+        other => panic!("expected unknownHost, got {other:?}"),
+    }
+    // A pin of another key: refused, with both fingerprints.
+    let (_, _, other) = certificate("vnc-test.local");
+    assert_eq!(
+        known_hosts::verify(Some(&pin(&other)), &shown),
+        Err(VncError::CertificateChanged {
+            old: other,
+            new: fingerprint,
+        })
+    );
+}
+
+/// R5, R6a: the VNC pins live in their own file, remembering and forgetting as RDP's do, and a file
+/// that cannot be read is an error rather than an empty list (fail closed).
+#[test]
+fn the_vnc_pin_store_remembers_forgets_and_never_fails_open() {
+    let (_dir, path) = pin_store();
+    let mut store = known_hosts::KnownHosts::load(&path).expect("an empty store");
+    assert!(store.list().is_empty());
+    store
+        .remember("host:5901", "AA:BB", "CN=host", 7)
+        .expect("stored");
+    // A second store sees the pin, and forgetting it leaves the file empty again.
+    let mut other = known_hosts::KnownHosts::load(&path).expect("the same store");
+    let listed = other.list();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, "host:5901");
+    assert_eq!(listed[0].1.spki_sha256, "AA:BB");
+    assert_eq!(listed[0].1.subject, "CN=host");
+    assert_eq!(listed[0].1.first_seen, 7);
+    assert!(other.forget("host:5901").expect("forgotten"));
+    assert!(!other.forget("host:5901").expect("nothing left to forget"));
+    assert!(known_hosts::KnownHosts::load(&path).expect("empty").list().is_empty());
+    // R6b: another key never overwrites a pin.
+    other
+        .remember("host:5901", "AA:BB", "CN=host", 7)
+        .expect("stored");
+    assert!(other.remember("host:5901", "CC:DD", "CN=host", 8).is_err());
+    // Fail closed: a malformed file is an error, never an empty list.
+    std::fs::write(&path, b"{ not json").expect("write");
+    assert!(known_hosts::KnownHosts::load(&path).is_err());
+}
+
+/// A TLS server configuration with one certificate and the key it belongs to.
+fn server_config(certificate: Vec<u8>, key: Vec<u8>) -> tokio_rustls::rustls::ServerConfig {
+    tokio_rustls::rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![tokio_rustls::rustls::pki_types::CertificateDer::from(certificate)],
+            tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(
+                tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(key),
+            ),
+        )
+        .expect("a TLS server configuration")
+}
+
+/// The plain part of a mock VeNCrypt server: the RFB version, security type 19, the VeNCrypt version
+/// exchange and the sub-type list. Returns the mock positioned before the client's choice.
+async fn accept_vencrypt(listener: &TcpListener, subtypes: &[u32]) -> Mock<TcpStream> {
+    let mut mock = Mock::accept(listener).await;
+    mock.send(b"RFB 003.008\n").await;
+    assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+    mock.send(&[1, vencrypt::SECURITY_VENCRYPT]).await;
+    assert_eq!(
+        mock.read(1).await,
+        vec![vencrypt::SECURITY_VENCRYPT],
+        "the security type"
+    );
+    assert_eq!(
+        mock.read(2).await,
+        vencrypt::VERSION.to_vec(),
+        "VeNCrypt 0.2"
+    );
+    mock.send(&[vencrypt::VERSION[0], vencrypt::VERSION[1], 0])
+        .await;
+    let mut list = vec![u8::try_from(subtypes.len()).expect("at most 255 sub-types")];
+    for subtype in subtypes {
+        list.extend_from_slice(&subtype.to_be_bytes());
+    }
+    mock.send(&list).await;
+    mock
+}
+
+/// The client's sub-type choice, then the TLS handshake with `certificate`.
+async fn upgrade_vencrypt(
+    mut mock: Mock<TcpStream>,
+    expected: u32,
+    certificate: (&[u8], &[u8]),
+) -> Mock<tokio_rustls::server::TlsStream<TcpStream>> {
+    let chosen = u32::from_be_bytes(mock.read(4).await.try_into().expect("four bytes"));
+    assert_eq!(chosen, expected, "the client's sub-type");
+    let config = server_config(certificate.0.to_vec(), certificate.1.to_vec());
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let tls = acceptor.accept(mock.stream).await.expect("the TLS handshake");
+    Mock::over(tls)
+}
+
+/// Connects `request` against `store`, the `vnc_known_hosts.json` the session checks its pins against.
+async fn connect_with(
+    request: &VncConnectRequest,
+    store: &Path,
+) -> Result<session::Connected, VncError> {
+    session::connect(request, None, store).await
+}
+
+/// Pins `address` to `fingerprint` in `store`, as `vnc_trust_host` does after R6a's prompt.
+fn trust(store: &Path, address: &str, fingerprint: &str) {
+    let mut pins = known_hosts::KnownHosts::load(store).expect("an empty store");
+    pins.remember(address, fingerprint, "CN=pinned", 1)
+        .expect("pinned");
+}
+
+/// R5: VeNCrypt `X509Vnc` runs VNC Authentication inside TLS, after the pin of the certificate
+/// matched, and the session then lives on that TLS stream exactly as a clear-text one does.
+#[tokio::test]
+async fn vencrypt_x509_vnc_authenticates_inside_tls_after_the_pin_matched() {
+    let (listener, port) = listening().await;
+    let (der, key, fingerprint) = certificate("127.0.0.1");
+    let challenge = [7u8; 16];
+    let server = tokio::spawn({
+        let (der, key) = (der.clone(), key.clone());
+        async move {
+            let plain = accept_vencrypt(&listener, &[vencrypt::SUBTYPE_X509_VNC]).await;
+            let mut mock =
+                upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_VNC, (&der, &key)).await;
+            mock.send(&challenge).await;
+            assert_eq!(
+                mock.read(16).await,
+                des::vnc_auth_response("password", &challenge),
+                "the DES response, inside TLS"
+            );
+            mock.send(&0u32.to_be_bytes()).await;
+            mock.client_init_and_requests(8, 4, true).await;
+            let mut update = update_header(1);
+            update.extend_from_slice(&raw_rect(0, 0, &[[1, 2, 3, 0], [4, 5, 6, 0]]));
+            mock.send(&update).await;
+            assert!(mock.expect_request().await.0, "the pipeline over TLS");
+            // The server closes the session: the client reports a clean end.
+        }
+    });
+    let (_dir, store) = pin_store();
+    trust(&store, &format!("127.0.0.1:{port}"), &fingerprint);
+    let mut request = request(port);
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    let connected = connect_with(&request, &store).await.expect("connected");
+    assert_eq!(
+        connected.security(),
+        rfb::Security::VenCrypt {
+            subtype: vencrypt::SUBTYPE_X509_VNC
+        }
+    );
+    assert_eq!(connected.version(), Version::V3_8);
+    assert_eq!((connected.width(), connected.height()), (8, 4));
+    let queue = FrameQueue::new(FRAME_BUDGET);
+    let sink: Arc<dyn FrameSink> = queue.clone();
+    let (controls, receiver) = mpsc::channel(8);
+    drop(controls);
+    let result = tokio::time::timeout(TEST_TIMEOUT, session::run(connected, sink, receiver))
+        .await
+        .expect("the session ends");
+    assert_eq!(result, Ok(()));
+    server.await.expect("the server finishes");
+    let frames = drain(&queue);
+    assert_eq!(size_of(&frames[0]), (8, 4));
+    assert_eq!(
+        rectangles(&frames[1])[0].0,
+        frames::Rect {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1
+        }
+    );
+}
+
+/// R5: a certificate that is not pinned stops the connection before the first credential byte: not
+/// one byte of the user name or the password reaches the server, and the tab is told the fingerprint
+/// and the certificate it would be trusting (R6a).
+#[tokio::test]
+async fn vencrypt_refuses_an_unknown_certificate_before_any_credential() {
+    let (listener, port) = listening().await;
+    let (der, key, fingerprint) = certificate("127.0.0.1");
+    let server = tokio::spawn({
+        let (der, key) = (der.clone(), key.clone());
+        async move {
+            let plain = accept_vencrypt(&listener, &[vencrypt::SUBTYPE_X509_PLAIN]).await;
+            let mut mock =
+                upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_PLAIN, (&der, &key)).await;
+            assert_eq!(
+                mock.read_until_close().await,
+                Vec::<u8>::new(),
+                "no user name and no password were sent"
+            );
+        }
+    });
+    let (_dir, store) = pin_store();
+    let mut request = request(port);
+    request.target.username = Some("user".to_string());
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    match connect_with(&request, &store).await.err() {
+        Some(VncError::UnknownHost {
+            fingerprint: shown,
+            certificate: shown_certificate,
+        }) => {
+            assert_eq!(shown, fingerprint);
+            assert_eq!(shown_certificate.subject, presented(&der).subject);
+            assert!(shown_certificate.self_signed);
+        }
+        other => panic!("expected unknownHost, got {other:?}"),
+    }
+    server.await.expect("the server finishes");
+}
+
+/// R5, R6b: a pinned host that presents another key is refused with both fingerprints, and the
+/// credential never leaves the client.
+#[tokio::test]
+async fn vencrypt_refuses_a_changed_certificate() {
+    let (listener, port) = listening().await;
+    let (der, key, fingerprint) = certificate("127.0.0.1");
+    let (_, _, other) = certificate("127.0.0.1");
+    let server = tokio::spawn({
+        let (der, key) = (der.clone(), key.clone());
+        async move {
+            let plain = accept_vencrypt(&listener, &[vencrypt::SUBTYPE_X509_VNC]).await;
+            let mut mock =
+                upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_VNC, (&der, &key)).await;
+            assert_eq!(
+                mock.read_until_close().await,
+                Vec::<u8>::new(),
+                "no challenge was answered"
+            );
+        }
+    });
+    let (_dir, store) = pin_store();
+    trust(&store, &format!("127.0.0.1:{port}"), &other);
+    let mut request = request(port);
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    assert_eq!(
+        connect_with(&request, &store).await.err(),
+        Some(VncError::CertificateChanged {
+            old: other,
+            new: fingerprint,
+        })
+    );
+    server.await.expect("the server finishes");
+}
+
+/// R5: VeNCrypt `X509Plain` sends the user name and the password inside TLS, once the pin matched.
+#[tokio::test]
+async fn vencrypt_x509_plain_sends_the_user_name_and_password_inside_tls() {
+    let (listener, port) = listening().await;
+    let (der, key, fingerprint) = certificate("127.0.0.1");
+    let server = tokio::spawn({
+        let (der, key) = (der.clone(), key.clone());
+        async move {
+            let plain = accept_vencrypt(
+                &listener,
+                &[vencrypt::SUBTYPE_X509_VNC, vencrypt::SUBTYPE_X509_PLAIN],
+            )
+            .await;
+            let mut mock =
+                upgrade_vencrypt(plain, vencrypt::SUBTYPE_X509_PLAIN, (&der, &key)).await;
+            let length = u32::from_be_bytes(mock.read(4).await.try_into().expect("four bytes"));
+            assert_eq!(
+                mock.read(usize::try_from(length).expect("a length")).await,
+                b"admin".to_vec(),
+                "the user name"
+            );
+            let length = u32::from_be_bytes(mock.read(4).await.try_into().expect("four bytes"));
+            assert_eq!(
+                mock.read(usize::try_from(length).expect("a length")).await,
+                b"password".to_vec(),
+                "the password"
+            );
+            mock.send(&0u32.to_be_bytes()).await;
+            assert_eq!(mock.read(1).await, vec![1], "ClientInit shared");
+            mock.server_init(4, 2, "mock desktop").await;
+            // The test ends the connection after the handshake, which is all this case is about.
+        }
+    });
+    let (_dir, store) = pin_store();
+    trust(&store, &format!("127.0.0.1:{port}"), &fingerprint);
+    let mut request = request(port);
+    request.target.username = Some("admin".to_string());
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    let connected = connect_with(&request, &store).await.expect("connected");
+    assert_eq!(
+        connected.security(),
+        rfb::Security::VenCrypt {
+            subtype: vencrypt::SUBTYPE_X509_PLAIN
+        }
+    );
+    server.await.expect("the server finishes");
+}
+
+/// R5, R6: a server that offers only the anonymous-TLS or clear-text VeNCrypt sub-types is refused by
+/// name, and no sub-type is chosen.
+#[tokio::test]
+async fn vencrypt_refuses_a_server_that_offers_only_anonymous_tls() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = accept_vencrypt(
+            &listener,
+            &[
+                vencrypt::SUBTYPE_PLAIN,
+                vencrypt::SUBTYPE_TLS_NONE,
+                vencrypt::SUBTYPE_TLS_VNC,
+                vencrypt::SUBTYPE_TLS_PLAIN,
+            ],
+        )
+        .await;
+        assert_eq!(
+            mock.read_until_close().await,
+            Vec::<u8>::new(),
+            "no sub-type is chosen"
+        );
+    });
+    let (_dir, store) = pin_store();
+    let mut request = request(port);
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    assert_eq!(
+        connect_with(&request, &store).await.err(),
+        Some(VncError::UnsupportedSecurity {
+            requested: "VeNCrypt Plain without TLS".to_string()
+        })
+    );
+    server.await.expect("the server finishes");
+}
+
+/// R5: a pinned host whose server no longer offers an X.509 sub-type is a downgrade, not a silent
+/// connection through anonymous TLS.
+#[tokio::test]
+async fn a_pinned_host_that_loses_its_certificate_is_a_downgrade() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = accept_vencrypt(&listener, &[vencrypt::SUBTYPE_TLS_VNC]).await;
+        assert_eq!(mock.read_until_close().await, Vec::<u8>::new(), "nothing chosen");
+    });
+    let (_dir, store) = pin_store();
+    trust(&store, &format!("127.0.0.1:{port}"), "AA:BB");
+    let mut request = request(port);
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    assert_eq!(
+        connect_with(&request, &store).await.err(),
+        Some(VncError::Downgrade)
+    );
+    server.await.expect("the server finishes");
+}
+
+/// R5: a pinned host that offers no encryption at all is refused as a downgrade, and the server sees
+/// nothing chosen (the choice never leaves the client).
+#[tokio::test]
+async fn a_pinned_host_that_offers_only_clear_text_is_refused_as_a_downgrade() {
+    let (listener, port) = listening().await;
+    let server = tokio::spawn(async move {
+        let mut mock = Mock::accept(&listener).await;
+        mock.send(b"RFB 003.008\n").await;
+        assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+        mock.send(&[2, rfb::SECURITY_NONE, rfb::SECURITY_VNC_AUTH]).await;
+        assert_eq!(mock.read_until_close().await, Vec::<u8>::new(), "nothing chosen");
+    });
+    let (_dir, store) = pin_store();
+    trust(&store, &format!("127.0.0.1:{port}"), "AA:BB");
+    let mut request = request(port);
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    assert_eq!(
+        connect_with(&request, &store).await.err(),
+        Some(VncError::Downgrade)
+    );
+    server.await.expect("the server finishes");
+}
+
+/// R5: an unreadable `vnc_known_hosts.json` fails closed: the connection is refused instead of being
+/// made as if no host had a pin.
+#[tokio::test]
+async fn an_unreadable_pin_store_refuses_the_connection() {
+    let (listener, port) = listening().await;
+    let (_dir, store) = pin_store();
+    std::fs::write(&store, b"{ not json").expect("write");
+    let request = request(port);
+    assert_eq!(
+        connect_with(&request, &store).await.err(),
+        Some(VncError::KnownHosts {
+            reason: "unreadable".to_string()
+        })
+    );
+    drop(listener);
+}
+
+/// R5: the VeNCrypt version is 0.2; a server that answers another one, or refuses this one, ends the
+/// session as a protocol failure instead of being spoken to with the wrong shape.
+#[tokio::test]
+async fn vencrypt_refuses_a_version_this_client_does_not_speak() {
+    for (answer, name) in [
+        (vec![0u8, 1], "0.1"),
+        (vec![0u8, 2, 1], "a refused 0.2"),
+    ] {
+        let (listener, port) = listening().await;
+        let server = tokio::spawn(async move {
+            let mut mock = Mock::accept(&listener).await;
+            mock.send(b"RFB 003.008\n").await;
+            assert_eq!(mock.read(12).await, b"RFB 003.008\n");
+            mock.send(&[1, vencrypt::SECURITY_VENCRYPT]).await;
+            assert_eq!(mock.read(1).await, vec![vencrypt::SECURITY_VENCRYPT]);
+            assert_eq!(mock.read(2).await, vencrypt::VERSION.to_vec());
+            mock.send(&answer).await;
+            assert_eq!(mock.read_until_close().await, Vec::<u8>::new());
+        });
+        let mut request = request(port);
+        request.password = Some(crate::rdp::native::Password::from(
+            "password".to_string(),
+        ));
+        let (_dir, store) = pin_store();
+        assert_eq!(
+            connect_with(&request, &store).await.err(),
+            Some(VncError::Protocol {
+                stage: "vencrypt".to_string()
+            }),
+            "{name}"
+        );
+        server.await.expect("the server finishes");
+    }
+}
+
+/// R5: a TLS handshake that never completes is a typed failure, never a session on an unverified
+/// stream.
+#[tokio::test]
+async fn a_vencrypt_tls_handshake_that_fails_is_typed() {
+    let (listener, port) = listening().await;
+    let (_, _, fingerprint) = certificate("127.0.0.1");
+    let server = tokio::spawn(async move {
+        let mut mock = accept_vencrypt(&listener, &[vencrypt::SUBTYPE_X509_VNC]).await;
+        let chosen = u32::from_be_bytes(mock.read(4).await.try_into().expect("four bytes"));
+        assert_eq!(chosen, vencrypt::SUBTYPE_X509_VNC);
+        // The server ends the connection instead of answering the TLS ClientHello.
+    });
+    let (_dir, store) = pin_store();
+    trust(&store, &format!("127.0.0.1:{port}"), &fingerprint);
+    let mut request = request(port);
+    request.password = Some(crate::rdp::native::Password::from(
+        "password".to_string(),
+    ));
+    match connect_with(&request, &store).await {
+        Err(VncError::Tls { reason }) => assert_eq!(reason, "closed"),
+        Err(other) => panic!("expected a TLS failure, got {other:?}"),
+        Ok(_) => panic!("expected a TLS failure, got a session"),
+    }
+    server.await.expect("the server finishes");
 }

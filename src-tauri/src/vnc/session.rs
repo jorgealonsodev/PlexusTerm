@@ -47,18 +47,26 @@
 //!   resize request is ignored: VNC resizes the remote desktop only with ExtendedDesktopSize (R10,
 //!   V6).
 //!
-//! # Security (§9, R5, R5b)
+//! # Security (§9, R5, R5b, R6)
 //!
-//! V2 speaks the two clear-text security types, so the peer rule is enforced before the handshake:
-//! after the TCP connection, the **actual peer address** must be private (or loopback), unless the
-//! session's `security` is explicitly `none`. A session with `security: "tls"` or `"ssh-tunnel"` is
-//! refused rather than silently downgraded: those land in V7 and V8.
+//! The security phase is [`security::choose`]: VeNCrypt with an X.509 sub-type first
+//! ([`vencrypt`]), then RSA-AES by name (not spoken here), then clear text — and clear text only to a
+//! **private** peer (R5b: the socket's own peer address, after DNS, never the host name) or when the
+//! session says `none`, and never after the host was pinned. A host with a pin that now offers no
+//! encryption is refused as a downgrade instead of silently going clear (R5).
+//!
+//! A VeNCrypt X.509 connection sends nothing before the certificate's SubjectPublicKeyInfo was
+//! checked against `vnc_known_hosts.json` ([`known_hosts`]): an unknown host fails with
+//! [`VncError::UnknownHost`] (R6a's prompt), a changed one with [`VncError::CertificateChanged`]
+//! (R6b), and only a pinned one reaches the password or the user name.
 //!
 //! Passwords come from the request (typed) or from the keyring, keyed by the same
 //! `vnc:user@host:port` endpoint R18 uses; they are held in [`Zeroizing`] buffers, never logged, and
 //! a VNC Authentication challenge is zeroed after it is answered ([`super::des`]).
 
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,6 +79,7 @@ use zeroize::Zeroizing;
 
 use crate::rdp::frames::Rect;
 use crate::rdp::input::{Control, DesktopRequest};
+use crate::rdp::known_hosts::KnownHost;
 use crate::rdp::native::Password;
 use crate::rdp::transport::{FrameSink, Ticket};
 use crate::secrets::{self, PasswordStorage, SharedSecrets};
@@ -80,11 +89,12 @@ use crate::vnc::decode::Decoders;
 use crate::vnc::fb::{FbError, Framebuffer};
 use crate::vnc::fb;
 use crate::vnc::input::VncInput;
+use crate::vnc::known_hosts;
 use crate::vnc::quality;
-use crate::vnc::rfb::{self, Message, Wire};
+use crate::vnc::rfb::{self, Message, Security, Version, Wire};
+use crate::vnc::security;
 use crate::vnc::stats::{ServerBound, Stats};
-#[cfg(test)]
-use crate::vnc::rfb::{Security, Version};
+use crate::vnc::vencrypt;
 
 /// The event a tab's window gets about its session: `vnc-session`, mirroring RDP's event.
 pub const SESSION_EVENT: &str = "vnc-session";
@@ -112,19 +122,22 @@ fn shared_by_default() -> bool {
     true
 }
 
-/// The encryption chosen for the RFB stream (R5), as `VncTarget["security"]` spells it. V2 speaks
-/// only the clear-text types, so `tls` and `ssh-tunnel` are refused until V7 and V8.
+/// The encryption chosen for the RFB stream (R5), as `VncTarget["security"]` spells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VncSecurity {
-    /// Take the strongest the server offers.
+    /// Take the strongest the server offers (R5): VeNCrypt X.509, then the rest in order.
     #[default]
     Auto,
-    /// An encrypted stream (VeNCrypt or anonymous TLS): V7.
+    /// An encrypted stream, without clear text ever: VeNCrypt X.509 here, and whole-stream TLS as a
+    /// name for the same requirement. `TLSPlain` needs this setting in R5 and is still refused (it is
+    /// a password inside a session nobody authenticated).
     Tls,
+    /// VeNCrypt only: no clear text and no other encryption (R5's step 1).
+    Vencrypt,
     /// Through a saved SSH session's `direct-tcpip` channel: V8.
     SshTunnel,
-    /// Clear text on purpose: the only way to reach a public peer in this version.
+    /// Clear text on purpose: what R5's "Connect without encryption" sets.
     None,
 }
 
@@ -261,6 +274,9 @@ pub struct VncConnectRequest {
 /// A connection that finished its handshake: the socket, and what the server announced.
 pub struct Connected {
     wire: Wire,
+    /// A second handle on the same socket, for R11's input back-pressure: what the loop waits on when
+    /// the tab's input is queued, without borrowing the wire the reader owns.
+    wake: TcpStream,
     /// What the handshake settled on; only the tests read them (the tab is told none of it).
     #[cfg(test)]
     version: Version,
@@ -349,18 +365,19 @@ pub enum VncEvent {
     Failed { id: String, error: VncError },
 }
 
-/// Opens the session of `request`: dial, the peer rule, the handshake (and authentication), then the
-/// saved-password update. Every failure is a typed [`VncError`]; no error carries a password or a
-/// challenge.
+/// Opens the session of `request`: dial, the security phase (R5), then the saved-password update.
+/// Every failure is a typed [`VncError`]; no error carries a password or a challenge.
 ///
 /// `secrets` is the keyring the session may read a saved password from and write a typed one to; a
-/// test passes `None`.
+/// test passes `None`. `known_hosts_path` is `vnc_known_hosts.json` (R5): the pin a VeNCrypt X.509
+/// connection is checked against before it sends a credential.
 pub async fn connect(
     request: &VncConnectRequest,
     secrets: Option<&SharedSecrets>,
+    known_hosts_path: &Path,
 ) -> Result<Connected, VncError> {
     let address = request.target.address();
-    let result = connect_inner(request, secrets).await;
+    let result = connect_inner(request, secrets, known_hosts_path).await;
     if let Err(err) = &result {
         crate::diaglog::error(&format!(
             "vnc: connection to {address} failed ({})",
@@ -374,55 +391,117 @@ pub async fn connect(
 async fn connect_inner(
     request: &VncConnectRequest,
     secrets: Option<&SharedSecrets>,
+    known_hosts_path: &Path,
 ) -> Result<Connected, VncError> {
     let target = &request.target;
     target.validate()?;
-    // §9: this version speaks only clear text. A session that demands encryption is refused here,
-    // before anything is sent, rather than silently downgraded.
-    match target.security {
-        VncSecurity::Tls => return Err(VncError::EncryptionRequired),
-        VncSecurity::SshTunnel => {
-            return Err(VncError::Unavailable {
-                feature: "sshTunnel".to_string(),
-            });
-        }
-        VncSecurity::Auto | VncSecurity::None => {}
+    if target.security == VncSecurity::SshTunnel {
+        return Err(VncError::Unavailable {
+            feature: "sshTunnel".to_string(),
+        });
     }
+    let address = target.address();
     let password = session_password(request, secrets).await?;
-    let stream = dial(&target.host, target.port).await?;
-    // R5b/§9: the peer the socket actually reached decides, never the host name.
+    // R5: the pin is read before the handshake can reach a certificate. An unreadable store is an
+    // error, never an empty list: connecting would otherwise skip the pin without telling anyone.
+    let pins = known_hosts::KnownHosts::load(known_hosts_path).map_err(|_| VncError::KnownHosts {
+        reason: "unreadable".to_string(),
+    })?;
+    let pin = pins.get(&address);
+    let (stream, wake) = dial(&target.host, target.port).await?;
+    // R5b: the peer the socket actually reached decides, never the host name.
     let peer = stream.peer_addr().map_err(rfb::io_error)?;
-    if !rfb::cleartext_allowed(peer.ip(), target.security == VncSecurity::None) {
-        return Err(VncError::InsecurePeer);
-    }
     // R11: pointer moves are sent as soon as they arrive (V4); TCP_NODELAY is set here, once.
     let _ = stream.set_nodelay(true);
-    let mut wire = Wire::new(stream);
+    let password = password.as_deref().map(String::as_str);
     let handshake = timeout(
         HANDSHAKE_TIMEOUT,
-        rfb::handshake(
-            &mut wire,
-            password.as_ref().map(|password| password.as_str()),
-            target.shared_session,
-        ),
+        handshake(Wire::new(stream), target, peer.ip(), pin, password),
     )
     .await
     .map_err(|_| VncError::Unreachable {
         reason: "timeout".to_string(),
-    })??;
+    })?;
+    let (wire, _version, security, init) = match handshake {
+        Ok(handshake) => handshake,
+        Err(err) => {
+            if let VncError::UnknownHost { fingerprint, .. } = &err {
+                // The fingerprint is public data (it is what R6a's prompt shows); nothing else is
+                // logged, and no credential was sent (R5).
+                crate::diaglog::info(&format!(
+                    "vnc: {address} presented an unknown certificate ({fingerprint})"
+                ));
+            }
+            return Err(err);
+        }
+    };
+    if let Security::VenCrypt { subtype } = security {
+        crate::diaglog::info(&format!(
+            "vnc: {address} authenticated over TLS ({})",
+            vencrypt::name(subtype)
+        ));
+    }
     let storage_warning = store_password(request, secrets).await;
     Ok(Connected {
         wire,
+        wake,
         #[cfg(test)]
-        version: handshake.version,
+        version: _version,
         #[cfg(test)]
-        security: handshake.security,
-        init: handshake.init,
+        security,
+        init,
         mode: target.quality.mode(),
         timings: Timings::default(),
         view_only: target.view_only,
         storage_warning,
     })
+}
+
+/// The security phase of R5: the version, what the server offers, [`security::choose`], and then
+/// either [`vencrypt::negotiate`] (which puts TLS under the stream and checks the pin before any
+/// credential) or one of the clear-text types; then `ClientInit` and `ServerInit`.
+async fn handshake(
+    mut wire: Wire,
+    target: &VncTarget,
+    peer: IpAddr,
+    pin: Option<&KnownHost>,
+    password: Option<&str>,
+) -> Result<(Wire, Version, Security, rfb::ServerInit), VncError> {
+    let version = rfb::read_protocol_version(&mut wire).await?;
+    let offered = rfb::read_security_types(&mut wire, version).await?;
+    let context = security::Context {
+        setting: target.security,
+        pinned: pin.is_some(),
+        cleartext_allowed: rfb::cleartext_allowed(peer, target.security == VncSecurity::None),
+        has_password: password.is_some(),
+        // VeNCrypt's version exchange needs the list only a 3.7 or 3.8 server sends.
+        vencrypt: version != Version::V3_3,
+    };
+    let choice = security::choose(&offered, context)?;
+    let credentials = vencrypt::Credentials {
+        username: target.username.as_deref(),
+        password,
+    };
+    let (mut wire, security) = match choice {
+        security::Choice::VenCrypt => {
+            rfb::select_security_type(&mut wire, version, security::VENCRYPT).await?;
+            let (wire, subtype) =
+                vencrypt::negotiate(wire, credentials, pin, &target.host, version).await?;
+            (wire, Security::VenCrypt { subtype })
+        }
+        security::Choice::VncAuth | security::Choice::None => {
+            let kind = if choice == security::Choice::VncAuth {
+                rfb::SECURITY_VNC_AUTH
+            } else {
+                rfb::SECURITY_NONE
+            };
+            rfb::select_security_type(&mut wire, version, kind).await?;
+            let security = rfb::authenticate_cleartext(&mut wire, version, kind, password).await?;
+            (wire, security)
+        }
+    };
+    let init = rfb::initialise(&mut wire, target.shared_session).await?;
+    Ok((wire, version, security, init))
 }
 
 /// The password the handshake may use: the typed one, else the one saved for this session when it
@@ -468,7 +547,7 @@ async fn store_password(
 
 /// Resolves `host` and connects, with a bound on the whole lookup and on each attempt. An error is a
 /// typed code, never the OS's own text.
-async fn dial(host: &str, port: u16) -> Result<TcpStream, VncError> {
+async fn dial(host: &str, port: u16) -> Result<(TcpStream, TcpStream), VncError> {
     let host = host.trim();
     let addresses = timeout(DIAL_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
@@ -487,7 +566,7 @@ async fn dial(host: &str, port: u16) -> Result<TcpStream, VncError> {
     let mut failure = None;
     for address in addresses {
         match timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => return duplicate(stream),
             Ok(Err(err)) => failure = Some(err),
             Err(_) => {
                 failure = Some(std::io::Error::from(std::io::ErrorKind::TimedOut));
@@ -497,6 +576,16 @@ async fn dial(host: &str, port: u16) -> Result<TcpStream, VncError> {
     Err(VncError::Unreachable {
         reason: reach_reason(failure.as_ref()).to_string(),
     })
+}
+
+/// The connection and a second handle on the same socket. R11's queued input waits on the second one,
+/// so waiting for the socket never borrows the wire the RFB reader owns.
+fn duplicate(stream: TcpStream) -> Result<(TcpStream, TcpStream), VncError> {
+    let socket = stream.into_std().map_err(rfb::io_error)?;
+    let second = socket.try_clone().map_err(rfb::io_error)?;
+    let first = TcpStream::from_std(socket).map_err(rfb::io_error)?;
+    let second = TcpStream::from_std(second).map_err(rfb::io_error)?;
+    Ok((first, second))
 }
 
 /// The reason code of a failed connection (R12's reconnect decisions read it).
@@ -531,6 +620,13 @@ pub fn log_code(err: &VncError) -> String {
         VncError::UnsupportedSecurity { .. } => "unsupportedSecurity".to_string(),
         VncError::InsecurePeer => "insecurePeer".to_string(),
         VncError::EncryptionRequired => "encryptionRequired".to_string(),
+        // S21: never a fingerprint's other fields, never a challenge, never a password.
+        VncError::UnknownHost { .. } => "unknownHost".to_string(),
+        VncError::CertificateChanged { .. } => "certificateChanged".to_string(),
+        VncError::CertificateUnreadable => "certificateUnreadable".to_string(),
+        VncError::KnownHosts { reason } => format!("knownHosts reason={reason}"),
+        VncError::Downgrade => "downgrade".to_string(),
+        VncError::Tls { reason } => format!("tls reason={reason}"),
         VncError::Unavailable { feature } => format!("unavailable feature={feature}"),
         VncError::Unreachable { reason } => format!("unreachable reason={reason}"),
         VncError::Protocol { stage } => format!("protocol stage={stage}"),
@@ -615,6 +711,7 @@ async fn run_inner(
 ) -> Result<(), VncError> {
     let Connected {
         wire,
+        wake,
         init,
         mode,
         view_only,
@@ -622,6 +719,9 @@ async fn run_inner(
         ..
     } = connected;
     let mut session = Loop {
+        // R11: the second handle on the socket, so waiting for queued input to become writable never
+        // borrows the wire the reader is using.
+        wake,
         wire,
         framebuffer: Framebuffer::new(init.width, init.height).map_err(VncError::from)?,
         // P4/P2: the decoders of the whole session (Tight's four zlib streams, ZRLE's one, and the
@@ -669,6 +769,9 @@ async fn run_inner(
         // Wait for the server, answering the tab meanwhile. Only one byte is abandoned at most when
         // the tab speaks first, so no message is ever lost (R7).
         let kind = loop {
+            // R11: whether queued input is waiting for the socket, read before the futures below are
+            // created so the guard borrows nothing.
+            let pending_input = session.wire.input_pending();
             tokio::select! {
                 biased;
                 control = controls.recv(), if controls_open => match control {
@@ -681,7 +784,7 @@ async fn run_inner(
                     None => changes_open = false,
                 },
                 // R11: input the socket did not take goes out as soon as it can.
-                writable = session.wire.writable(), if session.wire.input_pending() => {
+                writable = session.wake.writable(), if pending_input => {
                     writable.map_err(rfb::io_error)?;
                     session.wire.flush_input_now()?;
                 }
@@ -714,6 +817,9 @@ async fn run_inner(
 /// What the loop carries from one message to the next.
 struct Loop<'a> {
     wire: Wire,
+    /// A handle on the socket under the wire (a TLS session included), for R11's input back-pressure:
+    /// waiting on it must not borrow the wire the reader owns.
+    wake: TcpStream,
     framebuffer: Framebuffer,
     decoders: Decoders,
     input: VncInput,

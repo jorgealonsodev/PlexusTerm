@@ -42,6 +42,22 @@
 //! screen (R14). [`stats`] collects what `vnc_stats` answers for the HUD (encoding, quality, level,
 //! throughput, round trip, decode time, request-to-update time and R14's "Server-bound").
 //!
+//! V7 makes the stream's security R5's (R5, R5b, R6). [`security`] is the choice, a pure function of
+//! what the server offers, whether the host has a pin, whether the socket's peer is private and what
+//! the session can authenticate with: VeNCrypt with an X.509 sub-type first ([`vencrypt`]: 262
+//! `X509Plain`, 261 `X509Vnc`, 260 `X509None`, inside TLS), then RSA-AES — which this version names
+//! but does not speak, so it is refused by name rather than downgraded — and only then clear text,
+//! which needs a private peer (R5b) or an explicit `none`, and never follows a pin: a host that was
+//! encrypted once and now offers no encryption fails as [`VncError::Downgrade`]. A VeNCrypt
+//! certificate (or, for RSA-AES, a server key) is trusted by its SubjectPublicKeyInfo fingerprint in
+//! `vnc_known_hosts.json` ([`known_hosts`], RDP's store with its own file, lock and atomic write),
+//! checked **before the first credential byte**: an unknown host is
+//! [`VncError::UnknownHost`] — the fingerprint and the certificate's fields for R6a's prompt, stored
+//! by `vnc_trust_host` — and a changed key is [`VncError::CertificateChanged`] until the user forgets
+//! the pin with `vnc_forget_host` (R6b). TLS itself is rustls with a verifier that accepts any chain
+//! but still checks the handshake signature ([`vencrypt`]'s `AnyCertificate`), and no anonymous-TLS
+//! sub-type is ever chosen: rustls has no anonymous key exchange (vnc-prd §13 Q4).
+//!
 //! # Transport (P1)
 //!
 //! A session's frames reach its tab exactly as an RDP session's do: [`crate::rdp::transport::bind`]
@@ -63,6 +79,13 @@
 //!   requestToUpdateMs?, serverBound } | null`: what the live session measured for the status HUD
 //!   (R14, [`stats`]). `null` when it is not live; a value that was not measured yet is absent,
 //!   never zero. Nothing in it names a host, a user or a byte of the picture.
+//! - `vnc_known_hosts()` → `[{ address, spkiSha256, subject, firstSeen }]`: the pinned hosts of
+//!   `vnc_known_hosts.json` (R5, R6a), sorted by address. An unreadable file is an error, never an
+//!   empty list.
+//! - `vnc_trust_host(address, fingerprint, subject)` → `bool`: stores the pin the user accepted in
+//!   R6a's prompt. A host already pinned to another key is refused until it is forgotten (R6b).
+//! - `vnc_forget_host(address)` → `bool`: forgets a pin, so the next connection asks again (R6b) and
+//!   R5's downgrade refusal stops applying.
 //!
 //! # Event `vnc-session`
 //!
@@ -78,21 +101,26 @@ pub mod fb;
 pub mod hextile;
 pub mod input;
 pub mod keysym;
+pub mod known_hosts;
 pub mod quality;
 pub mod rfb;
+pub mod security;
 pub mod session;
 pub mod stats;
 pub mod tight;
+pub mod vencrypt;
 pub mod zrle;
 
 #[cfg(test)]
 mod tests;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::rdp::input::Control;
+use crate::rdp::session::CertificateInfo;
 use crate::rdp::transport::{FRAME_BUDGET, FrameQueue, FrameSink, VideoServer};
 use crate::secrets::SharedSecrets;
 use fb::FbError;
@@ -133,11 +161,34 @@ pub enum VncError {
     /// first offered type's name.
     #[error("This server asks for {requested} authentication, which PlexusTerm does not support.")]
     UnsupportedSecurity { requested: String },
+    /// The server's certificate (or key) is not pinned yet (`docs/vnc-prd.md` R5): the tab shows the
+    /// first-connection prompt built from `certificate` and stores the pin with `vnc_trust_host`.
+    #[error("The server's certificate is not known yet.")]
+    UnknownHost {
+        /// `AA:BB:…` over the certificate's SubjectPublicKeyInfo.
+        fingerprint: String,
+        certificate: Box<CertificateInfo>,
+    },
+    /// A pinned host presents another key: refused until the pin is forgotten (R6b).
+    #[error("The server's certificate key changed.")]
+    CertificateChanged { old: String, new: String },
+    /// The certificate the server presented could not be read, so it cannot be pinned.
+    #[error("The server's certificate cannot be read.")]
+    CertificateUnreadable,
+    /// The pin store could not be read or written; `reason` is `unreadable` or `unwritable`.
+    #[error("The known VNC hosts cannot be read or written ({reason}).")]
+    KnownHosts { reason: String },
+    /// A host that has a pin no longer offers encryption (R5): someone may be intercepting it.
+    #[error("This server used to offer encryption and no longer does.")]
+    Downgrade,
+    /// The TLS handshake failed; `reason` is `handshake`, `closed` or `failed`.
+    #[error("TLS failed ({reason}).")]
+    Tls { reason: String },
     /// Clear text to a peer that is not private, and the session did not choose it (§9, R5b).
     #[error("This connection would not be encrypted.")]
     InsecurePeer,
-    /// The session asks for encryption, which this version does not offer yet (V7, V8).
-    #[error("This connection needs encryption, which PlexusTerm does not offer yet.")]
+    /// The session asks for encryption and the server offers none this client can use.
+    #[error("This connection needs encryption, which this server does not offer.")]
     EncryptionRequired,
     /// A session setting this version does not implement yet; `feature` is a fixed code.
     #[error("This connection needs {feature}, which PlexusTerm does not offer yet.")]
@@ -259,11 +310,13 @@ pub async fn vnc_connect(
 ) -> Result<VncConnected, VncError> {
     let id = request.id.clone();
     let address = request.target.address();
+    // R5: the pin of this host is read before the handshake reaches the certificate.
+    let pins = known_hosts_path(&app)?;
     // A claim, not just the id: only this attempt may publish or remove its slot.
     let Attempt { generation, cancel } = manager.begin(&id)?;
     let log_id = session::log_id(&id);
     crate::diaglog::info(&format!("vnc: session {log_id} connecting ({address})"));
-    let mut connecting = Box::pin(session::connect(&request, Some(&*secrets)));
+    let mut connecting = Box::pin(session::connect(&request, Some(&*secrets), &pins));
     let connected = tokio::select! {
         result = &mut connecting => result,
         _ = cancel => Err(VncError::Cancelled),
@@ -398,4 +451,145 @@ fn parse_quality(text: &str) -> Option<quality::Mode> {
 #[tauri::command]
 pub fn vnc_stats(manager: State<'_, VncManager>, id: String) -> Option<StatsView> {
     manager.stats(&id).map(|stats| stats.view())
+}
+
+/// A pinned host as Settings → Known VNC hosts lists it (R5, R6a).
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownVncHost {
+    /// `host:port`, IPv6 in brackets: what `vnc_forget_host` and `vnc_trust_host` take.
+    pub address: String,
+    /// `AA:BB:…` over the certificate's SubjectPublicKeyInfo.
+    pub spki_sha256: String,
+    /// The certificate's subject when it was trusted (RFC 4514, without control characters).
+    pub subject: String,
+    /// Unix seconds.
+    pub first_seen: u64,
+}
+
+/// `vnc_known_hosts.json` in the app config dir.
+fn known_hosts_path(app: &AppHandle) -> Result<PathBuf, VncError> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| dir.join(known_hosts::FILE))
+        .map_err(|_| VncError::KnownHosts {
+            reason: "unreadable".to_string(),
+        })
+}
+
+/// The pinned VNC hosts, sorted by address. An unreadable file is an error: showing an empty list
+/// would invite the user to trust every host again (R5, R6a).
+#[tauri::command]
+pub fn vnc_known_hosts(app: AppHandle) -> Result<Vec<KnownVncHost>, VncError> {
+    let result = known_hosts_list(&app);
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "vnc: the known hosts could not be read ({})",
+            session::log_code(err)
+        ));
+    }
+    result
+}
+
+/// [`vnc_known_hosts`], which writes its failure to the diagnostic log (S21).
+fn known_hosts_list(app: &AppHandle) -> Result<Vec<KnownVncHost>, VncError> {
+    let store = known_hosts::KnownHosts::load(known_hosts_path(app)?).map_err(|_| {
+        VncError::KnownHosts {
+            reason: "unreadable".to_string(),
+        }
+    })?;
+    Ok(store
+        .list()
+        .into_iter()
+        .map(|(address, host)| KnownVncHost {
+            address,
+            spki_sha256: host.spki_sha256,
+            subject: host.subject,
+            first_seen: host.first_seen,
+        })
+        .collect())
+}
+
+/// Stores the pin the user accepted in R6a's prompt: `address` (`host:port`) to `fingerprint`
+/// (`AA:BB:…` over the certificate's SubjectPublicKeyInfo). A host already pinned to another key is
+/// refused with [`VncError::CertificateChanged`] until it is forgotten (R6b); the next connection
+/// checks the pin before it sends a credential.
+#[tauri::command]
+pub fn vnc_trust_host(
+    app: AppHandle,
+    address: String,
+    fingerprint: String,
+    subject: String,
+) -> Result<bool, VncError> {
+    let result = trust_host(&app, &address, &fingerprint, &subject);
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "vnc: the pin of {address} could not be stored ({})",
+            session::log_code(err)
+        ));
+    }
+    result
+}
+
+/// [`vnc_trust_host`], which writes its failure to the diagnostic log (S21).
+fn trust_host(
+    app: &AppHandle,
+    address: &str,
+    fingerprint: &str,
+    subject: &str,
+) -> Result<bool, VncError> {
+    let path = known_hosts_path(app)?;
+    let mut store = known_hosts::KnownHosts::load(&path).map_err(|_| VncError::KnownHosts {
+        reason: "unreadable".to_string(),
+    })?;
+    if let Some(pinned) = store.get(address) {
+        if !known_hosts::same_fingerprint(&pinned.spki_sha256, fingerprint) {
+            return Err(VncError::CertificateChanged {
+                old: pinned.spki_sha256.clone(),
+                new: known_hosts::normalize(fingerprint),
+            });
+        }
+        return Ok(false);
+    }
+    store
+        .remember(
+            address,
+            fingerprint,
+            subject,
+            known_hosts::now_unix(),
+        )
+        .map_err(|_| VncError::KnownHosts {
+            reason: "unwritable".to_string(),
+        })?;
+    crate::diaglog::info(&format!("vnc: pin of {address} stored"));
+    Ok(true)
+}
+
+/// Forgets the pin of `address` (R6b): the next connection asks again (R6a), and R5's downgrade
+/// refusal stops applying to it. False when the host was not pinned.
+#[tauri::command]
+pub fn vnc_forget_host(app: AppHandle, address: String) -> Result<bool, VncError> {
+    let result = forget_host(&app, &address);
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "vnc: the pin of {address} could not be forgotten ({})",
+            session::log_code(err)
+        ));
+    }
+    result
+}
+
+/// [`vnc_forget_host`], which writes its failure to the diagnostic log (S21).
+fn forget_host(app: &AppHandle, address: &str) -> Result<bool, VncError> {
+    let path = known_hosts_path(app)?;
+    let mut store = known_hosts::KnownHosts::load(&path).map_err(|_| VncError::KnownHosts {
+        reason: "unreadable".to_string(),
+    })?;
+    let forgotten = store.forget(address).map_err(|_| VncError::KnownHosts {
+        reason: "unwritable".to_string(),
+    })?;
+    if forgotten {
+        crate::diaglog::info(&format!("vnc: pin of {address} forgotten"));
+    }
+    Ok(forgotten)
 }

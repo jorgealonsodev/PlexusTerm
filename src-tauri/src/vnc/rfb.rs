@@ -64,7 +64,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::rdp::frames::{self, Rect};
@@ -276,6 +276,12 @@ pub enum Security {
     None,
     /// Security type 2: the DES challenge.
     VncAuth,
+    /// Security type 19, VeNCrypt, with the X.509 sub-type it settled on (R5): 260 `X509None`, 261
+    /// `X509Vnc` or 262 `X509Plain`. Every one of them ran inside TLS.
+    VenCrypt {
+        /// The VeNCrypt sub-type the server accepted ([`super::vencrypt`]'s constants).
+        subtype: u32,
+    },
 }
 
 /// What the server announced in `ServerInit`.
@@ -287,20 +293,15 @@ pub struct ServerInit {
     pub name: String,
 }
 
-/// Everything the handshake established.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Handshake {
-    pub version: Version,
-    pub security: Security,
-    pub init: ServerInit,
-}
-
 /// A name for a security type this client does not speak, for R6's message.
 pub fn security_name(kind: u8) -> String {
     let name = match kind {
         0 => "an invalid type",
         1 => "None",
         2 => "VNC Authentication",
+        5 => "RSA-AES",
+        6 => "RSA-AES (unencrypted)",
+        13 => "RSA-AES (two-step)",
         16 => "Tight",
         18 => "TLS",
         19 => "VeNCrypt",
@@ -308,9 +309,9 @@ pub fn security_name(kind: u8) -> String {
         21 => "MD5 hash",
         22 => "XVP",
         30 => "Apple Remote Desktop",
-        129 => "RSA-AES",
-        130 => "RSA-AES (unencrypted)",
-        133 => "RSA-AES 256",
+        129 => "RSA-AES 256",
+        130 => "RSA-AES 256 (unencrypted)",
+        133 => "RSA-AES 256 (two-step)",
         _ => return format!("type {kind}"),
     };
     name.to_string()
@@ -350,10 +351,97 @@ fn private_v4(address: Ipv4Addr) -> bool {
     address.is_loopback() || address.is_private() || address.is_link_local()
 }
 
-/// The session's TCP stream, with every read and write the protocol needs. Reads are exact: nothing
-/// is buffered between messages, so a message half read is never lost.
+/// What the RFB stream runs over (R5): the TCP connection, or the TLS session a VeNCrypt X.509
+/// sub-type negotiated on top of it. Nothing above [`Wire`] knows which one it is; the TLS
+/// handshake and the pin check happen inside [`super::vencrypt`], before any credential.
+pub enum Transport {
+    /// A plain TCP connection: `None`, VNC Authentication, or a VeNCrypt sub-type that is not
+    /// wrapped in TLS.
+    Plain(TcpStream),
+    /// TCP inside the TLS session a VeNCrypt X.509 sub-type established (260, 261, 262).
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl Transport {
+    /// Writes what the socket takes without waiting (R11): with TLS the plaintext is encrypted and
+    /// handed to the socket here, and only a TLS buffer that is full leaves it queued.
+    fn try_write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.try_write(bytes),
+            Self::Tls(tls) => {
+                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+                match AsyncWrite::poll_write(
+                    std::pin::Pin::new(tls.as_mut()),
+                    &mut context,
+                    bytes,
+                ) {
+                    std::task::Poll::Ready(result) => result,
+                    std::task::Poll::Pending => Err(std::io::ErrorKind::WouldBlock.into()),
+                }
+            }
+        }
+    }
+
+    /// Resolves once the socket may take more bytes: what TLS still holds is flushed first, which is
+    /// how a queued write gets to the socket.
+    async fn writable(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.writable().await,
+            Self::Tls(tls) => tls.flush().await,
+        }
+    }
+}
+
+impl AsyncRead for Transport {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => AsyncRead::poll_read(std::pin::Pin::new(stream), cx, buf),
+            Self::Tls(tls) => AsyncRead::poll_read(std::pin::Pin::new(tls.as_mut()), cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Transport {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => AsyncWrite::poll_write(std::pin::Pin::new(stream), cx, buf),
+            Self::Tls(tls) => AsyncWrite::poll_write(std::pin::Pin::new(tls.as_mut()), cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => AsyncWrite::poll_flush(std::pin::Pin::new(stream), cx),
+            Self::Tls(tls) => AsyncWrite::poll_flush(std::pin::Pin::new(tls.as_mut()), cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => AsyncWrite::poll_shutdown(std::pin::Pin::new(stream), cx),
+            Self::Tls(tls) => AsyncWrite::poll_shutdown(std::pin::Pin::new(tls.as_mut()), cx),
+        }
+    }
+}
+
+/// The session's stream, with every read and write the protocol needs. Reads are exact: nothing is
+/// buffered between messages, so a message half read is never lost.
 pub struct Wire {
-    stream: TcpStream,
+    stream: Transport,
     /// The tab's input that the socket did not take yet (R11's back-pressure).
     input: Outbox,
     /// The bytes read from the server so far, so the session can measure the throughput of an
@@ -363,11 +451,21 @@ pub struct Wire {
 
 impl Wire {
     pub fn new(stream: TcpStream) -> Self {
+        Self::from_transport(Transport::Plain(stream))
+    }
+
+    /// A wire that speaks through `transport`, which is a TLS session once VeNCrypt has one.
+    pub fn from_transport(transport: Transport) -> Self {
         Self {
-            stream,
+            stream: transport,
             input: Outbox::default(),
             read: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The transport itself, so the security phase can put TLS under it and hand it back.
+    pub fn into_transport(self) -> Transport {
+        self.stream
     }
 
     /// The bytes read from the server so far (R9's throughput measurement).
@@ -390,15 +488,10 @@ impl Wire {
         !self.input.is_empty()
     }
 
-    /// Resolves once the socket may take more bytes.
-    pub async fn writable(&self) -> std::io::Result<()> {
-        self.stream.writable().await
-    }
-
     /// Writes what input waits, without blocking.
     pub fn flush_input_now(&mut self) -> Result<(), VncError> {
-        let stream = &self.stream;
-        self.input
+        let Self { stream, input, .. } = self;
+        input
             .flush(|bytes| stream.try_write(bytes))
             .map_err(io_error)
     }
@@ -407,8 +500,8 @@ impl Wire {
     async fn drain_input(&mut self) -> std::io::Result<()> {
         while !self.input.is_empty() {
             self.stream.writable().await?;
-            let stream = &self.stream;
-            self.input.flush(|bytes| stream.try_write(bytes))?;
+            let Self { stream, input, .. } = self;
+            input.flush(|bytes| stream.try_write(bytes))?;
         }
         Ok(())
     }
@@ -429,23 +522,13 @@ impl Wire {
         Ok(())
     }
 
-    /// One byte, on its own: the only read a session may abandon when the tab speaks first (or the
-    /// socket can take queued input). It borrows the wire shared, so a session can wait for it and
-    /// for [`Wire::writable`] at once; abandoning it loses nothing.
-    pub async fn read_byte(&self) -> std::io::Result<u8> {
+    /// One byte, on its own: the read a session abandons when the tab speaks first (or the socket
+    /// can take queued input). Exactly one byte is asked for, so dropping it can lose nothing: a
+    /// read either fills it or does not, and filling it completes the future.
+    pub async fn read_byte(&mut self) -> std::io::Result<u8> {
         let mut byte = [0u8; 1];
-        loop {
-            self.stream.readable().await?;
-            match self.stream.try_read(&mut byte) {
-                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                Ok(_) => {
-                    self.count(1);
-                    return Ok(byte[0]);
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(err) => return Err(err),
-            }
-        }
+        self.read_into(&mut byte).await?;
+        Ok(byte[0])
     }
 
     /// Adds `bytes` to the read counter, saturating at its end rather than wrapping.
@@ -511,7 +594,7 @@ pub fn io_error(err: std::io::Error) -> VncError {
 
 /// The server's stream as a decoder reads it, counting every byte for R9's throughput measurement.
 pub struct Reader<'a> {
-    stream: &'a mut TcpStream,
+    stream: &'a mut Transport,
     read: &'a std::sync::atomic::AtomicU64,
 }
 
@@ -523,7 +606,7 @@ impl tokio::io::AsyncRead for Reader<'_> {
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let before = buf.filled().len();
-        let polled = std::pin::Pin::new(&mut *this.stream).poll_read(cx, buf);
+        let polled = AsyncRead::poll_read(std::pin::Pin::new(&mut *this.stream), cx, buf);
         if let std::task::Poll::Ready(Ok(())) = &polled {
             let read = u64::try_from(buf.filled().len().saturating_sub(before)).unwrap_or(u64::MAX);
             let _ = this.read.fetch_update(
@@ -542,37 +625,20 @@ fn protocol(stage: &str) -> VncError {
     }
 }
 
-/// Runs the whole handshake of `wire`: `ProtocolVersion`, security negotiation and authentication
-/// (`password`, when the session has one), `ClientInit` (`shared`, R13) and `ServerInit`.
-pub async fn handshake(
-    wire: &mut Wire,
-    password: Option<&str>,
-    shared: bool,
-) -> Result<Handshake, VncError> {
+/// Reads the server's `ProtocolVersion` and answers with the version this client will speak
+/// (RFC 6143 §7.1).
+pub async fn read_protocol_version(wire: &mut Wire) -> Result<Version, VncError> {
     let mut word = [0u8; 12];
     wire.read_into(&mut word).await.map_err(io_error)?;
     let version = Version::from_word(&word).ok_or_else(|| protocol("version"))?;
     wire.write(version.answer()).await.map_err(io_error)?;
-
-    let security = negotiate_security(wire, version, password).await?;
-    wire.write(&[u8::from(shared)])
-        .await
-        .map_err(io_error)?;
-    let init = read_server_init(wire).await?;
-    Ok(Handshake {
-        version,
-        security,
-        init,
-    })
+    Ok(version)
 }
 
-/// The security phase: what the server offers, what this client chooses, and the result.
-async fn negotiate_security(
-    wire: &mut Wire,
-    version: Version,
-    password: Option<&str>,
-) -> Result<Security, VncError> {
-    let security: u8 = match version {
+/// Reads the security types the server offers: one word on 3.3 (RFC 6143 §7.1.1), a counted list on
+/// 3.7 and 3.8 (§7.1.2). A server that refuses the connection names no type and fails here.
+pub async fn read_security_types(wire: &mut Wire, version: Version) -> Result<Vec<u8>, VncError> {
+    match version {
         // 3.3 names one type with a word; the result always follows.
         Version::V3_3 => {
             let named = wire.read_u32().await?;
@@ -582,7 +648,7 @@ async fn negotiate_security(
                 return Err(protocol("security"));
             }
             let kind = u8::try_from(named).map_err(|_| protocol("security"))?;
-            choose_from(&[kind], password)?
+            Ok(vec![kind])
         }
         Version::V3_7 | Version::V3_8 => {
             let count = wire.read_byte().await.map_err(io_error)?;
@@ -592,12 +658,32 @@ async fn negotiate_security(
             }
             let mut offered = vec![0u8; usize::from(count)];
             wire.read_into(&mut offered).await.map_err(io_error)?;
-            let chosen = choose_from(&offered, password)?;
-            wire.write(&[chosen]).await.map_err(io_error)?;
-            chosen
+            Ok(offered)
         }
-    };
-    if security == SECURITY_VNC_AUTH {
+    }
+}
+
+/// Sends the type the session chose; a 3.3 server named it and takes no answer.
+pub async fn select_security_type(
+    wire: &mut Wire,
+    version: Version,
+    kind: u8,
+) -> Result<(), VncError> {
+    if version == Version::V3_3 {
+        return Ok(());
+    }
+    wire.write(&[kind]).await.map_err(io_error)
+}
+
+/// Authenticates with one of the clear-text types: `None`, or VNC Authentication's DES challenge
+/// (RFC 6143 §7.2.2) when the session has a password.
+pub async fn authenticate_cleartext(
+    wire: &mut Wire,
+    version: Version,
+    kind: u8,
+    password: Option<&str>,
+) -> Result<Security, VncError> {
+    if kind == SECURITY_VNC_AUTH {
         let password = password.ok_or(VncError::PasswordRequired)?;
         let mut challenge = [0u8; 16];
         wire.read_into(&mut challenge).await.map_err(io_error)?;
@@ -609,43 +695,24 @@ async fn negotiate_security(
         response.zeroize();
     }
     // 3.8 always sends a result; 3.3 always does; 3.7 only after VNC Authentication.
-    if version != Version::V3_7 || security == SECURITY_VNC_AUTH {
+    if version != Version::V3_7 || kind == SECURITY_VNC_AUTH {
         read_security_result(wire, version == Version::V3_8).await?;
     }
-    Ok(if security == SECURITY_VNC_AUTH {
+    Ok(if kind == SECURITY_VNC_AUTH {
         Security::VncAuth
     } else {
         Security::None
     })
 }
 
-/// The type this client picks out of `offered`: VNC Authentication when the server offers it and
-/// the session has a password (authentication is preferred over `None`), `None` otherwise; anything
-/// else is refused by name (R6). A server that offers VNC Authentication and no password in the
-/// session answers [`VncError::PasswordRequired`], which is what asks the tab for one — even when
-/// `None` is also offered, because a typed password is the safer of the two.
-fn choose_from(offered: &[u8], password: Option<&str>) -> Result<u8, VncError> {
-    let has = |kind: u8| offered.contains(&kind);
-    if has(SECURITY_VNC_AUTH) {
-        return if password.is_some() {
-            Ok(SECURITY_VNC_AUTH)
-        } else {
-            Err(VncError::PasswordRequired)
-        };
-    }
-    if has(SECURITY_NONE) {
-        return Ok(SECURITY_NONE);
-    }
-    Err(VncError::UnsupportedSecurity {
-        requested: offered
-            .first()
-            .map(|kind| security_name(*kind))
-            .unwrap_or_else(|| "no security type".to_string()),
-    })
+/// `ClientInit` (`shared`, R13) and the `ServerInit` that answers it.
+pub async fn initialise(wire: &mut Wire, shared: bool) -> Result<ServerInit, VncError> {
+    wire.write(&[u8::from(shared)]).await.map_err(io_error)?;
+    read_server_init(wire).await
 }
 
 /// `SecurityResult`: 0 is success; anything else fails, with the server's bounded reason on 3.8.
-async fn read_security_result(wire: &mut Wire, with_reason: bool) -> Result<(), VncError> {
+pub async fn read_security_result(wire: &mut Wire, with_reason: bool) -> Result<(), VncError> {
     let status = wire.read_u32().await?;
     if status == 0 {
         return Ok(());
