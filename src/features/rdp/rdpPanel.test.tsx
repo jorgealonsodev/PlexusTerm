@@ -59,7 +59,7 @@ describe("saved RDP sessions in the sessions panel (R2)", () => {
     const props = renderPanel();
     fireEvent.contextMenu(screen.getByText("build box"), { clientX: 5, clientY: 5 });
     const items = screen.getAllByRole("menuitem").map((item) => item.textContent);
-    expect(items).toEqual(["ConnectEnter", "Edit…", "Duplicate", "Delete"]);
+    expect(items).toEqual(["ConnectEnter", "Rename", "Edit…", "Duplicate", "Delete"]);
     fireEvent.click(screen.getByRole("menuitem", { name: "Edit…" }));
     expect(props.onEdit).toHaveBeenCalledWith(desktop);
     fireEvent.click(screen.getByTitle("Edit"));

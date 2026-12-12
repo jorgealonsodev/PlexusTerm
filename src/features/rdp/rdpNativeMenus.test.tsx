@@ -79,6 +79,7 @@ describe("Open in native client in the session menu (R15)", () => {
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
       "ConnectEnter",
       OPEN_NATIVE,
+      "Rename",
       "Edit…",
       "Duplicate",
       "Delete",
@@ -105,6 +106,7 @@ describe("Open in native client in the session menu (R15)", () => {
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
       "ConnectEnter",
       "Copy SSH command",
+      "Rename",
       "Edit…",
       "Duplicate",
       "Delete",
