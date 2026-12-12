@@ -19,7 +19,7 @@ afterEach(cleanup);
 /** The library the app last saved, parsed. */
 const lastSaved = () => {
   const calls = vi.mocked(invoke).mock.calls.filter(([command]) => command === "sessions_save");
-  const args = calls.at(-1)?.[1] as { contents: string } | undefined;
+  const args = calls[calls.length - 1]?.[1] as { contents: string } | undefined;
   return args ? JSON.parse(args.contents) : null;
 };
 
