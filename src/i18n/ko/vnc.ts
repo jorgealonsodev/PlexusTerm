@@ -27,6 +27,10 @@ export const vnc = {
     encryptionRequired: "이 세션은 TLS 암호화를 요구하지만 PlexusTerm은 아직 VNC에서 이를 제공하지 않습니다. SSH 세션을 통해 연결하거나 사설 네트워크에서 자동 보안을 사용하세요.",
     sshTunnelUnavailable: "SSH 세션을 통한 VNC 연결은 이 버전에서 아직 사용할 수 없습니다.",
     unavailable: "이 세션에는 PlexusTerm이 아직 VNC에서 제공하지 않는 기능이 필요합니다.",
+    sshHostKey: "SSH 호스트 {host}의 키를 아직 알 수 없습니다(지문 {fingerprint}). 그래서 VNC 연결을 열지 않았습니다.",
+    sshHostKeyChanged:
+      "SSH 호스트 {host}의 호스트 키가 바뀌었습니다({fingerprint}). 그래서 PlexusTerm이 터널을 거부했습니다. known_hosts를 확인하거나 SSH 서버 관리자에게 문의하세요.",
+    sshAuthFailed: "이 터널에 사용하는 SSH 세션이 로그인을 거부했습니다.",
     unreachable: "서버에 연결할 수 없습니다: {reason}",
     protocol: "서버가 PlexusTerm이 읽을 수 없는 데이터를 보내 세션이 종료되었습니다.",
     connection: "서버와의 연결이 끊어졌습니다.",
@@ -55,6 +59,37 @@ export const vnc = {
     downgradeTitle: "서버가 더 이상 암호화를 제공하지 않습니다",
     downgradeBody: "서버 {address}는 예전에는 암호화를 제공했지만 지금은 제공하지 않습니다. 누군가 연결을 가로채고 있을 수 있습니다. 서버를 직접 재구성한 경우에만 고정을 잊으세요.",
     forgetPin: "고정 잊기",
+  },
+  /** R5a: SSH 터널과 그 프롬프트. RFB의 첫 바이트보다 먼저 표시됩니다. */
+  tunnel: {
+    missingDetail: "세션 설정에서 터널이 지나갈 저장된 SSH 세션을 선택한 뒤 다시 연결하세요.",
+    edit: "세션 편집",
+    jumpHop: "점프 호스트 {hop}",
+    reason: {
+      secretMissing: "터널을 열려면 SSH 세션의 비밀번호가 필요합니다.",
+      passwordCommand: "SSH 비밀번호나 암호 구문을 출력하는 명령이 터널에서 쓸 비밀번호를 주지 않았습니다.",
+      timeout: "터널에 사용하는 SSH 연결이 시간 초과되었습니다.",
+      jumps: "터널의 점프 호스트에 연결할 수 없습니다.",
+      proxy: "터널의 SSH 프록시 명령이 실패했습니다.",
+      unreachable: "터널에 사용하는 SSH 서버에 연결할 수 없습니다.",
+      channel:
+        "SSH 서버가 VNC 호스트에 연결할 수 없습니다. SSH 서버가 해석하는 호스트와 포트, VNC 서버가 실행 중인지 확인하세요.",
+      failed: "SSH 터널을 열 수 없습니다.",
+    },
+  },
+  /** R5: 공용 피어에 대한 비암호화 연결의 거부와 그 선택지. */
+  refusal: {
+    title: "이 연결은 암호화되지 않습니다",
+    body: "서버가 사설 네트워크에 있지 않아 암호화되지 않은 연결을 거부했습니다. 네트워크의 누구든 화면과 입력 내용을 볼 수 있습니다.",
+    throughSsh: "SSH로 연결",
+    sshSession: "SSH 세션",
+    sshNone: "먼저 SSH 세션을 저장한 뒤 그것으로 연결하세요.",
+    editSession: "세션 편집",
+    withoutEncryption: "암호화 없이 연결",
+    confirmTitle: "암호화 없이 연결할까요?",
+    confirmBody: "네트워크의 누구든 화면과 입력 내용을 볼 수 있습니다. 신뢰하는 네트워크에서만 허용하세요.",
+    confirm: "암호화 없이 연결",
+    back: "뒤로",
   },
   sendKeys: {
     palette: "원격 데스크톱에 {keys} 보내기",

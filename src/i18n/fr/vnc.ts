@@ -27,6 +27,10 @@ export const vnc = {
     encryptionRequired: "Cette session demande le chiffrement TLS, que PlexusTerm ne propose pas encore pour VNC. Connectez-vous via une session SSH, ou utilisez la sécurité Automatique sur un réseau privé.",
     sshTunnelUnavailable: "La connexion à VNC via une session SSH n'est pas encore disponible dans cette version.",
     unavailable: "Cette session nécessite une fonction que PlexusTerm ne propose pas encore pour VNC.",
+    sshHostKey: "L'hôte SSH {host} n'est pas encore connu (empreinte {fingerprint}), donc la connexion VNC n'a pas été ouverte.",
+    sshHostKeyChanged:
+      "La clé de l'hôte SSH de {host} a changé ({fingerprint}), donc PlexusTerm a refusé le tunnel. Vérifiez known_hosts, ou demandez à la personne qui administre le serveur SSH.",
+    sshAuthFailed: "La session SSH utilisée pour ce tunnel a refusé la connexion.",
     unreachable: "Le serveur est injoignable : {reason}",
     protocol: "Le serveur a envoyé quelque chose que PlexusTerm ne sait pas lire, la session s'est donc terminée.",
     connection: "La connexion au serveur a été perdue.",
@@ -55,6 +59,37 @@ export const vnc = {
     downgradeTitle: "Le serveur ne propose plus de chiffrement",
     downgradeBody: "Le serveur {address} proposait autrefois le chiffrement et ne le propose plus. Quelqu'un pourrait intercepter la connexion. Oubliez son épinglage seulement si vous avez reconfiguré le serveur vous-même.",
     forgetPin: "Oublier l'épinglage",
+  },
+  /** R5a : le tunnel SSH et ses invites, affichées avant le premier octet RFB. */
+  tunnel: {
+    missingDetail: "Choisissez la session SSH enregistrée par laquelle passe le tunnel dans les réglages de la session, puis reconnectez.",
+    edit: "Modifier la session",
+    jumpHop: "hôte intermédiaire {hop}",
+    reason: {
+      secretMissing: "La session SSH a besoin de son mot de passe pour ouvrir le tunnel.",
+      passwordCommand: "La commande qui affiche le mot de passe ou la phrase secrète SSH n'a fourni aucun mot de passe utilisable par le tunnel.",
+      timeout: "La connexion SSH utilisée pour le tunnel a expiré.",
+      jumps: "Les hôtes intermédiaires du tunnel n'ont pas pu être atteints.",
+      proxy: "La commande proxy SSH du tunnel a échoué.",
+      unreachable: "Le serveur SSH utilisé pour le tunnel n'a pas pu être atteint.",
+      channel:
+        "Le serveur SSH n'a pas pu atteindre l'hôte VNC. Vérifiez l'hôte et le port, que le serveur SSH résout, et que le serveur VNC fonctionne.",
+      failed: "Le tunnel SSH n'a pas pu être ouvert.",
+    },
+  },
+  /** R5 : le refus d'une connexion non chiffrée vers un pair public, et ses issues. */
+  refusal: {
+    title: "Cette connexion ne serait pas chiffrée",
+    body: "Le serveur n'est pas sur un réseau privé, donc une connexion non chiffrée a été refusée. Quiconque sur le réseau pourrait voir l'écran et tout ce qui y est tapé.",
+    throughSsh: "Se connecter via SSH",
+    sshSession: "Session SSH",
+    sshNone: "Enregistrez d'abord une session SSH, puis connectez-vous par elle.",
+    editSession: "Modifier la session",
+    withoutEncryption: "Se connecter sans chiffrement",
+    confirmTitle: "Se connecter sans chiffrement ?",
+    confirmBody: "Quiconque sur le réseau peut voir l'écran et tout ce qui y est tapé. Ne l'autorisez que sur un réseau de confiance.",
+    confirm: "Se connecter sans chiffrement",
+    back: "Retour",
   },
   sendKeys: {
     palette: "Envoyer {keys} au bureau distant",

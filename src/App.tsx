@@ -69,6 +69,7 @@ import {
   isMoshSession,
   isRdpSession,
   isSshSession,
+  isVncSession,
   jumpUsers,
   resolveChain,
   toTarget,
@@ -84,7 +85,8 @@ import { SessionsPanel } from "./features/sessions/SessionsPanel";
 import { SftpPanel } from "./features/sftp/SftpPanel";
 import { shownSidebarView, Sidebar, SIDEBAR_VIEWS, type SidebarView } from "./features/sidebar/Sidebar";
 import { loadSidebarView, saveSidebarView } from "./features/sidebar/uiMemory";
-import type { MoshTarget, SessionTarget, SshTarget } from "./features/sessions/types";
+import type { MoshTarget, SessionTarget, SshTarget, VncTarget } from "./features/sessions/types";
+import { vncAddress } from "./features/sessions/types";
 import { useSessionLibrary } from "./features/sessions/useSessionLibrary";
 import { useSessionSync } from "./features/sessions/useSessionSync";
 import { useSettingsSync } from "./features/settings/useSettingsSync";
@@ -145,6 +147,7 @@ import { disconnectRdp, rdpSessionId, signOutRdp, type RdpTabStatus } from "./fe
 import { filesErrorText, RDP_DROP_EVENT, saveCopiedFiles as saveRdpFiles } from "./features/rdp/rdpFiles";
 import { sendRdpCtrlAltDel } from "./features/rdp/rdpControls";
 import { VncView } from "./features/vnc/VncView";
+import { vncFields } from "./features/vnc/vncTarget";
 import { vncSessionId } from "./features/vnc/vncSession";
 import {
   qualityLabel,
@@ -1470,6 +1473,32 @@ function AppContent() {
   const signOutTab = (key: string) => {
     void signOutRdp(rdpSessionId(key)).catch(() => {});
   };
+  /**
+   * R5a: the session editor of a VNC tab, where a tunnel or its missing SSH session is chosen. A tab
+   * opened from quick connect has no saved session yet, so the editor starts one from its target.
+   */
+  const editVncSession = (key: string) => {
+    const tab = state.tabs.find((candidate) => candidate.key === key);
+    if (!tab || tab.target.type !== "vnc") return;
+    const saved = tab.savedId ? sessions.library.sessions.find((candidate) => candidate.id === tab.savedId) : undefined;
+    setModal({
+      kind: "editSession",
+      session:
+        saved && isVncSession(saved)
+          ? saved
+          : { kind: "vnc", id: crypto.randomUUID(), name: vncAddress(tab.target), folder: "", ...vncFields(tab.target) },
+      isNew: !saved,
+    });
+  };
+
+  /** R5, R5a: the encryption a VNC pane's refusal chose is saved to the tab's session. */
+  const setVncSecurity = (key: string, change: { security: VncTarget["security"]; tunnelVia?: string }) => {
+    const tab = state.tabs.find((candidate) => candidate.key === key);
+    const saved = tab?.savedId ? sessions.library.sessions.find((candidate) => candidate.id === tab.savedId) : undefined;
+    if (!saved || !isVncSession(saved)) return;
+    sessions.dispatch({ type: "saveSession", session: { ...saved, ...change } });
+  };
+
   /** Opens an RDP tab's desktop in the system's RDP client, the saved session as it is saved now (R15). */
   const openTabNative = (key: string) => {
     const tab = state.tabs.find((candidate) => candidate.key === key);
@@ -3405,10 +3434,13 @@ function AppContent() {
                                 active={active}
                                 tabKey={tab.key}
                                 sessionId={tab.savedId}
+                                sessions={sessions.library.sessions}
                                 quality={vncMenuState(tab.key)?.quality}
                                 scaling={vncMenuState(tab.key)?.scaling}
                                 hud={rdpHud.has(tab.key)}
                                 onStateChange={(status) => reportRdpStatus(tab.key, status)}
+                                onEditSession={() => editVncSession(tab.key)}
+                                onSecurityChange={(change) => setVncSecurity(tab.key, change)}
                               />
                             </div>
                           </div>

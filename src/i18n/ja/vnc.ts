@@ -27,6 +27,10 @@ export const vnc = {
     encryptionRequired: "このセッションは TLS 暗号化を求めていますが、PlexusTerm は VNC ではまだ対応していません。SSH セッション経由で接続するか、プライベートネットワークで自動セキュリティを使ってください。",
     sshTunnelUnavailable: "SSH セッション経由での VNC 接続は、このバージョンではまだ利用できません。",
     unavailable: "このセッションには、PlexusTerm が VNC でまだ提供していない機能が必要です。",
+    sshHostKey: "SSH ホスト {host} はまだ知られていません（フィンガープリント {fingerprint}）。そのため VNC 接続は開きませんでした。",
+    sshHostKeyChanged:
+      "SSH ホスト {host} のホストキーが変更されています（{fingerprint}）。そのため PlexusTerm はトンネルを拒否しました。known_hosts を確認するか、SSH サーバーの管理者に問い合わせてください。",
+    sshAuthFailed: "このトンネルを使う SSH セッションがログインを拒否しました。",
     unreachable: "サーバーに到達できませんでした: {reason}",
     protocol: "サーバーから PlexusTerm が読み取れないデータが送られたため、セッションを終了しました。",
     connection: "サーバーとの接続が失われました。",
@@ -55,6 +59,37 @@ export const vnc = {
     downgradeTitle: "サーバーは暗号化を提供しなくなりました",
     downgradeBody: "サーバー {address} は以前は暗号化を提供していましたが、現在は提供していません。接続が傍受されている可能性があります。自分でサーバーを再設定した場合にのみ、固定を忘れてください。",
     forgetPin: "固定を忘れる",
+  },
+  /** R5a: SSH トンネルとその確認。RFB の最初のバイトより前に表示されます。 */
+  tunnel: {
+    missingDetail: "セッションの設定でトンネルに使う保存済みの SSH セッションを選び、再接続してください。",
+    edit: "セッションを編集",
+    jumpHop: "踏み台ホスト {hop}",
+    reason: {
+      secretMissing: "トンネルを開くには SSH セッションのパスワードが必要です。",
+      passwordCommand: "SSH のパスワードまたはパスフレーズを出力するコマンドが、トンネルで使えるパスワードを返しませんでした。",
+      timeout: "トンネルに使う SSH 接続がタイムアウトしました。",
+      jumps: "トンネルの踏み台ホストに到達できませんでした。",
+      proxy: "トンネルの SSH プロキシコマンドが失敗しました。",
+      unreachable: "トンネルに使う SSH サーバーに到達できませんでした。",
+      channel:
+        "SSH サーバーが VNC ホストに到達できませんでした。SSH サーバーが解決するホストとポート、および VNC サーバーが動作しているかを確認してください。",
+      failed: "SSH トンネルを開けませんでした。",
+    },
+  },
+  /** R5: 公開ピアへの非暗号化接続の拒否と、その選択肢。 */
+  refusal: {
+    title: "この接続は暗号化されません",
+    body: "サーバーはプライベートネットワークにないため、暗号化されていない接続は拒否されました。ネットワーク上の誰でも画面と入力内容を見ることができます。",
+    throughSsh: "SSH 経由で接続",
+    sshSession: "SSH セッション",
+    sshNone: "先に SSH セッションを保存し、それ経由で接続してください。",
+    editSession: "セッションを編集",
+    withoutEncryption: "暗号化なしで接続",
+    confirmTitle: "暗号化なしで接続しますか？",
+    confirmBody: "ネットワーク上の誰でも画面と入力内容を見ることができます。信頼できるネットワークでのみ許可してください。",
+    confirm: "暗号化なしで接続",
+    back: "戻る",
   },
   sendKeys: {
     palette: "{keys} をリモートデスクトップに送信",

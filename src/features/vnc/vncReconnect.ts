@@ -14,6 +14,10 @@
  * handshake all ask for a choice, so a retry would only answer it with the same refusal. Only a
  * live session's own drop (`connection`) is retried; a `tls` failure ends the attempt it happened
  * in.
+ *
+ * V8's tunnel decisions are the user's too (R5a): an unknown SSH host key, a changed one, a refused
+ * SSH login and a tunnel whose saved SSH session no longer exists all need a click or the session
+ * editor, so none of them is retried by itself.
  */
 import { RDP_RECONNECT_DELAYS_MS, RDP_RECONNECT_MAX_ATTEMPTS, reconnectDelayMs } from "../rdp/rdpReconnect";
 import { VNC_ERROR, VNC_SESSION_END, type VncError, type VncSessionEnd } from "./vncSession";

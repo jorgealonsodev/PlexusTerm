@@ -38,6 +38,11 @@ export const vnc = {
       "This session asks for TLS encryption, which PlexusTerm does not offer for VNC yet. Connect through an SSH session, or use Automatic security on a private network.",
     sshTunnelUnavailable: "Connecting to VNC through an SSH session is not available in this version yet.",
     unavailable: "This session needs a feature PlexusTerm does not offer for VNC yet.",
+    /** R5a: the tunnel's own failures, named by the SSH step that failed (`sshTunnel`). */
+    sshHostKey: "The SSH host {host} is not known yet (fingerprint {fingerprint}), so the VNC connection was not opened.",
+    sshHostKeyChanged:
+      "The SSH host key of {host} has changed ({fingerprint}), so PlexusTerm refused the tunnel. Check ~/.ssh/known_hosts, or ask whoever runs the SSH server.",
+    sshAuthFailed: "The SSH session used for this tunnel refused the login.",
     unreachable: "The server could not be reached: {reason}",
     protocol: "The server sent something PlexusTerm cannot read, so the session ended.",
     connection: "The connection to the server was lost.",
@@ -68,6 +73,37 @@ export const vnc = {
     downgradeBody:
       "The server {address} used to offer encryption and no longer does. Someone may be intercepting the connection. Forget its pin only if you reconfigured the server yourself.",
     forgetPin: "Forget pin",
+  },
+  /** R5a: the SSH tunnel and its prompts, shown before a byte of RFB is sent. */
+  tunnel: {
+    missingDetail: "Choose the saved SSH session the tunnel goes through in the session's settings, then reconnect.",
+    edit: "Edit session",
+    jumpHop: "jump host {hop}",
+    reason: {
+      secretMissing: "The SSH session needs its password to open the tunnel.",
+      passwordCommand: "The command that prints the SSH password or passphrase gave no password the tunnel could use.",
+      timeout: "The SSH connection used for the tunnel timed out.",
+      jumps: "The tunnel's SSH jump hosts could not be reached.",
+      proxy: "The tunnel's SSH proxy command failed.",
+      unreachable: "The SSH server used for the tunnel could not be reached.",
+      channel:
+        "The SSH server could not reach the VNC host. Check the host and port, which the SSH server resolves, and that the VNC server is running.",
+      failed: "The SSH tunnel could not be opened.",
+    },
+  },
+  /** R5: the refusal of a clear-text connection to a public peer, and its ways forward. */
+  refusal: {
+    title: "This connection would not be encrypted",
+    body: "The server is not on a private network, so an unencrypted connection was refused. Anyone on the network could see the screen and everything typed into it.",
+    throughSsh: "Connect through SSH",
+    sshSession: "SSH session",
+    sshNone: "Save an SSH session first, then connect through it.",
+    editSession: "Edit session",
+    withoutEncryption: "Connect without encryption",
+    confirmTitle: "Connect without encryption?",
+    confirmBody: "Anyone on the network can see the screen and everything typed into it. Allow it only on a network you trust.",
+    confirm: "Connect without encryption",
+    back: "Back",
   },
   /** R14b: Send keys, from the tab menu and the palette. */
   sendKeys: {

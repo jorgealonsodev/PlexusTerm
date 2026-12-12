@@ -251,7 +251,7 @@ describe("connecting (R4, R6)", () => {
     expect(screen.getByText(/Login failed/)).toBeTruthy();
   });
 
-  it("explains the clear-text refusal of a public peer, with Reconnect (§9, R5b)", async () => {
+  it("offers the ways forward when a public peer's clear-text connection is refused (§9, R5b, R5)", async () => {
     vi.mocked(invoke).mockImplementation(async (cmd: string) => {
       if (cmd === "vnc_connect") throw { kind: "insecurePeer" };
       return null;
@@ -259,7 +259,9 @@ describe("connecting (R4, R6)", () => {
     render(<VncView target={target} active tabKey="tab-1" />);
     await settle();
     expect(screen.getByText(/would not be encrypted/)).toBeTruthy();
-    expect(screen.getByText("Reconnect")).toBeTruthy();
+    // R5: an SSH tunnel, no encryption after a confirmation, or Cancel — never a bare Reconnect.
+    expect(screen.getByText("Connect without encryption")).toBeTruthy();
+    expect(screen.getByText("Cancel")).toBeTruthy();
     expect(sockets.opened).toHaveLength(0);
   });
 
@@ -785,7 +787,13 @@ describe("certificates and refusals (R5, R6a, R6b)", () => {
       const view = render(<VncView target={target} active tabKey="tab-1" />);
       await settle();
       expect(screen.getByText(expected)).toBeTruthy();
-      expect(screen.getByText("Reconnect")).toBeTruthy();
+      // R5: a refused clear-text connection offers its ways forward instead of a bare Reconnect.
+      if ((error as { kind?: string }).kind === "insecurePeer") {
+        expect(screen.getByText("Connect without encryption")).toBeTruthy();
+        expect(screen.getByText("Cancel")).toBeTruthy();
+      } else {
+        expect(screen.getByText("Reconnect")).toBeTruthy();
+      }
       expect(screen.queryByText(/is not known yet/)).toBeNull();
       view.unmount();
     }

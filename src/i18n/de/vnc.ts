@@ -27,6 +27,10 @@ export const vnc = {
     encryptionRequired: "Diese Sitzung verlangt TLS-Verschlüsselung, die PlexusTerm für VNC noch nicht anbietet. Verbinde über eine SSH-Sitzung oder nutze in einem privaten Netz die automatische Sicherheit.",
     sshTunnelUnavailable: "Die Verbindung zu VNC über eine SSH-Sitzung ist in dieser Version noch nicht verfügbar.",
     unavailable: "Diese Sitzung braucht eine Funktion, die PlexusTerm für VNC noch nicht anbietet.",
+    sshHostKey: "Der SSH-Host {host} ist noch nicht bekannt (Fingerabdruck {fingerprint}), daher wurde die VNC-Verbindung nicht geöffnet.",
+    sshHostKeyChanged:
+      "Der SSH-Hostschlüssel von {host} hat sich geändert ({fingerprint}), daher hat PlexusTerm den Tunnel abgelehnt. Prüfen Sie known_hosts, oder fragen Sie, wer den SSH-Server betreibt.",
+    sshAuthFailed: "Die SSH-Sitzung für diesen Tunnel hat die Anmeldung abgelehnt.",
     unreachable: "Der Server war nicht erreichbar: {reason}",
     protocol: "Der Server hat etwas gesendet, das PlexusTerm nicht lesen kann, daher wurde die Sitzung beendet.",
     connection: "Die Verbindung zum Server ist verloren gegangen.",
@@ -55,6 +59,37 @@ export const vnc = {
     downgradeTitle: "Der Server bietet keine Verschlüsselung mehr an",
     downgradeBody: "Der Server {address} hat früher Verschlüsselung angeboten und tut es nicht mehr. Jemand könnte die Verbindung abfangen. Vergiss seine Anheftung nur, wenn du den Server selbst neu eingerichtet hast.",
     forgetPin: "Anheftung vergessen",
+  },
+  /** R5a: der SSH-Tunnel und seine Abfragen, vor dem ersten RFB-Byte. */
+  tunnel: {
+    missingDetail: "Wählen Sie in den Einstellungen der Sitzung die gespeicherte SSH-Sitzung, durch die der Tunnel läuft, und verbinden Sie erneut.",
+    edit: "Sitzung bearbeiten",
+    jumpHop: "Sprunghost {hop}",
+    reason: {
+      secretMissing: "Die SSH-Sitzung braucht ihr Passwort, um den Tunnel zu öffnen.",
+      passwordCommand: "Der Befehl, der das SSH-Passwort oder die Passphrase ausgibt, lieferte kein Passwort, das der Tunnel nutzen kann.",
+      timeout: "Die SSH-Verbindung für den Tunnel hat das Zeitlimit überschritten.",
+      jumps: "Die Sprunghosts des Tunnels waren nicht erreichbar.",
+      proxy: "Der SSH-Proxybefehl des Tunnels ist fehlgeschlagen.",
+      unreachable: "Der SSH-Server für den Tunnel war nicht erreichbar.",
+      channel:
+        "Der SSH-Server konnte den VNC-Host nicht erreichen. Prüfen Sie Host und Port, die der SSH-Server auflöst, und ob der VNC-Server läuft.",
+      failed: "Der SSH-Tunnel konnte nicht geöffnet werden.",
+    },
+  },
+  /** R5: die Ablehnung einer unverschlüsselten Verbindung zu einem öffentlichen Peer und ihre Wege. */
+  refusal: {
+    title: "Diese Verbindung wäre nicht verschlüsselt",
+    body: "Der Server ist nicht in einem privaten Netz, daher wurde eine unverschlüsselte Verbindung abgelehnt. Jeder im Netz könnte den Bildschirm und alle Eingaben sehen.",
+    throughSsh: "Über SSH verbinden",
+    sshSession: "SSH-Sitzung",
+    sshNone: "Speichern Sie zuerst eine SSH-Sitzung und verbinden Sie dann darüber.",
+    editSession: "Sitzung bearbeiten",
+    withoutEncryption: "Ohne Verschlüsselung verbinden",
+    confirmTitle: "Ohne Verschlüsselung verbinden?",
+    confirmBody: "Jeder im Netz kann den Bildschirm und alle Eingaben sehen. Erlauben Sie es nur in einem vertrauenswürdigen Netz.",
+    confirm: "Ohne Verschlüsselung verbinden",
+    back: "Zurück",
   },
   sendKeys: {
     palette: "{keys} an den Remotedesktop senden",

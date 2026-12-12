@@ -27,6 +27,10 @@ export const vnc = {
     encryptionRequired: "Esta sessão pede criptografia TLS, que o PlexusTerm ainda não oferece para VNC. Conecte por meio de uma sessão SSH ou use a segurança Automática em uma rede privada.",
     sshTunnelUnavailable: "Conectar ao VNC por meio de uma sessão SSH ainda não está disponível nesta versão.",
     unavailable: "Esta sessão precisa de um recurso que o PlexusTerm ainda não oferece para VNC.",
+    sshHostKey: "O host SSH {host} ainda não é conhecido (impressão digital {fingerprint}), por isso a conexão VNC não foi aberta.",
+    sshHostKeyChanged:
+      "A chave do host SSH de {host} mudou ({fingerprint}), por isso o PlexusTerm recusou o túnel. Verifique o known_hosts, ou pergunte a quem administra o servidor SSH.",
+    sshAuthFailed: "A sessão SSH usada por este túnel recusou o login.",
     unreachable: "Não foi possível alcançar o servidor: {reason}",
     protocol: "O servidor enviou algo que o PlexusTerm não consegue ler, então a sessão terminou.",
     connection: "A conexão com o servidor foi perdida.",
@@ -55,6 +59,37 @@ export const vnc = {
     downgradeTitle: "O servidor não oferece mais criptografia",
     downgradeBody: "O servidor {address} antes oferecia criptografia e não oferece mais. Alguém pode estar interceptando a conexão. Esqueça a fixação apenas se você mesmo reconfigurou o servidor.",
     forgetPin: "Esquecer fixação",
+  },
+  /** R5a: o túnel SSH e seus avisos, mostrados antes do primeiro byte de RFB. */
+  tunnel: {
+    missingDetail: "Escolha a sessão SSH salva por onde o túnel passa nas configurações da sessão e conecte de novo.",
+    edit: "Editar sessão",
+    jumpHop: "host de salto {hop}",
+    reason: {
+      secretMissing: "A sessão SSH precisa da senha para abrir o túnel.",
+      passwordCommand: "O comando que imprime a senha ou a frase secreta SSH não forneceu nenhuma senha que o túnel possa usar.",
+      timeout: "A conexão SSH usada pelo túnel expirou.",
+      jumps: "Não foi possível alcançar os hosts de salto do túnel.",
+      proxy: "O comando proxy SSH do túnel falhou.",
+      unreachable: "Não foi possível alcançar o servidor SSH usado pelo túnel.",
+      channel:
+        "O servidor SSH não conseguiu alcançar o host VNC. Verifique o host e a porta, que o servidor SSH resolve, e se o servidor VNC está em execução.",
+      failed: "Não foi possível abrir o túnel SSH.",
+    },
+  },
+  /** R5: a recusa de uma conexão sem criptografia para um par público, e suas saídas. */
+  refusal: {
+    title: "Esta conexão não seria criptografada",
+    body: "O servidor não está em uma rede privada, por isso uma conexão sem criptografia foi recusada. Qualquer pessoa na rede poderia ver a tela e tudo o que é digitado nela.",
+    throughSsh: "Conectar por SSH",
+    sshSession: "Sessão SSH",
+    sshNone: "Salve primeiro uma sessão SSH e conecte por ela.",
+    editSession: "Editar sessão",
+    withoutEncryption: "Conectar sem criptografia",
+    confirmTitle: "Conectar sem criptografia?",
+    confirmBody: "Qualquer pessoa na rede pode ver a tela e tudo o que é digitado nela. Permita só em uma rede confiável.",
+    confirm: "Conectar sem criptografia",
+    back: "Voltar",
   },
   sendKeys: {
     palette: "Enviar {keys} para a área de trabalho remota",

@@ -66,6 +66,21 @@ describe("what is retried (R14)", () => {
     ).toBe(false);
   });
 
+  it("never retries the SSH tunnel's host key, login or missing session (R5a)", () => {
+    // Prompting for a host key or a password is the user's: a retry would answer it with the same
+    // refusal. A tunnel that cannot be opened never becomes safe to repeat by itself.
+    expect(isVncNetworkLoss({ kind: "sshHostKey", host: "ssh.example", fingerprint: "SHA256:abc" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "sshHostKeyChanged", host: "ssh.example", fingerprint: "SHA256:abc" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "sshAuthFailed" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "sshTunnel", reason: "timeout" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "sshTunnel", reason: "channel" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "sshTunnel", reason: "secretMissing" })).toBe(false);
+    expect(isVncNetworkLoss({ kind: "sshTunnel", reason: "missing" })).toBe(false);
+    expect(
+      isVncReconnectableEnd({ kind: VNC_SESSION_END.FAILED, id: "vnc:t", error: { kind: "sshAuthFailed", hop: 1 } }),
+    ).toBe(false);
+  });
+
   it("retries a session that failed on the network, and no other end", () => {
     expect(isVncReconnectableEnd({ kind: VNC_SESSION_END.FAILED, id: "vnc:t", error: { kind: "connection", reason: "closed" } })).toBe(true);
     expect(isVncReconnectableEnd({ kind: VNC_SESSION_END.FAILED, id: "vnc:t", error: { kind: "authFailed" } })).toBe(false);

@@ -1,8 +1,10 @@
 /**
- * Embedded VNC sessions (`docs/vnc-prd.md` V2–V7): the backend commands `vnc_connect`, `vnc_close`,
+ * Embedded VNC sessions (`docs/vnc-prd.md` V2–V8): the backend commands `vnc_connect`, `vnc_close`,
  * `vnc_trust_host`, `vnc_forget_host` and `vnc_known_hosts`, the `vnc-session` event, the typed
  * errors they answer with, and the text the user is told (always translated, never a raw backend
- * string, except the server's own authentication failure reason, which R6 shows verbatim).
+ * string, except the server's own authentication failure reason, which R6 shows verbatim). V8 adds
+ * R5a's tunnel: the request's `tunnel` field (see `vncTunnel.ts`) and the `sshHostKey`,
+ * `sshHostKeyChanged`, `sshAuthFailed` and `sshTunnel` failures, whose `hop` and `reason` are codes.
  *
  * The shapes mirror `src-tauri/src/vnc/session.rs` (`VncConnectRequest`, `VncConnected`, `VncEvent`)
  * and `src-tauri/src/vnc/mod.rs` (`VncError`, `KnownVncHost`). The desktop's frames and the tab's
@@ -12,6 +14,9 @@ import { invoke } from "@tauri-apps/api/core";
 import type { VideoTicket } from "../rdp/frameTransport";
 import { t } from "../../i18n/i18n";
 import type { PasswordStorage, VncTarget } from "../sessions/types";
+import type { VncTunnel } from "./vncTunnel";
+
+export type { VncTunnel } from "./vncTunnel";
 
 /** The event the backend sends to the window that opened the session when it ends by itself. */
 export const VNC_SESSION_EVENT = "vnc-session";
@@ -43,6 +48,14 @@ export const VNC_ERROR = {
   ENCRYPTION_REQUIRED: "encryptionRequired",
   /** A setting this version does not implement; `feature` is a fixed code (`sshTunnel`). */
   UNAVAILABLE: "unavailable",
+  /** R5a: the tunnel's SSH host key is not known yet; `host`, `fingerprint` and `hop` say which. */
+  SSH_HOST_KEY: "sshHostKey",
+  /** R5a: the tunnel's SSH host key changed, so the tunnel is refused. */
+  SSH_HOST_KEY_CHANGED: "sshHostKeyChanged",
+  /** R5a: the SSH session the tunnel runs in refused the login (`hop` says which one). */
+  SSH_AUTH_FAILED: "sshAuthFailed",
+  /** R5a: the tunnel could not be opened; `reason` is a fixed code (see {@link VNC_TUNNEL_REASON}). */
+  SSH_TUNNEL: "sshTunnel",
   UNREACHABLE: "unreachable",
   PROTOCOL: "protocol",
   /** The connection ended or failed while running; `reason` is `closed`, `aborted`, `timeout`, `failed`. */
@@ -52,6 +65,33 @@ export const VNC_ERROR = {
   /** Not a backend error: the video ticket was missing or its socket could not be opened. */
   VIDEO: "video",
 } as const;
+
+/**
+ * The reasons `sshTunnel` carries (R5a): fixed codes of PlexusTerm's own, never the SSH backend's
+ * text, which names hosts and files.
+ */
+export const VNC_TUNNEL_REASON = {
+  /** No saved password could be read for a password login (the pane asks for one). */
+  SECRET_MISSING: "secretMissing",
+  /** The command that prints the password or passphrase gave no usable secret. */
+  PASSWORD_COMMAND: "passwordCommand",
+  /** The SSH connection timed out. */
+  TIMEOUT: "timeout",
+  /** A jump host could not be reached. */
+  JUMPS: "jumps",
+  /** The session's proxy command failed. */
+  PROXY: "proxy",
+  /** The SSH server could not be reached. */
+  UNREACHABLE: "unreachable",
+  /** The SSH server could not reach the VNC host. */
+  CHANNEL: "channel",
+  /** Anything else the SSH backend reported. */
+  FAILED: "failed",
+} as const;
+
+type TunnelReason = (typeof VNC_TUNNEL_REASON)[keyof typeof VNC_TUNNEL_REASON];
+const TUNNEL_REASONS: readonly string[] = Object.values(VNC_TUNNEL_REASON);
+const isTunnelReason = (reason: unknown): reason is TunnelReason => TUNNEL_REASONS.includes(reason as string);
 
 /** The certificate as the first-use prompt shows it (R6a): `CertificateInfo` in vnc/mod.rs. */
 export interface VncCertificateInfo {
@@ -77,6 +117,10 @@ export interface VncError {
   /** `certificateChanged`: the pinned fingerprint and the one the server presented (R6b). */
   old?: string;
   new?: string;
+  /** `sshHostKey`, `sshHostKeyChanged`: the SSH host the key belongs to (R5a). */
+  host?: string;
+  /** `sshHostKey`, `sshHostKeyChanged`, `sshAuthFailed`, `sshTunnel`: the 1-based jump host, when any. */
+  hop?: number;
 }
 
 /** A pinned host, as `vnc_known_hosts` lists it (`KnownVncHost` in vnc/mod.rs). */
@@ -108,6 +152,8 @@ export interface VncConnectRequest {
   password?: string;
   /** What the backend does with a typed password after a successful login (R18). */
   storage?: PasswordStorage;
+  /** R5a: the saved SSH session `tunnelVia` names, resolved by the tab (`VncTunnel` in vnc/tunnel.rs). */
+  tunnel?: VncTunnel;
 }
 
 /** How a live session ended by itself (`VncEvent` in session.rs). */
@@ -153,6 +199,7 @@ export function connectVnc(request: VncConnectRequest): Promise<VncConnected> {
     ...(request.sessionId ? { sessionId: request.sessionId } : {}),
     ...(request.password ? { password: request.password } : {}),
     ...(request.storage ? { storage: request.storage } : {}),
+    ...(request.tunnel ? { tunnel: request.tunnel } : {}),
   };
   return invoke<VncConnected>("vnc_connect", { request: body });
 }
@@ -226,6 +273,14 @@ export function vncErrorText(err: unknown): string {
       return t("vnc.error.encryptionRequired");
     case VNC_ERROR.UNAVAILABLE:
       return error.feature === "sshTunnel" ? t("vnc.error.sshTunnelUnavailable") : t("vnc.error.unavailable");
+    case VNC_ERROR.SSH_HOST_KEY:
+      return t("vnc.error.sshHostKey", { host: error.host ?? "", fingerprint: error.fingerprint ?? "" });
+    case VNC_ERROR.SSH_HOST_KEY_CHANGED:
+      return t("vnc.error.sshHostKeyChanged", { host: error.host ?? "", fingerprint: error.fingerprint ?? "" });
+    case VNC_ERROR.SSH_AUTH_FAILED:
+      return t("vnc.error.sshAuthFailed");
+    case VNC_ERROR.SSH_TUNNEL:
+      return t(`vnc.tunnel.reason.${isTunnelReason(error.reason) ? error.reason : VNC_TUNNEL_REASON.FAILED}`);
     case VNC_ERROR.UNREACHABLE:
       return t("vnc.error.unreachable", { reason: reasonText(error.reason) });
     case VNC_ERROR.PROTOCOL:

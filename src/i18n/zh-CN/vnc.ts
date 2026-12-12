@@ -27,6 +27,10 @@ export const vnc = {
     encryptionRequired: "此会话要求 TLS 加密，PlexusTerm 目前尚未为 VNC 提供。请通过 SSH 会话连接，或在专用网络中使用自动安全性。",
     sshTunnelUnavailable: "此版本尚不支持通过 SSH 会话连接 VNC。",
     unavailable: "此会话需要 PlexusTerm 尚未为 VNC 提供的功能。",
+    sshHostKey: "SSH 主机 {host} 尚未被知晓（指纹 {fingerprint}），因此没有打开 VNC 连接。",
+    sshHostKeyChanged:
+      "SSH 主机 {host} 的主机密钥已更改（{fingerprint}），因此 PlexusTerm 拒绝了隧道。请检查 known_hosts，或询问管理该 SSH 服务器的人。",
+    sshAuthFailed: "此隧道使用的 SSH 会话拒绝了登录。",
     unreachable: "无法访问服务器：{reason}",
     protocol: "服务器发送了 PlexusTerm 无法读取的内容，因此会话已结束。",
     connection: "与服务器的连接已断开。",
@@ -55,6 +59,37 @@ export const vnc = {
     downgradeTitle: "服务器不再提供加密",
     downgradeBody: "服务器 {address} 以前提供加密，现在不再提供。可能有人正在拦截连接。只有在你亲自重新配置了服务器时，才忘记它的固定。",
     forgetPin: "忘记固定",
+  },
+  /** R5a：SSH 隧道及其提示，在发送第一个 RFB 字节之前显示。 */
+  tunnel: {
+    missingDetail: "在会话设置中选择隧道要经过的已保存 SSH 会话，然后重新连接。",
+    edit: "编辑会话",
+    jumpHop: "跳板主机 {hop}",
+    reason: {
+      secretMissing: "SSH 会话需要密码才能打开隧道。",
+      passwordCommand: "打印 SSH 密码或口令的命令没有给出隧道可用的密码。",
+      timeout: "隧道使用的 SSH 连接超时。",
+      jumps: "无法到达隧道的跳板主机。",
+      proxy: "隧道的 SSH 代理命令失败。",
+      unreachable: "无法到达隧道使用的 SSH 服务器。",
+      channel:
+        "SSH 服务器无法到达 VNC 主机。请检查由 SSH 服务器解析的主机和端口，以及 VNC 服务器是否在运行。",
+      failed: "无法打开 SSH 隧道。",
+    },
+  },
+  /** R5：对公共对端的明文连接的拒绝，以及它的出路。 */
+  refusal: {
+    title: "此连接不会被加密",
+    body: "服务器不在专用网络中，因此拒绝了未加密的连接。网络中的任何人都能看到屏幕和输入的内容。",
+    throughSsh: "通过 SSH 连接",
+    sshSession: "SSH 会话",
+    sshNone: "请先保存一个 SSH 会话，再通过它连接。",
+    editSession: "编辑会话",
+    withoutEncryption: "不加密连接",
+    confirmTitle: "不加密连接？",
+    confirmBody: "网络中的任何人都能看到屏幕和输入的内容。仅在你信任的网络中允许。",
+    confirm: "不加密连接",
+    back: "返回",
   },
   sendKeys: {
     palette: "向远程桌面发送 {keys}",

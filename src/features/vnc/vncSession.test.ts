@@ -21,6 +21,7 @@ import {
   vncErrorText,
   vncSessionEndOf,
   vncSessionId,
+  type VncTunnel,
 } from "./vncSession";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
@@ -59,6 +60,21 @@ describe("vnc_connect and vnc_close", () => {
     expect(connected.storageWarning).toBe("keyring");
     expect(invoke).toHaveBeenCalledWith("vnc_connect", {
       request: { id: "vnc:t1", target, sessionId: "s1", password: "pw", storage },
+    });
+  });
+
+  it("carries the SSH tunnel the tab resolved (R5a)", async () => {
+    const tunnel: VncTunnel = {
+      host: "ssh.example",
+      port: 22,
+      username: "me",
+      auth: { method: "storedPassword", sessionId: "s1" },
+      trustedFingerprint: "SHA256:abc",
+    };
+    vi.mocked(invoke).mockResolvedValueOnce({ id: "vnc:t1", video: TICKET });
+    await connectVnc({ id: "vnc:t1", target: { ...target, security: "ssh-tunnel", tunnelVia: "s1" }, tunnel });
+    expect(invoke).toHaveBeenCalledWith("vnc_connect", {
+      request: { id: "vnc:t1", target: { ...target, security: "ssh-tunnel", tunnelVia: "s1" }, tunnel },
     });
   });
 
@@ -144,6 +160,10 @@ describe("errors", () => {
         "knownHosts",
         "passwordRequired",
         "protocol",
+        "sshAuthFailed",
+        "sshHostKey",
+        "sshHostKeyChanged",
+        "sshTunnel",
         "tls",
         "unavailable",
         "unknownHost",
@@ -208,6 +228,20 @@ describe("errors", () => {
     expect(vncErrorText({ kind: "encryptionRequired" })).toContain("encryption");
     expect(vncErrorText({ kind: "unavailable", feature: "sshTunnel" })).toContain("SSH");
     expect(vncErrorText({ kind: "unavailable", feature: "other" })).toBe(vncErrorText({ kind: "unavailable" }));
+  });
+
+  it("explains the SSH tunnel and its login failures (R5a)", () => {
+    const hostKey = vncErrorText({ kind: "sshHostKey", host: "ssh.example", fingerprint: "SHA256:abc" });
+    expect(hostKey).toContain("ssh.example");
+    const changed = vncErrorText({ kind: "sshHostKeyChanged", host: "ssh.example", fingerprint: "SHA256:abc" });
+    expect(changed).toContain("ssh.example");
+    expect(changed).toContain("changed");
+    expect(vncErrorText({ kind: "sshAuthFailed" })).toContain("SSH");
+    // The panel names the SSH step that failed, and never the SSH backend's own text.
+    expect(vncErrorText({ kind: "sshTunnel", reason: "secretMissing" })).toContain("password");
+    expect(vncErrorText({ kind: "sshTunnel", reason: "channel" })).toContain("VNC host");
+    expect(vncErrorText({ kind: "sshTunnel", reason: "timeout" })).not.toBe(vncErrorText({ kind: "sshTunnel", reason: "channel" }));
+    expect(vncErrorText({ kind: "sshTunnel", reason: "zzz" })).toBe(vncErrorText({ kind: "sshTunnel", reason: "failed" }));
   });
 
   it("has a sentence for every kind, and the generic one for an unknown kind or no error", () => {

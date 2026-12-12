@@ -4,8 +4,10 @@ import { CircleAlert, CircleCheck, Eye, Loader2, Lock, Monitor } from "lucide-re
 import { useT } from "../../i18n/i18n";
 import { vncAddress, type PasswordStorage, type VncTarget } from "../sessions/types";
 import { PasswordPrompt } from "../sessions/PasswordPrompt";
+import { isSshSession, isVncSession, type LibrarySession, type SavedSession } from "../sessions/library";
 import { storageFor } from "../sessions/passwordFlow";
 import { secretExists } from "../sessions/secrets";
+import { HostKeyPrompt } from "../ssh/HostKeyPrompt";
 import { listenHere } from "../windows/currentWindow";
 import { openVideo, type VideoLink } from "../rdp/frameTransport";
 import { visibilityMessage } from "../rdp/sessionControl";
@@ -25,15 +27,26 @@ import {
   VNC_MAX_PASSWORD_ATTEMPTS,
   VNC_SESSION_END,
   VNC_SESSION_EVENT,
+  VNC_TUNNEL_REASON,
   VNC_WAITING_AFTER_MS,
   vncErrorOf,
   vncErrorText,
   vncSessionEndOf,
   vncSessionId,
   type VncCertificateInfo,
+  type VncConnectRequest,
   type VncError,
+  type VncTunnel,
 } from "./vncSession";
 import { VncCertificateChangedPrompt, VncDowngradePrompt, VncTrustPrompt } from "./VncTrustPrompt";
+import { VncRefusalPrompt } from "./VncRefusalPrompt";
+import {
+  patchVncTunnel,
+  vncTunnelFor,
+  vncTunnelHop,
+  vncTunnelHopLabel,
+  type VncTunnelPatch,
+} from "./vncTunnel";
 import {
   CURSOR_VIEW,
   cssCursor,
@@ -78,6 +91,14 @@ type Phase =
   | { kind: "changed"; expected: string; received: string }
   /** R5: a host with a pin stopped offering encryption. */
   | { kind: "downgrade" }
+  /** R5a: `tunnelVia` names no saved SSH session (deleted, or not an SSH one). */
+  | { kind: "tunnelMissing"; message?: string }
+  /** R5a: the tunnel's SSH host key is not known yet; trusting it stores the key and reconnects. */
+  | { kind: "sshHostKey"; host: string; fingerprint: string; hop?: number }
+  /** R5a: the tunnel's SSH session needs its password (or refused the one it was given). */
+  | { kind: "sshPassword"; hop?: number; rejected?: boolean }
+  /** R5: a clear-text connection to a public peer was refused; the ways forward are offered. */
+  | { kind: "refused"; error: VncError }
   | { kind: "error"; error: VncError }
   /** Three rejected passwords (R6): the tab stops asking. */
   | { kind: "failed" }
@@ -121,6 +142,8 @@ function tabStateOf(phase: Phase["kind"]): "connecting" | "connected" | "failed"
     case "password":
     case "trust":
     case "changed":
+    case "sshHostKey":
+    case "sshPassword":
     case "connecting":
       return "connecting";
     case "connected":
@@ -128,6 +151,8 @@ function tabStateOf(phase: Phase["kind"]): "connecting" | "connected" | "failed"
     case "error":
     case "failed":
     case "downgrade":
+    case "tunnelMissing":
+    case "refused":
       return "failed";
     default:
       return "closed";
@@ -146,6 +171,17 @@ function phaseForError(error: VncError): Phase {
     return { kind: "changed", expected: error.old ?? "", received: error.new ?? "" };
   }
   if (error.kind === VNC_ERROR.DOWNGRADE) return { kind: "downgrade" };
+  // R5: a refused clear-text connection is a choice, not a sentence with Reconnect.
+  if (error.kind === VNC_ERROR.INSECURE_PEER) return { kind: "refused", error };
+  // R5a: the tunnel's SSH host key, prompted for before any RFB byte.
+  if (error.kind === VNC_ERROR.SSH_HOST_KEY && error.fingerprint) {
+    return {
+      kind: "sshHostKey",
+      host: error.host ?? "",
+      fingerprint: error.fingerprint,
+      ...(error.hop !== undefined ? { hop: error.hop } : {}),
+    };
+  }
   return { kind: "error", error };
 }
 
@@ -156,6 +192,15 @@ interface VncViewProps {
   tabKey: string;
   /** The saved session, whose password the backend may use and save (R18). */
   sessionId?: string;
+  /**
+   * R5a: the session library, where `tunnelVia` is resolved and the refusal's SSH sessions are
+   * listed. Absent, a tunnelled session says the SSH session is gone and opens the editor.
+   */
+  sessions?: readonly LibrarySession[];
+  /** R5a: opens the session editor, where the tunnel's SSH session is chosen. */
+  onEditSession?: () => void;
+  /** R5, R5a: keeps the session's encryption choice (`ssh-tunnel` + `tunnelVia`, or `none`). */
+  onSecurityChange?: (change: { security: VncTarget["security"]; tunnelVia?: string }) => void;
   /**
    * R9: the level the tab menu or the palette picked for this session, applied at once. Absent, the
    * session starts at the level it saved.
@@ -207,9 +252,29 @@ interface VncViewProps {
  * until its pin is forgotten (`VncTrustPrompt.tsx`). Each of those stops R14's retries, and every
  * trust, forget and refusal failure is logged by code only.
  *
+ * V8 runs the stream in an SSH tunnel (R5a): `tunnelVia` is resolved from the session library into
+ * the `tunnel` field of the request (`vncTunnel.ts`, its jump hosts, proxy and login), a missing
+ * SSH session is reported and opens the session editor, an unknown SSH host key is asked before any
+ * RFB byte, a changed one is refused, and the SSH password is asked when the tunnel needs it. R5's
+ * refusal of a clear-text public peer offers **Connect through SSH**, **Connect without encryption**
+ * (after a confirmation) and **Cancel** (`VncRefusalPrompt.tsx`). The tunnel's own failures are
+ * logged by code only, never with a password or a fingerprint.
+ *
  * The viewer carries V3's "Preview" label until V10 removes it.
  */
-export function VncView({ target, active, tabKey, sessionId, quality, scaling, hud = false, onStateChange }: VncViewProps) {
+export function VncView({
+  target,
+  active,
+  tabKey,
+  sessionId,
+  sessions,
+  quality,
+  scaling,
+  hud = false,
+  onStateChange,
+  onEditSession,
+  onSecurityChange,
+}: VncViewProps) {
   const t = useT();
   const id = vncSessionId(tabKey);
   /** What a log line and the pin store name this session by: `host:port`, as the backend writes it. */
@@ -233,6 +298,62 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
   const generation = useRef(0);
   /** What the current connection was made with, so a reconnection asks for nothing (R14). */
   const credentials = useRef<{ password?: string; storage?: PasswordStorage; useSaved?: boolean }>({});
+  /** R5: the encryption choice the refusal's buttons made, which wins over the session's own. */
+  const securityChoice = useRef<{ security: VncTarget["security"]; tunnelVia?: string } | null>(null);
+  /** R5a: the answers the tunnel's prompts gave, by hop (0 is the SSH target itself). */
+  const tunnelTrust = useRef(new Map<number, string>());
+  const tunnelLogins = useRef(new Map<number, VncTunnelPatch>());
+  /** R5a: the SSH chain of the last resolution (jump hosts first, the target last), for its labels. */
+  const tunnelHops = useRef<SavedSession[]>([]);
+  /** R5a: the editor is opened once for a missing tunnel, never again by a retry. */
+  const editOpened = useRef(false);
+  /**
+   * R5a/R5: the target of the next attempt. The saved session's encryption choice wins over the tab's
+   * snapshot, so editing the session takes effect on the next attempt, and the pane's own choice (the
+   * refusal's buttons) wins over both.
+   */
+  const currentTarget = (): VncTarget => {
+    const saved = sessionId ? sessions?.find((session) => session.id === sessionId) : undefined;
+    const savedSecurity = saved && isVncSession(saved) ? { security: saved.security, tunnelVia: saved.tunnelVia } : null;
+    return { ...target, ...savedSecurity, ...securityChoice.current };
+  };
+
+  /**
+   * R5a: the `tunnel` field of one attempt, resolved from the library now — the SSH target, its jump
+   * hosts, proxy and login — with what the host-key and password prompts answered. `null` when there
+   * is no tunnel to open, which the pane reports as the missing SSH session.
+   */
+  const tunnelOf = async (connectTarget: VncTarget): Promise<VncTunnel | null | { missing: true; message?: string }> => {
+    if (connectTarget.security !== "ssh-tunnel") return null;
+    const resolved = await vncTunnelFor(sessions ?? [], connectTarget);
+    if (!resolved.ok) return { missing: true, ...(resolved.message ? { message: resolved.message } : {}) };
+    tunnelHops.current = resolved.hops;
+    let tunnel = resolved.tunnel;
+    for (const [hop, fingerprint] of tunnelTrust.current) tunnel = patchVncTunnel(tunnel, hop, { trustedFingerprint: fingerprint });
+    for (const [hop, login] of tunnelLogins.current) tunnel = patchVncTunnel(tunnel, hop, login);
+    return tunnel;
+  };
+
+  /** The request of one attempt, with the tunnel resolved and its prompts' answers applied (R5a). */
+  const buildRequest = async (
+    options: { password?: string; storage?: PasswordStorage; useSaved?: boolean },
+  ): Promise<{ ok: true; request: VncConnectRequest } | { ok: false; message?: string }> => {
+    const connectTarget = currentTarget();
+    const tunnel = await tunnelOf(connectTarget);
+    if (tunnel && "missing" in tunnel) return { ok: false, ...(tunnel.message ? { message: tunnel.message } : {}) };
+    return {
+      ok: true,
+      request: {
+        id,
+        target: connectTarget,
+        ...(options.useSaved && sessionId ? { sessionId } : {}),
+        ...(options.password ? { password: options.password } : {}),
+        ...(options.storage ? { storage: options.storage } : {}),
+        ...(tunnel ? { tunnel } : {}),
+      },
+    };
+  };
+
   /**
    * R14: the automatic attempts of the current outage. It only goes back to zero once the session
    * delivers the desktop again, so a reconnection that never got there keeps counting.
@@ -372,6 +493,14 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
     const timer = setTimeout(() => setBadge(false), CAPTURE_BADGE_MS);
     return () => clearTimeout(timer);
   }, [badge]);
+
+  // R5/R5a: the refusal's choice is only a head start for the library write. Once the saved session
+  // says the same — or the editor changed it to something else — the saved session wins again.
+  const saved = sessionId ? sessions?.find((session) => session.id === sessionId) : undefined;
+  const savedSecurityKey = saved && isVncSession(saved) ? `${saved.security}:${saved.tunnelVia ?? ""}` : "";
+  useEffect(() => {
+    securityChoice.current = null;
+  }, [savedSecurityKey]);
 
   /** The desktop pixel under the pointer, or null outside the picture (or before a size). */
   const pointAt = (event: { clientX: number; clientY: number }) => {
@@ -690,13 +819,21 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
       setBoundNotice(false);
     }
     try {
-      const connected = await connectVnc({
-        id,
-        target,
-        ...(options.useSaved && sessionId ? { sessionId } : {}),
-        ...(options.password ? { password: options.password } : {}),
-        ...(options.storage ? { storage: options.storage } : {}),
-      });
+      const built = await buildRequest(options);
+      if (!mounted.current || mine !== generation.current) return { kind: "stale" };
+      if (!built.ok) {
+        // R5a: there is no tunnel to open — the SSH session `tunnelVia` names is gone, or its own
+        // chain of jump hosts broke. Nothing is sent to the VNC host, and a retry cannot fix it.
+        diagWarn(DIAG_PROTOCOL.VNC, `session ${id} has no SSH tunnel to connect through`);
+        setPhase({ kind: "tunnelMissing", ...(built.message ? { message: built.message } : {}) });
+        // R5a: the editor is where the tunnel is chosen; opened once, never by an automatic retry.
+        if (!automatic && !editOpened.current) {
+          editOpened.current = true;
+          onEditSession?.();
+        }
+        return { kind: "failed", error: { kind: VNC_ERROR.SSH_TUNNEL, reason: "missing" } };
+      }
+      const connected = await connectVnc(built.request);
       if (!mounted.current || mine !== generation.current) return { kind: "stale" };
       const link = connected.video
         ? openVideo(connected.video, { onFrame: (message) => paint(mine, message), onClose: () => videoClosed(mine) })
@@ -747,12 +884,30 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
         setPhase(attempts.current >= VNC_MAX_PASSWORD_ATTEMPTS ? { kind: "failed" } : { kind: "password", rejected: error });
         return { kind: "failed", error };
       }
-      // R5, R6a–R6b: the certificate is trusted, changed or downgraded only by an explicit choice,
-      // and nothing is stored until it is made.
+      // R5a: the tunnel's SSH login is asked before any RFB byte, and is never retried by itself.
+      // An automatic reconnection cannot ask for anything (R14), so these end the attempt instead.
+      const prompting = !automatic;
+      if (
+        prompting &&
+        (error.kind === VNC_ERROR.SSH_AUTH_FAILED ||
+          (error.kind === VNC_ERROR.SSH_TUNNEL && error.reason === VNC_TUNNEL_REASON.SECRET_MISSING))
+      ) {
+        setPhase({
+          kind: "sshPassword",
+          ...(error.hop !== undefined ? { hop: error.hop } : {}),
+          ...(error.kind === VNC_ERROR.SSH_AUTH_FAILED ? { rejected: true } : {}),
+        });
+        return { kind: "failed", error };
+      }
+      // R5, R6a–R6b, R5a: the certificate, the downgrade and the SSH host key are chosen only by an
+      // explicit click, and nothing is stored until it is made. An automatic retry prompts for no
+      // tunnel decision either (R14).
       if (
         error.kind === VNC_ERROR.UNKNOWN_HOST ||
         error.kind === VNC_ERROR.CERTIFICATE_CHANGED ||
-        error.kind === VNC_ERROR.DOWNGRADE
+        error.kind === VNC_ERROR.DOWNGRADE ||
+        (prompting &&
+          (error.kind === VNC_ERROR.INSECURE_PEER || (error.kind === VNC_ERROR.SSH_HOST_KEY && error.fingerprint)))
       ) {
         setPhase(phaseForError(error));
         return { kind: "failed", error };
@@ -761,13 +916,6 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
       return { kind: "failed", error };
     }
   };
-
-  /** The request fields a retry after a trust decision reuses: the password the session was opened with. */
-  const requestOfCredentials = () => ({
-    ...(credentials.current.useSaved && sessionId ? { sessionId } : {}),
-    ...(credentials.current.password ? { password: credentials.current.password } : {}),
-    ...(credentials.current.storage ? { storage: credentials.current.storage } : {}),
-  });
 
   /** R6a: stores the pin the prompt showed and opens the session again; nothing is trusted unseen. */
   const trustAndConnect = async (fingerprint: string, subject: string) => {
@@ -809,7 +957,12 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
       let certificate: VncCertificateInfo;
       try {
         // This attempt is expected to be refused (R6a): it only learns what the server presents.
-        await connectVnc({ id, target, ...requestOfCredentials() });
+        const built = await buildRequest(credentials.current);
+        if (!built.ok) {
+          if (mounted.current) setPhase({ kind: "tunnelMissing", ...(built.message ? { message: built.message } : {}) });
+          return;
+        }
+        await connectVnc(built.request);
         // The server stopped presenting a certificate altogether: there is nothing to pin, and the
         // session it opened in clear text is not one the user asked for.
         await closeVnc(id).catch(() => false);
@@ -863,6 +1016,37 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
       if (mounted.current) setBusy(false);
     }
     if (mounted.current) void connect({ ...credentials.current });
+  };
+
+  /**
+   * R5a: the SSH host key the prompt showed is trusted for this connection — the backend records it
+   * in the user's `known_hosts` — and the tunnel is opened again.
+   */
+  const trustSshHost = (hop: number | undefined, fingerprint: string) => {
+    tunnelTrust.current.set(hop ?? 0, fingerprint);
+    void connect({ ...credentials.current });
+  };
+
+  /**
+   * R5a: the SSH password typed for `hop` (0 is the SSH target). It lives only in the tunnel of the
+   * next attempts, exactly like the VNC password: the keyring keeps it only if the box was ticked.
+   */
+  const submitSshPassword = (password: string, remember: boolean | undefined) => {
+    const hop = phaseNow.current.kind === "sshPassword" ? (phaseNow.current.hop ?? 0) : 0;
+    const endpoint = vncTunnelHop(tunnelHops.current, hop);
+    const storage = endpoint ? storageFor(endpoint, remember, false) : undefined;
+    tunnelLogins.current.set(hop, { auth: { method: "password", password }, ...(storage ? { storage } : {}) });
+    void connect({ ...credentials.current });
+  };
+
+  /**
+   * R5: the refusal's ways forward. The choice is saved to the session (when there is one) and used
+   * at once, without waiting for the library to be written back.
+   */
+  const chooseSecurity = (change: { security: VncTarget["security"]; tunnelVia?: string }) => {
+    securityChoice.current = change;
+    onSecurityChange?.(change);
+    void connect({ ...credentials.current });
   };
 
   /** The first attempt of a sequence: the saved password when there is one, else none (R6). */
@@ -1017,7 +1201,10 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
       phase.kind === "connecting" ||
       phase.kind === "trust" ||
       phase.kind === "changed" ||
-      phase.kind === "downgrade";
+      phase.kind === "downgrade" ||
+      phase.kind === "sshHostKey" ||
+      phase.kind === "sshPassword" ||
+      phase.kind === "refused";
     if (!waiting) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") cancel();
@@ -1129,6 +1316,8 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
   };
 
   const address = vncAddress(target);
+  /** R5: the saved SSH sessions an offered tunnel can run through (R5a). */
+  const sshSessions = (sessions ?? []).filter(isSshSession).map(({ id: sessionIdOf, name }) => ({ id: sessionIdOf, name }));
   const endpoint = sessionId ? { id: sessionId, username: target.username ?? "", host: target.host, port: target.port } : null;
   // R14: as RDP's pane does, a lost connection says so over the pane, with the last picture out of
   // the way rather than fighting it for the pane's height.
@@ -1355,6 +1544,53 @@ export function VncView({ target, active, tabKey, sessionId, quality, scaling, h
       )}
       {phase.kind === "downgrade" && (
         <VncDowngradePrompt address={logAddress} busy={busy} onForget={() => void forgetPin()} onCancel={cancel} />
+      )}
+      {phase.kind === "tunnelMissing" && (
+        <>
+          <p className="form-error rdp-pane__state">
+            <CircleAlert size={14} aria-hidden="true" /> {phase.message ?? t("vnc.form.tunnelMissing")}
+          </p>
+          <p className="muted rdp-pane__state">{t("vnc.tunnel.missingDetail")}</p>
+          <div className="rdp-pane__actions">
+            {onEditSession && (
+              <button type="button" className="btn" onClick={() => onEditSession()}>
+                {t("vnc.tunnel.edit")}
+              </button>
+            )}
+            <button type="button" className="btn" onClick={() => void begin()}>
+              {t("rdp.view.reconnect")}
+            </button>
+          </div>
+        </>
+      )}
+      {phase.kind === "sshHostKey" && (
+        <HostKeyPrompt
+          host={phase.host}
+          fingerprint={phase.fingerprint}
+          otherKnownKeys={[]}
+          {...(phase.hop !== undefined ? { via: t("vnc.tunnel.jumpHop", { hop: phase.hop }) } : {})}
+          onTrust={() => trustSshHost(phase.hop, phase.fingerprint)}
+          onCancel={cancel}
+        />
+      )}
+      {phase.kind === "sshPassword" && (
+        <PasswordPrompt
+          label={vncTunnelHopLabel(tunnelHops.current, phase.hop ?? 0) || address}
+          {...(phase.rejected ? { error: t("vnc.error.sshAuthFailed") } : {})}
+          remember={{ initial: false }}
+          onSubmit={submitSshPassword}
+          onCancel={cancel}
+        />
+      )}
+      {phase.kind === "refused" && (
+        <VncRefusalPrompt
+          address={logAddress}
+          sshSessions={sshSessions}
+          onConnectThroughSsh={(via) => chooseSecurity({ security: "ssh-tunnel", tunnelVia: via })}
+          onConnectUnencrypted={() => chooseSecurity({ security: "none" })}
+          {...(onEditSession ? { onEditSession: () => onEditSession() } : {})}
+          onCancel={cancel}
+        />
       )}
     </div>
   );
