@@ -226,6 +226,21 @@ describe("full screen of an RDP pane (T27)", () => {
     expect(events(socket.sent).length).toBeGreaterThan(before);
   });
 
+  it("clicking the handle shows the bar at once, and the click never reaches the remote", async () => {
+    await connected();
+    await enter();
+    const socket = sockets.opened[0];
+    const before = events(socket.sent).length;
+    fireEvent.mouseEnter(handle()!);
+    fireEvent.pointerDown(handle()!, { button: 0, clientX: 400, clientY: 2 });
+    fireEvent.mouseDown(handle()!, { button: 0 });
+    fireEvent.pointerUp(handle()!, { button: 0, clientX: 400, clientY: 2 });
+    fireEvent.click(handle()!);
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(bar()).toBeTruthy();
+    expect(events(socket.sent).length).toBe(before);
+  });
+
   it("resting on the handle for less than a second does not show the bar", async () => {
     await connected();
     await enter();

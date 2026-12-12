@@ -226,13 +226,37 @@ export function RemoteFullScreenBar({ label, onExit, onDisconnect, onCtrlAltDel,
     cancelReveal();
     letGo();
   };
+  /** A click on the handle shows the bar at once. */
+  const clickHandle = () => {
+    cancelReveal();
+    hold();
+    show(true);
+  };
+  /** The handle's own pointer input never reaches the remote under it. */
+  const swallow = (event: { stopPropagation(): void; preventDefault(): void }) => {
+    event.stopPropagation();
+    event.preventDefault();
+  };
 
   return (
     <>
       {/* While the bar shows, this takes the pointer: nothing reaches the remote under it. */}
       {open && <div className="remote-fullscreen__shield" aria-hidden="true" />}
       {/* The only way the pointer brings the bar: resting here, not anywhere on the top edge. */}
-      <div className="remote-fullscreen__handle" aria-hidden="true" onMouseEnter={enterHandle} onMouseLeave={leaveHandle} />
+      <div
+        className="remote-fullscreen__handle"
+        aria-hidden="true"
+        onMouseEnter={enterHandle}
+        onMouseLeave={leaveHandle}
+        onPointerDown={swallow}
+        onPointerUp={swallow}
+        onMouseDown={swallow}
+        onMouseUp={swallow}
+        onClick={(event) => {
+          swallow(event);
+          clickHandle();
+        }}
+      />
       <div
         className={open ? "remote-fullscreen__bar remote-fullscreen__bar--open" : "remote-fullscreen__bar"}
         role="toolbar"

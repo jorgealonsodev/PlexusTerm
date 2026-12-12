@@ -1600,6 +1600,7 @@ textarea::placeholder {
     opacity 160ms ease,
     background-color 160ms ease,
     border-color 160ms ease;
+  cursor: pointer;
 }
 
 .remote-fullscreen__handle:hover {
