@@ -4,7 +4,8 @@ export type ContextMenuItem =
   /**
    * `swatch`: a colour shown before the label. `keepOpen`: choosing it does not close the menu's
    * owner (it shows something in the menu's place, such as a dialog). `shortcut`: the keys that do
-   * the same, shown at the right. `title`: a tooltip (e.g. why the item is disabled).
+   * the same, shown at the right. `title`: a tooltip (e.g. why the item is disabled). `icon`: shown
+   * before the label (e.g. a session type's), left out of its accessible name.
    */
   | {
       label: string;
@@ -15,6 +16,7 @@ export type ContextMenuItem =
       swatch?: string;
       keepOpen?: boolean;
       shortcut?: string;
+      icon?: ReactNode;
     }
   | { separator: true };
 
@@ -32,6 +34,9 @@ interface ContextMenuProps {
 
 /** Gap kept between the menu and the window edges. */
 const EDGE = 4;
+
+/** An item's icon: centred on the label, with the swatch's gap before it. */
+const ICON_STYLE = { display: "inline-flex", marginInlineEnd: 8 } as const;
 
 /** A right-click menu at the pointer, kept inside the window; Escape or a click outside closes it. */
 export function ContextMenu({ x, y, items, onClose, keepFocus = false, children }: ContextMenuProps) {
@@ -93,6 +98,11 @@ export function ContextMenu({ x, y, items, onClose, keepFocus = false, children 
               item.onSelect();
             }}
           >
+            {item.icon && (
+              <span className="context-menu__icon" style={ICON_STYLE} aria-hidden="true">
+                {item.icon}
+              </span>
+            )}
             {item.swatch && <span className="context-menu__swatch" style={{ background: item.swatch }} aria-hidden="true" />}
             {item.label}
             {item.shortcut && <kbd className="context-menu__shortcut">{item.shortcut}</kbd>}

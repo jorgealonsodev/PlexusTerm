@@ -71,6 +71,7 @@ import {
   isSshSession,
   isVncSession,
   jumpUsers,
+  normalizeFolder,
   resolveChain,
   toTarget,
   type LibraryAction,
@@ -87,6 +88,7 @@ import { SftpPanel } from "./features/sftp/SftpPanel";
 import { shownSidebarView, Sidebar, SIDEBAR_VIEWS, type SidebarView } from "./features/sidebar/Sidebar";
 import { loadSidebarView, saveSidebarView } from "./features/sidebar/uiMemory";
 import type { MoshTarget, SessionTarget, SshTarget, VncTarget } from "./features/sessions/types";
+import type { SessionKind } from "./features/sessions/sessionForm";
 import { vncAddress } from "./features/sessions/types";
 import { useSessionLibrary } from "./features/sessions/useSessionLibrary";
 import { useSessionSync } from "./features/sessions/useSessionSync";
@@ -257,7 +259,14 @@ type Modal =
   | { kind: "telnet" }
   | { kind: "mosh" }
   /** `notice`: why the dialog opened, shown at its top (a native RDP launch that needs a user name). */
-  | { kind: "editSession"; session: LibrarySession; isNew: boolean; notice?: string }
+  | {
+      kind: "editSession";
+      session: LibrarySession;
+      isNew: boolean;
+      notice?: string;
+      /** Connects to the session once saved (the toolbar's RDP… / VNC…). */
+      openAfterSave?: true;
+    }
   | { kind: "editTunnel"; tunnel: Tunnel; isNew: boolean }
   | { kind: "settings"; section?: SettingsSection }
   | { kind: "wakeOnLan" }
@@ -349,22 +358,31 @@ const NO_SESSION: PaneMeta = {
 
 /** The terminal pane a tab's focus stands for: an AI chat pane stands for its terminal (S9). */
 
-const draftSession = (folder: string): SavedSession => ({
-  kind: "ssh",
-  id: crypto.randomUUID(),
-  name: "",
-  folder,
-  host: "",
-  port: 22,
-  username: "",
-  auth: { method: "password" },
-});
-
-/** A new RDP or VNC session for the full form (toolbar RDP… / VNC…), with the R1 defaults. */
-const draftRemoteDesktop = (kind: "rdp" | "vnc"): SavedRdpSession | SavedVncSession =>
-  kind === "rdp"
-    ? { kind: "rdp", id: crypto.randomUUID(), name: "", folder: "", host: "", ...RDP_DEFAULTS }
-    : { kind: "vnc", id: crypto.randomUUID(), name: "", folder: "", host: "", ...VNC_DEFAULTS };
+/**
+ * A new session of `kind` (SSH by default) in `folder`, with that type's defaults, for the New session
+ * form: the Sessions panel's New session menu, and the toolbar's RDP… / VNC… (with the R1 defaults).
+ */
+function draftSession(folder: string): SavedSession;
+function draftSession(folder: string, kind: SessionKind): LibrarySession;
+function draftSession(folder: string, kind: SessionKind = "ssh"): LibrarySession {
+  const base = { id: crypto.randomUUID(), name: "", folder };
+  switch (kind) {
+    case "serial":
+      return { kind, ...base, path: "", baud: 115200, dataBits: 8, parity: "none", stopBits: 1, flow: "none" };
+    case "telnet":
+      return { kind, ...base, host: "", port: 23 };
+    case "mosh":
+      return { kind, ...base, sshSessionId: "" };
+    case "local":
+      return { kind, ...base };
+    case "rdp":
+      return { kind, ...base, host: "", ...RDP_DEFAULTS };
+    case "vnc":
+      return { kind, ...base, host: "", ...VNC_DEFAULTS };
+    case "ssh":
+      return { kind, ...base, host: "", port: 22, username: "", auth: { method: "password" } };
+  }
+}
 
 const draftTunnel = (): Tunnel => ({
   id: crypto.randomUUID(),
@@ -2013,12 +2031,17 @@ function AppContent() {
     if (await dialogs.confirm({ message: question + note, confirmLabel: t("common.delete"), danger: true })) deleteSessions(action);
   };
 
-  const newFolder = async (parent: string) => {
+  /** Asks for a name and creates the folder inside `parent`; resolves to its path, or null when cancelled. */
+  const newFolder = async (parent: string): Promise<string | null> => {
     const name = await dialogs.prompt({
       message: parent ? t("app.confirm.newFolderInside", { parent }) : t("app.confirm.newFolder"),
       confirmLabel: t("app.confirm.create"),
     });
-    if (name?.trim()) sessions.dispatch({ type: "addFolder", path: parent ? `${parent}/${name}` : name });
+    if (!name?.trim()) return null;
+    const path = normalizeFolder(parent ? `${parent}/${name}` : name);
+    if (!path) return null;
+    sessions.dispatch({ type: "addFolder", path });
+    return path;
   };
 
   const { updateWith: updateSettingsWith } = terminalSettings;
@@ -3090,8 +3113,16 @@ function AppContent() {
             shortcut: shortcutHint("newMosh", settings.shortcuts),
             onSelect: () => setModal({ kind: "mosh" }),
           },
-    rdp: { label: "RDP…", icon: Monitor, onSelect: () => setModal({ kind: "editSession", session: draftRemoteDesktop("rdp"), isNew: true }) },
-    vnc: { label: "VNC…", icon: ScreenShare, onSelect: () => setModal({ kind: "editSession", session: draftRemoteDesktop("vnc"), isNew: true }) },
+    rdp: {
+      label: "RDP…",
+      icon: Monitor,
+      onSelect: () => setModal({ kind: "editSession", session: draftSession("", "rdp"), isNew: true, openAfterSave: true }),
+    },
+    vnc: {
+      label: "VNC…",
+      icon: ScreenShare,
+      onSelect: () => setModal({ kind: "editSession", session: draftSession("", "vnc"), isNew: true, openAfterSave: true }),
+    },
     openShared: { label: t("share.view.open"), icon: Link, onSelect: () => setModal({ kind: "openShared" }) },
     playRecording: { label: t("terminal.player.open"), icon: Film, onSelect: () => void playRecording() },
     tabSets: { label: t("app.tabSets.menu"), icon: Layers, onSelect: () => setModal({ kind: "tabSets" }) },
@@ -3416,7 +3447,7 @@ function AppContent() {
                 status={sessions.status}
                 saveError={sessions.saveError}
                 onOpen={(session) => void openSaved(session)}
-                onNewSession={(folder) => setModal({ kind: "editSession", session: draftSession(folder), isNew: true })}
+                onNewSession={(folder, kind) => setModal({ kind: "editSession", session: draftSession(folder, kind), isNew: true })}
                 onEdit={(session) => setModal({ kind: "editSession", session, isNew: false })}
                 onOpenNative={(session) => void openNativeSession(session)}
                 nativeClientMissing={nativeClient === null}
@@ -3425,7 +3456,7 @@ function AppContent() {
                 onDelete={(session) =>
                   void confirmDelete(t("app.confirm.deleteSession", { name: session.name }), { type: "deleteSession", id: session.id })
                 }
-                onNewFolder={(parent) => void newFolder(parent)}
+                onNewFolder={newFolder}
                 onImport={(imported) => sessions.dispatch({ type: "saveSessions", sessions: imported })}
                 onMove={(session, folder) => void moveSession(session, folder)}
                 onDuplicate={(session) =>
@@ -4079,6 +4110,8 @@ function AppContent() {
               if (stale) void forgetSecrets([stale]).then((error) => error && setNotice(error));
             }
             setModal(null);
+            // As a double-click on it in the Sessions panel would (a native-mode one in its client).
+            if (modal.openAfterSave) void openSaved(session);
           }}
         />
       )}

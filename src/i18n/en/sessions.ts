@@ -35,6 +35,9 @@ export const sessions = {
     connectAll: "Connect all ({count})",
     newSessionHere: "New session here…",
     newFolderHere: "New folder here…",
+    newFolder: "New folder…",
+    terminalsFolder: "Terminals folder",
+    remoteFolder: "Remote desktops folder",
     deleteFolder: "Delete folder",
   },
   edit: {

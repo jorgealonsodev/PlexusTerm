@@ -37,6 +37,9 @@ export const sessions: Messages<typeof en> = {
     connectAll: "全部连接 ({count})",
     newSessionHere: "在此新建会话…",
     newFolderHere: "在此新建文件夹…",
+    newFolder: "新建文件夹…",
+    terminalsFolder: "终端文件夹",
+    remoteFolder: "远程桌面文件夹",
     deleteFolder: "删除文件夹",
   },
   edit: {

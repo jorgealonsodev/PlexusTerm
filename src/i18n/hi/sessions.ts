@@ -37,6 +37,9 @@ export const sessions: Messages<typeof en> = {
     connectAll: "सभी कनेक्ट करें ({count})",
     newSessionHere: "यहाँ नया सेशन…",
     newFolderHere: "यहाँ नया फ़ोल्डर…",
+    newFolder: "नया फ़ोल्डर…",
+    terminalsFolder: "टर्मिनल फ़ोल्डर",
+    remoteFolder: "रिमोट डेस्कटॉप फ़ोल्डर",
     deleteFolder: "फ़ोल्डर हटाएँ",
   },
   edit: {

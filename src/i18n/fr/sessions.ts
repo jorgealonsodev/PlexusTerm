@@ -38,6 +38,9 @@ export const sessions: Messages<typeof en> = {
     connectAll: "Tout connecter ({count})",
     newSessionHere: "Nouvelle session ici…",
     newFolderHere: "Nouveau dossier ici…",
+    newFolder: "Nouveau dossier…",
+    terminalsFolder: "Dossier de terminaux",
+    remoteFolder: "Dossier de bureaux à distance",
     deleteFolder: "Supprimer le dossier",
   },
   edit: {

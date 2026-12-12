@@ -69,4 +69,24 @@ describe("ContextMenu", () => {
     setup();
     expect(screen.getByRole("menuitem", { name: "Connect" }).querySelector(".context-menu__shortcut")).toBeNull();
   });
+
+  it("shows an item's icon before its label, hidden from its name; items without one have none", () => {
+    render(
+      <ContextMenu
+        x={0}
+        y={0}
+        items={[
+          { label: "SSH", icon: <svg data-testid="ssh-icon" />, onSelect: vi.fn() },
+          { label: "Plain", onSelect: vi.fn() },
+        ]}
+        onClose={vi.fn()}
+      />,
+    );
+    const item = screen.getByRole("menuitem", { name: "SSH" });
+    const icon = item.querySelector(".context-menu__icon");
+    expect(icon?.getAttribute("aria-hidden")).toBe("true");
+    expect(icon?.contains(screen.getByTestId("ssh-icon"))).toBe(true);
+    expect(item.firstElementChild).toBe(icon);
+    expect(screen.getByRole("menuitem", { name: "Plain" }).querySelector(".context-menu__icon")).toBeNull();
+  });
 });

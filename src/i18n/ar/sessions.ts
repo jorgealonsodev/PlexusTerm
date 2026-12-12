@@ -37,6 +37,9 @@ export const sessions: Messages<typeof en> = {
     connectAll: "الاتصال بالكل ({count})",
     newSessionHere: "جلسة جديدة هنا…",
     newFolderHere: "مجلد جديد هنا…",
+    newFolder: "مجلد جديد…",
+    terminalsFolder: "مجلد طرفيات",
+    remoteFolder: "مجلد سطوح مكتب بعيدة",
     deleteFolder: "حذف المجلد",
   },
   edit: {

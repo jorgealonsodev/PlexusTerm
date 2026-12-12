@@ -4,7 +4,9 @@ import { startPointerDrag } from "../drop/pathDrag";
 import { loadFoldedSessionFolders, saveFoldedSessionFolders } from "../sidebar/uiMemory";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { useId, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useId, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { usePlatform } from "../platform/usePlatform";
+import type { SessionKind } from "./sessionForm";
 import {
   buildTree,
   isLocalSession,
@@ -39,10 +41,15 @@ interface SessionsPanelProps {
   status: LibraryStatus;
   saveError: string | null;
   onOpen: (session: LibrarySession) => void;
-  onNewSession: (folder: string) => void;
+  /** Opens the New session form for a session of `kind` in `folder` ("" is the root). */
+  onNewSession: (folder: string, kind: SessionKind) => void;
   onEdit: (session: LibrarySession) => void;
   onDelete: (session: LibrarySession) => void;
-  onNewFolder: (parent: string) => void;
+  /**
+   * Asks for a folder's name and creates it inside `parent`; resolves to the folder's path once
+   * created (null when cancelled), so the panel can remember which section it was made for.
+   */
+  onNewFolder: (parent: string) => Promise<string | null> | void;
   onDeleteFolder: (path: string) => void;
   /** Saves the sessions confirmed in the import preview. */
   onImport: (sessions: LibrarySession[]) => void;
@@ -79,20 +86,32 @@ const sectionOf = (s: LibrarySession): Section =>
  */
 const foldKey = (section: Section, path: string) => (section === SECTION.TERMINAL ? path : `\u0000${section}/${path}`);
 const sectionFoldKey = (section: Section) => `\u0000section/${section}`;
+/**
+ * Kept with the folded keys too: a folder made for remote desktops, so it shows there while it is
+ * empty. Folders made for terminals keep no key, as before the choice existed.
+ */
+const REMOTE_FOLDER_PREFIX = "\u0000folderSection/remote/";
+const remoteFolderKey = (path: string) => `${REMOTE_FOLDER_PREFIX}${path}`;
 
 /**
- * The folder tree of one section: its sessions, and the folders holding them. Folders with no session
- * of any kind stay in the terminal section, so they can still be used.
+ * The folder tree of one section: its sessions, and the folders holding them. A folder with no session
+ * of any kind shows in the section it was made for (`madeForRemote`), the terminal one by default.
  */
-function sectionTree(library: SessionLibrary, filter: string, section: Section): TreeNode[] {
+function sectionTree(
+  library: SessionLibrary,
+  filter: string,
+  section: Section,
+  madeForRemote: (path: string) => boolean,
+): TreeNode[] {
   const own = buildTree({ ...library, sessions: library.sessions.filter((s) => sectionOf(s) === section) }, filter);
   const holdsSessions = (path: string) =>
     library.sessions.some((s) => s.folder === path || s.folder.startsWith(`${path}/`));
+  const emptyShowsHere = (path: string) => (madeForRemote(path) ? SECTION.REMOTE : SECTION.TERMINAL) === section;
   const prune = (nodes: TreeNode[]): TreeNode[] =>
     nodes.flatMap((node): TreeNode[] => {
       if (node.kind === "session") return [node];
       const children = prune(node.children);
-      const keep = children.length > 0 || (section === SECTION.TERMINAL && !holdsSessions(node.path));
+      const keep = children.length > 0 || (!holdsSessions(node.path) && emptyShowsHere(node.path));
       return keep ? [{ ...node, children }] : [];
     });
   return prune(own);
@@ -100,7 +119,13 @@ function sectionTree(library: SessionLibrary, filter: string, section: Section):
 
 type Menu =
   | { kind: "session"; session: LibrarySession; x: number; y: number }
-  | { kind: "folder"; section: Section; path: string; x: number; y: number };
+  | { kind: "folder"; section: Section; path: string; x: number; y: number }
+  /** A section heading's: a new folder for that section. */
+  | { kind: "section"; section: Section; x: number; y: number }
+  /** The session types, for a new session in `folder`. */
+  | { kind: "newSession"; folder: string; x: number; y: number }
+  /** Which section a new folder at the root is for. */
+  | { kind: "newFolder"; x: number; y: number };
 
 /** Every session inside a folder, subfolders included, in tree order. */
 function sessionsUnder(node: TreeNode): LibrarySession[] {
@@ -135,11 +160,29 @@ const KIND_ICONS = {
   vnc: Monitor,
 } as const;
 
-/** The session's type as an icon coloured by type (SSH, serial, Telnet, Mosh, local or remote desktop). */
-function SessionIcon({ session }: { session: LibrarySession }) {
-  const kind = session.kind ?? "ssh";
+/** The New session menu: the terminal types, then the remote desktops, as the sections list them. */
+const TERMINAL_KINDS = ["ssh", "serial", "telnet", "mosh", "local"] as const;
+const REMOTE_KINDS = ["rdp", "vnc"] as const;
+
+const kindLabel = (kind: SessionKind): string =>
+  ({
+    ssh: "SSH",
+    serial: t("sessions.edit.serial"),
+    telnet: "Telnet",
+    mosh: "Mosh",
+    local: t("sessions.edit.local"),
+    rdp: "RDP",
+    vnc: "VNC",
+  })[kind];
+
+function KindIcon({ kind }: { kind: SessionKind }) {
   const Icon = KIND_ICONS[kind];
   return <Icon size={15} className={`tree-row__icon tree-row__icon--${kind}`} data-kind={kind} />;
+}
+
+/** The session's type as an icon coloured by type (SSH, serial, Telnet, Mosh, local or remote desktop). */
+function SessionIcon({ session }: { session: LibrarySession }) {
+  return <KindIcon kind={session.kind ?? "ssh"} />;
 }
 
 /** The folder node at `path`, searching the whole tree. */
@@ -158,14 +201,40 @@ export function SessionsPanel(props: SessionsPanelProps) {
   const t = useT();
   const [filter, setFilter] = useState("");
   // Folders stay folded as they were left, across restarts.
+  // Folders made for remote desktops are remembered with them (see REMOTE_FOLDER_PREFIX).
   const [collapsed, setCollapsed] = useState<Set<string>>(loadFoldedSessionFolders);
-  const trees = useMemo(
-    () => ({
-      [SECTION.TERMINAL]: sectionTree(library, filter, SECTION.TERMINAL),
-      [SECTION.REMOTE]: sectionTree(library, filter, SECTION.REMOTE),
-    }),
-    [library, filter],
-  );
+  const trees = useMemo(() => {
+    const madeForRemote = (path: string) => collapsed.has(remoteFolderKey(path));
+    return {
+      [SECTION.TERMINAL]: sectionTree(library, filter, SECTION.TERMINAL, madeForRemote),
+      [SECTION.REMOTE]: sectionTree(library, filter, SECTION.REMOTE, madeForRemote),
+    };
+  }, [library, filter, collapsed]);
+  const offerMosh = usePlatform() !== "windows";
+  /** Changes the remembered keys (folds, sections of new folders) and saves them. */
+  const remember = (change: (keys: Set<string>) => void) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      change(next);
+      saveFoldedSessionFolders(next);
+      return next;
+    });
+  // A deleted folder's section is forgotten, once the library is read (never while it loads).
+  const folders = library.folders;
+  const ready = status.state === "ready";
+  useEffect(() => {
+    if (!ready) return;
+    setCollapsed((prev) => {
+      const stale = [...prev].filter(
+        (key) => key.startsWith(REMOTE_FOLDER_PREFIX) && !folders.includes(key.slice(REMOTE_FOLDER_PREFIX.length)),
+      );
+      if (stale.length === 0) return prev;
+      const next = new Set(prev);
+      stale.forEach((key) => next.delete(key));
+      saveFoldedSessionFolders(next);
+      return next;
+    });
+  }, [folders, ready]);
   const sectionIds = useId();
   const editable = status.state === "ready";
   const [importResult, setImportResult] = useState<ImportResult | null>(null);
@@ -175,14 +244,58 @@ export function SessionsPanel(props: SessionsPanelProps) {
   const [exportNote, setExportNote] = useState<{ error: boolean; text: string } | null>(null);
   const openMenu = (
     e: ReactMouseEvent,
-    target: { kind: "session"; session: LibrarySession } | { kind: "folder"; section: Section; path: string },
+    target:
+      | { kind: "session"; session: LibrarySession }
+      | { kind: "folder"; section: Section; path: string }
+      | { kind: "section"; section: Section },
   ) => {
     e.preventDefault();
     e.stopPropagation();
     setMenu({ ...target, x: e.clientX, y: e.clientY });
   };
+  /** Opens a menu under the button clicked. */
+  const openBelow = (
+    e: ReactMouseEvent<HTMLElement>,
+    target: { kind: "newSession"; folder: string } | { kind: "newFolder" },
+  ) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setMenu({ ...target, x: rect.left, y: rect.bottom });
+  };
+
+  /** Creates a folder inside `parent` and remembers the section it is for while it stays empty. */
+  const createFolder = async (parent: string, section: Section) => {
+    const path = await props.onNewFolder(parent);
+    if (!path) return;
+    remember((keys) => {
+      if (section === SECTION.REMOTE) keys.add(remoteFolderKey(path));
+      else keys.delete(remoteFolderKey(path));
+    });
+  };
+
+  const kindItem = (folder: string, kind: SessionKind): ContextMenuItem => ({
+    label: kindLabel(kind),
+    icon: <KindIcon kind={kind} />,
+    onSelect: () => props.onNewSession(folder, kind),
+  });
 
   const menuItems = (m: Menu): ContextMenuItem[] => {
+    if (m.kind === "newSession") {
+      const terminals = TERMINAL_KINDS.filter((kind) => offerMosh || kind !== "mosh");
+      return [
+        ...terminals.map((kind) => kindItem(m.folder, kind)),
+        { separator: true },
+        ...REMOTE_KINDS.map((kind) => kindItem(m.folder, kind)),
+      ];
+    }
+    if (m.kind === "newFolder") {
+      return [
+        { label: t("sessions.menu.terminalsFolder"), onSelect: () => void createFolder("", SECTION.TERMINAL) },
+        { label: t("sessions.menu.remoteFolder"), onSelect: () => void createFolder("", SECTION.REMOTE) },
+      ];
+    }
+    if (m.kind === "section") {
+      return [{ label: t("sessions.menu.newFolder"), onSelect: () => void createFolder("", m.section) }];
+    }
     if (m.kind === "session") {
       const { session } = m;
       // Enter connects the selected session too.
@@ -231,8 +344,12 @@ export function SessionsPanel(props: SessionsPanelProps) {
     };
     if (!editable) return [connectAll];
     return [
-      { label: t("sessions.menu.newSessionHere"), onSelect: () => props.onNewSession(m.path) },
-      { label: t("sessions.menu.newFolderHere"), onSelect: () => props.onNewFolder(m.path) },
+      // Goes on to the session types, in the same place.
+      {
+        label: t("sessions.menu.newSessionHere"),
+        onSelect: () => setMenu({ kind: "newSession", folder: m.path, x: m.x, y: m.y }),
+      },
+      { label: t("sessions.menu.newFolderHere"), onSelect: () => void createFolder(m.path, m.section) },
       connectAll,
       { separator: true },
       { label: t("sessions.menu.deleteFolder"), onSelect: () => props.onDeleteFolder(m.path), danger: true },
@@ -305,12 +422,9 @@ export function SessionsPanel(props: SessionsPanelProps) {
     });
 
   const toggle = (path: string) =>
-    setCollapsed((prev) => {
-      const next = new Set(prev);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
-      saveFoldedSessionFolders(next);
-      return next;
+    remember((keys) => {
+      if (keys.has(path)) keys.delete(path);
+      else keys.add(path);
     });
 
   const renderNode = (node: TreeNode, depth: number, section: Section) => {
@@ -337,8 +451,10 @@ export function SessionsPanel(props: SessionsPanelProps) {
             <span className="tree-row__label" dir="auto">{node.name}</span>
             {editable && (
               <span className="tree-row__actions" onClick={(e) => e.stopPropagation()}>
-                <button title={t("sessions.panel.newSessionHere")} onClick={() => props.onNewSession(node.path)}>+</button>
-                <button title={t("sessions.panel.newSubfolder")} onClick={() => props.onNewFolder(node.path)}>⊞</button>
+                <button title={t("sessions.panel.newSessionHere")} onClick={(e) => openBelow(e, { kind: "newSession", folder: node.path })}>
+                  +
+                </button>
+                <button title={t("sessions.panel.newSubfolder")} onClick={() => void createFolder(node.path, section)}>⊞</button>
                 <button title={t("sessions.panel.deleteFolder")} onClick={() => props.onDeleteFolder(node.path)}>🗑</button>
               </span>
             )}
@@ -385,8 +501,8 @@ export function SessionsPanel(props: SessionsPanelProps) {
         <span>{t("sessions.panel.title")}</span>
         {editable && (
           <span className="sidebar__actions">
-            <ToolButton icon={Plus} label={t("sessions.edit.newTitle")} onClick={() => props.onNewSession("")} />
-            <ToolButton icon={FolderPlus} label={t("sftp.panel.newFolder")} onClick={() => props.onNewFolder("")} />
+            <ToolButton icon={Plus} label={t("sessions.edit.newTitle")} onClick={(e) => openBelow(e, { kind: "newSession", folder: "" })} />
+            <ToolButton icon={FolderPlus} label={t("sftp.panel.newFolder")} onClick={(e) => openBelow(e, { kind: "newFolder" })} />
             <ToolButton
               icon={Download}
               label={t("sessions.import.title")}
@@ -439,6 +555,7 @@ export function SessionsPanel(props: SessionsPanelProps) {
                 className="sessions-section__heading"
                 aria-expanded={open}
                 onClick={() => toggle(sectionFoldKey(section))}
+                onContextMenu={editable ? (e) => openMenu(e, { kind: "section", section }) : undefined}
               >
                 <span className="tree-row__chevron" aria-hidden="true">{open ? "▾" : "▸"}</span>
                 <span id={labelId} className="sessions-section__label">
@@ -455,7 +572,16 @@ export function SessionsPanel(props: SessionsPanelProps) {
           );
         })}
       </div>
-      {menu && <ContextMenu x={menu.x} y={menu.y} items={menuItems(menu)} onClose={() => setMenu(null)} />}
+      {menu && (
+        // A new key per menu: one opened from another (New session here…) focuses its first item again.
+        <ContextMenu
+          key={`${menu.kind}:${menu.x}:${menu.y}`}
+          x={menu.x}
+          y={menu.y}
+          items={menuItems(menu)}
+          onClose={() => setMenu(null)}
+        />
+      )}
       {importMenu && (
         <ContextMenu
           x={importMenu.x}

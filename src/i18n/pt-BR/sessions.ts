@@ -37,6 +37,9 @@ export const sessions: Messages<typeof en> = {
     connectAll: "Conectar todas ({count})",
     newSessionHere: "Nova sessão aqui…",
     newFolderHere: "Nova pasta aqui…",
+    newFolder: "Nova pasta…",
+    terminalsFolder: "Pasta de terminais",
+    remoteFolder: "Pasta de áreas de trabalho remotas",
     deleteFolder: "Excluir pasta",
   },
   edit: {

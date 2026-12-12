@@ -38,6 +38,9 @@ export const sessions: Messages<typeof en> = {
     connectAll: "すべて接続 ({count})",
     newSessionHere: "ここに新しいセッション…",
     newFolderHere: "ここに新しいフォルダー…",
+    newFolder: "新しいフォルダー…",
+    terminalsFolder: "ターミナル用フォルダー",
+    remoteFolder: "リモートデスクトップ用フォルダー",
     deleteFolder: "フォルダーを削除",
   },
   edit: {

@@ -37,6 +37,9 @@ export const sessions: Messages<typeof en> = {
     connectAll: "모두 연결({count})",
     newSessionHere: "여기에 새 세션…",
     newFolderHere: "여기에 새 폴더…",
+    newFolder: "새 폴더…",
+    terminalsFolder: "터미널 폴더",
+    remoteFolder: "원격 데스크톱 폴더",
     deleteFolder: "폴더 삭제",
   },
   edit: {

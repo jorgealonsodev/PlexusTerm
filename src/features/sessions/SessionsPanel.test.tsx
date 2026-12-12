@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { emptyLibrary, libraryReducer, type LibrarySession, type SavedSession } from "./library";
 import { SessionsPanel } from "./SessionsPanel";
+import { PlatformContext } from "../platform/usePlatform";
 
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -21,6 +22,27 @@ const web: SavedSession = {
   auth: { method: "agent" },
 };
 const library = libraryReducer(emptyLibrary, { type: "saveSession", session: web });
+
+/** The panel and a way to render it again with new props (the library after a change). */
+function renderControlled(overrides: Partial<Parameters<typeof SessionsPanel>[0]> = {}) {
+  const props = {
+    library,
+    status: { state: "ready" as const },
+    saveError: null,
+    onOpen: vi.fn(),
+    onNewSession: vi.fn(),
+    onEdit: vi.fn(),
+    onDelete: vi.fn(),
+    onNewFolder: vi.fn(),
+    onDeleteFolder: vi.fn(),
+    onImport: vi.fn(),
+    onDuplicate: vi.fn(),
+    onMove: vi.fn(),
+    ...overrides,
+  };
+  const view = render(<SessionsPanel {...props} />);
+  return { props, rerender: (next: Parameters<typeof SessionsPanel>[0]) => view.rerender(<SessionsPanel {...next} />) };
+}
 
 function renderPanel(overrides: Partial<Parameters<typeof SessionsPanel>[0]> = {}) {
   const props = {
@@ -168,7 +190,9 @@ describe("SessionsPanel", () => {
       "Delete folder",
     ]);
     fireEvent.click(screen.getByRole("menuitem", { name: "New session here…" }));
-    expect(props.onNewSession).toHaveBeenCalledWith("Prod");
+    // It goes on to the session types.
+    fireEvent.click(screen.getByRole("menuitem", { name: "SSH" }));
+    expect(props.onNewSession).toHaveBeenCalledWith("Prod", "ssh");
     fireEvent.contextMenu(screen.getByText("Prod"), { clientX: 5, clientY: 5 });
     fireEvent.click(screen.getByRole("menuitem", { name: "New folder here…" }));
     expect(props.onNewFolder).toHaveBeenCalledWith("Prod");
@@ -471,6 +495,165 @@ describe("SessionsPanel", () => {
       fireEvent.pointerMove(window, { clientX: 10, clientY: 40 });
       fireEvent.pointerUp(window, { clientX: 10, clientY: 40 });
       expect(props.onMove).toHaveBeenCalledWith(expect.objectContaining({ id: "v1" }), "Empty");
+    });
+  });
+
+  describe("New session and New folder menus", () => {
+    afterEach(() => localStorage.clear());
+
+    const TYPES = ["SSH", "Serial", "Telnet", "Mosh", "Local terminal", "RDP", "VNC"];
+    const menuNames = () => screen.getAllByRole("menuitem").map((i) => i.textContent);
+    const section = (name: string) => screen.queryByRole("region", { name });
+    const rowsOf = (name: string) =>
+      [...(section(name)?.querySelectorAll(".tree-row__label") ?? [])].map((label) => label.textContent);
+    const withFolder = (path: string) => libraryReducer(library, { type: "addFolder", path });
+
+    it("lists the session types with their icons, terminals then remote desktops, and opens the one chosen", () => {
+      const props = renderPanel();
+      fireEvent.click(screen.getByRole("button", { name: "New session" }));
+      expect(menuNames()).toEqual(TYPES);
+      const menu = screen.getByRole("menu");
+      expect(within(menu).getAllByRole("separator")).toHaveLength(1);
+      // The separator sits between Local terminal and RDP.
+      expect(menu.querySelector('[role="separator"]')?.previousElementSibling?.textContent).toBe("Local terminal");
+      for (const item of screen.getAllByRole("menuitem")) expect(item.querySelector("svg")).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: "RDP" }));
+      expect(props.onNewSession).toHaveBeenCalledWith("", "rdp");
+      expect(screen.queryByRole("menu")).toBeNull();
+      for (const [name, kind] of [["Serial", "serial"], ["Telnet", "telnet"], ["Mosh", "mosh"], ["Local terminal", "local"], ["VNC", "vnc"], ["SSH", "ssh"]]) {
+        fireEvent.click(screen.getByRole("button", { name: "New session" }));
+        fireEvent.click(screen.getByRole("menuitem", { name }));
+        expect(props.onNewSession).toHaveBeenLastCalledWith("", kind);
+      }
+    });
+
+    it("offers no Mosh on Windows", () => {
+      render(
+        <PlatformContext.Provider value="windows">
+          <SessionsPanel
+            library={library}
+            status={{ state: "ready" }}
+            saveError={null}
+            onOpen={vi.fn()}
+            onNewSession={vi.fn()}
+            onEdit={vi.fn()}
+            onDelete={vi.fn()}
+            onNewFolder={vi.fn()}
+            onDeleteFolder={vi.fn()}
+            onImport={vi.fn()}
+            onDuplicate={vi.fn()}
+            onMove={vi.fn()}
+          />
+        </PlatformContext.Provider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "New session" }));
+      expect(menuNames()).toEqual(TYPES.filter((name) => name !== "Mosh"));
+    });
+
+    it("offers the session types from a folder's + button, in that folder", () => {
+      const props = renderPanel();
+      fireEvent.click(screen.getByTitle("New session here"));
+      expect(menuNames()).toEqual(TYPES);
+      fireEvent.click(screen.getByRole("menuitem", { name: "VNC" }));
+      expect(props.onNewSession).toHaveBeenCalledWith("Prod", "vnc");
+    });
+
+    it("asks which section a new folder is for", async () => {
+      const props = renderPanel({ onNewFolder: vi.fn(async () => "Lab") });
+      fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+      expect(menuNames()).toEqual(["Terminals folder", "Remote desktops folder"]);
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: "Remote desktops folder" })));
+      expect(props.onNewFolder).toHaveBeenCalledWith("");
+    });
+
+    it("shows an empty folder made for remote desktops only under Remote desktops, also after a reload", async () => {
+      const onNewFolder = vi.fn(async () => "Lab");
+      renderPanel({ onNewFolder });
+      fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: "Remote desktops folder" })));
+      cleanup();
+      renderPanel({ library: withFolder("Lab") });
+      expect(rowsOf("Remote desktops")).toEqual(["Lab"]);
+      expect(rowsOf("Terminals")).toEqual(["Prod", "web"]);
+      // Its sessions decide once it has some.
+      cleanup();
+      renderPanel({ library: libraryReducer(withFolder("Lab"), { type: "saveSession", session: { ...web, id: "2", name: "lab box", folder: "Lab" } }) });
+      expect(section("Remote desktops")).toBeNull();
+      expect(rowsOf("Terminals")).toEqual(["Lab", "lab box", "Prod", "web"]);
+    });
+
+    it("keeps an empty folder made for terminals under Terminals, as before", async () => {
+      const props = renderPanel({ onNewFolder: vi.fn(async () => "Lab") });
+      fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: "Terminals folder" })));
+      expect(props.onNewFolder).toHaveBeenCalledWith("");
+      cleanup();
+      renderPanel({ library: withFolder("Lab") });
+      expect(rowsOf("Terminals")).toEqual(["Lab", "Prod", "web"]);
+      expect(section("Remote desktops")).toBeNull();
+    });
+
+    it("forgets the section of a deleted folder", async () => {
+      renderPanel({ onNewFolder: vi.fn(async () => "Lab") });
+      fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: "Remote desktops folder" })));
+      cleanup();
+      // The library without it, once read.
+      renderPanel({ library });
+      cleanup();
+      renderPanel({ library: withFolder("Lab") });
+      expect(rowsOf("Terminals")).toEqual(["Lab", "Prod", "web"]);
+      expect(section("Remote desktops")).toBeNull();
+    });
+
+    it("keeps the remembered section while the library is still loading", async () => {
+      renderPanel({ onNewFolder: vi.fn(async () => "Lab") });
+      fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: "Remote desktops folder" })));
+      cleanup();
+      renderPanel({ library: emptyLibrary, status: { state: "loading" } });
+      cleanup();
+      renderPanel({ library: withFolder("Lab") });
+      expect(rowsOf("Remote desktops")).toEqual(["Lab"]);
+    });
+
+    it("offers New folder on a section heading, for that section; subfolders follow their section", async () => {
+      const rdpLibrary = libraryReducer(library, {
+        type: "saveSession",
+        session: { kind: "local", id: "l1", name: "shell", folder: "" },
+      });
+      const onNewFolder = vi.fn(async (parent: string) => (parent ? `${parent}/Sub` : "Lab"));
+      const { rerender, props } = renderControlled({ library: rdpLibrary, onNewFolder });
+      fireEvent.contextMenu(screen.getByRole("button", { name: /Terminals/ }), { clientX: 5, clientY: 5 });
+      expect(menuNames()).toEqual(["New folder…"]);
+      // Made from the Terminals heading: stays there.
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: "New folder…" })));
+      expect(onNewFolder).toHaveBeenLastCalledWith("");
+      rerender({ ...props, library: libraryReducer(rdpLibrary, { type: "addFolder", path: "Lab" }) });
+      expect(rowsOf("Terminals")).toContain("Lab");
+      expect(section("Remote desktops")).toBeNull();
+    });
+
+    it("makes a subfolder of a remote desktops folder for remote desktops too", async () => {
+      localStorage.clear();
+      const onNewFolder = vi.fn(async (parent: string) => (parent ? `${parent}/Sub` : "Lab"));
+      const { rerender, props } = renderControlled({ onNewFolder });
+      fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: "Remote desktops folder" })));
+      const lab = libraryReducer(library, { type: "addFolder", path: "Lab" });
+      rerender({ ...props, library: lab });
+      fireEvent.contextMenu(within(section("Remote desktops")!).getByRole("button", { name: /Remote desktops/ }), {
+        clientX: 5,
+        clientY: 5,
+      });
+      expect(menuNames()).toEqual(["New folder…"]);
+      fireEvent.keyDown(document, { key: "Escape" });
+      fireEvent.contextMenu(within(section("Remote desktops")!).getByText("Lab"), { clientX: 5, clientY: 5 });
+      await act(async () => void fireEvent.click(screen.getByRole("menuitem", { name: "New folder here…" })));
+      expect(onNewFolder).toHaveBeenLastCalledWith("Lab");
+      rerender({ ...props, library: libraryReducer(lab, { type: "addFolder", path: "Lab/Sub" }) });
+      expect(rowsOf("Remote desktops")).toEqual(["Lab", "Sub"]);
+      expect(rowsOf("Terminals")).toEqual(["Prod", "web"]);
     });
   });
 
