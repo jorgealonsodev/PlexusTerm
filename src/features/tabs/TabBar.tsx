@@ -3,7 +3,7 @@ import { useT } from "../../i18n/i18n";
 import { ContextMenu, type ContextMenuItem } from "../menu/ContextMenu";
 import { InlineRename, useHoverF2 } from "../common/InlineRename";
 import { ColorMenu } from "../toolbar/ColorMenu";
-import { ChevronDown, ChevronRight, Code, Lock, Maximize, Monitor, MonitorOff, MonitorX, Share2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Code, Lock, Monitor, MonitorOff, MonitorX, Share2 } from "lucide-react";
 import { CliIcon, cliName } from "../devmode/CliIcon";
 import { titleWithoutCliMark } from "../devmode/devMode";
 import { mostUrgent, type AgentState } from "../devmode/agentState";
@@ -868,7 +868,19 @@ export function TabBar(props: TabBarProps) {
                   }}
                   onClick={() => props.onRdpFullScreen!(tab.key)}
                 >
-                  <Maximize size={11} aria-hidden="true" />
+                  <svg
+                    width="12"
+                    height="12"
+                    viewBox="0 0 12 12"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M1.75 4.25V1.75h2.5M7.75 1.75h2.5v2.5M10.25 7.75v2.5h-2.5M4.25 10.25h-2.5v-2.5" />
+                  </svg>
                 </button>
               )}
             {!folded && (
