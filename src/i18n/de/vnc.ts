@@ -213,6 +213,7 @@ export const vnc = {
       invalidSetting: "Eine Einstellung dieser Sitzung kann nicht an den VNC-Client übergeben werden: Bearbeite die Sitzung, um sie zu korrigieren.",
       passwordControl: "Das gespeicherte Passwort enthält ein Steuerzeichen und kann daher nicht an den VNC-Client übergeben werden.",
       launch: "Der VNC-Client konnte nicht gestartet werden.",
+      insecurePeer: "Dieser VNC-Client kann nicht zu Verschlüsselung gezwungen werden, und der Server ist nicht in einem privaten Netzwerk, daher hat PlexusTerm ihn nicht geöffnet. Verbinde dich über eine SSH-Sitzung, verwende TigerVNC oder TurboVNC oder stelle die Sicherheit der Sitzung auf Keine Verschlüsselung, wenn du allen Netzwerken dazwischen vertraust.",
       generic: "Die Sitzung konnte nicht im VNC-Client geöffnet werden.",
     },
   },

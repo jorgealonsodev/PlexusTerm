@@ -19,7 +19,8 @@ use crate::ssh::{ProxiedTarget, SshAuth, SshTarget};
 use crate::vnc::VncError;
 use crate::vnc::native::{
     NativeVncClient, ValidatedVncTarget, VncClientKind, VncCredentialUse, VncLauncher, VncProbe,
-    classify_viewer, discover, launch_native, plan_launch, resolve_client, security_types_arg,
+    classify_viewer, discover, launch_native, launch_native_with_idle_timeout, plan_launch,
+    resolve_client, security_types_arg,
 };
 use crate::vnc::session::{VncQuality, VncSecurity, VncTarget};
 use crate::vnc::tunnel::VncTunnel;
@@ -325,6 +326,97 @@ fn security_types_matrix_enforces_r5_and_r5b() {
     assert!(security_types_arg(VncSecurity::SshTunnel, false).is_none());
 }
 
+/// R5: TigerVNC's unencrypted RSA-AES variants (`RA2ne`, `RA2ne_256`) count as no encryption, so
+/// they are never offered where clear text is refused.
+#[test]
+fn unencrypted_rsa_aes_never_offered_when_clear_text_is_refused() {
+    for (security, private) in [
+        (VncSecurity::Tls, false),
+        (VncSecurity::Tls, true),
+        (VncSecurity::Vencrypt, false),
+        (VncSecurity::Auto, false),
+    ] {
+        let types = security_types_arg(security, private).expect("SecurityTypes present");
+        assert!(
+            !types.split(',').any(|t| t.starts_with("RA2ne")),
+            "{security:?} (private={private}) offers an unencrypted RSA-AES variant: {types}"
+        );
+        assert!(
+            types.split(',').any(|t| t == "RA2"),
+            "{security:?} (private={private}) should still offer encrypted RSA-AES: {types}"
+        );
+    }
+}
+
+/// Viewers that cannot be given `-SecurityTypes` never get a clear-text-capable launch to a public
+/// peer: anything but `ssh-tunnel` or `none` is refused as `InsecurePeer` unless the host is private.
+#[test]
+fn unconstrainable_viewers_refuse_a_public_peer_unless_tunnelled_or_none() {
+    let clients = [
+        NativeVncClient {
+            kind: VncClientKind::Remmina,
+            label: "Remmina".to_string(),
+            launcher: VncLauncher::Program(PathBuf::from("/usr/bin/remmina")),
+        },
+        NativeVncClient {
+            kind: VncClientKind::RealVnc,
+            label: "RealVNC".to_string(),
+            launcher: VncLauncher::Program(PathBuf::from("/usr/bin/vncviewer")),
+        },
+        NativeVncClient {
+            kind: VncClientKind::Generic,
+            label: "viewer".to_string(),
+            launcher: VncLauncher::Program(PathBuf::from("/usr/bin/viewer")),
+        },
+        NativeVncClient {
+            kind: VncClientKind::ScreenSharing,
+            label: "Screen Sharing".to_string(),
+            launcher: VncLauncher::OpenUrl,
+        },
+    ];
+    for client in &clients {
+        for security in [VncSecurity::Auto, VncSecurity::Tls, VncSecurity::Vencrypt] {
+            let raw = base_target("203.0.113.5", 5900, security);
+            let validated = ValidatedVncTarget::validate(&raw).expect("valid");
+            assert!(
+                matches!(
+                    plan_launch(client, &validated, None, false, None),
+                    Err(VncError::InsecurePeer)
+                ),
+                "{:?} {security:?} to a public peer must be refused",
+                client.kind
+            );
+            // A private peer is allowed.
+            assert!(
+                plan_launch(client, &validated, None, true, None).is_ok(),
+                "{:?} {security:?} to a private peer must launch",
+                client.kind
+            );
+        }
+        // `none` is the user's explicit choice; `ssh-tunnel` points the viewer at loopback.
+        let raw = base_target("203.0.113.5", 5900, VncSecurity::None);
+        let validated = ValidatedVncTarget::validate(&raw).expect("valid");
+        assert!(plan_launch(client, &validated, None, false, None).is_ok());
+        let raw = base_target("203.0.113.5", 5900, VncSecurity::SshTunnel);
+        let validated = ValidatedVncTarget::validate(&raw).expect("valid");
+        assert!(plan_launch(client, &validated, Some(("127.0.0.1", 40000)), false, None).is_ok());
+    }
+
+    // TigerVNC / TurboVNC take `-SecurityTypes`, so a public peer is constrained, not refused.
+    for kind in [VncClientKind::TigerVnc, VncClientKind::TurboVnc] {
+        let client = NativeVncClient {
+            kind,
+            label: "viewer".to_string(),
+            launcher: VncLauncher::Program(PathBuf::from("/usr/bin/vncviewer")),
+        };
+        for security in [VncSecurity::Auto, VncSecurity::Tls, VncSecurity::Vencrypt] {
+            let raw = base_target("203.0.113.5", 5900, security);
+            let validated = ValidatedVncTarget::validate(&raw).expect("valid");
+            assert!(plan_launch(&client, &validated, None, false, None).is_ok());
+        }
+    }
+}
+
 #[test]
 fn plan_launch_emits_view_only_shared_and_never_passwd_flags() {
     let client = NativeVncClient {
@@ -517,6 +609,56 @@ async fn fake_viewer_non_tigervnc_clients_never_receive_vnc_password_in_env_or_a
             content.contains("ENV_PW=<unset>"),
             "{label} must not have VNC_PASSWORD set: {content}"
         );
+    }
+}
+
+/// A Remmina-kind viewer launched against a public `tls` host is refused before anything starts,
+/// while the same viewer against a private `tls` host is launched (DNS-free IP literals).
+#[cfg(unix)]
+#[tokio::test]
+async fn unconstrainable_viewer_is_not_started_for_a_public_peer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let report = dir.path().join("report.txt");
+    let script = write_fake_viewer(dir.path(), "remmina", &report, 0);
+    let client = NativeVncClient {
+        kind: VncClientKind::Remmina,
+        label: "Remmina".to_string(),
+        launcher: VncLauncher::Program(script),
+    };
+    let (_, ssh_kh) = super::ssh_known_hosts();
+
+    let raw = base_target("203.0.113.5", 5900, VncSecurity::Tls);
+    let validated = ValidatedVncTarget::validate(&raw).expect("valid");
+    let refused = tokio::time::timeout(
+        TEST_TIMEOUT,
+        launch_native(
+            &client, &validated, &raw, None, None, None, None, &ssh_kh, None,
+        ),
+    )
+    .await
+    .expect("timeout");
+    assert!(
+        matches!(refused, Err(VncError::InsecurePeer)),
+        "{refused:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!report.exists(), "the viewer must never start");
+
+    let raw = base_target("192.168.1.5", 5900, VncSecurity::Tls);
+    let validated = ValidatedVncTarget::validate(&raw).expect("valid");
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        launch_native(
+            &client, &validated, &raw, None, None, None, None, &ssh_kh, None,
+        ),
+    )
+    .await
+    .expect("timeout")
+    .expect("a private tls peer launches");
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    while !report.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "report not written");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -830,4 +972,154 @@ async fn ssh_tunnel_spawns_local_forward_and_closes_cleanly_when_viewer_exits() 
         TcpStream::connect(("127.0.0.1", local_port)).await.is_err(),
         "local forward listener should be closed after viewer exited"
     );
+}
+
+#[cfg(unix)]
+fn mock_tunnel(ssh: &MockSsh) -> VncTunnel {
+    VncTunnel {
+        target: ProxiedTarget {
+            target: SshTarget {
+                host: "127.0.0.1".to_string(),
+                port: ssh.addr.port(),
+                username: "tester".to_string(),
+                auth: SshAuth::Password {
+                    password: "ssh-secret".to_string(),
+                },
+                jumps: Vec::new(),
+            },
+            proxy_command: None,
+        },
+        trusted_fingerprint: None,
+        storage: None,
+    }
+}
+
+/// Starts a mock SSH server, launches a Remmina-kind fake viewer that records its `vnc://` URL and
+/// exits 0 at once (as `remmina -c` handing off to a running instance does), and answers the
+/// local forward's port.
+#[cfg(unix)]
+async fn launch_handoff_viewer(idle: Duration) -> (MockSsh, tempfile::TempDir, u16) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ssh = MockSsh::start().await;
+    let kh_dir = tempfile::tempdir().expect("tempdir");
+    let known_hosts = kh_dir.path().join("known_hosts");
+    russh::keys::known_hosts::learn_known_hosts_path(
+        "127.0.0.1",
+        ssh.addr.port(),
+        &ssh.host_key,
+        &known_hosts,
+    )
+    .expect("learn host key");
+
+    let endpoint_file = kh_dir.path().join("endpoint.txt");
+    let script = kh_dir.path().join("remmina");
+    let body = format!(
+        "#!/bin/sh\n\
+         for arg in \"$@\"; do last=\"$arg\"; done\n\
+         echo \"$last\" > \"{}\"\n\
+         exit 0\n",
+        endpoint_file.display()
+    );
+    std::fs::write(&script, body).expect("write script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let client = NativeVncClient {
+        kind: VncClientKind::Remmina,
+        label: "Remmina".to_string(),
+        launcher: VncLauncher::Program(script),
+    };
+    let raw = base_target("vnc.remote.internal", 5907, VncSecurity::SshTunnel);
+    let validated = ValidatedVncTarget::validate(&raw).expect("valid");
+    let tunnel = mock_tunnel(&ssh);
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        launch_native_with_idle_timeout(
+            &client,
+            &validated,
+            &raw,
+            None,
+            None,
+            None,
+            Some(&tunnel),
+            &known_hosts,
+            None,
+            idle,
+        ),
+    )
+    .await
+    .expect("launch timeout")
+    .expect("launched");
+
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let endpoint = loop {
+        let text = std::fs::read_to_string(&endpoint_file).unwrap_or_default();
+        if text.ends_with('\n') {
+            break text.trim().to_string();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "endpoint not written"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let port: u16 = endpoint
+        .strip_prefix("vnc://127.0.0.1:")
+        .unwrap_or_else(|| panic!("viewer must point at vnc://127.0.0.1:<port>, got {endpoint}"))
+        .parse()
+        .expect("valid port");
+    (ssh, kh_dir, port)
+}
+
+#[cfg(unix)]
+async fn assert_forward_closes(ssh: &MockSsh, port: u16, why: &str) {
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    while ssh.open_connections.load(Ordering::SeqCst) != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "SSH not closed: {why}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+        "local forward still listening: {why}"
+    );
+}
+
+/// R15 "for the life of the viewer" with launchers that hand off and exit at once (`remmina -c`,
+/// macOS `open vnc://`): the forward outlives the launcher process, closes after its last
+/// connection ends, and closes after the idle timeout when nobody ever connects.
+#[cfg(unix)]
+#[tokio::test]
+async fn handoff_viewer_keeps_forward_until_last_connection_or_idle_timeout() {
+    // Phase 1: the handed-off viewer connects 500 ms after the launcher exited.
+    let (ssh, _dir, port) = launch_handoff_viewer(Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut tcp = tokio::time::timeout(TEST_TIMEOUT, TcpStream::connect(("127.0.0.1", port)))
+        .await
+        .expect("connect timeout")
+        .expect("the forward must still accept after the launcher exited");
+    let mut banner = [0u8; 12];
+    tokio::time::timeout(TEST_TIMEOUT, tcp.read_exact(&mut banner))
+        .await
+        .expect("banner timeout")
+        .expect("banner");
+    assert_eq!(&banner, b"RFB 003.008\n");
+    assert_eq!(ssh.open_connections.load(Ordering::SeqCst), 1);
+    drop(tcp);
+    assert_forward_closes(&ssh, port, "after the last connection ended").await;
+
+    // Phase 2: nobody connects; the forward closes at the idle timeout, not before.
+    let idle = Duration::from_millis(1500);
+    let started = tokio::time::Instant::now();
+    let (ssh, _dir, port) = launch_handoff_viewer(idle).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        ssh.open_connections.load(Ordering::SeqCst),
+        1,
+        "the forward must not close before the idle timeout"
+    );
+    assert_forward_closes(&ssh, port, "after the idle timeout").await;
+    assert!(started.elapsed() >= idle, "closed before the idle timeout");
 }

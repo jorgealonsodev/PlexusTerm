@@ -119,6 +119,9 @@ export function vncNativeErrorText(err: unknown): string {
         : t("vnc.native.error.invalidSetting");
     case VNC_ERROR.CONNECTION:
       return error.reason === "launch" ? t("vnc.native.error.launch") : t("vnc.native.error.generic");
+    // R5b: a viewer that cannot be kept from clear text is not started for a public peer.
+    case VNC_ERROR.INSECURE_PEER:
+      return t("vnc.native.error.insecurePeer");
     // R5a: the tunnel's SSH failures read exactly as the embedded pane's.
     case VNC_ERROR.SSH_HOST_KEY:
     case VNC_ERROR.SSH_HOST_KEY_CHANGED:

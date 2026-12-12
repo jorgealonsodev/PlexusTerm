@@ -236,6 +236,7 @@ export const vnc = {
       invalidSetting: "A setting of this session cannot be given to the VNC client: edit the session to correct it.",
       passwordControl: "The saved password contains a control character, so it cannot be given to the VNC client.",
       launch: "The VNC client could not be started.",
+      insecurePeer: "This VNC client cannot be made to require encryption, and the server is not on a private network, so PlexusTerm did not open it. Connect through an SSH session, use TigerVNC or TurboVNC, or set the session's Security to No encryption if you trust every network in between.",
       generic: "The session could not be opened in the VNC client.",
     },
   },

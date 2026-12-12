@@ -11,11 +11,15 @@
 //!   all other viewers (TurboVNC, RealVNC, Remmina, macOS Screen Sharing, generic overrides)
 //!   receive no password and prompt the user themselves.
 //! - For `security: "ssh-tunnel"`, a local loopback TCP forward (`127.0.0.1:0`) is bound and
-//!   forwarded over the saved SSH session's `direct-tcpip` channel for the lifetime of the spawned
-//!   viewer process, closing cleanly when the viewer exits.
+//!   forwarded over the saved SSH session's `direct-tcpip` channel for the life of the viewer:
+//!   TigerVNC/TurboVNC close it when they exit; a launcher that may hand off and exit at once
+//!   (`open vnc://`, `remmina -c`, RealVNC, generic) leaves it open while it has a connection,
+//!   closing after the last one, or after [`HANDOFF_IDLE_TIMEOUT`] when none came.
 //! - For non-tunnelled sessions on TigerVNC/TurboVNC, `-SecurityTypes` enforces R5/R5b (encrypted
-//!   types first; clear-text `VncAuth,None` omitted for `tls`/`vencrypt` and for `auto` against
-//!   non-private peers).
+//!   types first; clear-text `VncAuth,None` and the unencrypted `RA2ne` omitted for
+//!   `tls`/`vencrypt` and for `auto` against non-private peers).
+//! - Viewers that cannot be given `-SecurityTypes` are refused ([`VncError::InsecurePeer`]) for
+//!   `auto`/`tls`/`vencrypt` unless the host is private; `none` and `ssh-tunnel` are allowed.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -77,16 +81,25 @@ const WINDOWS_REALVNC_PATHS: &[&str] = &[
 const LINUX_TURBOVNC_PATHS: &[&str] = &["/opt/TurboVNC/bin/vncviewer"];
 
 /// Encrypted security types for TigerVNC/TurboVNC when clear text is disallowed (`tls`/`vencrypt`).
+///
+/// TigerVNC's `RA2ne` (RSA-AES without encryption of the stream) counts as no encryption (R5), so
+/// it is never listed where clear text is refused.
 const SECURITY_TYPES_ENCRYPTED_ONLY: &str =
-    "X509Plain,X509Vnc,X509None,RA2,RA2ne,TLSPlain,TLSVnc,TLSNone";
+    "X509Plain,X509Vnc,X509None,RA2,TLSPlain,TLSVnc,TLSNone";
 
-/// Encrypted security types for `auto` against a non-private peer (never `None` or `VncAuth`).
-const SECURITY_TYPES_AUTO_PUBLIC: &str = "X509Plain,X509Vnc,X509None,RA2,RA2ne,TLSVnc,TLSNone";
+/// Encrypted security types for `auto` against a non-private peer (never `None`, `VncAuth` or the
+/// unencrypted `RA2ne`).
+const SECURITY_TYPES_AUTO_PUBLIC: &str = "X509Plain,X509Vnc,X509None,RA2,TLSVnc,TLSNone";
 
 /// Security types when clear text is permitted (`auto` against a private peer, or `none`):
-/// encrypted types are still listed first so encryption is preferred whenever offered.
+/// encrypted types are still listed first so encryption is preferred whenever offered; the
+/// unencrypted `RA2ne` sits with the clear-text types after them.
 const SECURITY_TYPES_WITH_CLEARTEXT: &str =
-    "X509Plain,X509Vnc,X509None,RA2,RA2ne,TLSVnc,TLSNone,VncAuth,None";
+    "X509Plain,X509Vnc,X509None,RA2,TLSVnc,TLSNone,RA2ne,VncAuth,None";
+
+/// How long a forward started for a launcher that hands off and exits at once (`open vnc://`,
+/// `remmina -c`) waits for its first connection after the launcher exited (R15).
+pub const HANDOFF_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The native VNC viewer family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -139,6 +152,20 @@ impl NativeVncClient {
     /// All other clients receive no password and prompt the user themselves.
     pub fn takes_password(&self) -> bool {
         self.kind == VncClientKind::TigerVnc
+    }
+
+    /// Whether the viewer is given `-SecurityTypes`, so it can be kept from falling back to clear
+    /// text (TigerVNC and TurboVNC started directly). Every other viewer chooses its own security.
+    pub fn takes_security_types(&self) -> bool {
+        matches!(self.launcher, VncLauncher::Program(_))
+            && matches!(self.kind, VncClientKind::TigerVnc | VncClientKind::TurboVnc)
+    }
+
+    /// Whether the launched process may hand the connection to another process and exit at once
+    /// (`open vnc://` to Screen Sharing, `remmina -c` to a running Remmina, or a viewer PlexusTerm
+    /// does not know). Its SSH forward then lives by its connections, not by the process (R15).
+    fn may_hand_off(&self) -> bool {
+        !self.takes_security_types()
     }
 
     pub fn info(&self) -> NativeVncClientInfo {
@@ -658,6 +685,9 @@ fn format_vnc_url(host: &str, port: u16) -> String {
 /// - `-passwd` and `-PasswordFile` are NEVER emitted.
 /// - Passwords NEVER appear in `args`.
 /// - `VNC_PASSWORD` (and `VNC_USERNAME`) are ONLY placed in `env` for [`VncClientKind::TigerVnc`].
+/// - A viewer that cannot be given `-SecurityTypes` is refused with [`VncError::InsecurePeer`] for
+///   `auto`, `tls` and `vencrypt` unless `peer_is_private`: it could fall back to clear text to a
+///   public peer, which R5b forbids. `none` (the user's choice) and `ssh-tunnel` are allowed.
 pub fn plan_launch(
     client: &NativeVncClient,
     target: &ValidatedVncTarget,
@@ -669,6 +699,16 @@ pub fn plan_launch(
         Some((h, p)) => (h, p),
         None => (target.host(), target.port),
     };
+
+    if !client.takes_security_types()
+        && matches!(
+            target.security,
+            VncSecurity::Auto | VncSecurity::Tls | VncSecurity::Vencrypt
+        )
+        && !peer_is_private
+    {
+        return Err(VncError::InsecurePeer);
+    }
 
     let mut env = Vec::new();
     let mut credentials = VncCredentialUse::Prompt;
@@ -845,9 +885,15 @@ fn ssh_with_hop(err: SshError, hop: Option<usize>) -> VncError {
 }
 
 /// Active local loopback TCP forward over an SSH connection, tied to a native viewer's lifetime.
+///
+/// While the viewer process runs, the forward stays open. For a launcher that hands off and exits
+/// ([`NativeVncClient::may_hand_off`]), [`LocalSshForward::release_and_wait`] then keeps it open
+/// while it has a connection: it closes when the last one ends, or after `idle` when none was ever
+/// accepted. Otherwise [`LocalSshForward::shutdown`] closes it when the viewer exits.
 struct LocalSshForward {
     local_port: u16,
     stop: Option<oneshot::Sender<()>>,
+    release: Option<oneshot::Sender<()>>,
     done: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -858,6 +904,7 @@ impl LocalSshForward {
         known_hosts: &Path,
         dest_host: String,
         dest_port: u16,
+        idle: Duration,
     ) -> Result<Self, VncError> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
@@ -904,18 +951,40 @@ impl LocalSshForward {
         }
 
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let (release_tx, mut release_rx) = oneshot::channel::<()>();
         let connection = Arc::new(connection);
         let done = tokio::spawn(async move {
             let mut connections = JoinSet::new();
+            let mut released = false;
+            let mut accepted_any = false;
+            let mut idle_deadline: Option<tokio::time::Instant> = None;
             loop {
+                if released && accepted_any && connections.is_empty() {
+                    break;
+                }
+                let idle_expired = async {
+                    match idle_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     biased;
                     _ = &mut stop_rx => break,
+                    _ = &mut release_rx, if !released => {
+                        released = true;
+                        if !accepted_any {
+                            idle_deadline = tokio::time::Instant::now().checked_add(idle);
+                        }
+                    }
+                    () = idle_expired => break,
                     accepted = listener.accept() => {
                         let Ok((tcp, peer)) = accepted else {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         };
+                        accepted_any = true;
+                        idle_deadline = None;
                         let conn = Arc::clone(&connection);
                         let host = dest_host.clone();
                         connections.spawn(async move {
@@ -940,8 +1009,20 @@ impl LocalSshForward {
         Ok(Self {
             local_port,
             stop: Some(stop_tx),
+            release: Some(release_tx),
             done: Some(done),
         })
+    }
+
+    /// The launcher process exited after handing off: the forward now lives by its connections
+    /// (closing after the last one, or after the idle timeout when none came). Waits until it closed.
+    async fn release_and_wait(mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+        if let Some(done) = self.done.take() {
+            let _ = done.await;
+        }
     }
 
     async fn shutdown(mut self) {
@@ -1009,24 +1090,46 @@ async fn spawn_retrying(
     }
 }
 
-/// Supervises the spawned native viewer: tears down any local SSH forward on exit, and reports
-/// early non-zero exits via `diaglog` (code-only) and `on_early_exit`.
+/// Supervises the spawned native viewer: reports early non-zero exits via `diaglog` (code-only)
+/// and `on_early_exit`, and ends any local SSH forward. A viewer that runs for its session
+/// (TigerVNC, TurboVNC) closes the forward when it exits; a launcher that may have handed off
+/// (`hand_off`) and exited successfully leaves the forward to its connections (R15).
 async fn supervise_child(
     mut child: tokio::process::Child,
     forward: Option<LocalSshForward>,
+    hand_off: bool,
     label: String,
     on_early_exit: Option<OnEarlyExit>,
 ) {
     let started = Instant::now();
     let status = child.wait().await.ok();
-    if let Some(forward) = forward {
-        forward.shutdown().await;
+    let succeeded = status.is_some_and(|s| s.success());
+    let forward_task = forward.map(|forward| {
+        tokio::spawn(async move {
+            if hand_off && succeeded {
+                forward.release_and_wait().await;
+            } else {
+                forward.shutdown().await;
+            }
+        })
+    });
+    report_exit(status, started, &label, on_early_exit);
+    if let Some(task) = forward_task {
+        let _ = task.await;
     }
+}
+
+fn report_exit(
+    status: Option<std::process::ExitStatus>,
+    started: Instant,
+    label: &str,
+    on_early_exit: Option<OnEarlyExit>,
+) {
     let Some(status) = status else {
         return;
     };
     let elapsed = started.elapsed();
-    if let Some(exit) = early_exit(&label, status, elapsed) {
+    if let Some(exit) = early_exit(label, status, elapsed) {
         let how = match exit.code {
             Some(code) => format!("exit code {code}"),
             None => exit
@@ -1046,7 +1149,7 @@ async fn supervise_child(
 }
 
 /// Launches the native VNC viewer for `target`, starting an ephemeral loopback SSH forward when
-/// `target.security == VncSecurity::SshTunnel` and cleaning it up when the viewer exits.
+/// `target.security == VncSecurity::SshTunnel` and cleaning it up when the viewer is done with it.
 #[allow(clippy::too_many_arguments)]
 pub async fn launch_native(
     client: &NativeVncClient,
@@ -1059,6 +1162,51 @@ pub async fn launch_native(
     ssh_known_hosts: &Path,
     on_early_exit: Option<OnEarlyExit>,
 ) -> Result<NativeVncLaunched, VncError> {
+    launch_native_with_idle_timeout(
+        client,
+        target,
+        raw_target,
+        password,
+        session_id,
+        secrets,
+        tunnel,
+        ssh_known_hosts,
+        on_early_exit,
+        HANDOFF_IDLE_TIMEOUT,
+    )
+    .await
+}
+
+/// [`launch_native`] with the hand-off forward's idle timeout injectable (tests use a short one).
+#[allow(clippy::too_many_arguments)]
+pub async fn launch_native_with_idle_timeout(
+    client: &NativeVncClient,
+    target: &ValidatedVncTarget,
+    raw_target: &VncTarget,
+    password: Option<Password>,
+    session_id: Option<&str>,
+    secrets: Option<&SharedSecrets>,
+    tunnel: Option<&VncTunnel>,
+    ssh_known_hosts: &Path,
+    on_early_exit: Option<OnEarlyExit>,
+    handoff_idle: Duration,
+) -> Result<NativeVncLaunched, VncError> {
+    // R5b: judged before any SSH connection or process starts. TigerVNC/TurboVNC need it only for
+    // `auto`; a viewer without `-SecurityTypes` needs it for every encrypted choice.
+    let needs_peer = match target.security {
+        VncSecurity::Auto => true,
+        VncSecurity::Tls | VncSecurity::Vencrypt => !client.takes_security_types(),
+        VncSecurity::None | VncSecurity::SshTunnel => false,
+    };
+    let peer_is_private = if needs_peer {
+        is_private_host(target.host(), target.port).await
+    } else {
+        false
+    };
+    if needs_peer && !peer_is_private && !client.takes_security_types() {
+        return Err(VncError::InsecurePeer);
+    }
+
     let forward = if target.security == VncSecurity::SshTunnel {
         let ssh = tunnel.ok_or_else(|| invalid_field("tunnelVia", "missing"))?;
         Some(
@@ -1068,6 +1216,7 @@ pub async fn launch_native(
                 ssh_known_hosts,
                 target.host().to_string(),
                 target.port,
+                handoff_idle,
             )
             .await?,
         )
@@ -1075,23 +1224,25 @@ pub async fn launch_native(
         None
     };
 
-    let peer_is_private = if target.security == VncSecurity::Auto {
-        is_private_host(target.host(), target.port).await
-    } else {
-        false
-    };
-
     let resolved_password =
         resolve_launch_password(client, raw_target, password, session_id, secrets).await;
 
     let endpoint_override = forward.as_ref().map(|f| ("127.0.0.1", f.local_port));
-    let plan = plan_launch(
+    let plan = match plan_launch(
         client,
         target,
         endpoint_override,
         peer_is_private,
         resolved_password,
-    )?;
+    ) {
+        Ok(plan) => plan,
+        Err(err) => {
+            if let Some(forward) = forward {
+                forward.shutdown().await;
+            }
+            return Err(err);
+        }
+    };
 
     let mut command = plan.build_command();
     let child = match spawn_retrying(&mut command).await {
@@ -1107,7 +1258,13 @@ pub async fn launch_native(
     };
 
     let label = client.label.clone();
-    tokio::spawn(supervise_child(child, forward, label, on_early_exit));
+    tokio::spawn(supervise_child(
+        child,
+        forward,
+        client.may_hand_off(),
+        label,
+        on_early_exit,
+    ));
 
     Ok(NativeVncLaunched {
         client: client.info(),

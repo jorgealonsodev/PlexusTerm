@@ -105,6 +105,10 @@ describe("what a launch tells the user", () => {
       "The saved password contains a control character, so it cannot be given to the VNC client.",
     );
     expect(vncNativeErrorText({ kind: "connection", reason: "launch" })).toBe("The VNC client could not be started.");
+    // A viewer that cannot be kept from clear text is not started for a public peer (R5b, R15).
+    expect(vncNativeErrorText({ kind: "insecurePeer" })).toBe(
+      "This VNC client cannot be made to require encryption, and the server is not on a private network, so PlexusTerm did not open it. Connect through an SSH session, use TigerVNC or TurboVNC, or set the session's Security to No encryption if you trust every network in between.",
+    );
     // The tunnel's own failures read as the embedded pane's (R5a).
     expect(vncNativeErrorText({ kind: "sshAuthFailed" })).toBe("The SSH session used for this tunnel refused the login.");
     expect(vncNativeErrorText({ kind: "sshTunnel", reason: "channel" })).toContain("The SSH server could not reach the VNC host.");

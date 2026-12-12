@@ -454,3 +454,27 @@ describe("planImport: VNC sessions (V10, R3)", () => {
     expect(loaded.ok && loaded.library.sessions).toEqual(plan.toAdd);
   });
 });
+
+describe("parseSessionsIni: unbracketed MobaXterm VNC hosts (V10, R3)", () => {
+  const text = [
+    "[Bookmarks]",
+    "SubRep=",
+    "v6=#128#5%fe80::1%5900%SECRETPW%0%-1%",
+    "v6 blank=#128#5%2001:db8::7%%SECRETPW%",
+    "lan=#128#5%host.lan%%SECRETPW%0%",
+  ].join("\r\n");
+  const parsed = parseSessionsIni(text);
+
+  it("takes an IPv6 host field verbatim, never splitting it on a colon", () => {
+    expect(parsed.sessions).toEqual([
+      vnc({ name: "v6", folder: "Imported", host: "fe80::1", port: 5900 }),
+      vnc({ name: "v6 blank", folder: "Imported", host: "2001:db8::7", port: 5900 }),
+      vnc({ name: "lan", folder: "Imported", host: "host.lan", port: 5900 }),
+    ]);
+    expect(parsed.skipped).toEqual({});
+  });
+
+  it("never carries a password or any field after the port", () => {
+    expect(JSON.stringify(parsed)).not.toContain("SECRETPW");
+  });
+});

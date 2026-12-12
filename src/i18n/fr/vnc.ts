@@ -213,6 +213,7 @@ export const vnc = {
       invalidSetting: "Un paramètre de cette session ne peut pas être transmis au client VNC : modifiez la session pour le corriger.",
       passwordControl: "Le mot de passe enregistré contient un caractère de contrôle ; il ne peut donc pas être transmis au client VNC.",
       launch: "Le client VNC n'a pas pu être démarré.",
+      insecurePeer: "Ce client VNC ne peut pas être contraint à exiger le chiffrement et le serveur n'est pas sur un réseau privé : PlexusTerm ne l'a donc pas ouvert. Connectez-vous via une session SSH, utilisez TigerVNC ou TurboVNC, ou réglez la Sécurité de la session sur Sans chiffrement si vous faites confiance à tous les réseaux intermédiaires.",
       generic: "La session n'a pas pu être ouverte dans le client VNC.",
     },
   },

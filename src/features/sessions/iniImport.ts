@@ -118,12 +118,21 @@ function rdpEntry(fields: string[]): RdpFields | null {
 }
 
 /**
- * A VNC entry: the host (which may itself be `host:N`, a display, or a bracketed IPv6 address) and
- * the port (blank: the address's, else 5900). It goes through the session form's rules, so it is
- * imported as the form would save it, or not at all (null).
+ * An unbracketed IPv6 literal as MobaXterm stores it (`fe80::1`, the port in its own field): two or
+ * more colons and only hex digits, colons and dots (an IPv4-mapped tail). A host name never matches.
+ */
+const BARE_IPV6 = /^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$/;
+
+/**
+ * A VNC entry: the host (which may itself be `host:N`, a display, a bracketed IPv6 address, or an
+ * unbracketed one, which is taken verbatim and never split on a colon) and the port (blank: the
+ * address's, else 5900). It goes through the session form's rules, so it is imported as the form
+ * would save it, or not at all (null).
  */
 function vncEntry(fields: string[]): VncFields | null {
-  const parsed = parseVncForm({ ...emptyVncForm, host: (fields[0] ?? "").trim(), port: (fields[1] ?? "").trim() });
+  const host = (fields[0] ?? "").trim();
+  const address = BARE_IPV6.test(host) ? `[${host}]` : host;
+  const parsed = parseVncForm({ ...emptyVncForm, host: address, port: (fields[1] ?? "").trim() });
   return parsed.ok ? parsed.fields : null;
 }
 

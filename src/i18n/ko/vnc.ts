@@ -213,6 +213,7 @@ export const vnc = {
       invalidSetting: "이 세션의 설정 중 하나를 VNC 클라이언트에 전달할 수 없습니다. 세션을 편집해 수정하세요.",
       passwordControl: "저장된 비밀번호에 제어 문자가 있어 VNC 클라이언트에 전달할 수 없습니다.",
       launch: "VNC 클라이언트를 시작할 수 없습니다.",
+      insecurePeer: "이 VNC 클라이언트는 암호화를 강제할 수 없고 서버가 사설 네트워크에 있지 않으므로 PlexusTerm이 열지 않았습니다. SSH 세션을 통해 연결하거나, TigerVNC 또는 TurboVNC를 사용하거나, 중간의 모든 네트워크를 신뢰한다면 세션의 보안을 암호화 안 함으로 설정하세요.",
       generic: "세션을 VNC 클라이언트에서 열 수 없습니다.",
     },
   },

@@ -212,6 +212,7 @@ export const vnc = {
       invalidSetting: "此会话的某项设置无法传给 VNC 客户端：请编辑会话进行更正。",
       passwordControl: "保存的密码包含控制字符，因此无法传给 VNC 客户端。",
       launch: "无法启动 VNC 客户端。",
+      insecurePeer: "无法强制此 VNC 客户端要求加密，且服务器不在专用网络中，因此 PlexusTerm 未打开它。请通过 SSH 会话连接、使用 TigerVNC 或 TurboVNC，或者在信任途经的所有网络时将会话的安全性设为“不加密”。",
       generic: "无法在 VNC 客户端中打开该会话。",
     },
   },

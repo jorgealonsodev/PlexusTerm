@@ -213,6 +213,7 @@ export const vnc = {
       invalidSetting: "Uma configuração desta sessão não pode ser passada ao cliente VNC: edite a sessão para corrigi-la.",
       passwordControl: "A senha salva contém um caractere de controle, por isso não pode ser passada ao cliente VNC.",
       launch: "Não foi possível iniciar o cliente VNC.",
+      insecurePeer: "Este cliente VNC não pode ser obrigado a exigir criptografia e o servidor não está em uma rede privada, então o PlexusTerm não o abriu. Conecte por uma sessão SSH, use o TigerVNC ou o TurboVNC, ou defina a Segurança da sessão como Sem criptografia se você confia em todas as redes no caminho.",
       generic: "Não foi possível abrir a sessão no cliente VNC.",
     },
   },
