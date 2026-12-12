@@ -1605,6 +1605,8 @@ pub fn run() {
             vnc::vnc_known_hosts,
             vnc::vnc_trust_host,
             vnc::vnc_forget_host,
+            vnc::vnc_native_client,
+            vnc::vnc_launch_native,
             sftp_home,
             sftp_list,
             sftp_read_text,

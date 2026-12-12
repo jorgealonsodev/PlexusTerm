@@ -31,6 +31,8 @@ use super::zrle;
 /// How long a test may take before it counts as hung (a session that waits forever fails here).
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// V10 backend tests (T25a): native VNC client discovery, security carry-over, env-only credentials, SSH local forward.
+mod native;
 /// R5a's SSH tunnel tests: a mock SSH server whose `direct-tcpip` channel carries RFB.
 mod tunnel;
 /// V9 backend tests (T24a): clipboard, DesktopName, live view-only, refresh, screenshot.

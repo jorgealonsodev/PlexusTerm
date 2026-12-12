@@ -118,6 +118,7 @@ pub mod hextile;
 pub mod input;
 pub mod keysym;
 pub mod known_hosts;
+pub mod native;
 pub mod quality;
 pub mod rfb;
 pub mod security;
@@ -820,4 +821,116 @@ fn forget_host(app: &AppHandle, address: &str) -> Result<bool, VncError> {
         crate::diaglog::info(&format!("vnc: pin of {address} forgotten"));
     }
     Ok(forgotten)
+}
+
+/// R15: discovers the native VNC client "Open in native client" will use — the configured
+/// `clientPath` override when non-blank, else the first installed viewer in OS priority order.
+/// Returns `Ok(None)` when no viewer is found and no override was set; an invalid override path
+/// returns a typed [`VncError::InvalidField`].
+#[tauri::command]
+pub async fn vnc_native_client(
+    client_path: Option<String>,
+) -> Result<Option<native::NativeVncClientInfo>, VncError> {
+    let result = tokio::task::spawn_blocking(move || {
+        let probe = native::SystemVncProbe::current();
+        native::resolve_client(
+            crate::rdp::native::ClientOs::CURRENT,
+            client_path.as_deref(),
+            &probe,
+        )
+        .map(|opt| opt.map(|c| c.info()))
+    })
+    .await
+    .map_err(|_| VncError::Connection {
+        reason: "failed".to_string(),
+    })?;
+    if let Err(err) = &result {
+        crate::diaglog::error(&format!(
+            "vnc: native client lookup failed ({})",
+            session::log_code(err)
+        ));
+    }
+    result
+}
+
+/// R15–R16: opens a VNC session in the discovered or configured native viewer with security
+/// carry-over (`-SecurityTypes` or ephemeral loopback SSH tunnel) and env-only credentials for
+/// TigerVNC (`VNC_PASSWORD`, never in argv or disk). Early non-zero exits emit `vnc-native-exited`
+/// to the launching window.
+#[tauri::command]
+pub async fn vnc_launch_native(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    request: native::NativeVncLaunchRequest,
+    secrets: State<'_, SharedSecrets>,
+) -> Result<native::NativeVncLaunched, VncError> {
+    let native::NativeVncLaunchRequest {
+        target,
+        session_id,
+        password,
+        client_path,
+        tunnel,
+    } = request;
+    let validated = match native::ValidatedVncTarget::validate(&target) {
+        Ok(v) => v,
+        Err(err) => {
+            crate::diaglog::error(&format!(
+                "vnc: native launch target invalid ({})",
+                session::log_code(&err)
+            ));
+            return Err(err);
+        }
+    };
+    let client = tokio::task::spawn_blocking(move || {
+        let probe = native::SystemVncProbe::current();
+        native::resolve_client(
+            crate::rdp::native::ClientOs::CURRENT,
+            client_path.as_deref(),
+            &probe,
+        )
+    })
+    .await
+    .map_err(|_| VncError::Connection {
+        reason: "failed".to_string(),
+    })??
+    .ok_or_else(|| VncError::Unavailable {
+        feature: "nativeClient".to_string(),
+    })?;
+
+    let window_label = window.label().to_string();
+    let event_session_id = session_id.clone();
+    let on_early_exit: crate::rdp::native::OnEarlyExit = Box::new(move |exit| {
+        let exit = crate::rdp::native::EarlyExit {
+            session_id: event_session_id,
+            ..exit
+        };
+        let _ = app.emit_to(window_label.as_str(), native::NATIVE_EXITED_EVENT, exit);
+    });
+    let ssh_known_hosts = crate::platform::known_hosts_path();
+    let result = native::launch_native(
+        &client,
+        &validated,
+        &target,
+        password,
+        session_id.as_deref(),
+        Some(&*secrets),
+        tunnel.as_ref(),
+        &ssh_known_hosts,
+        Some(on_early_exit),
+    )
+    .await;
+    match &result {
+        Ok(_) => crate::diaglog::info(&format!(
+            "vnc: {} opened in {}",
+            validated.address(),
+            client.label
+        )),
+        Err(err) => crate::diaglog::error(&format!(
+            "vnc: {} could not be opened in {} ({})",
+            validated.address(),
+            client.label,
+            session::log_code(err)
+        )),
+    }
+    result
 }
