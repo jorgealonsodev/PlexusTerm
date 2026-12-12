@@ -57,16 +57,19 @@ const action = (id: ToolbarAction): ToolbarEntry => ({ kind: "action", id });
 export const DEFAULT_TOOLBAR_LAYOUT: ToolbarLayout = {
   bar: [
     action("sidebar"),
-    action("terminal"),
-    action("ssh"),
-    action("serial"),
-    { kind: "group", id: "more", name: "", items: ["telnet", "mosh", "rdp", "vnc", "openShared", "playRecording", "tabSets", "layoutHistory"] },
+    {
+      kind: "group",
+      id: "more",
+      name: "",
+      items: ["terminal", "ssh", "serial", "telnet", "mosh", "openShared", "playRecording", "tabSets", "recordMacro", "multiExec"],
+    },
     { kind: "group", id: "tools", name: "", items: ["keyGen", "portScan", "networkScan", "wakeOnLan", "remoteMonitor"] },
     action("splitRight"),
     action("splitDown"),
-    action("multiExec"),
-    action("recordMacro"),
+    action("layoutHistory"),
     action("devColumn"),
+    action("rdp"),
+    action("vnc"),
   ],
   hidden: [],
 };

@@ -78,8 +78,7 @@ const written = (cmd: string) =>
 const lastHistory = () => JSON.parse(written("layout_history_save").slice(-1)[0]).snapshots;
 
 const openHistory = async () => {
-  fireEvent.click(screen.getByRole("button", { name: "More" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "Layout history…" }));
+  fireEvent.click(screen.getByRole("button", { name: "Layout history…" }));
   return screen.findByRole("dialog", { name: "Layout history" });
 };
 const confirm = async (button: string) => {

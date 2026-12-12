@@ -175,11 +175,11 @@ describe("App settings (S15.2, S15.6)", () => {
   it("shows an icon next to every toolbar action and sidebar tab", async () => {
     render(<App />);
     await act(() => Promise.resolve());
-    for (const name of ["Terminal", "SSH", "Serial", "More", "Tools", "Split right", "Split down", "Multi-exec", "Record macro", "Settings"]) {
+    for (const name of ["More", "Tools", "Split right", "Split down", "Layout history…", "RDP…", "VNC…", "Settings"]) {
       expect(screen.getByRole("button", { name }).querySelector("svg"), name).not.toBeNull();
     }
     // Labels can shrink or hide on narrow windows; the tooltip still names the action.
-    for (const name of ["Terminal", "SSH", "Serial", "Split right", "Split down", "Multi-exec", "Record macro"]) {
+    for (const name of ["Split right", "Split down", "Layout history…", "RDP…", "VNC…"]) {
       const button = screen.getByRole("button", { name });
       expect(button.querySelector(".btn__label")?.textContent).toBe(name);
       expect(button.title).toContain(name);
@@ -194,13 +194,13 @@ describe("App settings (S15.2, S15.6)", () => {
     render(<App />);
     await act(() => Promise.resolve());
     const toolbar = document.querySelector(".toolbar")!;
-    expect(toolbar.classList.contains("toolbar--icons-only")).toBe(false);
-    for (const enabled of [true, false]) {
+    expect(toolbar.classList.contains("toolbar--icons-only")).toBe(true);
+    for (const enabled of [false, true]) {
       fireEvent.click(screen.getByRole("button", { name: "Settings" }));
       fireEvent.click(screen.getByLabelText("Show only icons in the toolbar"));
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
       expect(toolbar.classList.contains("toolbar--icons-only")).toBe(enabled);
-      for (const name of ["Terminal", "SSH", "Serial", "More", "Tools", "Split right", "Split down", "Multi-exec", "Record macro"]) {
+      for (const name of ["More", "Tools", "Split right", "Split down", "Layout history…", "RDP…", "VNC…"]) {
         const button = screen.getByRole("button", { name });
         expect(button.querySelector("svg")).not.toBeNull();
         expect(button.title).toContain(name);
@@ -215,24 +215,24 @@ describe("App settings (S15.2, S15.6)", () => {
     await act(() => Promise.resolve());
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
     fireEvent.click(screen.getByRole("tab", { name: "Toolbar" }));
-    fireEvent.click(screen.getByRole("button", { name: "SSH: options" }));
+    fireEvent.click(screen.getByRole("button", { name: "RDP…: options" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Hide" }));
     fireEvent.click(screen.getByRole("button", { name: "Port scanner…: options" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Move to the toolbar" }));
-    fireEvent.click(screen.getByRole("button", { name: "Record macro: options" }));
+    fireEvent.click(screen.getByRole("button", { name: "Layout history…: options" }));
     fireEvent.click(screen.getByRole("menuitem", { name: "Move to “More”" }));
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    expect(screen.queryByRole("button", { name: "SSH" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Record macro" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "RDP…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Layout history…" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Port scanner…" }));
     expect(screen.getByRole("dialog", { name: "Port scanner" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "More" }));
-    expect(screen.getByRole("menuitemcheckbox", { name: "Record macro" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("menuitem", { name: "Layout history…" })).toBeTruthy();
     // Settings stays, or there would be no way back.
     expect(screen.getByRole("button", { name: "Settings" })).toBeTruthy();
     await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
     const layout = saved().slice(-1)[0].toolbarLayout;
-    expect(layout.hidden).toEqual(["ssh"]);
+    expect(layout.hidden).toEqual(["rdp"]);
     expect(layout.bar.slice(-1)[0]).toEqual({ kind: "action", id: "portScan" });
   });
 

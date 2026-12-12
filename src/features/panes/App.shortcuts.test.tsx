@@ -34,7 +34,8 @@ describe("customised shortcuts in the app", () => {
     expect(terminals()).toBe(1);
     key({ key: "n", ctrlKey: true, altKey: true });
     expect(terminals()).toBe(2);
-    expect(screen.getByRole("button", { name: "Terminal" }).title).toBe("Terminal (Ctrl+Alt+N)");
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getByRole("menuitem", { name: /Terminal/ }).textContent).toContain("Ctrl+Alt+N");
   });
 
   it("an action without a default works once bound", async () => {
@@ -52,9 +53,10 @@ describe("customised shortcuts in the app", () => {
   it("a cleared default stops triggering and leaves the title without a shortcut", async () => {
     await renderWith({ toggleMultiExec: "" });
     key({ key: "M", ctrlKey: true, shiftKey: true });
-    const button = screen.getByRole("button", { name: "Multi-exec" });
-    expect(button.getAttribute("aria-pressed")).toBe("false");
-    expect(button.title).toBe("Multi-exec");
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    const item = screen.getByRole("menuitemcheckbox", { name: "Multi-exec" });
+    expect(item.getAttribute("aria-checked")).toBe("false");
+    expect(item.textContent).toBe("Multi-exec");
   });
 
   it("moves between tabs and closes the tab with bound shortcuts", async () => {

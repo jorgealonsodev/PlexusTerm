@@ -19,16 +19,14 @@ describe("toolbar layout", () => {
   it("places every action once by default, with More and Tools as groups", () => {
     expect(ids(DEFAULT_TOOLBAR_LAYOUT)).toEqual([
       "sidebar",
-      "terminal",
-      "ssh",
-      "serial",
-      "more[telnet,mosh,rdp,vnc,openShared,playRecording,tabSets,layoutHistory]",
+      "more[terminal,ssh,serial,telnet,mosh,openShared,playRecording,tabSets,recordMacro,multiExec]",
       "tools[keyGen,portScan,networkScan,wakeOnLan,remoteMonitor]",
       "splitRight",
       "splitDown",
-      "multiExec",
-      "recordMacro",
+      "layoutHistory",
       "devColumn",
+      "rdp",
+      "vnc",
     ]);
     expect(DEFAULT_TOOLBAR_LAYOUT.hidden).toEqual([]);
     const placed = DEFAULT_TOOLBAR_LAYOUT.bar.flatMap((e) => (e.kind === "action" ? [e.id] : e.items));
@@ -68,9 +66,9 @@ describe("toolbar layout", () => {
   it("moves an action within the bar, into a group, out of it and to hidden", () => {
     let layout = moveAction(DEFAULT_TOOLBAR_LAYOUT, "recordMacro", { zone: "bar", index: 0 });
     expect(ids(layout)[0]).toBe("recordMacro");
-    layout = moveAction(layout, "ssh", { zone: "more", index: 0 });
-    expect(whereIs(layout, "ssh")).toEqual({ zone: "more", index: 0 });
-    expect(ids(layout)).toContain("more[ssh,telnet,mosh,rdp,vnc,openShared,playRecording,tabSets,layoutHistory]");
+    layout = moveAction(layout, "rdp", { zone: "more", index: 0 });
+    expect(whereIs(layout, "rdp")).toEqual({ zone: "more", index: 0 });
+    expect(ids(layout)).toContain("more[rdp,terminal,ssh,serial,telnet,mosh,openShared,playRecording,tabSets,multiExec]");
     layout = moveAction(layout, "portScan", { zone: "bar", index: 1 });
     expect(ids(layout).slice(0, 2)).toEqual(["recordMacro", "portScan"]);
     layout = moveAction(layout, "telnet", { zone: "hidden", index: 0 });
@@ -94,7 +92,7 @@ describe("toolbar layout", () => {
     layout = renameGroup(layout, "g1", "My remote ");
     expect(layout.bar.slice(-1)[0]).toMatchObject({ name: "My remote " });
     layout = removeGroup(layout, "more");
-    expect(ids(layout).slice(3, 10)).toEqual(["serial", "telnet", "mosh", "rdp", "vnc", "openShared", "playRecording"]);
+    expect(ids(layout).slice(0, 8)).toEqual(["sidebar", "terminal", "ssh", "serial", "telnet", "mosh", "openShared", "playRecording"]);
     expect(whereIs(layout, "more" as never)).toBeNull();
   });
 });

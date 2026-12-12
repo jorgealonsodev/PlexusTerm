@@ -398,7 +398,7 @@ export const DEFAULT_SETTINGS: TerminalSettings = {
   viewerPosition: "left",
   viewerChangedLines: true,
   viewerOldLines: true,
-  toolbarIconsOnly: false,
+  toolbarIconsOnly: true,
   toolbarLayout: null,
   uiFont: DEFAULT_UI_FONT,
   editorFont: "",

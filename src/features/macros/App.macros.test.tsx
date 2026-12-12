@@ -128,7 +128,8 @@ describe("App macros (S16)", () => {
   it("plays the hotkey's macro through the input path, multi-execution included (S16.3, S16.4)", async () => {
     await renderApp();
     fireEvent.click(screen.getByRole("button", { name: "Split right" }));
-    fireEvent.click(screen.getByRole("button", { name: "Multi-exec" }));
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Multi-exec" }));
     key("2", { ctrlKey: true, altKey: true });
     await waitFor(() => expect(sent[2]).toEqual(["whoami\r"]));
     // Mirrored to the other pane by multi-execution.

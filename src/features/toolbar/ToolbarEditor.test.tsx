@@ -19,32 +19,35 @@ describe("ToolbarEditor", () => {
   it("shows the bar with its groups and an empty hidden area", () => {
     setup();
     const bar = screen.getByRole("group", { name: "Toolbar" });
-    expect(within(bar).getByRole("button", { name: "SSH: options" })).toBeTruthy();
+    expect(within(bar).getByRole("button", { name: "RDP…: options" })).toBeTruthy();
+    expect(within(bar).getByRole("button", { name: "VNC…: options" })).toBeTruthy();
     const more = screen.getByRole("group", { name: "More" });
     expect(within(more).getAllByRole("button", { name: /: options$/ }).map((b) => b.textContent)).toEqual([
+      "Terminal",
+      "SSH",
+      "Serial",
       "Telnet…",
       "Mosh…",
-      "RDP…",
-      "VNC…",
       "Open shared link…",
       "Play recording…",
       "Tab sets…",
-      "Layout history…",
+      "Record macro",
+      "Multi-exec",
     ]);
     expect(within(screen.getByRole("group", { name: "Hidden" })).queryAllByRole("button")).toEqual([]);
   });
 
   it("moves a button into a group, back to the bar and to hidden from its menu", () => {
     const { last } = setup();
-    fireEvent.click(chip("SSH"));
+    fireEvent.click(chip("RDP…"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Move to “More”" }));
-    expect(whereIs(last()!, "ssh")).toEqual({ zone: "more", index: 8 });
+    expect(whereIs(last()!, "rdp")).toEqual({ zone: "more", index: 10 });
 
     cleanup();
     const second = setup(last());
-    fireEvent.click(chip("SSH"));
+    fireEvent.click(chip("RDP…"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Move to the toolbar" }));
-    expect(second.last()!.bar.slice(-1)[0]).toEqual({ kind: "action", id: "ssh" });
+    expect(second.last()!.bar.slice(-1)[0]).toEqual({ kind: "action", id: "rdp" });
 
     cleanup();
     const third = setup();
@@ -55,12 +58,12 @@ describe("ToolbarEditor", () => {
 
   it("moves a button left and right", () => {
     const { last } = setup();
-    fireEvent.click(chip("SSH"));
+    fireEvent.click(chip("Split right"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Move left" }));
-    expect(whereIs(last()!, "ssh")).toEqual({ zone: "bar", index: 1 });
-    fireEvent.click(chip("Serial"));
+    expect(whereIs(last()!, "splitRight")).toEqual({ zone: "bar", index: 2 });
+    fireEvent.click(chip("Split down"));
     fireEvent.click(screen.getByRole("menuitem", { name: "Move right" }));
-    expect(last()!.bar[4]).toEqual({ kind: "action", id: "serial" });
+    expect(last()!.bar[5]).toEqual({ kind: "action", id: "splitDown" });
   });
 
   it("adds, renames and deletes groups, and resets the layout", () => {
@@ -74,12 +77,13 @@ describe("ToolbarEditor", () => {
     fireEvent.change(screen.getAllByRole("textbox", { name: "Group name" }).slice(-1)[0], { target: { value: "Remote" } });
     expect(second.last()!.bar.slice(-1)[0]).toMatchObject({ name: "Remote" });
     fireEvent.click(screen.getByRole("button", { name: "Delete the group “More”" }));
-    expect(second.last()!.bar.map((e) => (e.kind === "action" ? e.id : e.id)).slice(3, 9)).toEqual([
+    expect(second.last()!.bar.map((e) => (e.kind === "action" ? e.id : e.id)).slice(0, 7)).toEqual([
+      "sidebar",
+      "terminal",
+      "ssh",
       "serial",
       "telnet",
       "mosh",
-      "rdp",
-      "vnc",
       "openShared",
     ]);
     fireEvent.click(screen.getByRole("button", { name: "Reset" }));

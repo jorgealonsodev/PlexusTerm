@@ -77,7 +77,7 @@ Port detection reads `/sys/class/tty` and does not need libudev; it never opens 
 
 ## Telnet and Mosh
 
-The toolbar **More** menu opens **Telnet…** and **Mosh…** quick-connect dialogs, and **RDP…** and **VNC…** open the full **New session** form with that type chosen, as a shortcut to saving an RDP or VNC session in the Sessions panel; **Save** saves it and connects to it at once, as a double-click on it in the panel would (a session in native mode opens in the system's client), and **Cancel** saves and opens nothing (quick connect for them stays in **SSH** → **Protocol** and the command palette); Telnet and Mosh can also be saved as sessions (see [Saved sessions](#saved-sessions)).
+The toolbar **More** menu opens **Telnet…** and **Mosh…** quick-connect dialogs, and the **RDP…** and **VNC…** toolbar buttons open the full **New session** form with that type chosen, as a shortcut to saving an RDP or VNC session in the Sessions panel; **Save** saves it and connects to it at once, as a double-click on it in the panel would (a session in native mode opens in the system's client), and **Cancel** saves and opens nothing (quick connect for them stays in **SSH** → **Protocol** and the command palette); Telnet and Mosh can also be saved as sessions (see [Saved sessions](#saved-sessions)).
 
 **Telnet** uses a built-in client (host, port 23 by default, 15 s connect timeout).
 

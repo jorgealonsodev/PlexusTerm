@@ -110,7 +110,8 @@ describe("App panes", () => {
     expect(received).toEqual({});
     expect(screen.queryByRole("status")).toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: "Multi-exec" }));
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Multi-exec" }));
     expect(screen.getByRole("status").textContent).toContain("input goes to 3 terminals");
     const toggles = screen.getAllByRole("button", { name: "Exclude from multi-execution" });
     fireEvent.click(toggles[0]); // pane of session 1

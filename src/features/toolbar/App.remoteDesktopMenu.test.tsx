@@ -28,15 +28,14 @@ const lastSaved = () => {
   return args ? JSON.parse(args.contents) : null;
 };
 
-describe("App toolbar: RDP and VNC in the More menu", () => {
+describe("App toolbar: RDP and VNC actions", () => {
   it.each([
     ["RDP…", "rdp", "192.168.25.5"],
     ["VNC…", "vnc", "10.0.0.5:1"],
   ])("%s opens the full session form and saves the session to the library", async (item, kind, host) => {
     render(<App />);
     await vi.waitFor(() => expect(vi.mocked(invoke).mock.calls.some(([c]) => c === "sessions_load")).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "More" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: item }));
+    fireEvent.click(screen.getByRole("button", { name: item }));
     expect(screen.getByRole("heading", { name: "New session" })).toBeTruthy();
     expect((screen.getByLabelText("Session type") as HTMLSelectElement).value).toBe(kind);
     fireEvent.change(screen.getByLabelText("Remote host"), { target: { value: host } });
@@ -52,8 +51,7 @@ describe("App toolbar: RDP and VNC in the More menu", () => {
     vi.mocked(invoke).mockClear();
     render(<App />);
     await vi.waitFor(() => expect(vi.mocked(invoke).mock.calls.some(([c]) => c === "sessions_load")).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "More" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: item }));
+    fireEvent.click(screen.getByRole("button", { name: item }));
     fireEvent.change(screen.getByLabelText("Remote host"), { target: { value: host } });
     expect(connects(kind)).toBe(0);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -68,8 +66,7 @@ describe("App toolbar: RDP and VNC in the More menu", () => {
     vi.mocked(invoke).mockClear();
     render(<App />);
     await vi.waitFor(() => expect(vi.mocked(invoke).mock.calls.some(([c]) => c === "sessions_load")).toBe(true));
-    fireEvent.click(screen.getByRole("button", { name: "More" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: item }));
+    fireEvent.click(screen.getByRole("button", { name: item }));
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
     expect(screen.queryByRole("heading", { name: "New session" })).toBeNull();

@@ -15,13 +15,13 @@ describe("parseSettings", () => {
     expect(loaded.highlightRules).toStrictEqual(highlightRules);
   });
 
-  it("persists icon-only toolbars and keeps labels for old or invalid settings", () => {
-    expect(parseSettings(null).toolbarIconsOnly).toBe(false);
-    expect(parseSettings('{}').toolbarIconsOnly).toBe(false);
-    expect(parseSettings('{"toolbarIconsOnly":"true"}').toolbarIconsOnly).toBe(false);
-    const settings = parseSettings('{"toolbarIconsOnly":true}');
-    expect(settings.toolbarIconsOnly).toBe(true);
-    expect(parseSettings(serializeSettings(settings)).toolbarIconsOnly).toBe(true);
+  it("persists icon-only toolbars and defaults to icon-only for old or invalid settings", () => {
+    expect(parseSettings(null).toolbarIconsOnly).toBe(true);
+    expect(parseSettings('{}').toolbarIconsOnly).toBe(true);
+    expect(parseSettings('{"toolbarIconsOnly":"false"}').toolbarIconsOnly).toBe(true);
+    const settings = parseSettings('{"toolbarIconsOnly":false}');
+    expect(settings.toolbarIconsOnly).toBe(false);
+    expect(parseSettings(serializeSettings(settings)).toolbarIconsOnly).toBe(false);
   });
 
   it("keeps a saved toolbar layout and follows the default one without it", () => {
@@ -107,7 +107,7 @@ describe("parseSettings", () => {
       lineHeight: 1,
       cursorShape: "bar" as const,
       cursorBlink: true,
-      toolbarIconsOnly: false,
+      toolbarIconsOnly: true,
       toolbarLayout: null,
       uiFont: "Segoe UI",
       editorFont: "",
@@ -338,7 +338,7 @@ describe("parseSettings", () => {
       lineHeight: 1,
       cursorShape: "bar" as const,
       cursorBlink: true,
-      toolbarIconsOnly: false,
+      toolbarIconsOnly: true,
       toolbarLayout: null,
       uiFont: "Segoe UI",
       editorFont: "",
@@ -596,7 +596,7 @@ describe("serializeSettings", () => {
       lineHeight: 1,
       cursorShape: "bar" as const,
       cursorBlink: true,
-      toolbarIconsOnly: false,
+      toolbarIconsOnly: true,
       toolbarLayout: null,
       uiFont: "Segoe UI",
       editorFont: "",
