@@ -5006,12 +5006,14 @@ body.is-dragging-group-color {
   position: relative;
 }
 
+/* A border, not a 2px background: a border's width is snapped to whole pixels like the active tab's
+ * outline, while a 2px box at a fractional height covered 3 pixels at some zooms. */
 .tab--grouped::after {
   content: "";
   position: absolute;
   inset: auto 0 0;
-  height: 2px;
-  background: var(--group-color);
+  height: 0;
+  border-bottom: 2px solid var(--group-color);
   pointer-events: none;
 }
 
@@ -5023,8 +5025,8 @@ body.is-dragging-group-color {
 }
 
 /*
- * The selected tab of a group, like a browser's: outlined in the group's colour above and at the
- * sides, open at the bottom, its sides curving out at the foot into the group's line.
+ * The selected tab of a group: outlined in the group's colour above and at the sides, open at the
+ * bottom, its sides meeting the group's line.
  */
 /* In a group the group's line marks the tabs: no top line of their own colour or of the selection. */
 .tabbar:not(.tabbar--column) .tab--grouped {
@@ -5035,38 +5037,15 @@ body.is-dragging-group-color {
   border-radius: 8px 8px 0 0;
 }
 
+/* The outline: one box, its sides running straight down to the group's line (no curved feet, which
+ * as separate boxes stepped by a pixel next to the sides at a fractional x). */
 .tabbar:not(.tabbar--column) .tab--grouped.tab--active::after {
-  inset: 0 0 8px;
+  inset: 0;
   height: auto;
   background: none;
   border: 2px solid var(--group-color);
   border-bottom: none;
   border-radius: 8px 8px 0 0;
-}
-
-/* Its two feet: from each side down, curving out to the bottom line. */
-.tab__foot {
-  position: absolute;
-  bottom: 0;
-  z-index: 1;
-  box-sizing: border-box;
-  width: 8px;
-  height: 8px;
-  border: 0 solid var(--group-color);
-  border-bottom-width: 2px;
-  pointer-events: none;
-}
-
-.tab__foot--start {
-  right: calc(100% - 2px);
-  border-right-width: 2px;
-  border-bottom-right-radius: 8px;
-}
-
-.tab__foot--end {
-  left: calc(100% - 2px);
-  border-left-width: 2px;
-  border-bottom-left-radius: 8px;
 }
 
 .tabbar--column .tab--grouped {

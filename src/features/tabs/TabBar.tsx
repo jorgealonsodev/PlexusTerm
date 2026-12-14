@@ -798,13 +798,6 @@ export function TabBar(props: TabBarProps) {
               setMenu({ key: tab.key, x: e.clientX, y: e.clientY });
             }}
           >
-            {/* The selected tab of a group curves out at its feet into the group's line (see App.css). */}
-            {tab.group && !column && tab.key === activeKey && (
-              <>
-                <span className="tab__foot tab__foot--start" aria-hidden="true" />
-                <span className="tab__foot tab__foot--end" aria-hidden="true" />
-              </>
-            )}
             {column && <CliIcon cli={details?.get(tab.key)?.cli ?? null} />}
             {isRemoteDesktop(tab.target) && n === 0 && rdpMark(tab.key)}
             {isRemoteDesktop(tab.target) && n === 0 && props.rdpCaptured?.has(tab.key) && (
