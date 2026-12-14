@@ -112,7 +112,13 @@ Publishing the release starts the **Packages** workflow
   - **winget**: opens a pull request in microsoft/winget-pkgs titled with
         `JorgeAlonso.PlexusTerm` and `$V`. Follow it until it is merged; if
         the bot adds a label such as `Needs-Author-Feedback`, fix it in the
-        same pull request.
+        same pull request. The job copies the previous manifest, so in the
+        pull request set `LicenseUrl` to `.../blob/v$V/LICENSE`.
+- [ ] If the winget job fails with `Ref cannot be created` or
+      `while merging ... upstream commit`, the fork is behind
+      microsoft/winget-pkgs: run
+      `gh repo sync jorgealonsodev/winget-pkgs --source microsoft/winget-pkgs --branch master`
+      and rerun the job.
 - [ ] If a job failed, fix the cause and rerun it from the Actions tab:
       **Packages > Run workflow**, with the tag `v$V`.
 

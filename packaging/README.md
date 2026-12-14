@@ -71,6 +71,9 @@ curl -fsSL -o checksums.txt \
 4. Keep `PrivacyUrl: https://github.com/jorgealonsodev/PlexusTerm#your-data`
    in the locale file: winget moderators require it (policy 1.5.1), because the
    app stores passwords and API keys and its AI features send terminal context.
+   Point `LicenseUrl` at the new tag (`.../blob/v$V/LICENSE`). The Packages
+   workflow copies the previous manifest and leaves the old tag in this line,
+   so fix it on the pull request it opens.
 5. Validate: `winget validate --manifest <version folder>` on Windows.
    `wingetcreate update JorgeAlonso.PlexusTerm --version $V --urls <msi-url> <exe-url>`
    does steps 1-3 for you once the package exists in winget-pkgs (it
