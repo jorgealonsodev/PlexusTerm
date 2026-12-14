@@ -107,6 +107,10 @@ sha256sum --ignore-missing -c checksums.txt
 
 ## Your data
 
+<!-- Linked as PrivacyUrl from the winget manifest (#your-data): keep this heading's wording. -->
+
+PlexusTerm has no telemetry and no accounts, and sends nothing to its author. It connects only to the servers you open, the services you set up yourself (an AI provider, your own sharing relay) and GitHub, to check for updates (Settings → General can turn off the check at startup).
+
 | What | Where |
 | --- | --- |
 | Sessions, tunnels, settings, macros | `~/.config/dev.plexusterm.app/` on Linux (mode `0600`, never contains passwords or keys) |
@@ -114,7 +118,8 @@ sha256sum --ignore-missing -c checksums.txt
 | Saved passwords, AI API keys and the relay token | Only in the system keyring (GNOME Keyring, KWallet); passwords only if you tick the box |
 | Share audit log | `share-audit.log` in the config folder, kept 30 days; what viewers type only if you enable it |
 | Host keys | `~/.ssh/known_hosts`, shared with OpenSSH |
-| AI conversations | In memory only; forgotten when the terminal closes or PlexusTerm quits |
+| AI conversations | `ai-chats.json` in the config folder (at most 100); turn off **Keep AI conversations after closing PlexusTerm** in Settings → AI to keep them in memory only |
+| What the AI features send | Only to the provider you configure, and only when you use them: your question, the terminal text and files you attach, the earlier messages of the chat, the OS, the current folder and recent commands of that host (0-20, Settings → AI). Never the rest of the terminal output or what you type at password prompts. See the [user guide](docs/user-guide.md#ai-chat) |
 
 Macros are saved as plain text, including anything typed while recording.
 

@@ -68,7 +68,10 @@ curl -fsSL -o checksums.txt \
      `msiinfo export <file>.msi Property` from msitools, or Orca on Windows).
      If you cannot read it, delete both `ProductCode` lines rather than
      keeping the old one. `UpgradeCode` stays the same between releases.
-4. Validate: `winget validate --manifest <version folder>` on Windows.
+4. Keep `PrivacyUrl: https://github.com/jorgealonsodev/PlexusTerm#your-data`
+   in the locale file: winget moderators require it (policy 1.5.1), because the
+   app stores passwords and API keys and its AI features send terminal context.
+5. Validate: `winget validate --manifest <version folder>` on Windows.
    `wingetcreate update JorgeAlonso.PlexusTerm --version $V --urls <msi-url> <exe-url>`
    does steps 1-3 for you once the package exists in winget-pkgs (it
    downloads the installers and computes hashes and the ProductCode itself).
