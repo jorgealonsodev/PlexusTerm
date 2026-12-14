@@ -8,7 +8,7 @@ PlexusTerm has no accounts, analytics or telemetry. It connects only to:
 
 - The AI provider you set up, only when you use the AI features. Each question is sent with the context the chat shows: the operating system, the shell, the working folder, the recent commands of the linked terminal, and the selection or files you attach. Terminal output is never sent. With OpenCode Go it also reads its public model list and models.dev. The AI features stay off until you add a provider and its key.
 
-Full privacy policy: https://plexusterm.xdev.es/en/privacy/
+Full privacy policy: https://plexusterm.com/en/privacy/
 
 
 LICENSE

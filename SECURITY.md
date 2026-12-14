@@ -17,4 +17,4 @@ unless you prefer otherwise.
 ## Release integrity
 
 Releases are built by the release workflow on GitHub Actions from the tagged source.
-See the [code signing policy](https://plexusterm.xdev.es/en/code-signing/) for how the Windows installers are signed.
+See the [code signing policy](https://plexusterm.com/en/code-signing/) for how the Windows installers are signed.
